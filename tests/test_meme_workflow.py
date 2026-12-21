@@ -129,6 +129,37 @@ class Workflow(unittest.TestCase):
             self.assertTrue(tui.close_session(row))
             kill.assert_called_once_with(42, tui.signal.SIGTERM)
 
+    def test_reload_guards(self):
+        settings = {"@mw_ui": "%17", "@mw_layout": tui.LAYOUT, "@mw_borrowed": ""}
+        command = '"/old/venv/bin/python3 -m meme_workflow ui"'
+        with patch.object(tui, "option", side_effect=settings.get), patch.object(tui, "tmux") as tmux, \
+                patch.object(tui, "tmux_ok", return_value=True) as respawn:
+            for details in ("meme-workflow 1 %17 " + command, "other 0 %17 " + command,
+                            "meme-workflow 0 %18 " + command, "meme-workflow 0 %17 /bin/sh"):
+                tmux.return_value = details
+                with self.assertRaises(store.Error):
+                    tui.reload_manager()
+            tmux.return_value = "meme-workflow 0 %17 " + command
+            settings["@mw_borrowed"] = "%22"
+            with self.assertRaises(store.Error):
+                tui.reload_manager()
+            settings["@mw_borrowed"] = ""
+            respawn.assert_not_called()
+            self.assertEqual(tui.reload_manager()["pane"], "%17")
+            respawn.assert_called_once_with("respawn-pane", "-k", "-t", "%17", "-c", str(self.home),
+                                            tui.self_command("ui"))
+        self.assertIn("Run meme-workflow", self.cli("reload", status=1)["message"])
+
+    def test_key_hints_and_empty_project(self):
+        for level in (tui.PROJECTS, tui.SESSIONS):
+            self.assertEqual(tui.help_parts(level, False, False)[:3],
+                             ("N: new project", "n: Claude", "p: Claude parent"))
+        screen = tui.Screen(None)
+        with patch.object(tui, "open_window") as launch:
+            screen.start(None, True)
+            self.assertEqual(screen.adder["values"][0], "")
+            launch.assert_not_called()
+
     def test_codex_alternative(self):
         response = self.cli("parent", "open", "--project", "demo", "--provider", "codex", status=1)
         self.assertIn("Codex Desktop", response["message"])

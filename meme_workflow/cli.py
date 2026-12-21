@@ -153,13 +153,17 @@ def workflow_cli(argv):
 
     parser = Parser(prog="meme-workflow", allow_abbrev=False)
     groups = parser.add_subparsers(dest="command", required=True)
+    groups.add_parser("reload", help="refresh a detached manager list after upgrading")
     journal.register(groups)
     workers.register(groups)
     skills_cli.register(groups)
     as_json = "--json" in argv
     try:
         args = parser.parse_args([a for a in argv if a != "--json"])
-        if args.command == "skills":
+        if args.command == "reload":
+            from .tui import reload_manager
+            result = reload_manager()
+        elif args.command == "skills":
             result = skills_cli.handle(args)
         elif args.command in ("project", "context", "events", "session", "parent"):
             dispatch = {"project": journal.projects, "context": journal.contexts, "events": journal.events,

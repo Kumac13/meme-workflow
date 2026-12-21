@@ -13,6 +13,7 @@ import atexit
 import curses
 import locale
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -42,16 +43,18 @@ INSIDE_HELP = ("keys go to the session on the right", "%s: back to list" % BACK_
                "C-j/C-k: next/prev project")
 
 
-def help_parts(level, all_ended: bool, plain: bool) -> tuple:
+def help_parts(level, all_ended: bool, plain: bool, configured=True) -> tuple:
     """その階層で使えるキーの案内。"""
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
+    first = ("N: new project", "n: Claude", "p: Claude parent") if configured else (
+        "N: new project", "n: register project")
     if level == PROJECTS:
-        return ("j/k: move", "Enter: sessions", "i: input", "p: parent", "n: new claude", "s: shell",
-                "e: edit project", "N: new project") + toggles + (
+        return first + ("j/k: move", "Enter: sessions", "i: input", "s: shell",
+                        "e: edit project") + toggles + (
             "q: leave", "J/K: scroll note", "C-j/C-k: next/prev project")
-    return ("j/k: move", "Enter/i: input", "p: parent", "n: new claude", "s: shell", "x: close", "e: edit note",
-            "r: resume", "o: go there", "m: move project", "N: new project") + toggles + (
+    return first + ("j/k: move", "Enter/i: input", "s: shell", "x: close", "e: edit note",
+                    "r: resume", "o: go there", "m: move project") + toggles + (
         "q: back to projects", "J/K: scroll note", "C-j/C-k: next/prev project")
 
 
@@ -90,6 +93,31 @@ def set_option(name: str, value: str) -> None:
     tmux("set-option", "-t", "=" + MANAGER + ":", name, value)
 
 
+def reload_manager():
+    """Refresh the detached list only. Never recreate or kill a session here."""
+    ui = option("@mw_ui")
+    if not ui:
+        raise store.Error("not_found", "No manager. Run meme-workflow inside tmux to open it.")
+    if (not re.fullmatch(r"%[0-9]+", ui) or option("@mw_layout") != LAYOUT
+            or option("@mw_borrowed")):
+        raise store.Error("busy", "Check the manager and leave it with Ctrl-q then q before reload.")
+    details = tmux("display-message", "-p", "-t", ui,
+                   "#{session_name} #{session_attached} #{pane_id} #{pane_start_command}").strip()
+    expected = f"{MANAGER} 0 {ui} "
+    if not details.startswith(expected):
+        raise store.Error("busy", "Only a detached manager can reload. Leave the manager first.")
+    # tmux may quote a single shell-command; the interpreter may belong to an older venv.
+    argv = shlex.split(details[len(expected):])
+    if len(argv) == 1:
+        argv = shlex.split(argv[0])
+    if (len(argv) != 4 or argv[1:] != ["-m", "meme_workflow", "ui"]
+            or not os.path.isabs(argv[0]) or not re.fullmatch(r"python(?:3(?:[.]\d+)?)?", os.path.basename(argv[0]))):
+        raise store.Error("conflict", "Refusing to replace an unrecognized pane")
+    if not tmux_ok("respawn-pane", "-k", "-t", ui, "-c", os.path.expanduser("~"), self_command("ui")):
+        raise store.Error("unavailable", "Could not reload the manager")
+    return {"pane": ui, "message": "List reloaded. Run meme-workflow to reopen it."}
+
+
 def open_manager() -> bool:
     """管理用のセッションへ移る。無ければ左右2つのペインを並べて作る。"""
     alive = {p.pane_id for p in raw_panes()}
@@ -122,6 +150,8 @@ def open_manager() -> bool:
         set_option("@mw_placeholder", slot)
         set_option("@mw_borrowed", "")
         set_option("@mw_layout", LAYOUT)
+    # The manager process runs in HOME and may predate this invocation.
+    set_option("@mw_origin", os.getcwd())
     return switch_to("=" + MANAGER)
 
 
@@ -552,6 +582,10 @@ class Screen:
             editing = self.adder["edit"] is not None
             final = field == len(self.adder["values"]) - 1          # 最後の空の DIR の行
             keys = ["Enter: save" if editing else "Enter: add"] if final else ["Enter: next"]
+            if not editing:
+                keys.insert(0, "C-g: save now")
+                if field == F_PATH and self.adder.get("suggested"):
+                    keys.append("Type to replace")
             keys += ["Up/Down: field"] + (["Tab: complete"] if field == F_PATH or field >= F_DIRS else [])
             help_lines = data.pack(["Edit project:" if editing else "New project:"] + keys
                                    + ["C-u: clear", "Esc: cancel"], width - 1)
@@ -561,7 +595,9 @@ class Screen:
             help_lines = data.pack(("j/k: move", "p: parent", "q: back to projects",
                                     "J/K: scroll", "C-j/C-k: next/prev project"), width - 1)
         else:
-            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain), width - 1)
+            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain,
+                                              self.ws not in (None, data.OTHER)), width - 1)
+            help_lines = help_lines[:max(3, h - 5)]
         extra = len(self.adder["values"]) - 1 if self.adder is not None else 0   # 入力欄は項目ごとに1行
         foot = len(help_lines) + 2 + extra         # 知らせの行、操作している場所の行(入力欄)、キーの行
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
@@ -745,6 +781,9 @@ class Screen:
         claude が真なら、窓のシェルに claude のコマンドを打ち込む。偽ならシェルだけ。
         コマンドは起動する場所が決まってから作る(Project の範囲のうち、その場所の外を --add-dir で渡すため)。
         """
+        if claude and (not ws or not ws.project):
+            self.start_add(self.current())
+            return
         if ws is None:
             self.message = "No project selected"
             return
@@ -787,18 +826,16 @@ class Screen:
     # --- 新しい Project を足す ---
 
     def start_add(self, item) -> None:
-        """N: 新しい Project を足す。先にパス、次に名前を打ち込ませる。
-
-        (other) の行を選んでいるときは、その行の作業ディレクトリを最初から入れておく。
-        """
-        text = "~/"
-        if item is not None and item.group == data.OTHER:
-            cwd = item.row.cwd if item.row is not None else (item.pane.path if item.pane is not None else "")
-            if cwd and data.normalize_dir(cwd) != data.normalize_dir("~"):
-                text = data.short_path(cwd)
-        # field: 打っている項目(ADD_FIELDS の番号)。named: NAME を利用者が打ったか(打つまではディレクトリ名を入れる)
-        # edit: 設定を直している Project の名前(新しく足すときは None)
-        self.adder = {"field": F_PATH, "values": [text, "", "", "", ""], "named": False, "edit": None}   # 最後は空の DIR
+        """Suggest a directory but never append the first typed path to the suggestion."""
+        cwd = option("@mw_origin")
+        if self.level == SESSIONS and item and item.group == data.OTHER:
+            cwd = item.row.cwd if item.row else (item.pane.path if item.pane else cwd)
+        root = data.normalize_dir(cwd) if cwd else ""
+        if (not os.path.isdir(root) or root in (os.sep, data.normalize_dir("~"))
+                or any(p.root == root for p in self.projects)):
+            root = ""
+        self.adder = {"field": F_PATH, "values": [data.short_path(root) if root else "", "", "", "", ""],
+                      "named": False, "edit": None, "suggested": bool(root)}
         self.fill_name()
 
     def start_edit(self, ws) -> None:
@@ -821,6 +858,8 @@ class Screen:
 
     def set_add_value(self, text: str) -> None:
         adder = self.adder
+        if adder["field"] == F_PATH:
+            adder["suggested"] = False
         adder["values"][adder["field"]] = text
         if adder["field"] == F_NAME:
             adder["named"] = True            # 打ち始めたら、ディレクトリ名で上書きしない(空のまま足せばディレクトリ名になる)
@@ -842,10 +881,14 @@ class Screen:
             self.adder = None
             self.message = "Cancelled"
         elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
-            if field < last:
+            if field == F_PATH and not text.strip():
+                self.message = "Enter a project directory"
+            elif field < last:
                 adder["field"] = field + 1
             else:
                 self.submit_add()
+        elif ch == "\x07" and adder["edit"] is None:
+            self.submit_add()
         elif ch == curses.KEY_DOWN:
             adder["field"] = min(last, field + 1)
         elif ch == curses.KEY_UP:
@@ -871,6 +914,9 @@ class Screen:
             elif not names:
                 self.message = "No matching directory"
         elif isinstance(ch, str) and ch.isprintable():
+            if ((field == F_PATH and adder.get("suggested"))
+                    or (field == F_NAME and not adder["named"])):
+                text = ""
             self.set_add_value(text + ch)
 
     def submit_add(self) -> None:
@@ -999,7 +1045,7 @@ class Screen:
 
     def parent(self, ws, item):
         if not ws or not ws.project:
-            self.message = "Select a configured project"
+            self.message = "Press N to register a project"
             return
         current = self.management(item) if self.level == SESSIONS else None
         parent_id = current["id"] if current and current["role"] == "parent" else None
@@ -1028,7 +1074,8 @@ class Screen:
             if data.default_child(children) is not None:
                 self.level = SESSIONS
             else:
-                self.message = "No sessions in %s. Press n to start Claude Code" % ws.group
+                self.message = ("No sessions in %s. Press n to start Claude Code" % ws.group
+                                if ws.project else "Press N to register a project")
         elif ch == "e":
             self.start_edit(ws)
         elif ch in ("x", "o", "r", "m"):

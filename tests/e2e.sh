@@ -42,7 +42,6 @@ trap 'tmux kill-server >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 tmux new-session -d -s home -x 160 -y 42 /bin/sh
 tmux set-option -g default-shell /bin/sh
 tmux set-option -g default-command 'exec /bin/sh'
-python3 -m meme_workflow project add "$tmp/project" --name demo
 python3 - <<'PY'
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -61,7 +60,7 @@ def until(check):
         if result:
             return result
         time.sleep(.1)
-    raise AssertionError(check)
+    raise AssertionError((check, snapshot()))
 
 
 def pane_session(pane):
@@ -78,6 +77,77 @@ for item in installed:
             assert f"skills get {key} --reference {guide}" in entry
             assert operation in cmd("skills", "get", key, "--reference", guide)
 assert cmd("doctor")["providers"]["claude"]["path"] == str(Path(os.environ["HOME"]) / "bin/claude")
+# Opening from HOME must not preselect it or create a Claude session.
+os.chdir(Path.home())
+tui.open_manager()
+slot = tui.Slot()
+tui.tmux("resize-window", "-t", slot.ui, "-x", "160", "-y", "42")
+
+
+def snapshot():
+    return tui.tmux("capture-pane", "-p", "-t", slot.ui)
+
+
+def keys(*values):
+    assert tui.tmux_ok("send-keys", "-t", slot.ui, *values)
+
+
+until(lambda: "N: new project" in snapshot())
+def ui_pid():
+    return tui.tmux("display-message", "-p", "-t", slot.ui, "#{pane_pid}").strip()
+
+
+old_pid = ui_pid()
+tui.set_option("@mw_layout", "unsupported")
+refused = subprocess.run([sys.executable, "-m", "meme_workflow", "reload", "--json"], capture_output=True)
+assert refused.returncode == 1 and ui_pid() == old_pid
+tui.set_option("@mw_layout", tui.LAYOUT)
+assert cmd("reload")["pane"] == slot.ui
+until(lambda: ui_pid() != old_pid and "N: new project" in snapshot())
+keys("n")
+until(lambda: "New project:" in snapshot())
+keys("C-g")
+until(lambda: "Not a directory" in snapshot())
+assert not data.projects_path().exists() and not data.build_rows()
+keys("Escape")
+until(lambda: "Cancelled" in snapshot())
+
+project = (Path.home() / "project").resolve()
+os.chdir(project)
+tui.open_manager()
+keys("N")
+until(lambda: "/project_" in snapshot())
+keys("Enter", "demo", "C-g")
+until(lambda: 'Added project "demo"' in snapshot())
+assert cmd("project", "current")["root"] == str(project)
+assert not data.build_rows()
+keys("N")
+until(lambda: "New project:" in snapshot())
+assert "PATH   _" in snapshot()
+keys("Escape")
+until(lambda: "Cancelled" in snapshot())
+
+# Reopening an existing manager updates the candidate. Pasting replaces it.
+origin = Path.home() / "origin"
+origin.mkdir()
+os.chdir(origin)
+tui.open_manager()
+keys("N")
+until(lambda: "/origin_" in snapshot())
+second = (Path.home() / "second project").resolve()
+second.mkdir()
+keys(str(second), "Enter", "second", "Enter", "Enter", "Enter", "Enter")
+until(lambda: 'Added project "second"' in snapshot())
+assert cmd("project", "show", "second")["root"] == str(second)
+assert not data.build_rows()
+assert "n: Claude" in snapshot() and "p: Claude parent" in snapshot()
+keys("k")
+until(lambda: "# demo" in snapshot())
+keys("p")
+until(lambda: any(row.cwd == str(project) for row in data.build_rows()))
+assert len(data.build_rows()) == 1
+os.chdir(project)
+
 cid = cmd("context", "create", "--project", "demo", "--title", "Session management")["id"]
 entry = cmd("context", "append", cid, "--kind", "question", "--stdin")
 assert cmd("context", "show", cid)["entries"][0]["id"] == entry["id"]
@@ -133,11 +203,10 @@ assert cmd("events", "--context", cid) == before
 assert cmd("events", "ack", "--context", cid, "--through", str(before["events"][-1]["id"]))["ack"]
 screen.reload()
 assert screen.unread["demo"] == 0
-ws = screen.group("demo")[0]
-screen.start(ws, True)
-legacy = screen.target_pane()
-until(lambda: any(row.pane == legacy for row in data.build_rows()))
-screen.slot.restore()
-assert pane_session(legacy) == "mw-demo"
-print("OK: skills, CLI, TUI, parent reuse/new/resume, Worker swap/restore, inbox persistence, n")
+existing = {row.session_id for row in data.build_rows()}
+keys("n")
+legacy = until(lambda: next((row for row in data.build_rows() if row.session_id not in existing), None))
+assert legacy.cwd == str(project)
+until(lambda: pane_session(legacy.pane) == "mw-demo")
+print("OK: project registration and launch directory, skills, CLI, TUI, parent reuse/new/resume, Worker swap/restore, inbox persistence, n")
 PY

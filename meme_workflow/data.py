@@ -270,6 +270,8 @@ class Project:
     subdirs: list = field(default_factory=list)
     default_model: str = ""
     description: str = ""
+    orchestrator: dict = field(default_factory=dict)
+    worker: dict = field(default_factory=dict)
 
 
 def projects_path() -> Path:
@@ -326,6 +328,8 @@ def load_projects(path=None):
         if not os.path.isdir(root):
             warnings.append('projects.json: root of "%s" not found: %s' % (name, short_path(root)))
         projects.append(Project(name=name, root=root, subdirs=subdirs,
+                                orchestrator=e["orchestrator"] if isinstance(e.get("orchestrator"), dict) else {},
+                                worker=e["worker"] if isinstance(e.get("worker"), dict) else {},
                                 default_model=str(e.get("default_model") or "").strip(),
                                 description=str(e.get("description") or "").strip()))
     return projects, warnings

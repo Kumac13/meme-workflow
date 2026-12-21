@@ -107,6 +107,8 @@ def main(argv=None) -> int:
         return project_assign(argv[2:])
     if argv[:2] == ["project", "clear"]:
         return project_assign(argv[2:], clear=True)
+    if argv and argv[0] not in {"ui", "placeholder", "list", "adopt", "path"}:
+        return workflow_cli(argv)
     from . import tui
     if not argv:
         if not os.environ.get("TMUX"):
@@ -136,3 +138,53 @@ def main(argv=None) -> int:
         return 0
     sys.stderr.write(USAGE)
     return 2
+
+
+def workflow_cli(argv):
+    import argparse
+    import json
+    import sqlite3
+    from contextlib import closing
+    from . import journal, sessions, skills_cli, workers, store
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            raise ValueError(message)
+
+    parser = Parser(prog="meme-workflow", allow_abbrev=False)
+    groups = parser.add_subparsers(dest="command", required=True)
+    groups.add_parser("reload", help="refresh a detached manager list after upgrading")
+    journal.register(groups)
+    workers.register(groups)
+    skills_cli.register(groups)
+    as_json = "--json" in argv
+    try:
+        args = parser.parse_args([a for a in argv if a != "--json"])
+        if args.command == "reload":
+            from .tui import reload_manager
+            result = reload_manager()
+        elif args.command == "skills":
+            result = skills_cli.handle(args)
+        elif args.command in ("project", "context", "events", "session", "parent"):
+            dispatch = {"project": journal.projects, "context": journal.contexts, "events": journal.events,
+                        "session": sessions.handle, "parent": sessions.handle}
+            with closing(store.connect()) as db:
+                result = dispatch[args.command](db, args)
+        else:
+            result = workers.handle(args)
+        if as_json:
+            print(json.dumps(dict(v=1, ok=True, data=result), ensure_ascii=False))
+        elif isinstance(result, str):
+            sys.stdout.write(result)
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (store.Error, ValueError, OverflowError, OSError, sqlite3.Error) as e:
+        code = e.code if isinstance(e, store.Error) else (
+            "invalid_input" if isinstance(e, (ValueError, OverflowError)) else "unavailable")
+        if as_json:
+            error = dict(code=code, message=str(e), retryable=getattr(e, "retryable", False))
+            print(json.dumps(dict(v=1, ok=False, error=error), ensure_ascii=False))
+        else:
+            print("meme-workflow:", e, file=sys.stderr)
+        return 2 if code in ("invalid_input", "invalid", "usage") else 1

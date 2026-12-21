@@ -1,0 +1,343 @@
+"""Durable dispatch queue. Only the runner signals its own live child process."""
+import hashlib
+import json
+import math
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from . import providers, store
+from .store import Error
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS workers(
+    id TEXT PRIMARY KEY, context_id TEXT NOT NULL REFERENCES contexts,
+    project_id TEXT NOT NULL REFERENCES projects, cwd TEXT NOT NULL,
+    provider TEXT NOT NULL, provider_id TEXT, model TEXT, mode TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dispatches(
+    id TEXT PRIMARY KEY, worker_id TEXT NOT NULL REFERENCES workers,
+    context_id TEXT NOT NULL REFERENCES contexts, request_id TEXT NOT NULL,
+    digest TEXT NOT NULL, prompt TEXT NOT NULL, history_seq INTEGER NOT NULL,
+    checkout TEXT, state TEXT NOT NULL, pane TEXT, pid INTEGER, child_pid INTEGER, token_hash TEXT,
+    report TEXT, question TEXT, result TEXT, error TEXT, exit_code INTEGER,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(context_id,request_id));
+CREATE INDEX IF NOT EXISTS attempts ON dispatches(worker_id);
+CREATE INDEX IF NOT EXISTS pending ON dispatches(state);
+CREATE TABLE IF NOT EXISTS artifacts(
+    dispatch_id TEXT NOT NULL REFERENCES dispatches, ref TEXT NOT NULL, version TEXT);
+"""
+ACTIVE = ("starting", "running", "stopping", "unknown")
+JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model
+          FROM dispatches d JOIN workers w ON w.id=d.worker_id """
+
+
+def register(subparsers):
+    subparsers.add_parser("doctor")
+    for action in ("report", "ask"):
+        subparsers.add_parser(action).add_argument("--file", required=True)
+    commands = subparsers.add_parser("worker").add_subparsers(dest="action", required=True)
+    commands.add_parser("list").add_argument("--context", required=True)
+    for action in ("start", "send"):
+        p = commands.add_parser(action)
+        p.add_argument("--request-id", required=True)
+        p.add_argument("--prompt-file", required=True)
+        if action == "send":
+            p.add_argument("worker_id")
+        else:
+            p.add_argument("--context", required=True)
+            p.add_argument("--cwd", required=True)
+            p.add_argument("--model")
+            p.add_argument("--provider", choices=providers.ADAPTERS)
+            p.add_argument("--mode", choices=["edit", "read-only"], default="read-only")
+    for action in ("stop", "wait", "result"):
+        p = commands.add_parser(action)
+        p.add_argument("dispatch_id")
+        if action == "wait":
+            p.add_argument("--timeout", type=float, required=True)
+
+
+def attempt(db, dispatch):
+    row = db.execute(JOIN + "WHERE d.id=?", (dispatch,)).fetchone()
+    if not row:
+        raise Error("not_found", "Unknown dispatch")
+    return row
+
+
+def public(row):
+    return dict(dispatch_id=row["id"], **{key: row[key] for key in (
+        "worker_id", "context_id", "provider", "provider_id", "state", "mode", "cwd",
+        "model", "history_seq", "pane", "pid", "error", "created_at", "updated_at")})
+
+
+def sessions(db, project_id):
+    reconcile(db, project_id)
+    return [dict(public(r), id=r["worker_id"], role="worker") for r in db.execute(
+        JOIN + """WHERE w.project_id=? AND d.rowid=(
+                  SELECT MAX(rowid) FROM dispatches WHERE worker_id=w.id)""", (project_id,))]
+
+
+def transition(db, row, state, error=None):
+    db.execute("""UPDATE dispatches SET state=?,error=?,updated_at=CURRENT_TIMESTAMP
+                  WHERE id=?""", (state, error, row["id"]))
+    store.emit(db, row["context_id"], row["id"], state, error or state)
+
+
+def identity(row):
+    """A missing runner is distinct from an unverifiable tmux connection."""
+    if row["pid"] is None:
+        return "starting"
+    if row["pid"] <= 1 or not row["pane"]:
+        return "unknown"
+    try:
+        os.kill(row["pid"], 0)
+    except ProcessLookupError:
+        # A SIGKILLed runner may leave an active editor. Keep its reservation.
+        if row["child_pid"]:
+            try:
+                os.kill(row["child_pid"], 0)
+            except ProcessLookupError:
+                return "interrupted"
+            except (OSError, OverflowError):
+                pass
+            return "unknown"
+        return "interrupted"
+    except (OSError, OverflowError):
+        return "unknown"
+    output = providers.output("tmux", "display-message", "-p", "-t", row["pane"],
+                              "#{pane_id} #{pane_pid} #{pane_start_command}")
+    parts = output.split()
+    if parts[:2] == [row["pane"], str(row["pid"])] and row["id"] in output and "meme_workflow.runner" in output:
+        return "running"
+    return "unknown"
+
+
+def reconcile(db, project_id=None):
+    rows = db.execute(JOIN + """WHERE d.state IN (?,?,?,?)
+                          AND (? IS NULL OR w.project_id=?)""", (*ACTIVE, project_id, project_id)).fetchall()
+    for row in rows:
+        state = identity(row)
+        if state == "starting":
+            stale = db.execute("SELECT strftime('%s','now')-strftime('%s',?)>30",
+                (row["created_at"],)).fetchone()[0]
+            if not stale:
+                continue
+            state = "interrupted"
+        if row["state"] == state or (row["state"] == "stopping" and state != "interrupted"):
+            continue
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            fresh = attempt(db, row["id"])
+            if (fresh["state"], fresh["pid"]) == (row["state"], row["pid"]):
+                transition(db, fresh, state, "runner_lost" if state == "interrupted" else None)
+
+
+def stop(db, dispatch):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = attempt(db, dispatch)
+        if row["state"] in ("starting", "running", "unknown"):
+            if identity(row) not in ("starting", "running"):
+                raise Error("unknown", "Cannot verify the runner and pane")
+            transition(db, row, "stopping")
+        return public(attempt(db, dispatch))
+
+
+def read_body(path):
+    try:
+        raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeError) as e:
+        raise Error("invalid", "Could not read UTF-8 input") from e
+    if not text.strip():
+        raise Error("invalid", "Empty input")
+    return text
+
+
+def report(db, args):
+    body = read_body(args.file)
+    dispatch = os.getenv("MEME_WORKFLOW_DISPATCH")
+    token = os.getenv("MEME_WORKFLOW_TOKEN", "")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state, token_hash FROM dispatches WHERE id=?", (dispatch,)).fetchone()
+        if (not row or row["state"] != "running" or not token or
+                not secrets.compare_digest(row["token_hash"] or "", hashlib.sha256(token.encode()).hexdigest())):
+            raise Error("forbidden", "This report requires the active runner's credentials")
+        field = "report" if args.command == "report" else "question"
+        db.execute(f"UPDATE dispatches SET {field}=? WHERE id=?", (body, dispatch))
+        return {"dispatch_id": dispatch, "recorded": True}
+
+
+def check_directory(project, path):
+    cwd = Path(path).expanduser().resolve()
+    root = Path(project["root"]).resolve()
+    roots = [root]
+    for value in project.get("subdirs", []):
+        sub = Path(value).expanduser()
+        resolved = (root / sub).resolve()
+        if sub.is_absolute() or resolved.is_relative_to(root):
+            roots.append(resolved)
+    if not cwd.is_dir() or not any(cwd.is_relative_to(base) for base in roots):
+        raise Error("invalid", "Working directory outside project or missing")
+    checkout = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()),
+                    next(p for p in roots if cwd.is_relative_to(p)))
+    return str(cwd), str(checkout)
+
+
+def context_project(db, context):
+    row = db.execute("SELECT project_id FROM contexts WHERE id=?", (context,)).fetchone()
+    if not row:
+        raise Error("not_found", "Unknown context")
+    return store.project_by_id(db, row["project_id"])
+
+
+def reserve(db, args, prompt):
+    if os.getenv("MEME_WORKFLOW_DISPATCH"):
+        raise Error("forbidden", "Nested workers are not supported")
+    if not args.request_id.strip():
+        raise Error("invalid", "Empty request ID")
+    worker_id = getattr(args, "worker_id", None)
+    if worker_id is not None:
+        worker = db.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
+        if not worker:
+            raise Error("not_found", "Unknown worker")
+        context = worker["context_id"]
+        name, model, mode, path = (worker[k] for k in ("provider", "model", "mode", "cwd"))
+    else:
+        context = args.context
+        name, model, mode, path = args.provider, args.model, args.mode, args.cwd
+    key = [worker_id, prompt, name, model, mode, os.path.abspath(os.path.expanduser(path))]
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+    def existing():
+        row = db.execute(JOIN + "WHERE d.context_id=? AND d.request_id=?",
+                         (context, args.request_id)).fetchone()
+        if row and row["digest"] != digest:
+            raise Error("conflict", "Request ID already used with different input")
+        return row
+
+    previous = existing()
+    if previous:
+        return previous, False
+    project = context_project(db, context)
+    cwd, checkout = check_directory(project, path)
+    settings = project.get("worker") or {}
+    parent = (project.get("orchestrator") or {}).get("provider", "claude")
+    default = settings.get("provider", parent)
+    if not worker_id:
+        name = name or default
+        model = model or (settings.get("model") if name == default else None)
+    limit = settings.get("max_parallel", 2)
+    if not isinstance(name, str) or name not in providers.ADAPTERS or type(limit) is not int or limit < 1:
+        raise Error("invalid", "Invalid provider or max_parallel")
+    if model is not None and (not isinstance(model, str) or model.startswith("-")):
+        raise Error("invalid", "Invalid model")
+    info = providers.probe(name)
+    if not info["path"] or not shutil.which("tmux"):
+        raise Error("unavailable", "Install tmux and " + name)
+    if mode not in info["modes"] or (worker_id and not info["resume"]):
+        raise Error("unsupported", "CLI does not advertise required execution or permission flags")
+    reconcile(db)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        previous = existing()
+        if previous:
+            return previous, False
+        active = db.execute(JOIN + "WHERE d.state IN (?,?,?,?)", ACTIVE).fetchall()
+        if worker_id:
+            if any(r["worker_id"] == worker_id for r in active):
+                raise Error("busy", "Worker is running", True)
+            if not db.execute("SELECT provider_id FROM workers WHERE id=?", (worker_id,)).fetchone()[0]:
+                raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
+        if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
+            raise Error("conflict", "Checkout already has an editor", True)
+        if sum(r["project_id"] == project["id"] for r in active) >= limit:
+            raise Error("busy", "Project parallel limit reached", True)
+        if not worker_id:
+            worker_id = str(uuid.uuid4())
+            db.execute("""INSERT INTO workers(id,context_id,project_id,cwd,provider,mode,model)
+                          VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
+        dispatch = str(uuid.uuid4())
+        db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
+                      checkout,state,history_seq) VALUES(?,?,?,?,?,?,?,'starting',
+                      (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
+                   (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, context))
+        store.emit(db, context, dispatch, "starting", "starting")
+        return attempt(db, dispatch), True
+
+
+def launch(db, row):
+    # Run from the installed package's parent, never import from the target checkout.
+    dispatch = row["id"]
+    base = str(Path(__file__).resolve().parent.parent)
+    # Retire only the same worker's dead, unborrowed panes on follow-up.
+    for old in db.execute("SELECT id,pane FROM dispatches WHERE worker_id=? AND pane IS NOT NULL",
+                          (row["worker_id"],)):
+        tag = providers.output("tmux", "display-message", "-p", "-t", old["pane"],
+                               "#{@mw_dispatch} #{pane_dead} #{session_name}")
+        if tag == "{0} 1 mw-job-{0}".format(old["id"]):
+            providers.output("tmux", "kill-pane", "-t", old["pane"])
+    args = ["tmux", "new-session", "-d", "-s", "mw-job-" + dispatch, "-c", base,
+            "-e", "MEME_WORKFLOW_STATE_DIR=" + str(store.state_dir())]
+    for key in ("HOME", "PATH", "MEME_WORKFLOW_CLAUDE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        if key in os.environ:
+            args.extend(["-e", key + "=" + os.environ[key]])
+    try:
+        subprocess.run(args + [sys.executable, "-m", "meme_workflow.runner", dispatch],
+                       capture_output=True, timeout=8, check=True)
+    except (OSError, subprocess.SubprocessError):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            fresh = attempt(db, dispatch)
+            if not fresh["pid"] and fresh["state"] in ACTIVE:
+                transition(db, fresh, "failed", "tmux_launch_failed")
+        return public(attempt(db, dispatch))
+    return public(row)
+
+
+def handle(args):
+    db = store.connect()
+    if args.command == "doctor":
+        from . import skills_cli
+        reconcile(db)
+        return {"state_dir": str(store.state_dir()), "skills": skills_cli.status(),
+                "tmux": {"path": shutil.which("tmux"), "version": providers.output("tmux", "-V")},
+                "providers": {k: providers.probe(k) for k in providers.ADAPTERS},
+                "unknown": [r[0] for r in db.execute("SELECT id FROM dispatches WHERE state='unknown'")]}
+    if args.command in ("report", "ask"):
+        return report(db, args)
+    if args.action in ("start", "send"):
+        row, new = reserve(db, args, read_body(args.prompt_file))
+        return launch(db, row) if new else public(row)
+    if args.action == "list":
+        project = context_project(db, args.context)
+        return {"workers": [r for r in sessions(db, project["id"]) if r["context_id"] == args.context]}
+    dispatch = args.dispatch_id
+    if args.action == "stop":
+        return stop(db, dispatch)
+    if args.action == "wait":
+        if not math.isfinite(args.timeout) or args.timeout < 0:
+            raise Error("invalid", "Expected finite non-negative timeout")
+        until = time.monotonic() + args.timeout
+        check = 0.0
+        while True:
+            row = attempt(db, dispatch)
+            if row["state"] not in ACTIVE:
+                return dict(public(row), timed_out=False)
+            if time.monotonic() >= until:
+                return dict(public(row), timed_out=True)
+            if time.monotonic() >= check:
+                reconcile(db, row["project_id"])
+                check = time.monotonic() + 2
+            time.sleep(min(0.1, max(0, until - time.monotonic())))
+    reconcile(db)
+    row = attempt(db, dispatch)
+    artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
+    return dict(public(row), result=row["result"], question=row["question"],
+                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts])

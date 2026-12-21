@@ -189,11 +189,6 @@ screen = tui.Screen(None)
 screen.reload()
 assert screen.managed[job]["role"] == "worker" and screen.unread["demo"] > 0
 assert screen.managed[pane]["role"] == "parent"
-for target in (pane, job, pane):
-    slot.show(target)
-    assert pane_session(target) == tui.MANAGER
-slot.restore()
-assert pane_session(job) == origin and pane_session(pane) == "mw-demo"
 assert cmd(*create)["id"] == other["id"]
 before = cmd("events", "--context", cid)
 assert before["events"]
@@ -208,5 +203,14 @@ keys("n")
 legacy = until(lambda: next((row for row in data.build_rows() if row.session_id not in existing), None))
 assert legacy.cwd == str(project)
 until(lambda: pane_session(legacy.pane) == "mw-demo")
+# The detached UI returns borrowed panes on each idle tick. Replace this isolated
+# UI with sleep before driving Slot ourselves, so there is exactly one owner.
+assert tui.tmux_ok("respawn-pane", "-k", "-t", slot.ui, "/bin/sleep", "30")
+slot = tui.Slot()
+for target in (pane, job, pane):
+    slot.show(target)
+    assert pane_session(target) == tui.MANAGER
+slot.restore()
+assert pane_session(job) == origin and pane_session(pane) == "mw-demo"
 print("OK: project registration and launch directory, skills, CLI, TUI, parent reuse/new/resume, Worker swap/restore, inbox persistence, n")
 PY

@@ -155,10 +155,18 @@ class Workflow(unittest.TestCase):
             self.assertEqual(tui.help_parts(level, False, False)[:3],
                              ("N: new project", "n: Claude", "p: Claude parent"))
         screen = tui.Screen(None)
-        with patch.object(tui, "open_window") as launch:
-            screen.start(None, True)
-            self.assertEqual(screen.adder["values"][0], "")
+        unconfigured = data.Item("project", ("project", data.OTHER), group=data.OTHER)
+        with patch.object(screen, "launch") as launch:
+            screen.start(unconfigured, True)
+            screen.handle_confirm("n", None)
+            screen.start(unconfigured, True)
+            screen.handle_confirm("N", None)
+            self.assertEqual(screen.adder["values"][0], "~/")
+            screen.handle_adder("\x1b")
             launch.assert_not_called()
+            screen.start(unconfigured, True)
+            screen.handle_confirm("y", None)
+            launch.assert_called_once_with(data.OTHER, str(self.home), "claude")
 
     def test_codex_alternative(self):
         response = self.cli("parent", "open", "--project", "demo", "--provider", "codex", status=1)

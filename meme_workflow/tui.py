@@ -48,7 +48,7 @@ def help_parts(level, all_ended: bool, plain: bool, configured=True) -> tuple:
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
     first = ("N: new project", "n: Claude", "p: Claude parent") if configured else (
-        "N: new project", "n: register project")
+        "N: new project", "n: Claude in ~?")
     if level == PROJECTS:
         return first + ("j/k: move", "Enter: sessions", "i: input", "s: shell",
                         "e: edit project") + toggles + (
@@ -150,8 +150,6 @@ def open_manager() -> bool:
         set_option("@mw_placeholder", slot)
         set_option("@mw_borrowed", "")
         set_option("@mw_layout", LAYOUT)
-    # The manager process runs in HOME and may predate this invocation.
-    set_option("@mw_origin", os.getcwd())
     return switch_to("=" + MANAGER)
 
 
@@ -582,10 +580,6 @@ class Screen:
             editing = self.adder["edit"] is not None
             final = field == len(self.adder["values"]) - 1          # 最後の空の DIR の行
             keys = ["Enter: save" if editing else "Enter: add"] if final else ["Enter: next"]
-            if not editing:
-                keys.insert(0, "C-g: save now")
-                if field == F_PATH and self.adder.get("suggested"):
-                    keys.append("Type to replace")
             keys += ["Up/Down: field"] + (["Tab: complete"] if field == F_PATH or field >= F_DIRS else [])
             help_lines = data.pack(["Edit project:" if editing else "New project:"] + keys
                                    + ["C-u: clear", "Esc: cancel"], width - 1)
@@ -781,8 +775,9 @@ class Screen:
         claude が真なら、窓のシェルに claude のコマンドを打ち込む。偽ならシェルだけ。
         コマンドは起動する場所が決まってから作る(Project の範囲のうち、その場所の外を --add-dir で渡すため)。
         """
-        if claude and (not ws or not ws.project):
-            self.start_add(self.current())
+        if claude and ws and not ws.project:
+            self.confirm = ("home", ws.group)
+            self.message = "Start Claude in ~? (y/n)"
             return
         if ws is None:
             self.message = "No project selected"
@@ -826,16 +821,18 @@ class Screen:
     # --- 新しい Project を足す ---
 
     def start_add(self, item) -> None:
-        """Suggest a directory but never append the first typed path to the suggestion."""
-        cwd = option("@mw_origin")
-        if self.level == SESSIONS and item and item.group == data.OTHER:
-            cwd = item.row.cwd if item.row else (item.pane.path if item.pane else cwd)
-        root = data.normalize_dir(cwd) if cwd else ""
-        if (not os.path.isdir(root) or root in (os.sep, data.normalize_dir("~"))
-                or any(p.root == root for p in self.projects)):
-            root = ""
-        self.adder = {"field": F_PATH, "values": [data.short_path(root) if root else "", "", "", "", ""],
-                      "named": False, "edit": None, "suggested": bool(root)}
+        """N: 新しい Project を足す。先にパス、次に名前を打ち込ませる。
+
+        (other) の行を選んでいるときは、その行の作業ディレクトリを最初から入れておく。
+        """
+        text = "~/"
+        if item is not None and item.group == data.OTHER:
+            cwd = item.row.cwd if item.row is not None else (item.pane.path if item.pane is not None else "")
+            if cwd and data.normalize_dir(cwd) != data.normalize_dir("~"):
+                text = data.short_path(cwd)
+        # field: 打っている項目(ADD_FIELDS の番号)。named: NAME を利用者が打ったか(打つまではディレクトリ名を入れる)
+        # edit: 設定を直している Project の名前(新しく足すときは None)
+        self.adder = {"field": F_PATH, "values": [text, "", "", "", ""], "named": False, "edit": None}   # 最後は空の DIR
         self.fill_name()
 
     def start_edit(self, ws) -> None:
@@ -858,8 +855,6 @@ class Screen:
 
     def set_add_value(self, text: str) -> None:
         adder = self.adder
-        if adder["field"] == F_PATH:
-            adder["suggested"] = False
         adder["values"][adder["field"]] = text
         if adder["field"] == F_NAME:
             adder["named"] = True            # 打ち始めたら、ディレクトリ名で上書きしない(空のまま足せばディレクトリ名になる)
@@ -881,14 +876,10 @@ class Screen:
             self.adder = None
             self.message = "Cancelled"
         elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
-            if field == F_PATH and not text.strip():
-                self.message = "Enter a project directory"
-            elif field < last:
+            if field < last:
                 adder["field"] = field + 1
             else:
                 self.submit_add()
-        elif ch == "\x07" and adder["edit"] is None:
-            self.submit_add()
         elif ch == curses.KEY_DOWN:
             adder["field"] = min(last, field + 1)
         elif ch == curses.KEY_UP:
@@ -914,9 +905,6 @@ class Screen:
             elif not names:
                 self.message = "No matching directory"
         elif isinstance(ch, str) and ch.isprintable():
-            if ((field == F_PATH and adder.get("suggested"))
-                    or (field == F_NAME and not adder["named"])):
-                text = ""
             self.set_add_value(text + ch)
 
     def submit_add(self) -> None:
@@ -1014,6 +1002,17 @@ class Screen:
 
     def handle_confirm(self, ch, item):
         target, self.confirm = self.confirm, None
+        if target[0] == "home":
+            if ch == "y":
+                cwd = os.path.expanduser("~")
+                self.message = ""
+                self.launch(target[1], cwd, data.claude_command(None, cwd))
+            elif ch == "N":
+                self.message = ""
+                self.start_add(item)
+            else:
+                self.message = "Cancelled"
+            return
         if ch != "y" or item is None or target != item.key:
             self.message = "Cancelled"
         elif item.row is None:
@@ -1144,6 +1143,9 @@ class Screen:
                 ch = self.scr.get_wch()   # 文字は str、矢印などは int で返る
             except curses.error:
                 self.tick()
+                continue
+            if ch == curses.KEY_RESIZE:
+                # A layout change should redraw without answering the current prompt.
                 continue
             if self.picker is not None:
                 self.handle_picker(ch)

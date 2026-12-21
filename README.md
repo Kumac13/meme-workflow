@@ -29,8 +29,8 @@ meme-workflow project add "$PWD" --name demo
 meme-workflow project current --json
 ```
 
-画面で登録する場合は対象ディレクトリから tmux 内で `meme-workflow` を開き、**N（Shift + n）** を押す。
-PATH と NAME を確認して **Ctrl-g** で保存する。保存だけでは Claude は起動しない。
+画面で登録する場合は tmux 内で `meme-workflow` を開き、**N（Shift + n）** を押す。
+PATH を Ctrl-u で空にして対象ディレクトリを入力し、Enter で次の項目へ進む。NAME を変更するときも Ctrl-u で消してから入力する。最後の空の DIR で Enter を押すと登録される。保存だけでは Claude は起動しない。
 
 ### 更新版を既存の管理画面に反映する
 
@@ -278,8 +278,7 @@ PROJECTS の階層では、左の下(SESSIONS の階層で Note が出る場所)
 - 直すときに名前を変えると、Note の `project: 古い名前` も新しい名前に書き換える。`projects.json` に利用者が足したほかの項目は残す
 - `↑` / `↓` で項目を移る(足す前に戻って直せる)
 - `Tab` でディレクトリ名を補う。`PATH` ではそのパス、`DIR` では、相対パスは `PATH` の下から、`/` か `~` で始まるものはそのパスから補う。候補が複数あれば、共通する先頭まで補って候補を上の行に出す
-- 新規登録の `PATH` 候補は `meme-workflow` を呼んだ作業ディレクトリ。管理画面を再表示するたびに更新する。`(other)` のセッション行を選んだ場合はその行の作業ディレクトリを使う。ホーム、`/`、登録済みのルートなら空欄になる
-- 候補にそのままパスを入力・貼り付けすると置き換わる。自動入力された名前も入力で置き換えられる。新規登録ではどの欄からでも `Ctrl-g` で保存できる
+- `(other)` の行を選んで `N` を押すと、その行の作業ディレクトリが `PATH` に最初から入っている(ホームディレクトリのときは `~/`)
 - `Backspace` で1文字消す。`Ctrl-u` でその項目を全部消す。`Esc` で取り消し。入力している間、ほかのキーは受けない
 - `PATH` がディレクトリでない、同じディレクトリが登録済み、同じ名前がある、`DIR` に無いディレクトリがある、のときは足さずに理由を出し、直す項目へ移る
 
@@ -309,7 +308,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 | `i` | 右のペインに入って入力する | 右のペインに入って入力する |
 | `q` | 管理用のセッションを離れ、直前の tmux セッションへ戻る | PROJECTS へ戻る |
 | `p` | 最後に選んだ親を開く。いなければ作る | 親の行ならその親に切り替える。Worker の行からは最後に選んだ親へ戻る |
-| `n` | 登録済みの Project で Claude Code を新しく起動する。未登録なら Project 入力を開く | 同左 |
+| `n` | 登録済みの Project で Claude Code を新しく起動する。`(other)` ではホームでの起動を確認する | 同左 |
 | `s` | その Project でシェルの窓を作る | 同左 |
 | `x` | — | Claude Code セッション(それ以外はペイン)を閉じる |
 | `e` | Project の設定を直す | Note を `$EDITOR` で開く |
@@ -331,7 +330,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 ### 新しく作る(`n` / `s`)
 
 - `subdirs` のある Project では、先にディレクトリを選ぶ。左の一番下に `Dir:  [1] . (root)  [2] client  [3] server` と出るので、番号を押す。`Esc` で取り消し。選んでいる間、ほかのキーは受けない
-- `subdirs` の無い Project では、`root` でそのまま作る。`(other)` では `n` を押すと Project 入力が開く。ホームでシェルを作るのは `s` を押した場合だけ
+- `subdirs` の無い Project では、`root` でそのまま作る。`(other)` で `n` を押した場合は `y` でホームに Claude Code を起動し、`n` または Esc で取り消す。`N` で Project 登録に移れる。`s` はホームでシェルを開く
 - 窓は、`mw-<Project 名>` という tmux セッション(無ければ作る)に `new-window` で作る。`(other)` は `mw-other`。この名前を利用者が意識する必要はない
 - `n` は、その窓のシェルに `claude`(`default_model` があれば `claude --model <値>`)を打ち込む。`s` は何も打ち込まない
 - 作った窓は右に出て、そのまま中に入る。選んでいる行もその窓に移るので、NOTE にはその窓のもの(Claude Code が起動するまでは `No Claude Code session`)が出る。Claude Code が起動すると、同じ行がそのセッションになる

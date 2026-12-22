@@ -157,6 +157,8 @@ class Workflow(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout), (2, ""))
             if args[-1] in ("--help", "-h"):
                 self.assertTrue(result.stderr.startswith(cli.USAGE))
+                self.assertIn("project add MAIN_FOLDER [--name NAME]", result.stderr)
+                self.assertIn("press e in PROJECTS to add optional subfolders", result.stderr)
                 self.assertIn("meme-workflow worker start", result.stderr)
             else:
                 self.assertEqual(result.stderr, cli.USAGE)

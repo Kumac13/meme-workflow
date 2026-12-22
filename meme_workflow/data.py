@@ -565,26 +565,39 @@ def complete_subdir(text: str, root: str):
     return before + sep + pad_left + done[len(base):], names
 
 
-def project_lines(project, children=()) -> list:
+def project_lines(project, children=(), width=None) -> list:
     """PROJECTS の階層で NOTE の場所に出す、Project の設定。project が None なら OTHER。"""
     rows = [c.row for c in children if c.kind != "sub" and c.row is not None]
     active = sum(1 for r in rows if r.state != "ended")
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
     if project is None:
         return ["# " + OTHER, "Sessions that belong to no project.", "", count, "", "N: new project"]
-    missing = "" if os.path.isdir(project.root) else "  (not found)"
+    missing = "" if os.path.isdir(project.root) else "（見つかりません）"
+    # 一覧はフォルダごとに1行とし、長いパスはスクロール先で全文も読めるようにする。
+    full_paths = []
+
+    def folder(label, path, prefix):
+        if width and text_width(prefix + path) > width:
+            full_paths.extend(["# " + label, path])
+            return prefix + tail(path, max(1, width - text_width(prefix)))
+        return prefix + path
+
+    main = folder("メインフォルダ", short_path(project.root) + missing, "  ")
+    folders = [folder("サブフォルダ %d" % i, sub, " %2d  " % i)
+               for i, sub in enumerate(project.subdirs, 1)]
     return [
         "# " + project.name,
-        project.description or "(no description)",
+        "# メインフォルダ（必須・1つ）",
+        main,
+        "# サブフォルダ（任意・複数）",
+        *(folders or ["  なし"]),
         "",
-        "root: " + short_path(project.root) + missing,
-        "subdirs: " + (", ".join(s for s in project.subdirs if not s.startswith(("/", "~"))) or "(none)"),
-        "more dirs (claude --add-dir): " + (", ".join(short_path(d) for d in outer_dirs(project)) or "(none)"),
-        "default_model: " + (project.default_model or "(none)"),
-        "",
+        "説明    " + (project.description or "なし"),
+        "モデル  " + (project.default_model or "指定なし"),
         count,
         "",
         "e: edit settings   N: new project",
+        *full_paths,
     ]
 
 

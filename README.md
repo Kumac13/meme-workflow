@@ -34,15 +34,21 @@ fish の別のターミナルでも使うには、PATH にある `~/.local/bin` 
 一方だけなら both を claude または codex に替える。導入先は Claude の `~/.claude/skills/` と Codex の `~/.agents/skills/`。
 手編集や同名の別 skill があれば競合箇所を確認する。全体設定や hook は自動変更しない。
 
-この例では meme-workflow 自身を調べる。リポジトリのルートに移動し、未登録なら一度だけ登録する。以下の例では名前を demo とする。
+### プロジェクトを作成する
+
+**メインフォルダを1つ選ぶだけで登録できる。** サブフォルダは任意で、後からいくつでも追加できる。
+
+1. tmux 内で `meme-workflow` を開き、**Shift + n** を押す。小文字の `n` は Claude Code の起動に使う。
+2. メインフォルダ欄を `Ctrl-u` で空にして、作業するフォルダを入力する。例えば `~/work/demo` と入力すると、プロジェクト名に `demo` が入る。
+3. `Enter` で名前、説明、モデルの順に進む。変更がなければそのまま `Enter` で進める。
+4. サブフォルダが不要なら、最後の空欄で **Enter** を押して保存する。登録時に Claude Code は起動しない。
+
+コマンドで登録する場合は、メインフォルダに移動して次を実行する。以降は `demo` という名前で登録した例を使う。
 
 ```sh
 meme-workflow project add "$PWD" --name demo
 meme-workflow project current --json
 ```
-
-画面で登録する場合は tmux 内で `meme-workflow` を開き、**N（Shift + n）** を押す。
-PATH を Ctrl-u で空にして対象ディレクトリを入力し、Enter で次の項目へ進む。NAME を変更するときも Ctrl-u で消してから入力する。最後の空の DIR で Enter を押すと登録される。保存だけでは Claude は起動しない。
 
 ### 更新版を既存の管理画面に反映する
 
@@ -184,13 +190,48 @@ NOTE に出るもの:
 
 - 第1階層は Project(`projects.json` に書いたもの)。行の右端に、稼働中のセッションの要約(返事待ちが一番長いものの `idle` / `busy` と経過、ほかにもあれば `+N`)が出る
 - 第2階層は、その Project に入る Claude Code セッション。行には、目的(Note の `# 目的` の最初の行。無ければ Claude Code が付けた名前)、`status`、稼働(`busy` / `idle` / `ended`)、その状態になってからの時間が出る
-- Project の root より下のディレクトリで動いているセッションは、行の先頭に `[lookml]` のように相対パスが付く
+- メインフォルダの下の階層で動いているセッションは、行の先頭に `[client]` のように相対パスが付く
 - どの Project にも入らないセッションは `(other)` にまとまる
 - 終了して Note だけ残ったセッションも、その cwd の Project の下に出る。既定では Project ごとに直近3件。`h` ですべて出す
 - Claude Code の無いペイン(シェルや開発サーバー)は、既定では出ない。`a` で出す。この画面で `n` / `s` で作った窓は、Claude Code が起動する前でも出る
 - 管理用の tmux セッション自身は出ない
 
 ## Project
+
+1つのプロジェクトに、作業の中心となるメインフォルダを1つ登録する。メインフォルダ内のファイルは、それだけでプロジェクトに含まれる。
+
+例えば `~/work/demo` で作業し、必要に応じてその中の `client` と別のリポジトリ `~/work/shared` も使う場合は、次のように登録できる。
+
+```text
+demo
+  メインフォルダ       ~/work/demo
+  サブフォルダ 1       client
+  サブフォルダ 2       ~/work/shared
+```
+
+- **メインだけで使う**　サブフォルダを空のまま保存する。`n` や `s` では `~/work/demo` で起動する。
+- **起動場所を増やす**　サブフォルダに `client` を追加する。`n` や `s` で `~/work/demo` と `~/work/demo/client` から選べる。
+- **別のフォルダも一緒に使う**　サブフォルダに `~/work/shared` を追加する。このフォルダも同じプロジェクトで管理し、Claude Code には `--add-dir` で渡す。メインの外にあるフォルダは起動場所の選択肢には入らない。
+
+### 画面から追加・編集する
+
+プロジェクト行に移動すると、メインフォルダと登録済みの各サブフォルダが表示される。収まらないときは `J` / `K` でスクロールする。`e` で編集、`Shift + n` で新規作成を開く。
+
+| 項目 | 入力する内容 |
+|---|---|
+| メインフォルダ | 必須。実在するフォルダを1つ指定する。`(other)` から追加するときは、選択中のセッションの作業場所が初期値になることがある |
+| プロジェクト名 | 作成時はメインフォルダ名を自動入力。別の名前にする場合は `Ctrl-u` で消してから入力する |
+| 説明 | 任意。プロジェクトの用途など |
+| モデル | 任意。小文字の `n` で起動する Claude Code に使用する |
+| サブフォルダ | 任意。1行に1つ。最後の空欄に入力すると、その下に次の空欄ができる |
+
+`Tab` でフォルダ名を補完する。メインフォルダでは `/` や `~` で始まらない入力をホームから探す。サブフォルダでは同じ入力をメインフォルダから探す。候補が複数なら共通部分まで補い、候補を表示する。
+
+`↑` と `↓` で項目を移動し、`Backspace` で1文字、`Ctrl-u` で欄全体を消す。サブフォルダを外すにはその行を空にする。最後の空欄で `Enter` を押すと保存し、`Esc` で変更を取り消す。
+
+既に登録されたメインフォルダや名前、存在しないフォルダは保存できない。名前を変えると Note の `project:` も更新される。設定ファイルに追加したほかの項目は維持される。
+
+### 設定ファイル
 
 Project は `projects.json` に書く。
 
@@ -204,9 +245,9 @@ Project は `projects.json` に書く。
   "version": 1,
   "projects": [
     {
-      "name": "hr-data-analytics",
-      "root": "~/ghq/github.com/org/hr-data-analytics",
-      "subdirs": ["lookml", "dbt"],
+      "name": "demo",
+      "root": "~/work/demo",
+      "subdirs": ["client", "~/work/shared"],
       "default_model": "fable"
     }
   ]
@@ -216,9 +257,9 @@ Project は `projects.json` に書く。
 | 項目 | 内容 |
 |---|---|
 | `name` | 一覧に出す名前。無ければ `root` のディレクトリ名 |
-| `root` | Project のディレクトリ。`~` を展開し、シンボリックリンクを解決して比べる |
-| `description` | Project の説明。PROJECTS の階層で、設定の先頭に出る。無くてもよい |
-| `subdirs` | Project に含めるディレクトリ。書き方で2種類ある(下の「Project の範囲」) |
+| `root` | メインフォルダ（必須、1つ）。`~` を展開し、シンボリックリンクを解決して比べる |
+| `description` | Project の説明。PROJECTS の階層で、フォルダ一覧の下に出る。無くてもよい |
+| `subdirs` | サブフォルダの一覧（任意、複数可）。省略または `[]` ならメインのみ |
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない |
 | `orchestrator` | 親の provider（既定 claude）と任意の model |
 | `worker` | 担当の provider（既定は親と同じ）、model、max_parallel（既定 2） |
@@ -227,80 +268,16 @@ Project は `projects.json` に書く。
 
 ### Project の範囲
 
-Project は、AI が気にするディレクトリの範囲を決める。範囲は `root` と、`subdirs` に書いた `root` の外のディレクトリ。
+メインフォルダと、そこに含まれないサブフォルダが対象になる。`n` と `r` では、起動場所を含まない対象フォルダを Claude Code に `--add-dir` で渡す。
 
-| `subdirs` の書き方 | 意味 |
-|---|---|
-| `/` か `~` で始まるパス(`~/ghq/github.com/org/other-repo`) | `root` の外のディレクトリ(別のリポジトリなど)。Project の範囲に入る。`n` で起動する Claude Code に `--add-dir` で渡すので、Claude がそこも読み書きできる |
-| 相対パス(`lookml`) | `root` の下のディレクトリ。`n` / `s` で、起動する場所として選べる |
-
-- `n` は `root`(か、選んだ `root` の下のディレクトリ)で `claude --add-dir <root の外のディレクトリ> ...` を打ち込む。`r`(再開)も同じ引数を付ける。起動する場所が `root` の外のディレクトリのときは、`root` のほうを `--add-dir` で渡す
 - セッションは cwd で振り分ける。cwd が範囲のどれかと同じか、その下にある Project のうち、一致したディレクトリが一番長いものに入る(入れ子の Project では内側が勝つ。同じ長さなら `projects.json` で先に書いたほう)
-- `root` の外のディレクトリで動いているセッションは、行の先頭に `[other-repo]` のようにそのディレクトリ名が付く
+- メインフォルダの外で動いているセッションは、行の先頭に `[shared]` のようにそのディレクトリ名が付く
 - cwd は、稼働中なら `~/.claude/sessions/*.json` の `cwd`、終了済みなら Note の冒頭の `cwd:`、それも無ければ会話記録(`~/.claude/projects/*/<セッション ID>.jsonl`)から取る
 - ファイルが無ければ Project は空で、すべて `(other)` に入る
 - JSON として読めないとき、`root` が存在しないとき、名前が重なるときは、画面の下に警告を出して動き続ける(読めないときは Project を空として扱う)
 - 一覧は動いている間もファイルを読み直す。書き換えると1秒ほどで反映される
 
-### 画面で設定を見る・足す・直す
-
-PROJECTS の階層では、左の下(SESSIONS の階層で Note が出る場所)に、選んでいる Project の設定が出る。区切り線は `─ PROJECT`。
-
-```
-─ PROJECT ──────────────────
- # hr-data-analytics
- 人事データの集計
- 
- root: ~/ghq/github.com/org/hr-data-analytics
- subdirs: lookml, dbt
- more dirs (claude --add-dir): ~/ghq/github.com/org/other-repo
- default_model: fable
- 
- sessions: 2 active, 3 ended shown
-```
-
-| キー | 動き |
-|---|---|
-| `N`(Shift + n) | 新しい Project を足す。PROJECTS でも SESSIONS でも効く |
-| `e`(PROJECTS) | 選んでいる Project の設定を直す。入力欄にいまの値が入って出る。`(other)` には設定が無い |
-
-どちらも、左の下に入力欄が1行ずつ出る。打っている項目が反転で示される。Project に含めるディレクトリ(`DIR`)は1行に1つで、いくつでも書ける。
-
-```
- PATH   ~/ghq/github.com/org/hr-data-analytics
- NAME   hr-data-analytics
- DESC   (none)  what this project is
- MODEL  (none)  --model for n
- DIR    ~/ghq/github.com/org/semantic-layer
- DIR    ~/ghq/github.com/org/other-repo_
- DIR    (add a directory)  lookml or ~/ghq/other-repo
-```
-
-| 項目 | 内容 |
-|---|---|
-| `PATH` | Project のディレクトリ(`root`)。`/` と `~` で始まらないパスは、ホームディレクトリからの相対として扱う |
-| `NAME` | 一覧に出す名前。足すときは、打つまで `PATH` のディレクトリ名が入っている。打ち直せばその名前になる。空のまま足すとディレクトリ名 |
-| `DESC` | Project の説明(`description`)。設定の先頭に出る。空なら無し |
-| `MODEL` | `n` で Claude Code を起動するときの `--model`(`default_model`)。空なら付けない |
-| `DIR` | Project に含めるディレクトリ(`subdirs`)。1行に1つ。`/` か `~` で始めると `PATH` の外のディレクトリ(Claude Code に `--add-dir` で渡す)、相対パスは `PATH` の下のディレクトリ(`n` / `s` で起動する場所として選べる) |
-
-- `DIR` の最後の行はいつも空。そこに打つと、その下にまた空の行が足されるので、続けていくつでも書ける。消したい行は `Ctrl-u` で空にする(空の行は書かれない)
-- `Enter` で次の項目へ。最後の空の `DIR` の行で `Enter` を押すと `projects.json` に書かれ、一覧でその Project が選ばれる
-- 直すときに名前を変えると、Note の `project: 古い名前` も新しい名前に書き換える。`projects.json` に利用者が足したほかの項目は残す
-- `↑` / `↓` で項目を移る(足す前に戻って直せる)
-- `Tab` でディレクトリ名を補う。`PATH` ではそのパス、`DIR` では、相対パスは `PATH` の下から、`/` か `~` で始まるものはそのパスから補う。候補が複数あれば、共通する先頭まで補って候補を上の行に出す
-- `(other)` の行を選んで `N` を押すと、その行の作業ディレクトリが `PATH` に最初から入っている(ホームディレクトリのときは `~/`)
-- `Backspace` で1文字消す。`Ctrl-u` でその項目を全部消す。`Esc` で取り消し。入力している間、ほかのキーは受けない
-- `PATH` がディレクトリでない、同じディレクトリが登録済み、同じ名前がある、`DIR` に無いディレクトリがある、のときは足さずに理由を出し、直す項目へ移る
-
-コマンドでもできる。
-
-```sh
-meme-workflow project add ~/ghq/github.com/org/hr-data-analytics
-meme-workflow project add ~/work/zaimu --name zaimu
-```
-
-コマンドで指定できるのはパスと名前だけ。`description` / `subdirs` / `default_model` は、画面(`N` / `e`)か、ファイルを直接編集して書く。
+`project add` で指定できるのはメインフォルダと名前。説明、モデル、サブフォルダは画面の `e` から、または設定ファイルで追加できる。
 
 ## 操作
 
@@ -340,8 +317,8 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 
 ### 新しく作る(`n` / `s`)
 
-- `subdirs` のある Project では、先にディレクトリを選ぶ。左の一番下に `Dir:  [1] . (root)  [2] lookml  [3] dbt` と出るので、番号を押す。`Esc` で取り消し。選んでいる間、ほかのキーは受けない
-- `subdirs` の無い Project では、`root` でそのまま作る。`(other)` ではホームディレクトリで作る
+- メインの中のサブフォルダを登録している場合、`Dir:  [1] . (root)  [2] client` のように起動場所が表示される。`1` はメインフォルダ。番号を押すと起動し、`Esc` で取り消す。
+- 選択肢がメインフォルダだけならそこで起動する。`(other)` ではホームディレクトリで起動する。
 - 窓は、`mw-<Project 名>` という tmux セッション(無ければ作る)に `new-window` で作る。`(other)` は `mw-other`。この名前を利用者が意識する必要はない
 - `n` は、その窓のシェルに `claude`(`default_model` があれば `claude --model <値>`)を打ち込む。`s` は何も打ち込まない
 - 作った窓は右に出て、そのまま中に入る。選んでいる行もその窓に移るので、NOTE にはその窓のもの(Claude Code が起動するまでは `No Claude Code session`)が出る。Claude Code が起動すると、同じ行がそのセッションになる

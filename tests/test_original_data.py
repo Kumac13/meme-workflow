@@ -238,10 +238,12 @@ class Projects(Original):
             self.assertEqual(data.pick_move(projects[:2], key), (False, None))
 
     def test_project_details(self):
-        self.assertEqual(data.project_lines(self.project), [
-            "# main", "(no description)", "", "root: ~/work", "subdirs: src",
-            "more dirs (claude --add-dir): (none)", "default_model: (none)", "",
-            "sessions: 0 active, 0 ended shown", "", "e: edit settings   N: new project"])
+        lines = data.project_lines(self.project)
+        self.assertEqual(lines[0], "# main")
+        self.assertIn("sessions: 0 active, 0 ended shown", lines)
+        self.assertIn("e: edit settings   N: new project", lines)
+        self.assertIn("~/work", "\n".join(lines))
+        self.assertIn("src", "\n".join(lines))
         self.assertEqual(data.project_lines(None)[0], "# (other)")
 
 

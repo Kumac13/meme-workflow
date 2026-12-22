@@ -8,8 +8,9 @@ from . import data
 USAGE = """Usage:
   meme-workflow               open the manager (a tmux session named meme-workflow)
   meme-workflow list          print projects and their Claude Code sessions as text
-  meme-workflow project add PATH [--name NAME]
-                              register a directory as a project (written to projects.json)
+  meme-workflow project add MAIN_FOLDER [--name NAME]
+                              register one main folder for the project in projects.json
+                              press e in PROJECTS to add optional subfolders
   meme-workflow project assign SESSION_ID PROJECT
                               show a session under a project (writes project: to its note)
   meme-workflow project clear SESSION_ID

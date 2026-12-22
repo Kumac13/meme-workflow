@@ -147,7 +147,7 @@ class OriginalScreen(unittest.TestCase):
         self.assertIn("Window too small", self.press())
 
     def test_add_completion_validation_and_persistence(self):
-        self.assertIn("PATH", self.press("N"))
+        self.assertIn("~/_", self.press("N"))
         self.assertIn("Not a directory", self.press("\x15", *"~/missing", *(["\n"] * 5)))
         self.assertIn("~/new/_", self.press("\x15", *"~/ne", "\t"))
         self.assertIn("docs/_", self.press("\n", "\n", *"Example", "\n", *"local", "\n", "d", "\t"))

@@ -333,14 +333,13 @@ def edit_note(stdscr, row) -> None:
 # ---------- 左のペイン: 一覧(LIST)と md(NOTE) ----------
 
 # 新しい Project の入力欄の項目。(名前, 空のときに出す案内)
-ADD_FIELDS = (("PATH", "(project directory)"),
-              ("NAME", "(directory name)"),
-              ("DESC", "(none)  what this project is"),
-              ("MODEL", "(none)  --model for n"))
+ADD_FIELDS = (("", "フォルダのパス"),
+              ("名前", "メインフォルダ名"),
+              ("説明", "任意"),
+              ("モデル", "任意・n で起動する Claude 用"))
 F_PATH, F_NAME, F_DESC, F_MODEL = range(len(ADD_FIELDS))
 # その下に、Project に含めるディレクトリを1行に1つずつ並べる。最後の行はいつも空(そこに打つと、また下に空の行が足される)
 F_DIRS = len(ADD_FIELDS)
-DIR_FIELD = ("DIR", "(add a directory)  lookml or ~/ghq/other-repo")
 
 NO_NOTE = "No note yet. Press e to create and edit it."
 NO_SESSIONS = "No sessions here. Press n to start Claude Code."
@@ -597,19 +596,15 @@ class Screen:
             put(scr, 0, 0, "Window too small")
             scr.refresh()
             return
+        if self.adder is not None:
+            self.draw_adder(h, w - 2)
+            scr.refresh()
+            return
         width = w - 1
         if self.picker is not None:
             help_lines = data.pack(["Dir:"] + data.picker_parts(self.picker[1]) + ["Esc: cancel"], width - 1)
         elif self.mover is not None:
             help_lines = data.pack(["Move to:"] + data.move_parts(self.mover[2]) + ["Esc: cancel"], width - 1)
-        elif self.adder is not None:
-            field = self.adder["field"]
-            editing = self.adder["edit"] is not None
-            final = field == len(self.adder["values"]) - 1          # 最後の空の DIR の行
-            keys = ["Enter: save" if editing else "Enter: add"] if final else ["Enter: next"]
-            keys += ["Up/Down: field"] + (["Tab: complete"] if field == F_PATH or field >= F_DIRS else [])
-            help_lines = data.pack(["Edit project:" if editing else "New project:"] + keys
-                                   + ["C-u: clear", "Esc: cancel"], width - 1)
         elif self.inside or self.level == PANE:
             help_lines = data.pack(INSIDE_HELP, width - 1)
         elif self.level == SESSIONS and (self.management(self.current()) or {}).get("role") == "worker":
@@ -617,8 +612,7 @@ class Screen:
                                     "J/K: scroll", "C-j/C-k: next/prev project"), width - 1)
         else:
             help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain), width - 1)
-        extra = len(self.adder["values"]) - 1 if self.adder is not None else 0   # 入力欄は項目ごとに1行
-        foot = len(help_lines) + 2 + extra         # 知らせの行、操作している場所の行(入力欄)、キーの行
+        foot = len(help_lines) + 2
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
         list_h, note_h = data.split_heights(body_h)
         note_h = max(0, min(note_h, body_h - list_h - 1))
@@ -698,13 +692,10 @@ class Screen:
             where = self.picker[0]
         elif self.level == PANE and current is not None:
             where += "  >  " + data.item_parts(current)[0]
-        if self.adder is not None:
-            self.draw_adder(y0 + 1, width)
-        else:
-            put(scr, y0 + 1, len(label), " " + where)
-        choosing = self.picker is not None or self.mover is not None or self.adder is not None
+        put(scr, y0 + 1, len(label), " " + where)
+        choosing = self.picker is not None or self.mover is not None
         for i, line in enumerate(help_lines):
-            put(scr, y0 + 2 + extra + i, 1, line, curses.A_BOLD if choosing else curses.A_DIM)
+            put(scr, y0 + 2 + i, 1, line, curses.A_BOLD if choosing else curses.A_DIM)
         scr.refresh()
 
     def draw_note(self, y, width, height, item):
@@ -722,7 +713,7 @@ class Screen:
             self.note_h = max(1, height)
             lines = []
             if ws is not None:
-                for line in data.project_lines(ws.project, children):
+                for line in data.project_lines(ws.project, children, width=width - 2):
                     lines.extend(data.wrap(line, max(4, width - 2)))
             self.note_top = max(0, min(self.note_top, len(lines) - height))
             position = data.scroll_position(self.note_top, height, len(lines))
@@ -767,25 +758,53 @@ class Screen:
                 attr = curses.A_BOLD if line.startswith("#") else 0
             put(self.scr, y + 1 + i, 1, line, attr)
 
-    def draw_adder(self, y, width) -> None:
-        """Project の入力欄。PATH / NAME / DESC / MODEL と、DIR を1行に1つずつ出し、打っている項目を反転で示す。
+    def draw_adder(self, height, width) -> None:
+        """入力中は一覧や選択中の別プロジェクトの設定を隠す。"""
+        field, values = self.adder["field"], self.adder["values"]
+        title = "プロジェクトを編集" if self.adder["edit"] is not None else "プロジェクトを作成"
+        put(self.scr, 0, 1, data.pad(title, width), curses.A_REVERSE | curses.A_BOLD)
 
-        打っている末尾が見えるように、収まらないときは先頭を切る。
-        """
-        adder = self.adder
-        for i, value in enumerate(adder["values"]):
-            name, hint = ADD_FIELDS[i] if i < F_DIRS else DIR_FIELD
-            label = " %-6s" % name
-            active = i == adder["field"]
-            put(self.scr, y + i, 0, " " * width)
-            put(self.scr, y + i, 0, label, curses.A_REVERSE | curses.A_BOLD if active else curses.A_DIM)
-            room = max(1, width - len(label) - 3)
+        rows = []
+        def entry(i, label, hint):
+            active = i == field
+            room = max(1, width - data.text_width(label) - 1)
+            text = data.tail(values[i], room) if values[i] else hint
             if active:
-                put(self.scr, y + i, len(label), " " + data.tail(value, room) + "_", curses.A_BOLD)
-            elif value:
-                put(self.scr, y + i, len(label), " " + data.tail(value, room))
+                text = (text + "_") if values[i] else ("_ " + hint)
+            attr = curses.A_REVERSE | curses.A_BOLD if active else (0 if values[i] else curses.A_DIM)
+            rows.append((i, data.pad(label + text, width), attr))
+
+        rows.append((None, "メインフォルダ（必須・1つ）", curses.A_BOLD))
+        entry(F_PATH, "  ", ADD_FIELDS[F_PATH][1])
+        rows.append((None, "", 0))
+        for i in range(F_NAME, F_DIRS):
+            name, hint = ADD_FIELDS[i]
+            entry(i, data.pad(name, 8), hint)
+        rows.append((None, "", 0))
+        rows.append((None, "サブフォルダ（任意・複数）", curses.A_BOLD))
+        rows.append((None, "1行に1件。相対パスはメインが起点", curses.A_DIM))
+        for i in range(F_DIRS, len(values)):
+            if i == len(values) - 1:
+                entry(i, " ＋ ", "フォルダを追加")
             else:
-                put(self.scr, y + i, len(label), " " + hint, curses.A_DIM)
+                entry(i, " %2d  " % (i - F_DIRS + 1), "空欄で削除")
+
+        # 多数のサブフォルダや小さい端末でも入力中の行を表示する。
+        start = 2 if height >= 18 else 1
+        hints = ["上下で移動   Tab 補完   Ctrl-u 消去", "Enter 次へ   Esc 取消"]
+        if field == len(values) - 1:
+            hints[-1] = "Enter 保存   Esc 取消"
+        hints.insert(0, "最後の空行で Enter を押すと保存")
+        if height < 15:
+            hints = [hints[-1]]
+        end = height - len(hints) - 1
+        focus = next(i for i, row in enumerate(rows) if row[0] == field)
+        top = max(0, focus - (end - start) + 1)
+        for y, (_, text, attr) in enumerate(rows[top:top + end - start], start):
+            put(self.scr, y, 1, text, attr)
+        put(self.scr, end, 1, self.message, curses.A_BOLD)
+        for y, text in enumerate(hints, end + 1):
+            put(self.scr, y, 1, text, curses.A_BOLD if y == end + 1 else 0)
 
     def scroll_note(self, ch) -> None:
         """J / K で1行、C-d / C-u で半分ずつ、NOTE だけを送る。下の端は描くときに止める。"""
@@ -916,7 +935,7 @@ class Screen:
             elif field >= F_DIRS:
                 root = data.input_path(adder["values"][F_PATH])
                 if not root or not os.path.isdir(root):
-                    self.message = "Set PATH to a directory first"
+                    self.message = "先にメインフォルダを指定してください"
                     return
                 done, names = data.complete_subdir(text, data.normalize_dir(root))
             else:

@@ -104,15 +104,7 @@ assert refused.returncode == 1 and ui_pid() == old_pid
 tui.set_option("@mw_layout", tui.LAYOUT)
 assert cmd("reload")["pane"] == slot.ui
 until(lambda: ui_pid() != old_pid and "N: new project" in snapshot())
-keys("n")
-until(lambda: "Start Claude in ~?" in snapshot())
-# The manager sets its pane width after startup. Resizing is not an answer.
-assert tui.tmux_ok("resize-window", "-t", slot.ui, "-x", "156", "-y", "40")
-until(lambda: len(snapshot().splitlines()) <= 39 and "PROJECTS" in snapshot())
-assert "Start Claude in ~?" in snapshot(), snapshot()
 assert not data.projects_path().exists() and not data.build_rows()
-keys("Escape")
-until(lambda: "Cancelled" in snapshot())
 
 project = (Path.home() / "project").resolve()
 os.chdir(project)
@@ -144,7 +136,7 @@ keys("Enter", "Enter")
 until(lambda: 'Saved project "second"' in snapshot())
 assert cmd("project", "show", "second")["subdirs"] == ["module"]
 assert not data.build_rows()
-assert "n: Claude" in snapshot() and "p: Claude parent" in snapshot()
+assert "n: new claude" in snapshot() and "N: new project" in snapshot()
 keys("k")
 until(lambda: "# demo" in snapshot())
 keys("p")

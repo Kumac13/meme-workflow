@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from meme_workflow import data, store, tui
+from meme_workflow import cli, data, store, tui
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -150,23 +150,25 @@ class Workflow(unittest.TestCase):
                                             tui.self_command("ui"))
         self.assertIn("Run meme-workflow", self.cli("reload", status=1)["message"])
 
-    def test_key_hints_and_empty_project(self):
-        for level in (tui.PROJECTS, tui.SESSIONS):
-            self.assertEqual(tui.help_parts(level, False, False)[:3],
-                             ("N: new project", "n: Claude", "p: Claude parent"))
+    def test_help_preserves_usage_and_errors(self):
+        for args in (["--help"], ["-h"], ["project", "--help"], ["bogus"], ["project", "add"]):
+            result = subprocess.run([sys.executable, "-m", "meme_workflow", *args],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            if args[-1] in ("--help", "-h"):
+                self.assertTrue(result.stderr.startswith(cli.USAGE))
+                self.assertIn("meme-workflow worker start", result.stderr)
+            else:
+                self.assertEqual(result.stderr, cli.USAGE)
+
+    def test_original_empty_project_launch(self):
         screen = tui.Screen(None)
+        screen.reload()
         unconfigured = data.Item("project", ("project", data.OTHER), group=data.OTHER)
         with patch.object(screen, "launch") as launch:
             screen.start(unconfigured, True)
-            screen.handle_confirm("n", None)
-            screen.start(unconfigured, True)
-            screen.handle_confirm("N", None)
-            self.assertEqual(screen.adder["values"][0], "~/")
-            screen.handle_adder("\x1b")
-            launch.assert_not_called()
-            screen.start(unconfigured, True)
-            screen.handle_confirm("y", None)
             launch.assert_called_once_with(data.OTHER, str(self.home), "claude")
+        self.assertFalse(store.state_dir().exists())
 
     def test_codex_alternative(self):
         response = self.cli("parent", "open", "--project", "demo", "--provider", "codex", status=1)

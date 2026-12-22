@@ -24,7 +24,6 @@ import sqlite3
 from contextlib import closing
 
 from . import data, sessions, store
-from .sessions import tmux, tmux_ok, open_window
 
 MANAGER = "meme-workflow"
 LAYOUT = "13"   # 管理用のセッションの作りの版。違う版で作られていたら作り直す(一覧のプログラムも新しくなる)
@@ -43,22 +42,35 @@ INSIDE_HELP = ("keys go to the session on the right", "%s: back to list" % BACK_
                "C-j/C-k: next/prev project")
 
 
-def help_parts(level, all_ended: bool, plain: bool, configured=True) -> tuple:
+def help_parts(level, all_ended: bool, plain: bool) -> tuple:
     """その階層で使えるキーの案内。"""
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
-    first = ("N: new project", "n: Claude", "p: Claude parent") if configured else (
-        "N: new project", "n: Claude in ~?")
     if level == PROJECTS:
-        return first + ("j/k: move", "Enter: sessions", "i: input", "s: shell",
-                        "e: edit project") + toggles + (
+        return ("j/k: move", "Enter: sessions", "i: input", "n: new claude", "s: shell",
+                "e: edit project", "N: new project") + toggles + (
             "q: leave", "J/K: scroll note", "C-j/C-k: next/prev project")
-    return first + ("j/k: move", "Enter/i: input", "s: shell", "x: close", "e: edit note",
-                    "r: resume", "o: go there", "m: move project") + toggles + (
+    return ("j/k: move", "Enter/i: input", "n: new claude", "s: shell", "x: close", "e: edit note",
+            "r: resume", "o: go there", "m: move project", "N: new project") + toggles + (
         "q: back to projects", "J/K: scroll note", "C-j/C-k: next/prev project")
 
 
 # ---------- tmux ----------
+
+def tmux(*args) -> str:
+    try:
+        out = subprocess.run(["tmux"] + list(args), capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout if out.returncode == 0 else ""
+
+
+def tmux_ok(*args) -> bool:
+    try:
+        return subprocess.run(["tmux"] + list(args), capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
 
 def raw_panes() -> list:
     return data.parse_panes(tmux("list-panes", "-a", "-F", data.PANE_FORMAT))
@@ -67,6 +79,22 @@ def raw_panes() -> list:
 def switch_to(target: str) -> bool:
     """tmux セッション(=名前)かペイン(%id)へ画面を切り替える。"""
     return tmux_ok("switch-client", "-t", target)
+
+
+def open_window(group: str, cwd: str, command: str = "") -> str:
+    """Project の tmux セッション(mw-<Project 名>。無ければ作る)に、cwd で新しい窓を作る。
+
+    command があれば、その窓のシェルに打ち込む。新しいペインの ID を返す。
+    """
+    name = data.tmux_session_name(group)
+    if tmux_ok("has-session", "-t", "=" + name):
+        pane = tmux("new-window", "-d", "-t", "=" + name + ":", "-c", cwd, "-P", "-F", "#{pane_id}").strip()
+    else:
+        pane = tmux("new-session", "-d", "-s", name, "-c", cwd, "-P", "-F", "#{pane_id}").strip()
+    if pane and command:
+        tmux("send-keys", "-t", pane, "-l", command)
+        tmux("send-keys", "-t", pane, "Enter")
+    return pane
 
 
 def adopt() -> list:
@@ -346,6 +374,7 @@ class Screen:
         self.warned = []       # 直前に読んだときの projects.json の警告
         self.groups = []       # (Project の行, 中の行の並び)
         self.rows = []
+        self.managed, self.parents, self.unread = {}, {}, {}
         self.level = PROJECTS
         self.ws = None         # 選んでいる Project の名前
         self.inner = {}        # Project の名前 → その中で選んでいる行の key
@@ -381,12 +410,12 @@ class Screen:
         self.homes = {k: v for k, v in self.homes.items() if k in alive}
         self.managed, self.parents, self.unread = {}, {}, {}
         try:
-            with closing(store.connect()) as db:
-                self.managed, self.parents, self.unread = sessions.dashboard(db, self.projects, self.rows)
+            if (store.state_dir() / "workflow.db").is_file():
+                with closing(store.connect()) as db:
+                    self.managed, self.parents, self.unread = sessions.dashboard(db, self.projects, self.rows)
         except (OSError, sqlite3.Error, store.Error) as exc:
             self.message = str(exc)
-        keep = dict(self.homes)
-        keep.update({k: v["project"] for k, v in self.managed.items()})
+        keep = self.homes | {k: v["project"] for k, v in self.managed.items()}
         self.groups = data.group_items(data.build_items(
             panes, self.rows, self.projects, keep, self.all_ended, self.plain))
         names = [g[0].group for g in self.groups]
@@ -569,8 +598,6 @@ class Screen:
             scr.refresh()
             return
         width = w - 1
-        current = self.current()
-        managed = self.management(current)
         if self.picker is not None:
             help_lines = data.pack(["Dir:"] + data.picker_parts(self.picker[1]) + ["Esc: cancel"], width - 1)
         elif self.mover is not None:
@@ -585,18 +612,17 @@ class Screen:
                                    + ["C-u: clear", "Esc: cancel"], width - 1)
         elif self.inside or self.level == PANE:
             help_lines = data.pack(INSIDE_HELP, width - 1)
-        elif self.level == SESSIONS and managed and managed["role"] == "worker":
+        elif self.level == SESSIONS and (self.management(self.current()) or {}).get("role") == "worker":
             help_lines = data.pack(("j/k: move", "p: parent", "q: back to projects",
                                     "J/K: scroll", "C-j/C-k: next/prev project"), width - 1)
         else:
-            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain,
-                                              self.ws not in (None, data.OTHER)), width - 1)
-            help_lines = help_lines[:max(3, h - 5)]
+            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain), width - 1)
         extra = len(self.adder["values"]) - 1 if self.adder is not None else 0   # 入力欄は項目ごとに1行
         foot = len(help_lines) + 2 + extra         # 知らせの行、操作している場所の行(入力欄)、キーの行
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
         list_h, note_h = data.split_heights(body_h)
         note_h = max(0, min(note_h, body_h - list_h - 1))
+        current = self.current()
         lines = []
         sel_line = 0
         for g, children in self.groups:
@@ -775,10 +801,6 @@ class Screen:
         claude が真なら、窓のシェルに claude のコマンドを打ち込む。偽ならシェルだけ。
         コマンドは起動する場所が決まってから作る(Project の範囲のうち、その場所の外を --add-dir で渡すため)。
         """
-        if claude and ws and not ws.project:
-            self.confirm = ("home", ws.group)
-            self.message = "Start Claude in ~? (y/n)"
-            return
         if ws is None:
             self.message = "No project selected"
             return
@@ -1002,17 +1024,6 @@ class Screen:
 
     def handle_confirm(self, ch, item):
         target, self.confirm = self.confirm, None
-        if target[0] == "home":
-            if ch == "y":
-                cwd = os.path.expanduser("~")
-                self.message = ""
-                self.launch(target[1], cwd, data.claude_command(None, cwd))
-            elif ch == "N":
-                self.message = ""
-                self.start_add(item)
-            else:
-                self.message = "Cancelled"
-            return
         if ch != "y" or item is None or target != item.key:
             self.message = "Cancelled"
         elif item.row is None:
@@ -1073,8 +1084,7 @@ class Screen:
             if data.default_child(children) is not None:
                 self.level = SESSIONS
             else:
-                self.message = ("No sessions in %s. Press n to start Claude Code" % ws.group
-                                if ws.project else "Press N to register a project")
+                self.message = "No sessions in %s. Press n to start Claude Code" % ws.group
         elif ch == "e":
             self.start_edit(ws)
         elif ch in ("x", "o", "r", "m"):
@@ -1143,9 +1153,6 @@ class Screen:
                 ch = self.scr.get_wch()   # 文字は str、矢印などは int で返る
             except curses.error:
                 self.tick()
-                continue
-            if ch == curses.KEY_RESIZE:
-                # A layout change should redraw without answering the current prompt.
                 continue
             if self.picker is not None:
                 self.handle_picker(ch)

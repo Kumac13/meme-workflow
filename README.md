@@ -1,5 +1,13 @@
 # meme-workflow
 
+Project と、その中の Claude Code セッションを1つの画面で管理する。
+
+- どの Project で、どの Claude Code セッションが、何をしているかを一覧する
+- セッションごとの目的を md(Note)に持ち、画面で見て直す
+- 選んだセッションの本物の tmux ペインを同じ画面に出し、そのまま入力する
+
+端末の窓は1枚にして、セッションの切り替えをこの画面で行う使い方を想定している。tmux セッションは裏側の置き場所で、一覧には出ない。
+
 同じ Project で複数の話題を扱い、親との対話から調査や修正を担当に任せるためのローカル CLI と tmux 管理画面。
 話題ごとに発言、仮説、根拠、訂正と試行結果を残す。親が交代しても、必要な記録だけを読み直せる。
 meme-gtd の番号は任意の参照。MCP 接続、常駐サービス、専用の API キーは不要。
@@ -11,13 +19,17 @@ TUI と独立 Worker には tmux と利用する製品の CLI が必要。各製
 
 ```sh
 python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install -e .   # 通常インストールは -e を外す
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -e .
+# fish でこのターミナルに反映する
+source .venv/bin/activate.fish
 meme-workflow doctor --json
 meme-workflow skills install --agent both --dry-run
 meme-workflow skills install --agent both
 ```
 
+fish の別のターミナルでも使うには、PATH にある `~/.local/bin` に `.venv/bin/meme-workflow` へのリンクを置く。既存のコマンドがある場合は `type -a meme-workflow` で先に確認する。
+`.venv/bin/python -m pip list --editable` で参照先がこのチェックアウトになっているか確認できる。
 親のシェルからも同じ meme-workflow が PATH 上に見えるようにする。
 一方だけなら both を claude または codex に替える。導入先は Claude の `~/.claude/skills/` と Codex の `~/.agents/skills/`。
 手編集や同名の別 skill があれば競合箇所を確認する。全体設定や hook は自動変更しない。
@@ -123,31 +135,30 @@ tmux と親から同じ環境を使うこと。依頼や結果には機微な情
 Worker 行に移動すると右側で進行状況や結果を読める。追加の依頼は親から worker send で渡す。
 一覧を見るだけでは既読にならない。右ペインから一覧に戻るには Ctrl-q を使う。
 
-
 `meme-workflow` を実行すると、`meme-workflow` という名前の管理用の tmux セッションへ移る(無ければ作る)。中は左右2つのペイン。
 
 ```
 ┌ LIST / NOTE ────────────┬ SESSION  C-j/C-k: …  back to list: C-q ┐
-│ demo               idle │ ❯                                      │
-│   [client] 再開を確認   │                                        │
+│ hr-data-analytics  idle │ ❯                                      │
+│   [lookml] 集計を直す   │                                        │
 │   PR を出す        実装 │                                        │
 │   古い作業        ended │                                        │
 │ meme-workflow      busy │                                        │
 │   管理画面を作る   修正 │                                        │
-│─ NOTE  #42      実装 ─────│                                        │
+│─ NOTE  [#1067](/memos/1067)  実装 ─────│                                        │
 │ # 目的                  │                                        │
-│ 再開を確認              │                                        │
+│ 集計を直す              │                                        │
 │ # いまの状況            │                                        │
 │ ...                     │                                        │
 │                         │                                        │
-│ SESSIONS  demo          │                                        │
+│ SESSIONS  hr-data-ana…  │                                        │
 │ j/k: move  Enter/i: …   │                                        │
 └─────────────────────────┴────────────────────────────────────────┘
 ```
 
 | 場所 | 内容 |
 |---|---|
-| LIST(左の上) | Project、親、独立 Worker、Claude Code セッション(稼働中と終了済み)、サブエージェント |
+| LIST(左の上) | Project と、その下の Claude Code セッション(稼働中と終了済み)、サブエージェント |
 | NOTE(左の下) | SESSIONS と INPUT では、選んだ行の Claude Code セッションの Note。区切り線に Task 番号とステータス、その下に本文(冒頭の `---` の項目は除く)。PROJECTS では、選んでいる Project の設定(区切り線は `─ PROJECT`) |
 | 左の一番下 | 知らせ、いま操作している階層、その階層で使えるキー |
 | SESSION(右) | 選んだ行の本物の tmux ペイン。写しではなく、元の場所から借りてきたペインそのもの。画面の上から下まで使う |
@@ -173,7 +184,7 @@ NOTE に出るもの:
 
 - 第1階層は Project(`projects.json` に書いたもの)。行の右端に、稼働中のセッションの要約(返事待ちが一番長いものの `idle` / `busy` と経過、ほかにもあれば `+N`)が出る
 - 第2階層は、その Project に入る Claude Code セッション。行には、目的(Note の `# 目的` の最初の行。無ければ Claude Code が付けた名前)、`status`、稼働(`busy` / `idle` / `ended`)、その状態になってからの時間が出る
-- Project の root より下のディレクトリで動いているセッションは、行の先頭に `[client]` のように相対パスが付く
+- Project の root より下のディレクトリで動いているセッションは、行の先頭に `[lookml]` のように相対パスが付く
 - どの Project にも入らないセッションは `(other)` にまとまる
 - 終了して Note だけ残ったセッションも、その cwd の Project の下に出る。既定では Project ごとに直近3件。`h` ですべて出す
 - Claude Code の無いペイン(シェルや開発サーバー)は、既定では出ない。`a` で出す。この画面で `n` / `s` で作った窓は、Claude Code が起動する前でも出る
@@ -193,9 +204,9 @@ Project は `projects.json` に書く。
   "version": 1,
   "projects": [
     {
-      "name": "demo",
-      "root": "~/ghq/github.com/org/demo",
-      "subdirs": ["client", "server"],
+      "name": "hr-data-analytics",
+      "root": "~/ghq/github.com/org/hr-data-analytics",
+      "subdirs": ["lookml", "dbt"],
       "default_model": "fable"
     }
   ]
@@ -221,7 +232,7 @@ Project は、AI が気にするディレクトリの範囲を決める。範囲
 | `subdirs` の書き方 | 意味 |
 |---|---|
 | `/` か `~` で始まるパス(`~/ghq/github.com/org/other-repo`) | `root` の外のディレクトリ(別のリポジトリなど)。Project の範囲に入る。`n` で起動する Claude Code に `--add-dir` で渡すので、Claude がそこも読み書きできる |
-| 相対パス(`client`) | `root` の下のディレクトリ。`n` / `s` で、起動する場所として選べる |
+| 相対パス(`lookml`) | `root` の下のディレクトリ。`n` / `s` で、起動する場所として選べる |
 
 - `n` は `root`(か、選んだ `root` の下のディレクトリ)で `claude --add-dir <root の外のディレクトリ> ...` を打ち込む。`r`(再開)も同じ引数を付ける。起動する場所が `root` の外のディレクトリのときは、`root` のほうを `--add-dir` で渡す
 - セッションは cwd で振り分ける。cwd が範囲のどれかと同じか、その下にある Project のうち、一致したディレクトリが一番長いものに入る(入れ子の Project では内側が勝つ。同じ長さなら `projects.json` で先に書いたほう)
@@ -237,14 +248,14 @@ PROJECTS の階層では、左の下(SESSIONS の階層で Note が出る場所)
 
 ```
 ─ PROJECT ──────────────────
- # demo
- CLI の動作確認
-
- root: ~/ghq/github.com/org/demo
- subdirs: client, server
+ # hr-data-analytics
+ 人事データの集計
+ 
+ root: ~/ghq/github.com/org/hr-data-analytics
+ subdirs: lookml, dbt
  more dirs (claude --add-dir): ~/ghq/github.com/org/other-repo
  default_model: fable
-
+ 
  sessions: 2 active, 3 ended shown
 ```
 
@@ -256,13 +267,13 @@ PROJECTS の階層では、左の下(SESSIONS の階層で Note が出る場所)
 どちらも、左の下に入力欄が1行ずつ出る。打っている項目が反転で示される。Project に含めるディレクトリ(`DIR`)は1行に1つで、いくつでも書ける。
 
 ```
- PATH   ~/ghq/github.com/org/demo
- NAME   demo
+ PATH   ~/ghq/github.com/org/hr-data-analytics
+ NAME   hr-data-analytics
  DESC   (none)  what this project is
  MODEL  (none)  --model for n
- DIR    ~/ghq/github.com/org/shared
+ DIR    ~/ghq/github.com/org/semantic-layer
  DIR    ~/ghq/github.com/org/other-repo_
- DIR    (add a directory)  client or ~/ghq/other-repo
+ DIR    (add a directory)  lookml or ~/ghq/other-repo
 ```
 
 | 項目 | 内容 |
@@ -285,8 +296,8 @@ PROJECTS の階層では、左の下(SESSIONS の階層で Note が出る場所)
 コマンドでもできる。
 
 ```sh
-meme-workflow project add ~/ghq/github.com/org/demo
-meme-workflow project add ~/work/tools --name tools
+meme-workflow project add ~/ghq/github.com/org/hr-data-analytics
+meme-workflow project add ~/work/zaimu --name zaimu
 ```
 
 コマンドで指定できるのはパスと名前だけ。`description` / `subdirs` / `default_model` は、画面(`N` / `e`)か、ファイルを直接編集して書く。
@@ -308,13 +319,13 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 | `i` | 右のペインに入って入力する | 右のペインに入って入力する |
 | `q` | 管理用のセッションを離れ、直前の tmux セッションへ戻る | PROJECTS へ戻る |
 | `p` | 最後に選んだ親を開く。いなければ作る | 親の行ならその親に切り替える。Worker の行からは最後に選んだ親へ戻る |
-| `n` | 登録済みの Project で Claude Code を新しく起動する。`(other)` ではホームでの起動を確認する | 同左 |
+| `n` | その Project で Claude Code を新しく起動する | 同左 |
 | `s` | その Project でシェルの窓を作る | 同左 |
 | `x` | — | Claude Code セッション(それ以外はペイン)を閉じる |
 | `e` | Project の設定を直す | Note を `$EDITOR` で開く |
 | `r` | — | 終了したセッションを再開する |
 | `o` | — | そのペインへ画面ごと切り替える |
-| `m` | — | セッションを別の Project の下へ移す(表示先だけ) |
+| `m` | — | セッションを別の Project の下へ移す(表示上の所属だけ) |
 | `N` | 新しい Project を足す | 同左 |
 | `h` | 終了済みを、直近3件だけ / すべて で切り替える | 同左 |
 | `a` | Claude Code の無いペインを、出さない / 出す で切り替える | 同左 |
@@ -329,8 +340,8 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 
 ### 新しく作る(`n` / `s`)
 
-- `subdirs` のある Project では、先にディレクトリを選ぶ。左の一番下に `Dir:  [1] . (root)  [2] client  [3] server` と出るので、番号を押す。`Esc` で取り消し。選んでいる間、ほかのキーは受けない
-- `subdirs` の無い Project では、`root` でそのまま作る。`(other)` で `n` を押した場合は `y` でホームに Claude Code を起動し、`n` または Esc で取り消す。`N` で Project 登録に移れる。`s` はホームでシェルを開く
+- `subdirs` のある Project では、先にディレクトリを選ぶ。左の一番下に `Dir:  [1] . (root)  [2] lookml  [3] dbt` と出るので、番号を押す。`Esc` で取り消し。選んでいる間、ほかのキーは受けない
+- `subdirs` の無い Project では、`root` でそのまま作る。`(other)` ではホームディレクトリで作る
 - 窓は、`mw-<Project 名>` という tmux セッション(無ければ作る)に `new-window` で作る。`(other)` は `mw-other`。この名前を利用者が意識する必要はない
 - `n` は、その窓のシェルに `claude`(`default_model` があれば `claude --model <値>`)を打ち込む。`s` は何も打ち込まない
 - 作った窓は右に出て、そのまま中に入る。選んでいる行もその窓に移るので、NOTE にはその窓のもの(Claude Code が起動するまでは `No Claude Code session`)が出る。Claude Code が起動すると、同じ行がそのセッションになる
@@ -344,7 +355,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 - SESSIONS でセッションの行を選んで `m` を押すと、左の一番下に `Move to:  [1] hr  [2] tools  [0] clear (use cwd)` と出る。番号で決める。`Esc` で取り消し
 - 選んだ名前を、そのセッションの Note の冒頭の `project:` に書く(Note が無ければ雛形から作る)。`task:` / `status:` / `cwd:` と本文は変えない
 - `[0]` を選ぶと `project:` の行を消し、cwd で決まる Project(無ければ `(other)`)に戻る。cwd だけで入る Project を選んだときも、`project:` は書かずに消す
-- 変わるのは表示先だけ。`r`(再開)は元の作業ディレクトリを使う
+- 変わるのは表示上の所属だけ。`r`(再開)は元の作業ディレクトリを使う
 - 移した行は選んだままになり、一覧はその行が入った Project に付いていく
 - `project:` に登録に無い名前が書かれている Note は、cwd で振り分けたうえで、NOTE の区切り線に `(unknown project: 名前)` と出る
 
@@ -397,9 +408,9 @@ meme-workflow project clear <セッション ID>
 
 ```markdown
 ---
-task: 42
+task: 1067
 status: 実装
-cwd: /Users/me/ghq/github.com/org/demo/client
+cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
 ---
 # 目的
 ワークフローの PR を出して Task に結ぶ
@@ -431,13 +442,21 @@ cwd: /Users/me/ghq/github.com/org/demo/client
 - Note が前回渡したときから変わっていれば、内容を Claude に渡す
 - Note が無いセッションでは、最初の発言のときに Note のパスと書き方を1回だけ渡す
 
-ソースから使う場合の例。パスを実際のチェックアウトに合わせ、登録するときは、`~/.claude/settings.json` の `hooks.UserPromptSubmit` に追加する。
+登録するときは、`~/.claude/settings.json` の `hooks.UserPromptSubmit` に追加する。
 
 ```json
 { "hooks": [ { "type": "command", "command": "python3 ~/projects/meme-workflow/hooks/note-sync.py" } ] }
 ```
 
-### tmux キーへの割り当て（任意）
+## 導入
+
+```sh
+uv tool install --editable ~/projects/meme-workflow   # ~/.local/bin/meme-workflow が入る
+```
+
+`--editable` なので、ソースを変えるとそのまま反映される。動いている一覧に反映するには、管理用のセッションを開き直す。
+
+tmux のキーから開く(`~/.tmux.conf`。未設定):
 
 ```tmux
 bind-key g run-shell "meme-workflow"
@@ -485,13 +504,28 @@ Claude Code セッションが動いているかは、`~/.claude/sessions/` に�
 | `tests/test_meme_workflow.py` | 単体テスト |
 | `tests/e2e.sh` | 専用の tmux サーバーで、管理画面の操作を通しで確かめる |
 
+依存は Python 標準ライブラリだけ(Python 3.9 以上)。tmux が必要。
+
 ## テスト
 
-リポジトリのルートで実行する。
+原本の挙動を検証する `test_compatibility.py`、`test_original_data.py`、`test_original_tui.py` と、追加機能の試験をまとめて実行する。テストには一時ディレクトリ、偽の CLI、隔離した tmux サーバーを使う。
+
+リポジトリのルートから実行する場合
 
 ```sh
 python3 -m unittest discover -s tests
+bash tests/original_e2e.sh
 bash tests/e2e.sh
 ```
 
-偽の Claude Code・Codex CLI と専用の tmux サーバーで、起動、報告、再依頼、状態と履歴の保持、CLI・TUI・skill の連携を確認する。実アカウントや普段使っている tmux サーバーは使わない。
+`tests/original_e2e.sh` は従来の画面操作、`tests/e2e.sh` は親と Worker を含む追加機能を確認する。
+原本と同じテストで比較するときは、原本を展開した一時ディレクトリの tests に `test_compatibility.py`、`test_original_data.py`、`test_original_tui.py`、`original_e2e.sh` だけをコピーし、そこで unittest と original_e2e.sh を実行する。
+
+ほかのディレクトリから実行する場合は、インストールした場所にパスを合わせる。
+
+```sh
+python3 -m unittest discover -s ~/projects/meme-workflow/tests
+bash ~/projects/meme-workflow/tests/e2e.sh
+```
+
+どのディレクトリからでも実行できる。

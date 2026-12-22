@@ -20,6 +20,23 @@ USAGE = """Usage:
 """
 
 
+WORKFLOW_USAGE = """
+Additional commands (use --json for machine-readable output):
+  meme-workflow project list | show NAME | current
+  meme-workflow parent open --project NAME [--context ID] [--new]
+  meme-workflow context create | list | show | history | append
+  meme-workflow session list | show
+  meme-workflow worker start | list | result | wait | send | stop
+  meme-workflow report --file FILE
+  meme-workflow ask --file FILE
+  meme-workflow events [ack] --context ID
+  meme-workflow skills list | get | install
+  meme-workflow doctor
+  meme-workflow reload        refresh the detached manager list
+Use --help after an additional command for its options.
+"""
+
+
 def print_list() -> None:
     from .tui import Slot, list_panes
     projects, warnings = data.load_projects()
@@ -107,7 +124,13 @@ def main(argv=None) -> int:
         return project_assign(argv[2:])
     if argv[:2] == ["project", "clear"]:
         return project_assign(argv[2:], clear=True)
-    if argv and argv[0] not in {"ui", "placeholder", "list", "adopt", "path"}:
+    if argv in (["--help"], ["-h"], ["project", "--help"], ["project", "-h"]):
+        sys.stderr.write(USAGE + WORKFLOW_USAGE)
+        return 2
+    if argv and argv[0] in {"context", "parent", "session", "worker", "report", "ask", "events",
+                            "skills", "doctor", "reload", "--json"}:
+        return workflow_cli(argv)
+    if len(argv) > 1 and argv[0] == "project" and argv[1] in {"list", "show", "current", "--json"}:
         return workflow_cli(argv)
     from . import tui
     if not argv:

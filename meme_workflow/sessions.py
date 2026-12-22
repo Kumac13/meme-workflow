@@ -24,20 +24,15 @@ def tmux_ok(*args) -> bool:
         return False
 
 
-def open_window(group, cwd, command="", *, argv=(), env=None):
+def open_parent_window(group, cwd, argv, env):
     name = data.tmux_session_name(group)
     if tmux_ok("has-session", "-t", "=" + name):
         args = ["new-window", "-d", "-t", "=" + name + ":"]
     else:
         args = ["new-session", "-d", "-s", name]
-    if env:
-        # new-session -e would also bind unrelated future shells to this parent.
-        argv = ["/usr/bin/env", *(key + "=" + value for key, value in env.items()), *argv]
-    pane = tmux(*args, "-c", cwd, "-P", "-F", "#{pane_id}", *argv).strip()
-    if pane and command:
-        tmux("send-keys", "-t", pane, "-l", command)
-        tmux("send-keys", "-t", pane, "Enter")
-    return pane
+    # new-session -e would also bind unrelated future shells to this parent.
+    argv = ["/usr/bin/env", *(key + "=" + value for key, value in env.items()), *argv]
+    return tmux(*args, "-c", cwd, "-P", "-F", "#{pane_id}", *argv).strip()
 
 
 def refresh(db, parent, live):
@@ -99,7 +94,7 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
             for key in ("MEME_WORKFLOW_CLAUDE_HOME", "MEME_WORKFLOW_STATE_DIR", "PATH"):
                 if os.getenv(key):
                     env[key] = os.environ[key]
-            pane = open_window(name, p["root"], argv=argv, env=env)
+            pane = open_parent_window(name, p["root"], argv, env)
             if not pane:
                 raise Error("unavailable", "Could not open a tmux pane")
             tmux_ok("set-option", "-p", "-t", pane, "@mw_parent", row["id"])
@@ -170,7 +165,10 @@ def dashboard(db, projects, rows):
             pane, dispatch = line.split()
             tags[pane] = dispatch
     for p in projects:
-        pid = project(db, p.name)["id"]
+        entry = db.execute("SELECT id FROM projects WHERE root=?", (p.root,)).fetchone()
+        if not entry:
+            continue
+        pid = entry["id"]
         counts[p.name] = db.execute("""SELECT count(*) FROM events e
             JOIN contexts c ON e.context_id=c.id WHERE c.project_id=? AND e.id>c.ack""",
                                     (pid,)).fetchone()[0]

@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import os
+import sys
+
+from . import data
+
+USAGE = """Usage:
+  meme-workflow               open the manager (a tmux session named meme-workflow)
+  meme-workflow list          print projects and their Claude Code sessions as text
+  meme-workflow project add PATH [--name NAME]
+                              register a directory as a project (written to projects.json)
+  meme-workflow project assign SESSION_ID PROJECT
+                              show a session under a project (writes project: to its note)
+  meme-workflow project clear SESSION_ID
+                              remove that override (the session's directory decides again)
+  meme-workflow adopt         rename number-only tmux sessions after their directory
+  meme-workflow adopt --dry   show the new names without renaming
+  meme-workflow path ID       print the note path for a Claude Code session ID
+"""
+
+
+def print_list() -> None:
+    from .tui import Slot, list_panes
+    projects, warnings = data.load_projects()
+    for w in warnings:
+        sys.stderr.write("meme-workflow: %s\n" % w)
+    for item in data.build_items(list_panes(Slot()), data.build_rows(), projects, all_ended=True):
+        line = data.format_item(item)
+        if item.row is not None:
+            line += "  [" + item.row.session_id + "]"
+        print(line)
+
+
+def parse_project_add(args: list):
+    """`project add` の引数を (パス, 名前) にする。形が合わなければ None。"""
+    path, name = None, ""
+    i = 0
+    while i < len(args):
+        if args[i] == "--name":
+            if i + 1 >= len(args) or not args[i + 1].strip():
+                return None
+            name = args[i + 1]
+            i += 2
+        elif args[i].startswith("--name="):
+            name = args[i][len("--name="):]
+            if not name.strip():
+                return None
+            i += 1
+        elif path is None and not args[i].startswith("--"):
+            path = args[i]
+            i += 1
+        else:
+            return None
+    return (path, name) if path else None
+
+
+def project_add(args: list) -> int:
+    parsed = parse_project_add(args)
+    if parsed is None:
+        sys.stderr.write(USAGE)
+        return 2
+    try:
+        project = data.add_project(parsed[0], parsed[1])
+    except ValueError as e:
+        sys.stderr.write("meme-workflow: %s\n" % e)
+        return 1
+    print('Added project "%s" (%s) to %s' % (project.name, data.short_path(project.root), data.projects_path()))
+    return 0
+
+
+def project_assign(args: list, clear: bool = False) -> int:
+    """`project assign SESSION_ID PROJECT` / `project clear SESSION_ID`(`assign SESSION_ID --clear` も同じ)。"""
+    if not clear and "--clear" in args:
+        args, clear = [a for a in args if a != "--clear"], True
+    if len(args) != (1 if clear else 2) or not data.SESSION_ID_RE.match(args[0]):
+        sys.stderr.write(USAGE)
+        return 2
+    session_id, name = args[0], (None if clear else args[1])
+    projects, warnings = data.load_projects()
+    for w in warnings:
+        sys.stderr.write("meme-workflow: %s\n" % w)
+    # 稼働中か Note のあるセッションなら、その cwd を使う(新しく作る Note の cwd: と、cwd だけで足りるかの判定)
+    cwd = next((r.cwd for r in data.build_rows() if r.session_id == session_id), "")
+    try:
+        written = data.assign_project(session_id, name, projects, cwd)
+    except ValueError as e:
+        sys.stderr.write("meme-workflow: %s\n" % e)
+        return 1
+    except OSError as e:
+        sys.stderr.write("meme-workflow: cannot write the note (%s)\n" % (e.strerror or e))
+        return 1
+    if written:
+        print('Session %s is now shown under "%s"' % (session_id, written))
+    elif name:
+        print('Session %s is already under "%s" by its directory; no override is needed' % (session_id, name))
+    else:
+        print("Removed the project override of session %s" % session_id)
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:2] == ["project", "add"]:
+        return project_add(argv[2:])
+    if argv[:2] == ["project", "assign"]:
+        return project_assign(argv[2:])
+    if argv[:2] == ["project", "clear"]:
+        return project_assign(argv[2:], clear=True)
+    from . import tui
+    if not argv:
+        if not os.environ.get("TMUX"):
+            sys.stderr.write("meme-workflow: run this inside tmux\n")
+            return 1
+        return 0 if tui.open_manager() else 1
+    if argv == ["ui"]:
+        tui.main()
+        return 0
+    if argv == ["placeholder"]:
+        tui.placeholder()
+        return 0
+    if argv == ["list"]:
+        print_list()
+        return 0
+    if argv == ["adopt", "--dry"]:
+        panes = [p for p in tui.raw_panes() if p.session != tui.MANAGER]
+        for old, new in data.adopt_plan(panes, data.build_rows()):
+            print("%s -> %s" % (old, new))
+        return 0
+    if argv == ["adopt"]:
+        for old, new in tui.adopt():
+            print("%s -> %s" % (old, new))
+        return 0
+    if argv[0] == "path" and len(argv) == 2 and data.SESSION_ID_RE.match(argv[1]):
+        print(data.note_path(argv[1]))
+        return 0
+    sys.stderr.write(USAGE)
+    return 2

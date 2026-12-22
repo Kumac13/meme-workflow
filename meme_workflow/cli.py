@@ -8,8 +8,9 @@ from . import data
 USAGE = """Usage:
   meme-workflow               open the manager (a tmux session named meme-workflow)
   meme-workflow list          print projects and their Claude Code sessions as text
-  meme-workflow project add PATH [--name NAME]
-                              register a directory as a project (written to projects.json)
+  meme-workflow project add MAIN_FOLDER [--name NAME]
+                              register one main folder for the project in projects.json
+                              press e in PROJECTS to add optional subfolders
   meme-workflow project assign SESSION_ID PROJECT
                               show a session under a project (writes project: to its note)
   meme-workflow project clear SESSION_ID
@@ -17,6 +18,23 @@ USAGE = """Usage:
   meme-workflow adopt         rename number-only tmux sessions after their directory
   meme-workflow adopt --dry   show the new names without renaming
   meme-workflow path ID       print the note path for a Claude Code session ID
+"""
+
+
+WORKFLOW_USAGE = """
+Additional commands (use --json for machine-readable output):
+  meme-workflow project list | show NAME | current
+  meme-workflow parent open --project NAME [--context ID] [--new]
+  meme-workflow context create | list | show | history | append
+  meme-workflow session list | show
+  meme-workflow worker start | list | result | wait | send | stop
+  meme-workflow report --file FILE
+  meme-workflow ask --file FILE
+  meme-workflow events [ack] --context ID
+  meme-workflow skills list | get | install
+  meme-workflow doctor
+  meme-workflow reload        refresh the detached manager list
+Use --help after an additional command for its options.
 """
 
 
@@ -107,6 +125,14 @@ def main(argv=None) -> int:
         return project_assign(argv[2:])
     if argv[:2] == ["project", "clear"]:
         return project_assign(argv[2:], clear=True)
+    if argv in (["--help"], ["-h"], ["project", "--help"], ["project", "-h"]):
+        sys.stderr.write(USAGE + WORKFLOW_USAGE)
+        return 2
+    if argv and argv[0] in {"context", "parent", "session", "worker", "report", "ask", "events",
+                            "skills", "doctor", "reload", "--json"}:
+        return workflow_cli(argv)
+    if len(argv) > 1 and argv[0] == "project" and argv[1] in {"list", "show", "current", "--json"}:
+        return workflow_cli(argv)
     from . import tui
     if not argv:
         if not os.environ.get("TMUX"):
@@ -136,3 +162,53 @@ def main(argv=None) -> int:
         return 0
     sys.stderr.write(USAGE)
     return 2
+
+
+def workflow_cli(argv):
+    import argparse
+    import json
+    import sqlite3
+    from contextlib import closing
+    from . import journal, sessions, skills_cli, workers, store
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            raise ValueError(message)
+
+    parser = Parser(prog="meme-workflow", allow_abbrev=False)
+    groups = parser.add_subparsers(dest="command", required=True)
+    groups.add_parser("reload", help="refresh a detached manager list after upgrading")
+    journal.register(groups)
+    workers.register(groups)
+    skills_cli.register(groups)
+    as_json = "--json" in argv
+    try:
+        args = parser.parse_args([a for a in argv if a != "--json"])
+        if args.command == "reload":
+            from .tui import reload_manager
+            result = reload_manager()
+        elif args.command == "skills":
+            result = skills_cli.handle(args)
+        elif args.command in ("project", "context", "events", "session", "parent"):
+            dispatch = {"project": journal.projects, "context": journal.contexts, "events": journal.events,
+                        "session": sessions.handle, "parent": sessions.handle}
+            with closing(store.connect()) as db:
+                result = dispatch[args.command](db, args)
+        else:
+            result = workers.handle(args)
+        if as_json:
+            print(json.dumps(dict(v=1, ok=True, data=result), ensure_ascii=False))
+        elif isinstance(result, str):
+            sys.stdout.write(result)
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (store.Error, ValueError, OverflowError, OSError, sqlite3.Error) as e:
+        code = e.code if isinstance(e, store.Error) else (
+            "invalid_input" if isinstance(e, (ValueError, OverflowError)) else "unavailable")
+        if as_json:
+            error = dict(code=code, message=str(e), retryable=getattr(e, "retryable", False))
+            print(json.dumps(dict(v=1, ok=False, error=error), ensure_ascii=False))
+        else:
+            print("meme-workflow:", e, file=sys.stderr)
+        return 2 if code in ("invalid_input", "invalid", "usage") else 1

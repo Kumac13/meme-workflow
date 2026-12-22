@@ -14,3 +14,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["meme_workflow"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "meme_workflow/skills"
+"skill-guides" = "meme_workflow/skill-guides"

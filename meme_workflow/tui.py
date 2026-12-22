@@ -13,21 +13,26 @@ import atexit
 import curses
 import locale
 import os
+import re
 import shlex
 import signal
 import subprocess
 import sys
 import time
 
-from . import data
+import sqlite3
+from contextlib import closing
+
+from . import data, sessions, store
 
 MANAGER = "meme-workflow"
-LAYOUT = "13"   # 管理用のセッションの作りの版。違う版で作られていたら作り直す(一覧のプログラムも新しくなる)
+LAYOUT = "16"   # 管理用のセッションの作りの版。違う版で作られていたら作り直す(一覧のプログラムも新しくなる)
 SWITCH_KEYS = (("C-j", "F11"), ("C-k", "F12"))   # 隣の Project へ(次, 前)。(利用者が押すキー, 一覧へ届けるキー)
 OLD_SWITCH_KEYS = ("C-n", "C-p")                  # 以前に割り当てていたキー。割り当てを外す
 BACK_KEY = "C-q"       # 右のセッションの中から一覧へ戻るキー
 TICK_MS = 300          # キー入力が無いときに状態を見直す間隔
 RELOAD_TICKS = 3       # 何回に1回、一覧を読み直すか
+ROTATE_WAIT = 5.0      # R で元のセッションを閉じた後、終了を待つ秒数。過ぎても動いていれば、新しいセッションは起動しない
 
 NEXT_KEY, PREV_KEY = curses.KEY_F0 + 11, curses.KEY_F0 + 12   # SWITCH_KEYS が一覧に届いたときの値
 
@@ -47,7 +52,7 @@ def help_parts(level, all_ended: bool, plain: bool) -> tuple:
                 "e: edit project", "N: new project") + toggles + (
             "q: leave", "J/K: scroll note", "C-j/C-k: next/prev project")
     return ("j/k: move", "Enter/i: input", "n: new claude", "s: shell", "x: close", "e: edit note",
-            "r: resume", "o: go there", "m: move project", "N: new project") + toggles + (
+            "r: resume", "f: fork", "R: rotate", "o: go there", "m: move project", "N: new project") + toggles + (
         "q: back to projects", "J/K: scroll note", "C-j/C-k: next/prev project")
 
 
@@ -115,6 +120,31 @@ def option(name: str) -> str:
 
 def set_option(name: str, value: str) -> None:
     tmux("set-option", "-t", "=" + MANAGER + ":", name, value)
+
+
+def reload_manager():
+    """Refresh the detached list only. Never recreate or kill a session here."""
+    ui = option("@mw_ui")
+    if not ui:
+        raise store.Error("not_found", "No manager. Run meme-workflow inside tmux to open it.")
+    if (not re.fullmatch(r"%[0-9]+", ui) or option("@mw_layout") != LAYOUT
+            or option("@mw_borrowed")):
+        raise store.Error("busy", "Check the manager and leave it with Ctrl-q then q before reload.")
+    details = tmux("display-message", "-p", "-t", ui,
+                   "#{session_name} #{session_attached} #{pane_id} #{pane_start_command}").strip()
+    expected = f"{MANAGER} 0 {ui} "
+    if not details.startswith(expected):
+        raise store.Error("busy", "Only a detached manager can reload. Leave the manager first.")
+    # tmux may quote a single shell-command; the interpreter may belong to an older venv.
+    argv = shlex.split(details[len(expected):])
+    if len(argv) == 1:
+        argv = shlex.split(argv[0])
+    if (len(argv) != 4 or argv[1:] != ["-m", "meme_workflow", "ui"]
+            or not os.path.isabs(argv[0]) or not re.fullmatch(r"python(?:3(?:[.]\d+)?)?", os.path.basename(argv[0]))):
+        raise store.Error("conflict", "Refusing to replace an unrecognized pane")
+    if not tmux_ok("respawn-pane", "-k", "-t", ui, "-c", os.path.expanduser("~"), self_command("ui")):
+        raise store.Error("unavailable", "Could not reload the manager")
+    return {"pane": ui, "message": "List reloaded. Run meme-workflow to reopen it."}
 
 
 def open_manager() -> bool:
@@ -304,14 +334,13 @@ def edit_note(stdscr, row) -> None:
 # ---------- 左のペイン: 一覧(LIST)と md(NOTE) ----------
 
 # 新しい Project の入力欄の項目。(名前, 空のときに出す案内)
-ADD_FIELDS = (("PATH", "(project directory)"),
-              ("NAME", "(directory name)"),
-              ("DESC", "(none)  what this project is"),
-              ("MODEL", "(none)  --model for n"))
+ADD_FIELDS = (("", "フォルダのパス"),
+              ("名前", "メインフォルダ名"),
+              ("説明", "任意"),
+              ("モデル", "任意・n で起動する Claude 用"))
 F_PATH, F_NAME, F_DESC, F_MODEL = range(len(ADD_FIELDS))
 # その下に、Project に含めるディレクトリを1行に1つずつ並べる。最後の行はいつも空(そこに打つと、また下に空の行が足される)
 F_DIRS = len(ADD_FIELDS)
-DIR_FIELD = ("DIR", "(add a directory)  lookml or ~/ghq/other-repo")
 
 NO_NOTE = "No note yet. Press e to create and edit it."
 NO_SESSIONS = "No sessions here. Press n to start Claude Code."
@@ -345,6 +374,7 @@ class Screen:
         self.warned = []       # 直前に読んだときの projects.json の警告
         self.groups = []       # (Project の行, 中の行の並び)
         self.rows = []
+        self.managed, self.parents, self.unread = {}, {}, {}
         self.level = PROJECTS
         self.ws = None         # 選んでいる Project の名前
         self.inner = {}        # Project の名前 → その中で選んでいる行の key
@@ -353,6 +383,8 @@ class Screen:
         self.plain = False     # Claude Code の無いペインも出す
         self.picker = None     # ディレクトリを選んでいる間の (Project の名前, [(表示名, パス)], claude を起動するか, Project)
         self.mover = None      # セッションを移す先を選んでいる間の (行の key, Row, その時点の Project の並び)
+        self.modeler = None    # f / R でモデルを選んでいる間の ("fork" / "rotate", Row, Project の名前, Project)
+        self.pending = {}      # f / R で作ったペインの ID → Project の名前。cwd だけではその Project に入らないもの
         self.adder = None      # 新しい Project を足している間の [段階("path" / "name"), 打ち込んだ文, 決まったパス]
         self.top = 0
         self.note_top = 0     # NOTE の何行目から出しているか
@@ -378,12 +410,40 @@ class Screen:
         panes = list_panes(self.slot)
         alive = {p.pane_id for p in panes}
         self.homes = {k: v for k, v in self.homes.items() if k in alive}
+        self.pending = {k: v for k, v in self.pending.items() if k in alive}
+        self.keep_projects()
+        self.managed, self.parents, self.unread = {}, {}, {}
+        try:
+            if (store.state_dir() / "workflow.db").is_file():
+                with closing(store.connect()) as db:
+                    self.managed, self.parents, self.unread = sessions.dashboard(db, self.projects, self.rows)
+        except (OSError, sqlite3.Error, store.Error) as exc:
+            self.message = str(exc)
+        keep = self.homes | {k: v["project"] for k, v in self.managed.items()}
         self.groups = data.group_items(data.build_items(
-            panes, self.rows, self.projects, self.homes, self.all_ended, self.plain))
+            panes, self.rows, self.projects, keep, self.all_ended, self.plain))
         names = [g[0].group for g in self.groups]
         if self.ws not in names:
             self.ws = names[0] if names else None
             self.level = PROJECTS
+
+    def keep_projects(self) -> None:
+        """f / R で作ったペインで Claude Code が起動したら、そのセッションを元と同じ Project の下に出す。
+
+        元のセッションが Note の `project:` でその Project に入っていたとき、新しいセッションは cwd だけでは
+        同じ Project に入らない。起動したセッションの Note に `project:` を書いて、同じ Project に入れる。
+        """
+        for row in self.rows:
+            name = self.pending.get(row.pane) if row.state != "ended" and row.pane else None
+            if name is None:
+                continue
+            del self.pending[row.pane]
+            if row.project:
+                continue
+            try:
+                row.project = data.assign_project(row.session_id, name, self.projects, row.cwd) or ""
+            except (OSError, ValueError):
+                pass
 
     def group(self, name=None):
         name = self.ws if name is None else name
@@ -479,6 +539,9 @@ class Screen:
     def enter_pane(self, pane_id: str) -> None:
         """pane_id のペインを右に出して、その中へ入る。"""
         self.slot.show(pane_id)
+        if self.managed.get(pane_id, {}).get("role") == "worker":
+            self.message = "View only. Use worker send from the parent."
+            return
         if not self.inside and self.level != PANE:
             self.back_level = self.level       # 右から戻ったときに居る階層
         if self.slot.focus():
@@ -556,25 +619,25 @@ class Screen:
             put(scr, 0, 0, "Window too small")
             scr.refresh()
             return
+        if self.adder is not None:
+            self.draw_adder(h, w - 2)
+            scr.refresh()
+            return
         width = w - 1
         if self.picker is not None:
             help_lines = data.pack(["Dir:"] + data.picker_parts(self.picker[1]) + ["Esc: cancel"], width - 1)
         elif self.mover is not None:
             help_lines = data.pack(["Move to:"] + data.move_parts(self.mover[2]) + ["Esc: cancel"], width - 1)
-        elif self.adder is not None:
-            field = self.adder["field"]
-            editing = self.adder["edit"] is not None
-            final = field == len(self.adder["values"]) - 1          # 最後の空の DIR の行
-            keys = ["Enter: save" if editing else "Enter: add"] if final else ["Enter: next"]
-            keys += ["Up/Down: field"] + (["Tab: complete"] if field == F_PATH or field >= F_DIRS else [])
-            help_lines = data.pack(["Edit project:" if editing else "New project:"] + keys
-                                   + ["C-u: clear", "Esc: cancel"], width - 1)
+        elif self.modeler is not None:
+            help_lines = data.pack(["Model:"] + data.model_parts(self.modeler[3]) + ["Esc: cancel"], width - 1)
         elif self.inside or self.level == PANE:
             help_lines = data.pack(INSIDE_HELP, width - 1)
+        elif self.level == SESSIONS and (self.management(self.current()) or {}).get("role") == "worker":
+            help_lines = data.pack(("j/k: move", "p: parent", "q: back to projects",
+                                    "J/K: scroll", "C-j/C-k: next/prev project"), width - 1)
         else:
             help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain), width - 1)
-        extra = len(self.adder["values"]) - 1 if self.adder is not None else 0   # 入力欄は項目ごとに1行
-        foot = len(help_lines) + 2 + extra         # 知らせの行、操作している場所の行(入力欄)、キーの行
+        foot = len(help_lines) + 2
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
         list_h, note_h = data.split_heights(body_h)
         note_h = max(0, min(note_h, body_h - list_h - 1))
@@ -603,28 +666,50 @@ class Screen:
                 attr = curses.A_REVERSE | curses.A_BOLD if chosen else (
                     curses.A_DIM if away else curses.A_BOLD)
                 right, row = data.project_summary(children)
+                count = self.unread.get(item.group, 0)
+                if count:
+                    right = ("%d unread " % count) + right
                 rw = data.text_width(right)
                 put(scr, y, 1, data.clip(item.group, max(1, width - 2 - (rw + 2 if rw else 0))), attr)
                 if right:
                     put(scr, y, width - rw, right,
                         curses.A_REVERSE if chosen else (curses.A_DIM if away else self.state_attr(row)))
                 continue
-            left, right = data.item_parts(item)
+            indent = 5 if item.kind == "sub" else 3
+            room = max(0, width - indent - 12)                       # 題名に 12 桁は残す
+            left, full = data.item_parts(item, room=room)
+            managed = self.management(item)
+            replaced = False                                         # 右端を Worker / Parent の状態に差し替えた
+            if managed:
+                if managed["role"] == "worker":
+                    left = "Worker " + managed["provider"] + " " + managed["id"][:8]
+                    full, replaced = managed["state"], True
+                else:
+                    left = "Parent " + left
+                    if managed["state"] == "starting":
+                        full, replaced = "starting", True
             here = mine and current is not None and item.key == current.key
             chosen = here and self.level == SESSIONS
             held = here and self.level == PANE
-            indent = 5 if item.kind == "sub" else 3
             if chosen:
                 put(scr, y, 0, " " * width, curses.A_REVERSE)
             dim = (away or item.kind == "sub" or self.level == PANE
                    or (item.row is not None and item.row.state == "ended"))
             attr = curses.A_REVERSE if chosen else (curses.A_BOLD if held else (curses.A_DIM if dim else 0))
-            right = data.clip(right, max(0, width - indent - 12))    # 題名に 12 桁は残す
+            right = data.clip(full, room)
             rw = data.text_width(right)
             put(scr, y, indent, data.clip(left, max(1, width - indent - (rw + 2 if rw else 0))), attr)
             if right:
                 put(scr, y, width - rw, right,
                     curses.A_REVERSE if chosen else (curses.A_DIM if away else self.state_attr(item.row)))
+            if right and right == full and not replaced and data.context_warning(item.row):
+                # キャッシュ切れ・肥大化のセッションは、コンテキスト量だけを警告色で描き直す
+                x = width - rw
+                for text, kind in data.right_segments(item.row, room=room):
+                    if kind == "context":
+                        put(scr, y, x, text, curses.color_pair(3) | curses.A_BOLD
+                            | (curses.A_REVERSE if chosen else 0))
+                    x += data.text_width(text) + 2
         if not self.groups:
             put(scr, 0, 1, "No projects", curses.A_DIM)
         if list_h < body_h:
@@ -640,15 +725,14 @@ class Screen:
         where = ws.group if ws is not None and self.level != PROJECTS else ""
         if self.picker is not None:
             where = self.picker[0]
+        elif self.modeler is not None:
+            where = "%s  >  %s" % (self.modeler[2], self.modeler[0])
         elif self.level == PANE and current is not None:
             where += "  >  " + data.item_parts(current)[0]
-        if self.adder is not None:
-            self.draw_adder(y0 + 1, width)
-        else:
-            put(scr, y0 + 1, len(label), " " + where)
-        choosing = self.picker is not None or self.mover is not None or self.adder is not None
+        put(scr, y0 + 1, len(label), " " + where)
+        choosing = self.picker is not None or self.mover is not None or self.modeler is not None
         for i, line in enumerate(help_lines):
-            put(scr, y0 + 2 + extra + i, 1, line, curses.A_BOLD if choosing else curses.A_DIM)
+            put(scr, y0 + 2 + i, 1, line, curses.A_BOLD if choosing else curses.A_DIM)
         scr.refresh()
 
     def draw_note(self, y, width, height, item):
@@ -666,7 +750,7 @@ class Screen:
             self.note_h = max(1, height)
             lines = []
             if ws is not None:
-                for line in data.project_lines(ws.project, children):
+                for line in data.project_lines(ws.project, children, width=width - 2):
                     lines.extend(data.wrap(line, max(4, width - 2)))
             self.note_top = max(0, min(self.note_top, len(lines) - height))
             position = data.scroll_position(self.note_top, height, len(lines))
@@ -684,7 +768,13 @@ class Screen:
         unknown = row.project_warning if row is not None else ""   # Note の project: が登録に無い名前
         text_w = max(4, width - 2)
         lines, plain = [], False
-        if item is None:
+        managed = self.management(item)
+        worker = managed and managed["role"] == "worker"
+        if worker:
+            lines = data.wrap("View only. Use worker send or worker stop from the parent.", text_w)
+            for key in ("id", "dispatch_id", "context_id", "cwd"):
+                lines.extend(data.wrap(key + ": " + managed[key], text_w))
+        elif item is None:
             if self.ws is not None:
                 lines = data.wrap(NO_SESSIONS, text_w)
         elif row is None:
@@ -697,7 +787,10 @@ class Screen:
             lines, plain = data.wrap(data.note_body(row.note_text), text_w), True
         self.note_top = max(0, min(self.note_top, len(lines) - height))
         position = data.scroll_position(self.note_top, height, len(lines))
-        put(self.scr, y, 0, data.note_rule(width, task, status, position, unknown))
+        put(self.scr, y, 0, data.note_rule(width, task, status, position, unknown,
+                                           title="WORKER" if worker else "NOTE",
+                                           context=data.context_label(row),
+                                           worktree=row.worktree if row is not None else ""))
         for i, line in enumerate(lines[self.note_top:self.note_top + height]):
             if not plain:
                 attr = curses.A_DIM
@@ -705,25 +798,53 @@ class Screen:
                 attr = curses.A_BOLD if line.startswith("#") else 0
             put(self.scr, y + 1 + i, 1, line, attr)
 
-    def draw_adder(self, y, width) -> None:
-        """Project の入力欄。PATH / NAME / DESC / MODEL と、DIR を1行に1つずつ出し、打っている項目を反転で示す。
+    def draw_adder(self, height, width) -> None:
+        """入力中は一覧や選択中の別プロジェクトの設定を隠す。"""
+        field, values = self.adder["field"], self.adder["values"]
+        title = "プロジェクトを編集" if self.adder["edit"] is not None else "プロジェクトを作成"
+        put(self.scr, 0, 1, data.pad(title, width), curses.A_REVERSE | curses.A_BOLD)
 
-        打っている末尾が見えるように、収まらないときは先頭を切る。
-        """
-        adder = self.adder
-        for i, value in enumerate(adder["values"]):
-            name, hint = ADD_FIELDS[i] if i < F_DIRS else DIR_FIELD
-            label = " %-6s" % name
-            active = i == adder["field"]
-            put(self.scr, y + i, 0, " " * width)
-            put(self.scr, y + i, 0, label, curses.A_REVERSE | curses.A_BOLD if active else curses.A_DIM)
-            room = max(1, width - len(label) - 3)
+        rows = []
+        def entry(i, label, hint):
+            active = i == field
+            room = max(1, width - data.text_width(label) - 1)
+            text = data.tail(values[i], room) if values[i] else hint
             if active:
-                put(self.scr, y + i, len(label), " " + data.tail(value, room) + "_", curses.A_BOLD)
-            elif value:
-                put(self.scr, y + i, len(label), " " + data.tail(value, room))
+                text = (text + "_") if values[i] else ("_ " + hint)
+            attr = curses.A_REVERSE | curses.A_BOLD if active else (0 if values[i] else curses.A_DIM)
+            rows.append((i, data.pad(label + text, width), attr))
+
+        rows.append((None, "メインフォルダ（必須・1つ）", curses.A_BOLD))
+        entry(F_PATH, "  ", ADD_FIELDS[F_PATH][1])
+        rows.append((None, "", 0))
+        for i in range(F_NAME, F_DIRS):
+            name, hint = ADD_FIELDS[i]
+            entry(i, data.pad(name, 8), hint)
+        rows.append((None, "", 0))
+        rows.append((None, "サブフォルダ（任意・複数）", curses.A_BOLD))
+        rows.append((None, "1行に1件。相対パスはメインが起点", curses.A_DIM))
+        for i in range(F_DIRS, len(values)):
+            if i == len(values) - 1:
+                entry(i, " ＋ ", "フォルダを追加")
             else:
-                put(self.scr, y + i, len(label), " " + hint, curses.A_DIM)
+                entry(i, " %2d  " % (i - F_DIRS + 1), "空欄で削除")
+
+        # 多数のサブフォルダや小さい端末でも入力中の行を表示する。
+        start = 2 if height >= 18 else 1
+        hints = ["上下で移動   Tab 補完   Ctrl-u 消去", "Enter 次へ   Esc 取消"]
+        if field == len(values) - 1:
+            hints[-1] = "Enter 保存   Esc 取消"
+        hints.insert(0, "最後の空行で Enter を押すと保存")
+        if height < 15:
+            hints = [hints[-1]]
+        end = height - len(hints) - 1
+        focus = next(i for i, row in enumerate(rows) if row[0] == field)
+        top = max(0, focus - (end - start) + 1)
+        for y, (_, text, attr) in enumerate(rows[top:top + end - start], start):
+            put(self.scr, y, 1, text, attr)
+        put(self.scr, end, 1, self.message, curses.A_BOLD)
+        for y, text in enumerate(hints, end + 1):
+            put(self.scr, y, 1, text, curses.A_BOLD if y == end + 1 else 0)
 
     def scroll_note(self, ch) -> None:
         """J / K で1行、C-d / C-u で半分ずつ、NOTE だけを送る。下の端は描くときに止める。"""
@@ -761,22 +882,91 @@ class Screen:
             self.message = ""
             self.launch(group, cwd, data.claude_command(project, cwd) if claude else "")
 
-    def launch(self, group: str, cwd: str, command: str) -> None:
+    def launch(self, group: str, cwd: str, command: str) -> str:
         """Project の tmux セッション(mw-<Project 名>)に cwd で窓を作り、選んでいる行をその窓にして、右に出して中へ入る。
 
         選んでいる行ごと移すので、NOTE に元からあったセッションの md が残らない。
         その窓で claude が起動すると、同じ行がそのセッションになり、NOTE もその md になる。
+        作ったペインの ID を返す。作れなかったら空。
         """
         if not os.path.isdir(cwd):
             self.message = "Directory not found: %s" % data.short_path(cwd)
-            return
+            return ""
         pane = open_window(group, cwd, command)
         if not pane:
             self.message = "Could not open a tmux window"
-            return
+            return ""
         self.ws = group
         self.select_pane(group, pane)
         self.enter_pane(pane)
+        return pane
+
+    # --- 作業途中の分岐(f: fork)と文脈の入れ替え(R: rotate) ---
+
+    def start_handoff(self, item, mode: str) -> None:
+        """f / R: 選んでいるセッションの Note を引き継ぐ新しいセッションを起動する。先にモデルを選ばせる。
+
+        fork は元のセッションを残す(稼働中でも終了済みでもよい)。rotate は稼働中のセッションを閉じてから起動する。
+        """
+        row = item.row
+        if row is None:
+            self.message = "Not a Claude Code session"
+        elif mode == "rotate" and row.state == "ended":
+            self.message = "Session has ended. Press r to resume it, or f to fork from its note"
+        else:
+            self.modeler = (mode, row, item.group, item.project)
+            title = data.clip(row.title, 40)
+            # 幅が狭いと後ろが切れるので、何をするかを先に、題名を後ろに書く
+            if mode == "rotate":
+                self.message = 'Rotate%s = close it, start fresh from its note: "%s"' % (
+                    " (busy)" if row.state == "busy" else "", title)
+            else:
+                self.message = 'Fork = new session from its note: "%s"' % title
+
+    def handle_modeler(self, ch) -> None:
+        """モデルを選んでいる間のキー。1 か Enter で Project の既定、2〜4 で指定。Esc で取り消す。ほかのキーは受けない。"""
+        mode, row, group, project = self.modeler
+        if ch == "\x1b":
+            self.modeler = None
+            self.message = "Cancelled"
+            return
+        if ch == curses.KEY_ENTER:
+            ch = "\n"
+        found, model = data.pick_model(project, ch)
+        if found:
+            self.modeler = None
+            self.message = ""
+            self.handoff(mode, row, group, project, model)
+
+    def handoff(self, mode: str, row, group: str, project, model: str) -> None:
+        """モデルが決まった後。元のセッションと同じ Project・同じ cwd で、引き継ぎの文を付けて claude を起動する。
+
+        subdirs のある Project でも、ディレクトリは選ばせない(元のセッションの cwd を使う)。
+        rotate は、先に元のセッションを閉じる(Note は残る)。閉じられなければ起動しない。
+        """
+        cwd = data.handoff_cwd(row, project)
+        if not os.path.isdir(cwd):
+            self.message = "Directory not found: %s" % data.short_path(cwd)
+            return
+        command = data.claude_command(project, cwd, model=model, prompt=data.handoff_prompt(row, mode))
+        if mode == "rotate":
+            if not close_session(row):
+                self.message = 'Could not close "%s". Not rotated' % data.clip(row.title, 40)
+                return
+            wait_exit([row.pid], ROTATE_WAIT)
+            if data.pid_alive(row.pid):
+                # 終了シグナルは届いたが、まだ終わっていない。2つ同時に動かさないよう、新しいセッションは起動しない
+                self.message = 'Still closing "%s". Not rotated. Press f on it once it has ended' % (
+                    data.clip(row.title, 30))
+                return
+        pane = self.launch(group, cwd, command)
+        if not pane:
+            return
+        home = data.match_project(cwd, self.projects)
+        if group != data.OTHER and (home.name if home is not None else data.OTHER) != group:
+            self.pending[pane] = group      # cwd だけでは同じ Project に入らない。起動したら Note の project: に書く
+        if not self.message:
+            self.message = ('Rotated "%s"' if mode == "rotate" else 'Forked "%s"') % data.clip(row.title, 40)
 
     # --- 新しい Project を足す ---
 
@@ -854,7 +1044,7 @@ class Screen:
             elif field >= F_DIRS:
                 root = data.input_path(adder["values"][F_PATH])
                 if not root or not os.path.isdir(root):
-                    self.message = "Set PATH to a directory first"
+                    self.message = "先にメインフォルダを指定してください"
                     return
                 done, names = data.complete_subdir(text, data.normalize_dir(root))
             else:
@@ -983,6 +1173,29 @@ class Screen:
         if not ok:
             self.message = "Could not switch"
 
+    def management(self, item):
+        if item is not None:
+            if item.pane and item.pane.pane_id in self.managed:
+                return self.managed[item.pane.pane_id]
+            if item.row:
+                return self.parents.get(item.row.session_id)
+        return None
+
+    def parent(self, ws, item):
+        if not ws or not ws.project:
+            self.message = "Press N to register a project"
+            return
+        current = self.management(item) if self.level == SESSIONS else None
+        parent_id = current["id"] if current and current["role"] == "parent" else None
+        try:
+            with closing(store.connect()) as db:
+                result = sessions.open_parent(db, ws.group, parent_id=parent_id)
+        except (store.Error, sqlite3.Error, OSError, ValueError) as exc:
+            self.message = str(exc)
+            return
+        self.select_pane(ws.group, result["pane"])
+        self.enter_pane(result["pane"])
+
     def key_projects(self, ch, ws, children):
         """Project の一覧でのキー。"""
         if ch in ("q", "\x1b"):
@@ -1002,13 +1215,20 @@ class Screen:
                 self.message = "No sessions in %s. Press n to start Claude Code" % ws.group
         elif ch == "e":
             self.start_edit(ws)
-        elif ch in ("x", "o", "r", "m"):
+        elif ch in ("x", "o", "r", "m", "f", "R"):
             self.message = "Press Enter to open the project, then %s on a session" % ch
 
     def key_session(self, ch, item):
         """1つの Project の中の行でのキー。"""
         row = item.row
         pane = item.pane
+        managed = self.management(item)
+        if managed and managed["role"] == "worker":
+            self.message = "View only. Use worker send or worker stop from the parent."
+            return
+        if managed and ch == "r" and row and row.state == "ended":
+            self.parent(self.group()[0], item)
+            return
         if row is None:
             # Claude Code の動いていないペイン(シェルやサーバー)
             if ch in ("\n", "\r", "i") or ch == curses.KEY_ENTER:
@@ -1018,7 +1238,7 @@ class Screen:
                 self.message = 'Close pane "%s"? (y/n)' % data.clip(data.item_parts(item)[0], 40)
             elif ch == "o":
                 self.leave(pane.pane_id)
-            elif ch in ("e", "r", "m"):
+            elif ch in ("e", "r", "m", "f", "R"):
                 self.message = "Not a Claude Code session"
         elif ch in ("\n", "\r", "i") or ch == curses.KEY_ENTER:
             if row.state == "ended":
@@ -1039,6 +1259,10 @@ class Screen:
             self.reload()
         elif ch == "m":
             self.start_move(item)
+        elif ch == "f":
+            self.start_handoff(item, "fork")
+        elif ch == "R":
+            self.start_handoff(item, "rotate")
         elif ch == "o":
             if pane is None:
                 self.message = "This session is not in a tmux pane"
@@ -1067,6 +1291,9 @@ class Screen:
                 continue
             if self.mover is not None:
                 self.handle_mover(ch)
+                continue
+            if self.modeler is not None:
+                self.handle_modeler(ch)
                 continue
             if self.adder is not None:
                 self.handle_adder(ch)
@@ -1103,6 +1330,8 @@ class Screen:
                 self.message = "Showing panes without Claude Code" if self.plain else (
                     "Hiding panes without Claude Code")
                 self.reload()
+            elif ch == "p":
+                self.parent(ws, item)
             elif ch == "n":
                 self.start(ws, True)
             elif ch == "s":
@@ -1124,6 +1353,7 @@ def _main(stdscr):
     curses.use_default_colors()
     curses.init_pair(1, curses.COLOR_GREEN, -1)
     curses.init_pair(2, curses.COLOR_YELLOW, -1)
+    curses.init_pair(3, curses.COLOR_RED, -1)      # キャッシュ切れ・肥大化のコンテキスト量
     stdscr.timeout(TICK_MS)
     screen = Screen(stdscr)
     screen.slot.restore()                 # 前回の入れ替えが残っていれば戻す

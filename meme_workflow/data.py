@@ -257,6 +257,257 @@ def ended_cwd(session_id: str, meta: dict) -> str:
     return _CWD_CACHE[key]
 
 
+# ---------- 会話記録(.jsonl)から読むもの: 本体モデル・コンテキスト量・worktree ----------
+
+MODEL_FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")
+TAIL_BYTES = 128 * 1024          # 会話記録の末尾から、まずこれだけ読む
+TAIL_BYTES_MAX = 2 * 1024 * 1024  # 直近の assistant の usage が見つからないときに広げる上限
+WORKTREE_RE = re.compile(r"""(~?/[^\s"'\\:]*?)/\.claude/worktrees/([^/\s"'\\:]+)""")
+
+
+AGENT_WORKTREE_PREFIX = "agent-"   # サブエージェントが作る一時 worktree の名前の先頭
+# tool の入力のうち、ファイルの中身を運ぶ項目(Edit / Write / MultiEdit / NotebookEdit)。worktree を探すときは見ない
+CONTENT_KEYS = ("old_string", "new_string", "content", "new_source", "edits")
+
+
+@dataclass
+class Transcript:
+    model: str = ""            # 最後の assistant メッセージの message.model(そのまま)
+    context_tokens: int = 0    # 最後の有効な usage の input + cache_creation + cache_read
+    worktree: str = ""         # 直近の tool_use の入力にあった <repo>/.claude/worktrees/<name>
+
+
+def model_short(model: str) -> str:
+    """モデル名の短い表示。claude-fable-5-2 → fable、claude-opus-5-5 → opus。分からなければ空。"""
+    text = str(model or "").lower()
+    for name in MODEL_FAMILIES:
+        if name in text:
+            return name
+    m = re.match(r"claude-([a-z]+)", text)
+    return m.group(1) if m else ""
+
+
+_TRANSCRIPT_PATHS = {}
+
+
+def transcript_path(session_id: str) -> str:
+    """セッションの会話記録(~/.claude/projects/*/<session_id>.jsonl)のパス。無ければ空。見つけた場所は覚えておく。"""
+    key = (str(claude_home()), session_id)
+    path = _TRANSCRIPT_PATHS.get(key)
+    if path and os.path.isfile(path):
+        return path
+    found = sorted(glob.glob(str(claude_home() / "projects" / "*" / (session_id + ".jsonl"))))
+    path = found[0] if found else ""
+    if path:
+        _TRANSCRIPT_PATHS[key] = path
+    return path
+
+
+def read_tail_lines(path: str, size: int, limit: int) -> list:
+    """ファイルの末尾 limit バイトにある行(途中から始まる最初の行は捨てる)。size はファイルの大きさ。"""
+    with open(path, "rb") as fh:
+        start = max(0, size - limit)
+        fh.seek(start)
+        chunk = fh.read(limit)
+    lines = chunk.split(b"\n")
+    if start > 0:
+        lines = lines[1:]
+    return lines
+
+
+def _usage_tokens(usage) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    total = 0
+    for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        value = usage.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            total += int(value)
+    return total
+
+
+def _worktree_in(value) -> str:
+    """tool_use の入力(ファイルパスやコマンド)にある worktree のディレクトリ。無ければ空。
+
+    サブエージェントの一時 worktree(名前が agent- で始まる)は拾わない。本体が触っている worktree ではないため。
+    """
+    if isinstance(value, str):
+        for m in WORKTREE_RE.finditer(value):
+            if not m.group(2).startswith(AGENT_WORKTREE_PREFIX):
+                return m.group(0)
+        return ""
+    if isinstance(value, dict):
+        # ファイルの中身を運ぶ項目は見ない(書いている文やコードの中に出てくるパスは、触っている場所ではない)
+        value = [v for k, v in value.items() if k not in CONTENT_KEYS]
+    if isinstance(value, list):
+        for v in value:
+            found = _worktree_in(v)
+            if found:
+                return found
+    return ""
+
+
+def _assistant_message(raw: bytes):
+    """会話記録の1行が本体の assistant メッセージなら、その message。それ以外(サブエージェントの行を含む)は None。"""
+    if b'"assistant"' not in raw:
+        return None
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or d.get("type") != "assistant" or d.get("isSidechain"):
+        return None
+    message = d.get("message")
+    return message if isinstance(message, dict) else None
+
+
+def _message_worktree(raw: bytes, message: dict) -> str:
+    """assistant メッセージの tool_use の入力にある worktree。無ければ空。"""
+    if b".claude/worktrees/" not in raw:
+        return ""
+    content = message.get("content")
+    for part in content if isinstance(content, list) else []:
+        if isinstance(part, dict) and part.get("type") == "tool_use":
+            found = _worktree_in(part.get("input"))
+            if found:
+                return found
+    return ""
+
+
+def scan_transcript(path: str, size: int) -> Transcript:
+    """会話記録の末尾から逆順に見て、直近の assistant の model / usage と、tool_use の入力にある worktree を取る。
+
+    先頭からは読まない。末尾 TAIL_BYTES に usage が無ければ(大きな tool の結果が続いたとき)、
+    TAIL_BYTES_MAX まで読む範囲を広げる。サブエージェントの行(isSidechain)は数えない。
+    """
+    out = Transcript()
+    limit = TAIL_BYTES
+    while True:
+        out = Transcript()
+        got_model = False
+        for raw in reversed(read_tail_lines(path, size, limit)):
+            message = _assistant_message(raw)
+            if message is None:
+                continue
+            if not got_model and isinstance(message.get("model"), str) and model_short(message["model"]):
+                out.model, got_model = message["model"], True
+            if not out.context_tokens:
+                out.context_tokens = _usage_tokens(message.get("usage"))
+            if not out.worktree:
+                out.worktree = _message_worktree(raw, message)
+            if got_model and out.context_tokens and out.worktree:
+                break
+        if out.context_tokens or limit >= size or limit >= TAIL_BYTES_MAX:
+            return out
+        limit = min(TAIL_BYTES_MAX, limit * 4)
+
+
+def find_worktree(path: str, size: int, limit: int) -> str:
+    """会話記録の末尾 limit バイトを逆順に見て、一番新しい worktree を返す。無ければ空。
+
+    パスを含む assistant の行だけを JSON として読む(ほかの行は中身を見ない)。
+    """
+    for raw in reversed(read_tail_lines(path, size, limit)):
+        if b".claude/worktrees/" not in raw:
+            continue
+        message = _assistant_message(raw)
+        if message is not None:
+            found = _message_worktree(raw, message)
+            if found:
+                return found
+    return ""
+
+
+_TRANSCRIPT_CACHE = {}        # 会話記録のパス → ((mtime, size), Transcript)
+
+
+def load_transcript(session_id: str) -> Transcript:
+    """セッションの会話記録から Transcript を作る。(パス, mtime, 大きさ) が前と同じなら、読まずに前の結果を返す。
+
+    worktree は、読んだ範囲にある一番新しいものを使う(別の worktree に移れば、そちらに変わる)。
+    読んだ範囲(末尾 TAIL_BYTES)に1つも無いときは、
+- その会話記録を初めて読むとき: 1回だけ、末尾 TAIL_BYTES_MAX まで広げて探す
+        (実際の会話記録は tool の結果や添付で1行が大きく、TAIL_BYTES には数ターン分しか入らない)
+- 2回目から: 前に見つけたものを引き継ぐ
+    """
+    path = transcript_path(session_id)
+    if not path:
+        return Transcript()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return Transcript()
+    stamp = (st.st_mtime, st.st_size)
+    cached = _TRANSCRIPT_CACHE.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        info = scan_transcript(path, st.st_size)
+        if not info.worktree:
+            if cached is not None:
+                info.worktree = cached[1].worktree
+            elif st.st_size > TAIL_BYTES:
+                info.worktree = find_worktree(path, st.st_size, TAIL_BYTES_MAX)
+    except OSError:
+        return cached[1] if cached is not None else Transcript()
+    _TRANSCRIPT_CACHE[path] = (stamp, info)
+    return info
+
+
+def worktree_label(worktree: str, cwd: str = "") -> str:
+    """worktree の短い表示。<repo>/.claude/worktrees/<name> は、cwd がその repo の中なら <name>、外なら <repo 名>/<name>。
+
+    その形でない文(Note の `worktree:` に名前だけ書かれたときなど)は、そのまま返す。
+    """
+    text = str(worktree or "").strip()
+    m = WORKTREE_RE.search(text)
+    if not m:
+        return text
+    repo, name = os.path.expanduser(m.group(1)), m.group(2)
+    if cwd and _inside(normalize_dir(cwd), normalize_dir(repo)):
+        return name
+    return "%s/%s" % (os.path.basename(repo.rstrip(os.sep)) or repo, name)
+
+
+def format_tokens(tokens: int) -> str:
+    """コンテキスト量の短い表記(44k / 214k / 1.2M)。0 なら空。"""
+    if not tokens or tokens <= 0:
+        return ""
+    if tokens < 1000:
+        return str(int(tokens))
+    if tokens < 999_500:
+        return "%dk" % int(tokens / 1000 + 0.5)
+    return "%.1fM" % (tokens / 1_000_000)
+
+
+def context_tag(row, compact: bool = False) -> str:
+    """一覧の行に出す、モデルの頭文字とコンテキスト量(F:214k)。compact か、モデルが分からなければ量だけ。量が 0 なら空。"""
+    tokens = format_tokens(row.context_tokens)
+    if not tokens:
+        return ""
+    return tokens if compact or not row.model else "%s:%s" % (row.model[0].upper(), tokens)
+
+
+WARN_IDLE_SECONDS = 3600          # これ以上返事待ちが続くと、プロンプトキャッシュが切れている
+WARN_IDLE_TOKENS = 100_000        # キャッシュが切れた状態で発言すると、これだけの cache_write が起きる
+WARN_TOKENS = 200_000             # 稼働に関係なく、肥大化として知らせる量
+
+
+def context_warning(row, now=None) -> bool:
+    """コンテキスト量を警告色で出すか。
+
+    返事待ち(idle)が 1 時間以上で 10 万トークン以上(このまま発言すると大きな cache_write が起きる)、
+    または 20 万トークン以上。
+    """
+    if row is None or row.state == "ended":
+        return False
+    if row.context_tokens >= WARN_TOKENS:
+        return True
+    if row.state != "idle" or row.context_tokens < WARN_IDLE_TOKENS or not row.since_ms:
+        return False
+    return (now if now is not None else time.time()) - row.since_ms / 1000 >= WARN_IDLE_SECONDS
+
+
 # ---------- Project ----------
 
 OTHER = "(other)"          # どの Project にも入らないセッションのまとまり
@@ -270,6 +521,8 @@ class Project:
     subdirs: list = field(default_factory=list)
     default_model: str = ""
     description: str = ""
+    orchestrator: dict = field(default_factory=dict)
+    worker: dict = field(default_factory=dict)
 
 
 def projects_path() -> Path:
@@ -326,6 +579,8 @@ def load_projects(path=None):
         if not os.path.isdir(root):
             warnings.append('projects.json: root of "%s" not found: %s' % (name, short_path(root)))
         projects.append(Project(name=name, root=root, subdirs=subdirs,
+                                orchestrator=e["orchestrator"] if isinstance(e.get("orchestrator"), dict) else {},
+                                worker=e["worker"] if isinstance(e.get("worker"), dict) else {},
                                 default_model=str(e.get("default_model") or "").strip(),
                                 description=str(e.get("description") or "").strip()))
     return projects, warnings
@@ -433,14 +688,83 @@ def tmux_session_name(group: str) -> str:
     return "mw-" + (re.sub(r"[^\w-]+", "_", group).strip("_") or "project")
 
 
-def claude_command(project, cwd: str = "") -> str:
+def claude_command(project, cwd: str = "", model=None, prompt: str = "") -> str:
     """Project で Claude Code を起動するコマンド。
 
-    default_model があれば --model を付ける。
+    model が None なら Project の default_model を使う。文字列なら、それを使う(空なら --model を付けない)。
     Project の範囲のうち、起動する場所 cwd の外にあるディレクトリを --add-dir で渡す(Claude がそこも読み書きできる)。
+    prompt は最初の発言として渡す。--add-dir は後ろの引数をいくつでもディレクトリとして取るので、
+    prompt はオプションより前に置く。
     """
-    model = project.default_model if project is not None else ""
-    return "claude" + (" --model " + shlex.quote(model) if model else "") + add_dir_args(project, cwd)
+    if model is None:
+        model = project.default_model if project is not None else ""
+    return ("claude" + (" " + shlex.quote(prompt) if prompt else "")
+            + (" --model " + shlex.quote(model) if model else "") + add_dir_args(project, cwd))
+
+
+MODEL_CHOICES = ("fable", "opus", "sonnet")     # f / R で選べるモデル。[1] は Project の既定
+
+
+def model_parts(project) -> list:
+    """モデルを選ぶ案内。例: ["[1] default (fable)", "[2] fable", "[3] opus", "[4] sonnet"]"""
+    default = project.default_model if project is not None else ""
+    return ["[1] default (%s)" % (default or "claude default")] + [
+        "[%d] %s" % (i + 2, name) for i, name in enumerate(MODEL_CHOICES)]
+
+
+def pick_model(project, ch):
+    """押されたキーに当たるモデル。(当たったか, --model に渡す値。空なら付けない)。
+
+    1 か Enter は Project の既定(default_model。無ければ Claude Code の既定)。2〜 は MODEL_CHOICES。
+    """
+    if not isinstance(ch, str) or len(ch) != 1:
+        return False, ""
+    if ch in "1\n\r":
+        return True, project.default_model if project is not None else ""
+    if ch.isdigit() and 2 <= int(ch) <= len(MODEL_CHOICES) + 1:
+        return True, MODEL_CHOICES[int(ch) - 2]
+    return False, ""
+
+
+def handoff_cwd(row, project) -> str:
+    """f / R で新しいセッションを起動する場所。元のセッションの cwd。分からなければ(無くなっていれば)Project の root。
+
+    Project の外(OTHER)で cwd も分からなければ、ホームディレクトリ。
+    """
+    if row.cwd and os.path.isdir(row.cwd):
+        return row.cwd
+    return project.root if project is not None else os.path.expanduser("~")
+
+
+def handoff_prompt(row, mode: str) -> str:
+    """f(fork)/ R(rotate)で起動する新しいセッションに、最初の発言として渡す1行の文。
+
+    Note の中身は埋め込まず、Note のファイルを読ませる(コマンドラインが長くならず、改行や引用符で壊れない)。
+    Note が無いセッションでは、分かっていること(会話記録のパス・cwd・worktree)だけを渡す。
+    """
+    sid = row.session_id
+    facts = []
+    if row.task:
+        facts.append("task: #" + row.task)
+    if row.worktree:
+        facts.append("worktree: " + row.worktree)
+    if mode == "rotate":
+        head = "前セッション %s の続き(文脈を捨てて入れ替えた新しいセッション)。" % sid
+    else:
+        head = "前セッション %s から分岐した新しいセッション(元のセッションは別に残っている)。" % sid
+    if row.has_note:
+        body = ("引き継ぎ元の Note %s を読んで文脈を引き継ぎ、このセッションの Note を作成して、"
+                "状況を簡潔に確認してから指示を待ってください。" % note_path(sid))
+    else:
+        if row.cwd:
+            facts.append("cwd: " + row.cwd)
+        transcript = transcript_path(sid)
+        body = "前セッションに Note は無い。"
+        if transcript:
+            body += "必要なときだけ、会話記録 %s の末尾を参照する(全文は読まない)。" % transcript
+        body += "このセッションの Note を作成して、指示を待ってください。"
+    text = head + body + ("(%s)" % ", ".join(facts) if facts else "")
+    return " ".join(text.split())
 
 
 MOVE_KEYS = "123456789abcdefghijklmnopqrstuvwxyz"   # 移す先の Project を選ぶキー。0 は「上書きを外す」
@@ -561,26 +885,39 @@ def complete_subdir(text: str, root: str):
     return before + sep + pad_left + done[len(base):], names
 
 
-def project_lines(project, children=()) -> list:
+def project_lines(project, children=(), width=None) -> list:
     """PROJECTS の階層で NOTE の場所に出す、Project の設定。project が None なら OTHER。"""
     rows = [c.row for c in children if c.kind != "sub" and c.row is not None]
     active = sum(1 for r in rows if r.state != "ended")
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
     if project is None:
         return ["# " + OTHER, "Sessions that belong to no project.", "", count, "", "N: new project"]
-    missing = "" if os.path.isdir(project.root) else "  (not found)"
+    missing = "" if os.path.isdir(project.root) else "（見つかりません）"
+    # 一覧はフォルダごとに1行とし、長いパスはスクロール先で全文も読めるようにする。
+    full_paths = []
+
+    def folder(label, path, prefix):
+        if width and text_width(prefix + path) > width:
+            full_paths.extend(["# " + label, path])
+            return prefix + tail(path, max(1, width - text_width(prefix)))
+        return prefix + path
+
+    main = folder("メインフォルダ", short_path(project.root) + missing, "  ")
+    folders = [folder("サブフォルダ %d" % i, sub, " %2d  " % i)
+               for i, sub in enumerate(project.subdirs, 1)]
     return [
         "# " + project.name,
-        project.description or "(no description)",
+        "# メインフォルダ（必須・1つ）",
+        main,
+        "# サブフォルダ（任意・複数）",
+        *(folders or ["  なし"]),
         "",
-        "root: " + short_path(project.root) + missing,
-        "subdirs: " + (", ".join(s for s in project.subdirs if not s.startswith(("/", "~"))) or "(none)"),
-        "more dirs (claude --add-dir): " + (", ".join(short_path(d) for d in outer_dirs(project)) or "(none)"),
-        "default_model: " + (project.default_model or "(none)"),
-        "",
+        "説明    " + (project.description or "なし"),
+        "モデル  " + (project.default_model or "指定なし"),
         count,
         "",
         "e: edit settings   N: new project",
+        *full_paths,
     ]
 
 
@@ -719,6 +1056,9 @@ class Row:
     has_note: bool = False
     note_text: str = ""
     subagents: list = field(default_factory=list)
+    model: str = ""       # 本体モデルの短い名前(fable / opus / sonnet)。会話記録から。稼働中だけ
+    context_tokens: int = 0   # 直近のコンテキスト量(トークン数)。会話記録から。稼働中だけ
+    worktree: str = ""    # 触っている worktree の短い表示。Note の `worktree:`、無ければ会話記録から
 
     @property
     def title(self) -> str:
@@ -756,6 +1096,10 @@ def build_rows() -> list:
             since_ms=int(d.get("statusUpdatedAt") or d.get("updatedAt") or 0),
             subagents=load_subagents(sid),
         )
+        info = load_transcript(sid)
+        row.model = model_short(info.model)
+        row.context_tokens = info.context_tokens
+        row.worktree = worktree_label(info.worktree, row.cwd)
         rows.append(row)
     for sid, (text, mtime) in notes.items():
         if sid not in live:
@@ -772,6 +1116,8 @@ def build_rows() -> list:
             row.purpose = purpose_of(body)
             if row.state == "ended":
                 row.cwd = ended_cwd(row.session_id, meta)
+            if meta.get("worktree"):                     # Note に書かれていれば、会話記録より優先する
+                row.worktree = worktree_label(meta["worktree"], row.cwd)
 
     # 返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)
     order = {"idle": 0, "busy": 1, "ended": 2}
@@ -1051,10 +1397,48 @@ def workspace_dir(members: list, rows: list) -> str:
 INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 5}
 
 
-def item_parts(item: Item, now=None):
-    """行の左側の文と、右端に寄せる文(Task・ステータス・稼働・経過)。
+def worktree_suffix(label: str, worktree: str) -> str:
+    """題名の後ろに付ける、触っている worktree(` [wt:名前]`)。無ければ空。
+
+    題名の後ろに置くのは、幅が足りないときに題名ではなくこちらが先に切れるようにするため。
+    サブディレクトリの表示(label)がその worktree そのものを指しているときは、重ねて出さない。
+    """
+    if not worktree or worktree == label or os.path.basename(label) == os.path.basename(worktree):
+        return ""
+    # 長いときは先頭を切る(別のリポジトリの worktree は <repo 名>/<名前>。区別が付くのは後ろの名前)
+    return " [wt:%s]" % tail(worktree, 24)
+
+
+def right_segments(row, now=None, room=None) -> list:
+    """セッションの行の右端に寄せる文を、(文, 種類) の並びで返す。種類は tags / context / state。
+
+    tags は Task とステータス、context はモデルの頭文字とコンテキスト量(F:214k)、state は稼働と経過。
+    room(右端に使える桁数)に収まらないときは、context を量だけ(214k)にする。
+    """
+    # Note の task: / status: に長い文が書かれていても、右端の表示は短く保つ(題名を押し出さない)
+    tags = " ".join(t for t in (clip("#" + row.task, 7) if row.task else "", clip(row.status, 6)) if t)
+    since = "" if row.state == "ended" else elapsed(row.since_ms, now)
+    state = "%s %s" % (pad(row.state, 5), " " * (3 - text_width(since)) + since)
+
+    def build(compact):
+        context = "" if row.state == "ended" else context_tag(row, compact)
+        return [(t, k) for t, k in ((tags, "tags"), (context, "context"), (state, "state")) if t]
+
+    parts = build(False)
+    if room is not None and text_width(join_segments(parts)) > room:
+        parts = build(True)
+    return parts
+
+
+def join_segments(parts: list) -> str:
+    return "  ".join(t for t, _ in parts)
+
+
+def item_parts(item: Item, now=None, room=None):
+    """行の左側の文と、右端に寄せる文(Task・ステータス・コンテキスト量・稼働・経過)。
 
     サブディレクトリで動いている行は、左の先頭に [lookml] のように相対パスを付ける。
+    worktree を触っている行は、題名の後ろに [wt:名前] を付ける。
     """
     if item.kind == "project":
         return item.group, ""
@@ -1064,11 +1448,8 @@ def item_parts(item: Item, now=None):
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:
         return "%s%s  %s" % (where, item.pane.command, short_path(item.pane.path)), ""
-    # Note の task: / status: に長い文が書かれていても、右端の表示は短く保つ(題名を押し出さない)
-    tags = " ".join(t for t in (clip("#" + row.task, 7) if row.task else "", clip(row.status, 6)) if t)
-    since = "" if row.state == "ended" else elapsed(row.since_ms, now)
-    tail = "%s %s" % (pad(row.state, 5), " " * (3 - text_width(since)) + since)
-    return where + row.title, (tags + "  " + tail) if tags else tail
+    return (where + row.title + worktree_suffix(item.label, row.worktree),
+            join_segments(right_segments(row, now, room)))
 
 
 def format_item(item: Item, now=None) -> str:
@@ -1185,6 +1566,13 @@ def note_body(text: str) -> str:
     return "\n".join(lines)
 
 
+def context_label(row) -> str:
+    """NOTE の区切り線に出す、本体モデルとコンテキスト量(fable 214k)。どちらも無ければ空。"""
+    if row is None or row.state == "ended":
+        return ""
+    return " ".join(t for t in (row.model, format_tokens(row.context_tokens)) if t)
+
+
 def scroll_position(top: int, shown: int, total: int) -> str:
     """NOTE が枠に収まらないときの行の位置(例: 1-25/48)。収まっていれば空。"""
     if total <= shown or shown <= 0:
@@ -1193,23 +1581,31 @@ def scroll_position(top: int, shown: int, total: int) -> str:
 
 
 def note_rule(width: int, task: str = "", status: str = "", position: str = "", unknown: str = "",
-              title: str = "NOTE") -> str:
+              title: str = "NOTE", context: str = "", worktree: str = "") -> str:
     """LIST と NOTE の間の区切り線。Task 番号・ステータス・行の位置をこの1行に入れる。
 
+    worktree は触っている worktree、context は本体モデルとコンテキスト量(fable 214k)。幅に余りがあれば、この順に出す
+    (コンテキスト量は一覧の行にも出ているので、worktree を先にする)。
     unknown は、Note の `project:` に書かれていた登録に無い名前。幅に余りがあれば (unknown project: 名前) と出す。
     """
     head = "─ " + title
     for tag in (clip("#" + task, 7) if task else "", clip(status, 6)):
         if tag:
             head += "  " + tag
-    tail = (" " + position + " ─") if position else ""
+    end = (" " + position + " ─") if position else ""
+    if worktree:
+        room = width - text_width(head) - text_width(end) - 4
+        if room >= 8:
+            head += "  wt:" + tail(worktree, room - 3)      # 収まらないときは先頭を切って、後ろの名前を残す
+    if context and width - text_width(head) - text_width(end) - 4 >= text_width(context):
+        head += "  " + context
     if unknown:
-        room = width - text_width(head) - text_width(tail) - 4
+        room = width - text_width(head) - text_width(end) - 4
         if room >= 10:
             head += "  " + clip("(unknown project: %s)" % unknown, room)
     head += " "
-    fill = width - text_width(head) - text_width(tail)
-    return clip(head + "─" * max(0, fill) + tail, width)
+    fill = width - text_width(head) - text_width(end)
+    return clip(head + "─" * max(0, fill) + end, width)
 
 
 def pack(parts, width: int) -> list:

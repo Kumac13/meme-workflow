@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import functools
 import glob
+import hashlib
 import json
 import os
 import re
@@ -194,33 +195,101 @@ def load_live_sessions() -> dict:
 
 @dataclass
 class Subagent:
-    label: str
+    label: str            # 付けた名前。無ければ ID の先頭
     description: str
     finished: bool
     mtime: float
+    depth: int = 1        # セッションが直接起動したものは 1。サブエージェントが起動したものは 2 以上
+
+    @property
+    def title(self) -> str:
+        return " ".join((self.description or self.label).split())
+
+    @property
+    def state(self) -> str:
+        return "done" if self.finished else "running"
 
 
-def load_subagents(session_id: str, recent_finished: int = 3) -> list:
-    """動いているものすべてと、直近に終わったものを古い順に返す。"""
+@dataclass
+class Task:
+    """親が任せた担当(Worker)。一覧には、サブエージェントと同じ形で題と状態だけを出す。"""
+    title: str
+    state: str
+    finished: bool = False
+    project: str = ""
+    parent: str = ""      # 起動した会話の ID
+
+
+SUBAGENT_SILENCE = 6 * 3600       # 記録がこの秒数のあいだ進まなければ、終わったものとして扱う
+_SUBAGENT_CACHE = {}              # meta.json のパス → (両方の記録の更新時刻と大きさ, Subagent, 最後に進んだ時刻)
+
+
+def load_subagents(session_id: str, started_ms: int = 0, live: bool = True) -> list:
+    """セッションが直接起動したサブエージェントを、記録の古い順に返す。サブエージェントがさらに起動したものは含めない。
+
+    finished の印は、止められたときや、セッションごと終わったときには付かない。印が無くても、次のものは終わったとみなす。
+- セッションが動いていない(live が偽)
+- 最後の記録が、いまのプロセスの起動(started_ms)より前(前のプロセスと一緒に終わった)
+- 会話記録が、最後の応答か中断で終わっている
+- 記録が SUBAGENT_SILENCE のあいだ進んでいない
+    """
     pattern = str(claude_home() / "projects" / "*" / session_id / "subagents" / "agent-*.meta.json")
     items = []
     for f in glob.glob(pattern):
         try:
-            with open(f, encoding="utf-8") as fh:
-                d = json.load(fh)
-            mtime = os.path.getmtime(f)
-        except (OSError, ValueError):
+            item, moved = _read_subagent(f)
+        except (OSError, ValueError, AttributeError):
             continue
-        items.append(Subagent(
-            label=str(d.get("name") or d.get("agentType") or "agent"),
-            description=str(d.get("description") or ""),
-            finished=bool(d.get("finished")),
-            mtime=mtime,
-        ))
-    items.sort(key=lambda a: a.mtime)
-    running = [a for a in items if not a.finished]
-    done = [a for a in items if a.finished][-recent_finished:] if recent_finished else []
-    return sorted(running + done, key=lambda a: a.mtime)
+        if item.depth > 1:
+            continue
+        if not live or moved < started_ms / 1000 or time.time() - moved > SUBAGENT_SILENCE:
+            item = replace(item, finished=True)
+        items.append(item)
+    return sorted(items, key=lambda a: a.mtime)
+
+
+def _read_subagent(path: str):
+    """(Subagent, 最後に記録が進んだ時刻)。どちらのファイルも変わっていなければ、読まずに前の結果を返す。"""
+    base = path[:-len(".meta.json")]
+    meta = os.stat(path)
+    try:
+        log = os.stat(base + ".jsonl")
+    except FileNotFoundError:
+        log = None
+    stamp = (meta.st_mtime, meta.st_size, log and (log.st_mtime, log.st_size))
+    cached = _SUBAGENT_CACHE.get(path)
+    if cached is None or cached[0] != stamp:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        finished = bool(d.get("finished")) or (log is not None and _log_ended(base + ".jsonl", log.st_size))
+        item = Subagent(label=str(d.get("name") or os.path.basename(base)[len("agent-"):][:8]),
+                        description=str(d.get("description") or ""), finished=finished, mtime=meta.st_mtime,
+                        depth=d["spawnDepth"] if isinstance(d.get("spawnDepth"), int) else 1)
+        cached = _SUBAGENT_CACHE[path] = (stamp, item, max(meta.st_mtime, log.st_mtime if log else 0))
+    return cached[1], cached[2]
+
+
+def _log_ended(path: str, size: int) -> bool:
+    """サブエージェントの会話記録が、最後の応答か、止められた印で終わっているか。"""
+    limit = TAIL_BYTES
+    while True:
+        for raw in reversed(read_tail_lines(path, size, limit)):
+            try:
+                d = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            message = d.get("message") if isinstance(d, dict) and d.get("type") in ("assistant", "user") else None
+            if not isinstance(message, dict):
+                continue                         # 添付など、会話ではない行
+            if d["type"] == "assistant":
+                return message.get("stop_reason") in ("end_turn", "stop_sequence", "refusal")
+            content = message.get("content")
+            texts = [content] if isinstance(content, str) else [
+                part.get("text") for part in content or [] if isinstance(part, dict) and part.get("type") == "text"]
+            return any(str(t).startswith("[Request interrupted by user") for t in texts)
+        if limit >= size or limit >= TAIL_BYTES_MAX:
+            return False
+        limit = min(TAIL_BYTES_MAX, limit * 4)
 
 
 def find_cwd(session_id: str) -> str:
@@ -564,6 +633,7 @@ def load_projects(path=None):
     if not isinstance(entries, list):
         return [], ['projects.json: no "projects" list, ignored']
     projects, warnings, seen = [], [], set()
+    shared = raw["worker"] if isinstance(raw.get("worker"), dict) else {}      # すべての Project の担当の既定
     for i, e in enumerate(entries):
         if not isinstance(e, dict) or not isinstance(e.get("root"), str) or not e["root"].strip():
             warnings.append("projects.json: entry %d has no root, skipped" % (i + 1))
@@ -580,7 +650,7 @@ def load_projects(path=None):
             warnings.append('projects.json: root of "%s" not found: %s' % (name, short_path(root)))
         projects.append(Project(name=name, root=root, subdirs=subdirs,
                                 orchestrator=e["orchestrator"] if isinstance(e.get("orchestrator"), dict) else {},
-                                worker=e["worker"] if isinstance(e.get("worker"), dict) else {},
+                                worker=dict(shared, **(e["worker"] if isinstance(e.get("worker"), dict) else {})),
                                 default_model=str(e.get("default_model") or "").strip(),
                                 description=str(e.get("description") or "").strip()))
     return projects, warnings
@@ -658,17 +728,37 @@ def project_dirs(project) -> list:
     return dirs
 
 
-def add_dir_args(project, cwd: str = "") -> str:
-    """Claude Code に Project の範囲を渡す引数(` --add-dir <dir> ...`)。渡すものが無ければ空。
+def add_dirs(project, cwd: str = "") -> list:
+    """Project の範囲(root と、subdirs に書いた root の外のディレクトリ)のうち、起動する場所 cwd が中に入っていないもの。
 
-    Project の範囲(root と、subdirs に書いた root の外のディレクトリ)のうち、
-    起動する場所 cwd が中に入っていないものを渡す。cwd が空なら root で起動するものとして扱う。
+    cwd が空なら root で起動するものとして扱う。
     """
     if project is None:
-        return ""
+        return []
     here = normalize_dir(cwd) if cwd else project.root
-    dirs = [d for d in [project.root] + outer_dirs(project) if not _inside(here, d)]
-    return "".join(" --add-dir " + shlex.quote(d) for d in dirs)
+    return [d for d in [project.root] + outer_dirs(project) if not _inside(here, d)]
+
+
+def add_dir_args(project, cwd: str = "", skip=()) -> str:
+    """Claude Code に Project の範囲を渡す引数(` --add-dir <dir> ...`)。渡すものが無ければ空。skip にあるものは渡さない。"""
+    return "".join(" --add-dir " + shlex.quote(d) for d in add_dirs(project, cwd) if d not in skip)
+
+
+def untrusted_dirs(dirs) -> list:
+    """利用者が Claude Code で信頼していないディレクトリ。渡すと、Claude Code が信頼するかを聞いて起動の途中で止まる。
+
+    信頼は中のディレクトリにも及ぶが、中にある別の git リポジトリには及ばない。
+    記録(~/.claude.json)が読めなければ、すべて信頼していないものとして扱う。
+    """
+    def covers(trusted_dir, path):
+        repo = next((str(p) for p in [Path(path), *Path(path).parents] if (p / ".git").exists()), "")
+        return _inside(path, trusted_dir) and (not repo or _inside(trusted_dir, repo))
+    try:
+        projects = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))["projects"]
+        trusted = [normalize_dir(k) for k, v in projects.items() if v.get("hasTrustDialogAccepted") is True]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        trusted = []
+    return [d for d in dirs if not any(covers(t, d) for t in trusted)]
 
 
 def picker_parts(dirs: list) -> list:
@@ -688,18 +778,45 @@ def tmux_session_name(group: str) -> str:
     return "mw-" + (re.sub(r"[^\w-]+", "_", group).strip("_") or "project")
 
 
-def claude_command(project, cwd: str = "", model=None, prompt: str = "") -> str:
+PARENT_GUIDE = Path(__file__).resolve().parent / "parent_guide.md"
+
+
+def guide_args() -> list:
+    """対話セッションに、親として動く指示を起動時に渡す引数。
+
+    --append-system-prompt は利用者のシェルの claude 関数が使っていることがあり、重ねると片方が消える。-file 版は両方届く。
+    """
+    return ["--append-system-prompt-file", str(PARENT_GUIDE)] if PARENT_GUIDE.is_file() else []
+
+
+def guide_env() -> dict:
+    """指示を起動時に渡したという印(中身のハッシュ)。これがあれば hooks/note-sync.py は同じ指示を出さない。
+
+    新しい会話にだけ付ける。再開では、Claude Code が会話の最初に記録したシステムプロンプトを使い続け、
+    引数で渡した指示が届かない。その分は hook が渡す。
+    """
+    try:
+        return {"MEME_WORKFLOW_GUIDE": hashlib.sha256(PARENT_GUIDE.read_bytes()).hexdigest()[:16]}
+    except OSError:
+        return {}
+
+
+def claude_command(project, cwd: str = "", model=None, prompt: str = "", session_id: str = "", skip=()) -> str:
     """Project で Claude Code を起動するコマンド。
 
     model が None なら Project の default_model を使う。文字列なら、それを使う(空なら --model を付けない)。
     Project の範囲のうち、起動する場所 cwd の外にあるディレクトリを --add-dir で渡す(Claude がそこも読み書きできる)。
     prompt は最初の発言として渡す。--add-dir は後ろの引数をいくつでもディレクトリとして取るので、
     prompt はオプションより前に置く。
+    session_id があれば、新しい会話をその ID で始める。skip のディレクトリは --add-dir で渡さない。
     """
     if model is None:
         model = project.default_model if project is not None else ""
-    return ("claude" + (" " + shlex.quote(prompt) if prompt else "")
-            + (" --model " + shlex.quote(model) if model else "") + add_dir_args(project, cwd))
+    return ("".join(k + "=" + v + " " for k, v in guide_env().items())
+            + "claude" + (" " + shlex.quote(prompt) if prompt else "")
+            + (" --session-id " + shlex.quote(session_id) if session_id else "")
+            + "".join(" " + shlex.quote(a) for a in guide_args())
+            + (" --model " + shlex.quote(model) if model else "") + add_dir_args(project, cwd, skip))
 
 
 MODEL_CHOICES = ("fable", "opus", "sonnet")     # f / R で選べるモデル。[1] は Project の既定
@@ -892,7 +1009,7 @@ def project_lines(project, children=(), width=None) -> list:
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
     if project is None:
         return ["# " + OTHER, "Sessions that belong to no project.", "", count, "", "N: new project"]
-    missing = "" if os.path.isdir(project.root) else "（見つかりません）"
+    missing = "" if os.path.isdir(project.root) else " (missing)"
     # 一覧はフォルダごとに1行とし、長いパスはスクロール先で全文も読めるようにする。
     full_paths = []
 
@@ -902,18 +1019,18 @@ def project_lines(project, children=(), width=None) -> list:
             return prefix + tail(path, max(1, width - text_width(prefix)))
         return prefix + path
 
-    main = folder("メインフォルダ", short_path(project.root) + missing, "  ")
-    folders = [folder("サブフォルダ %d" % i, sub, " %2d  " % i)
+    main = folder("Primary folder", short_path(project.root) + missing, "  ")
+    folders = [folder("Additional folder %d" % i, sub, " %2d  " % i)
                for i, sub in enumerate(project.subdirs, 1)]
     return [
         "# " + project.name,
-        "# メインフォルダ（必須・1つ）",
+        "# Primary folder (one required)",
         main,
-        "# サブフォルダ（任意・複数）",
-        *(folders or ["  なし"]),
+        "# Additional folders (optional)",
+        *(folders or ["  None"]),
         "",
-        "説明    " + (project.description or "なし"),
-        "モデル  " + (project.default_model or "指定なし"),
+        "Description  " + (project.description or "None"),
+        "Model        " + (project.default_model or "Default"),
         count,
         "",
         "e: edit settings   N: new project",
@@ -1059,6 +1176,12 @@ class Row:
     model: str = ""       # 本体モデルの短い名前(fable / opus / sonnet)。会話記録から。稼働中だけ
     context_tokens: int = 0   # 直近のコンテキスト量(トークン数)。会話記録から。稼働中だけ
     worktree: str = ""    # 触っている worktree の短い表示。Note の `worktree:`、無ければ会話記録から
+    waiting: bool = False # 発言待ちで、自分が起動したサブエージェントか Worker(sessions.dashboard が入れる)が動いている
+
+    @property
+    def shown_state(self) -> str:
+        """一覧に出す稼働。state は変えない(操作と警告は idle のまま扱う)。"""
+        return "waiting" if self.waiting and self.state == "idle" else self.state
 
     @property
     def title(self) -> str:
@@ -1072,7 +1195,8 @@ def _pane_id(tmux_field) -> str:
     return m.group(0) if m else ""
 
 
-def build_rows() -> list:
+def build_rows(ended_subagents: bool = False) -> list:
+    """稼働中のセッションと、Note だけ残ったセッション。ended_subagents が真なら、後者のサブエージェントも読む。"""
     live = load_live_sessions()
     notes = {}
     for f in glob.glob(str(notes_dir() / "*.md")):
@@ -1094,8 +1218,10 @@ def build_rows() -> list:
             pane=_pane_id(d.get("tmux")),
             pid=int(d.get("pid") or 0),
             since_ms=int(d.get("statusUpdatedAt") or d.get("updatedAt") or 0),
-            subagents=load_subagents(sid),
+            subagents=load_subagents(sid, int(d.get("startedAt") or 0)),
         )
+        # 承認や質問の画面(waiting)は、ユーザの返事が要るので含めない
+        row.waiting = d.get("status") in ("idle", "shell") and any(not a.finished for a in row.subagents)
         info = load_transcript(sid)
         row.model = model_short(info.model)
         row.context_tokens = info.context_tokens
@@ -1103,7 +1229,8 @@ def build_rows() -> list:
         rows.append(row)
     for sid, (text, mtime) in notes.items():
         if sid not in live:
-            rows.append(Row(session_id=sid, state="ended", since_ms=int(mtime * 1000)))
+            rows.append(Row(session_id=sid, state="ended", since_ms=int(mtime * 1000),
+                            subagents=load_subagents(sid, live=False) if ended_subagents else []))
     for row in rows:
         if row.session_id in notes:
             text = notes[row.session_id][0]
@@ -1205,11 +1332,6 @@ def format_row(row: Row, pane_label: str = "", now=None) -> str:
     )
 
 
-def format_subagent(sub: Subagent, last: bool) -> str:
-    return "  %s %s  %s%s" % ("└" if last else "├", sub.label, sub.description,
-                              "  ✓" if sub.finished else "")
-
-
 # ---------- tmux の作業場所(セッション)とペイン ----------
 
 PANE_FORMAT = "\t".join([
@@ -1255,7 +1377,9 @@ def parse_panes(text: str) -> list:
 
 @dataclass
 class Item:
-    """一覧の1行。kind は project / session(Claude Code)/ pane(Claude Code の無いペイン)/ sub。
+    """一覧の1行。kind は project / session(Claude Code)/ pane(Claude Code の無いペイン)/ sub(担当)。
+
+    sub は、親が何を任せているかを見せるだけの行。選べず、ペインも持たない。
 
     key は、tmux のペインに居る行なら ("pane", ペイン ID)、居ない行(終了済みなど)なら ("session", セッション ID)。
     ペインで後から Claude Code が起動しても、同じ key のまま session の行になる。
@@ -1266,8 +1390,8 @@ class Item:
     project: object = None   # Project。OTHER では None
     pane: object = None      # TmuxPane。右に借りられるのは、これがある行だけ
     row: object = None       # Row(Claude Code のセッション)
-    sub: object = None       # Subagent
-    last: bool = False
+    sub: object = None       # Task(Worker)か Subagent
+    tree: str = ""           # 起動したセッションの下に並べるときの枝(「├ 」か「└ 」)
     label: str = ""          # Project の root から見た相対パス(サブディレクトリで動いているとき)
 
     @property
@@ -1306,19 +1430,21 @@ def unique_name(base: str, existing) -> str:
 
 
 def build_items(panes: list, rows: list, projects=(), keep=None,
-                all_ended: bool = False, plain: bool = False) -> list:
+                all_ended: bool = False, plain: bool = False, tasks=None) -> list:
     """Project ごとに、その中の Claude Code セッションをまとめた行の並び。
 
     セッションは cwd から Project に振り分ける(match_project)。どれにも入らなければ OTHER。
     Note に `project: <登録済みの名前>` があれば、cwd より優先してその Project に入れる。
-    Project の中の並びは、稼働中のセッション → Claude Code の無いペイン → 終了済み(新しい順)。
+    Project の中の並びは、稼働中のセッション → 親が並びに居ない担当 → Claude Code の無いペイン → 終了済み(新しい順)。
+    親が居る担当は、親のすぐ下に枝を付けて、1階層で並べる。担当が使ったサブエージェントは出さない。
 
     keep       : {ペイン ID: Project 名}。Claude Code が無くても、その Project の行として出すペイン
                  (管理画面で作ったばかりの窓。claude が起動するまでの間も選んだままにするため)
-    all_ended  : 偽なら、終了済みは Project ごとに直近 RECENT_ENDED 件だけ出す
+    all_ended  : 偽なら、終了済みは Project ごとに直近 RECENT_ENDED 件だけ出し、終わったサブエージェントは出さない
     plain      : 真なら、keep に無い Claude Code の無いペイン(シェルやサーバー)も出す
+    tasks      : {Worker のペイン ID: Task}。このペインと、そこで動いている会話は、セッションとしては出さない
     """
-    keep = keep or {}
+    keep, tasks = keep or {}, tasks or {}
     by_id = {p.pane_id: p for p in panes}
     by_name = {p.name: p for p in projects}
     children = {p.name: [] for p in projects}
@@ -1341,21 +1467,29 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         return Item("session", key, group=name, project=by_name.get(name), pane=pane, row=row,
                     label=subdir_label(row.cwd, by_name.get(name)))
 
+    def block(item, subagents):
+        """[行, そのサブエージェントの行, …]"""
+        owner = item.row.session_id if item.row is not None else item.key[1]
+        shown = [s for s in subagents if all_ended or not s.finished]
+        return [item] + [Item("sub", ("sub", owner, j), group=item.group, sub=s) for j, s in enumerate(shown)]
+
     claude_panes = set()
+    working = {}                                 # Worker のペイン ID → そこで動いている会話
     for r in rows:
         if r.state == "ended":
+            continue
+        if r.pane in tasks:
+            working[r.pane] = r
             continue
         name = row_group(r)
         pane = by_id.get(r.pane)
         if pane is not None:
             claude_panes.add(pane.pane_id)
-        children[name].append(session_item(r, name, pane))
-        for j, sub in enumerate(r.subagents):
-            children[name].append(Item("sub", ("sub", r.session_id, j), group=name, sub=sub,
-                                       last=j == len(r.subagents) - 1))
+        children[name].append(block(session_item(r, name, pane), r.subagents))
 
+    plain_blocks = []
     for p in sorted(panes, key=lambda p: (natural_key(p.session), p.window, p.index)):
-        if p.pane_id in claude_panes:
+        if p.pane_id in claude_panes or p.pane_id in tasks:
             continue
         name = keep.get(p.pane_id)
         if name is None:
@@ -1364,24 +1498,40 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
             name = group_of(p.path)
         elif name not in children:
             name = OTHER
-        children[name].append(Item("pane", ("pane", p.pane_id), group=name, project=by_name.get(name),
-                                   pane=p, label=subdir_label(p.path, by_name.get(name))))
+        plain_blocks.append([Item("pane", ("pane", p.pane_id), group=name, project=by_name.get(name),
+                                  pane=p, label=subdir_label(p.path, by_name.get(name)))])
 
-    shown = {}
+    ended = {}
     for r in rows:                               # 終了済みは build_rows が新しい順に並べている
         if r.state != "ended":
             continue
         name = row_group(r)
-        shown[name] = shown.get(name, 0) + 1
-        if all_ended or shown[name] <= RECENT_ENDED:
-            children[name].append(session_item(r, name))
+        ended.setdefault(name, [])
+        if all_ended or len(ended[name]) < RECENT_ENDED:
+            ended[name].append(block(session_item(r, name), r.subagents))
+
+    under = {}                                   # (Project, 会話の ID) → その下に並べる担当
+    for name in children:
+        under.update({(name, b[0].row.session_id): [] for b in children[name] + ended.get(name, [])})
+    for pane_id, task in tasks.items():
+        name = task.project if task.project in children else OTHER
+        under.get((name, task.parent), children[name]).append(
+            [Item("sub", ("sub", pane_id), group=name, sub=task, row=working.get(pane_id))])
+    for made in plain_blocks:
+        children[made[0].group].append(made)
 
     items = []
     for name in [p.name for p in projects] + [OTHER]:
-        if name == OTHER and projects and not children[OTHER]:
+        blocks = children[name] + ended.get(name, [])
+        if name == OTHER and projects and not blocks:
             continue                             # Project が1つも無いときは、空でも OTHER を出す(n の行き先)
         items.append(Item("project", ("project", name), group=name, project=by_name.get(name)))
-        items.extend(children[name])
+        for head, *subs in blocks:
+            if head.kind == "session":
+                subs = [made[0] for made in under[(name, head.row.session_id)]] + subs
+            for sub in subs:
+                sub.tree = "└ " if sub is subs[-1] else "├ "
+            items += [head] + subs
     return items
 
 
@@ -1394,7 +1544,11 @@ def workspace_dir(members: list, rows: list) -> str:
     return members[0].path if members else ""
 
 
-INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 5}
+INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 3}
+
+
+def indent_of(item: Item) -> int:
+    return INDENT[item.kind]
 
 
 def worktree_suffix(label: str, worktree: str) -> str:
@@ -1409,16 +1563,22 @@ def worktree_suffix(label: str, worktree: str) -> str:
     return " [wt:%s]" % tail(worktree, 24)
 
 
+def state_text(state: str, since: str) -> str:
+    """稼働と経過。経過は右に揃える。"""
+    return "%s %s" % (state.ljust(5), since.rjust(3))
+
+
 def right_segments(row, now=None, room=None) -> list:
     """セッションの行の右端に寄せる文を、(文, 種類) の並びで返す。種類は tags / context / state。
 
     tags は Task とステータス、context はモデルの頭文字とコンテキスト量(F:214k)、state は稼働と経過。
     room(右端に使える桁数)に収まらないときは、context を量だけ(214k)にする。
+    waiting は idle より長いので、それでも収まらなければ tags を省いて稼働を残す。
     """
     # Note の task: / status: に長い文が書かれていても、右端の表示は短く保つ(題名を押し出さない)
     tags = " ".join(t for t in (clip("#" + row.task, 7) if row.task else "", clip(row.status, 6)) if t)
     since = "" if row.state == "ended" else elapsed(row.since_ms, now)
-    state = "%s %s" % (pad(row.state, 5), " " * (3 - text_width(since)) + since)
+    state = state_text(row.shown_state, since)
 
     def build(compact):
         context = "" if row.state == "ended" else context_tag(row, compact)
@@ -1427,6 +1587,8 @@ def right_segments(row, now=None, room=None) -> list:
     parts = build(False)
     if room is not None and text_width(join_segments(parts)) > room:
         parts = build(True)
+        if row.shown_state == "waiting" and text_width(join_segments(parts)) > room:
+            parts = [p for p in parts if p[1] != "tags"]
     return parts
 
 
@@ -1443,7 +1605,7 @@ def item_parts(item: Item, now=None, room=None):
     if item.kind == "project":
         return item.group, ""
     if item.kind == "sub":
-        return format_subagent(item.sub, item.last).strip(), ""
+        return item.sub.title, item.sub.state
     row = item.row
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:
@@ -1455,7 +1617,7 @@ def item_parts(item: Item, now=None, room=None):
 def format_item(item: Item, now=None) -> str:
     """1行のテキスト(list 出力用)。"""
     left, right = item_parts(item, now)
-    return " " * INDENT[item.kind] + left + ("  " + right.rstrip() if right else "")
+    return " " * indent_of(item) + item.tree + left + ("  " + right.rstrip() if right else "")
 
 
 def adopt_plan(panes: list, rows: list) -> list:
@@ -1502,16 +1664,17 @@ def default_child(children: list):
 def project_summary(children: list, now=None):
     """Project の行の右端に出す要約と、その元になったセッション。稼働中のセッションだけを数える。
 
-    返事待ち(idle)が一番長いものを優先し、無ければ作業中。
+    返事待ち(idle)が一番長いものを優先し、無ければ作業中、それも無ければ Worker かサブエージェントを待っているもの(waiting)。
     稼働中のセッションが複数あれば、残りの数を +N で付ける。
+    Worker の会話は、稼働中のセッションが無いときだけ数える。
     """
-    rows = [c.row for c in children if c.kind != "sub" and c.row is not None and c.row.state != "ended"]
+    live = [c for c in children if c.row is not None and c.row.state != "ended"]
+    rows = [c.row for c in live if c.kind != "sub"] or [c.row for c in live]
     if not rows:
         return "", None
     order = {"idle": 0, "busy": 1}
-    row = sorted(rows, key=lambda r: (order.get(r.state, 2), r.since_ms))[0]
-    since = elapsed(row.since_ms, now)
-    text = "%s %s" % (pad(row.state, 5), " " * (3 - text_width(since)) + since)
+    row = sorted(rows, key=lambda r: (order.get(r.shown_state, 2), r.since_ms))[0]
+    text = state_text(row.shown_state, elapsed(row.since_ms, now))
     if len(rows) > 1:
         text = "+%d  %s" % (len(rows) - 1, text)
     return text, row

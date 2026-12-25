@@ -3,27 +3,43 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 
-from . import providers, store, workers
+from . import notice, providers, store, workers
+from .view import Screen, View, structured
 
 
-def structured(text):
-    if not isinstance(text, str):
-        return {}
-    try:
-        value = json.loads(text)
-    except ValueError:
-        return {"result": text}
-    if isinstance(value, dict) and ("result" in value or "question" in value):
-        return value
-    return {"result": text}
+def preamble(row, title):
+    """依頼の前に付ける、担当への説明。保存する依頼の本文には含めない。"""
+    can_report = (row["mode"] in providers.ADAPTERS[row["provider"]].REPORTS
+                  and shutil.which("meme-workflow") is not None)
+    lines = [
+        "[meme-workflow] あなたは、親のセッションから作業を任された担当。下の「依頼」を行う。",
+        "- dispatch_id: %s / 話題: %s" % (row["id"], notice.label(title, 80)),
+        "- この依頼の作業だけを、自分で最後まで行う。別の担当や孫 Worker は作らない。",
+    ]
+    if row["mode"] != "edit":
+        lines.append("- ファイルは変更しない。")
+    if can_report:
+        lines += [
+            "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",
+            "- 完了したら、報告を `meme-workflow report --file -` の標準入力に渡すか、最終応答に書く。",
+        ]
+    else:
+        lines += [
+            '- ユーザには直接聞けない。判断に必要な問いがあれば、最終応答を `{"question":"問い"}` だけにして終える。',
+            '- 完了したら、最終応答を `{"result":"報告","artifacts":[{"ref":"相対パス","version":"対象版"}]}` だけにする。'
+            "artifacts は無ければ省く。",
+        ]
+    lines.append("- 報告には、結論、変更したファイル、検証した内容と結果、残っていることを書く。")
+    return "\n".join(lines) + "\n\n# 依頼\n\n"
 
 
-def finish(db, dispatch, response, code):
+def finish(db, dispatch, response, code, screen):
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = workers.attempt(db, dispatch)
@@ -61,9 +77,7 @@ def finish(db, dispatch, response, code):
                     db.execute("INSERT INTO artifacts VALUES(?,?,?)",
                                (dispatch, artifact["ref"], str(artifact.get("version", ""))))
         workers.transition(db, row, state, error)
-    print(state, error or "", flush=True)
-    if result or question:
-        print("".join(c for c in (question or result) if c.isprintable() or c == "\n"), flush=True)
+    screen.show("end", state, error, question or result, workers.HINTS.get(error))
 
 
 def terminate(process):
@@ -80,11 +94,13 @@ def terminate(process):
             pass
 
 
-def execute(db, row, response, token, interrupted):
+def execute(db, row, title, response, token, interrupted, screen):
     adapter = providers.ADAPTERS[row["provider"]]
-    args = adapter.command(row["mode"], row["model"], row["provider_id"])
     env = dict(os.environ, MEME_WORKFLOW_DISPATCH=row["id"], MEME_WORKFLOW_TOKEN=token)
     project = store.project_by_id(db, row["project_id"])
+    args = (workers.command_prefix(project, row["provider"])
+            + adapter.command(row["mode"], row["model"], row["provider_id"]))
+    prompt = preamble(row, title) + row["prompt"]
     if workers.check_directory(project, row["cwd"]) != (row["cwd"], row["checkout"]):
         response.error = "directory_changed"
         return None
@@ -111,7 +127,7 @@ def execute(db, row, response, token, interrupted):
     def write():
         try:
             with process.stdin:
-                process.stdin.write(row["prompt"].encode())
+                process.stdin.write(prompt.encode())
         except BrokenPipeError:
             pass
 
@@ -120,10 +136,10 @@ def execute(db, row, response, token, interrupted):
             try:
                 event = json.loads(line)
                 adapter.consume(response, event)
-                if event["type"] in ("thread.started", "turn.started", "assistant", "item.completed"):
-                    print(event["type"], flush=True)
             except (ValueError, TypeError, KeyError, AttributeError):
                 response.error = "invalid_output"
+                continue
+            screen.show("event", row["provider"], event)
 
     threads = [threading.Thread(target=f, daemon=True) for f in (read, write, stderr)]
     try:
@@ -170,15 +186,23 @@ def main(dispatch):
         workers.transition(db, row, "running")
     response = providers.Response()
     code = None
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    screen = Screen(View(sys.stdout))
+    screen.start()
     try:
         providers.output("tmux", "set-option", "-p", "-t", pane, "@mw_dispatch", dispatch)
         providers.output("tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on")
-        print(row["provider"], row["mode"], dispatch, flush=True)
-        code = execute(db, row, response, token, interrupted)
+        topic = db.execute("SELECT title FROM contexts WHERE id=?", (row["context_id"],)).fetchone()[0]
+        screen.show("head", row["title"] or topic, row["mode"], row["prompt"], dispatch, row["cwd"])
+        code = execute(db, row, topic, response, token, interrupted, screen)
     except (OSError, store.Error):
         response.error = "launch_failed"
     finally:
-        finish(db, dispatch, response, code)
+        try:
+            finish(db, dispatch, response, code, screen)
+        finally:
+            screen.close()
 
 
 if __name__ == "__main__":

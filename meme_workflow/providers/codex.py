@@ -6,6 +6,9 @@ REQUIRED = {
     "read-only": _COMMON + ["read-only", "--ignore-user-config", "--ignore-rules"],
     "edit": _COMMON + ["workspace-write"],
 }
+# sandbox が作業ディレクトリの外(状態の DB)への書き込みを止めるので、結果は最終応答で返す。
+# inspect(コマンドは動かし、ファイルは変えない)に当たる sandbox は無いので対応しない
+REPORTS = ()
 
 
 def command(mode, model, resume):

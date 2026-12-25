@@ -9,9 +9,11 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -175,12 +177,10 @@ class Discovery(Original):
         for i in range(6):
             self.write(prefix + str(i) + ".meta.json", dict(
                 name="active" if i == 1 else "", agentType=f"type{i}", description="test",
-                finished=i != 1), 100+i)
+                finished=i != 1), time.time() - 100 + i)
         items = data.load_subagents(self.sid)
-        self.assertEqual([x.label for x in items], ["active", "type3", "type4", "type5"])
-        self.assertEqual(data.load_subagents(self.sid, 0), items[:1])
-        self.assertEqual(data.format_subagent(items[0], False), "  ├ active  test")
-        self.assertEqual(data.format_subagent(items[-1], True), "  └ type5  test  ✓")
+        self.assertEqual([x.label for x in items], ["0", "active", "2", "3", "4", "5"])
+        self.assertEqual([x.finished for x in items], [True, False, True, True, True, True])
 
 
 class Projects(Original):
@@ -228,7 +228,7 @@ class Projects(Original):
         self.assertEqual(data.subdir_label(str(self.root), self.project), "")
         self.assertEqual(len(data.project_dirs(self.project)), 9)
         self.assertEqual(data.picker_parts(data.project_dirs(self.project))[:2], ["[1] . (root)", "[2] src"])
-        self.assertEqual(data.claude_command(None), "claude")
+        self.assertEqual(shlex.split(data.claude_command(None))[1:], ["claude", *data.guide_args()])
 
     def test_move_picker(self):
         projects = [data.Project(str(i), str(self.root)) for i in range(40)]
@@ -294,7 +294,7 @@ class PaneGroups(Original):
         self.assertEqual(live.project_warning, "gone")
         self.assertEqual(children[0].label, "src")
         self.assertFalse(children[1].selectable)
-        self.assertEqual(data.format_item(children[1]), "     └ check  read")
+        self.assertEqual(data.format_item(children[1]), "   └ read  running")
         self.assertEqual(data.format_item(children[2]), "   sh  ~/work")
         self.assertEqual(data.default_child(children[1:]), children[4])
         self.assertIsNone(data.default_child(children[1:2]))

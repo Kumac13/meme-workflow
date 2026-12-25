@@ -147,5 +147,6 @@ esac
         self.assertEqual(data.pick_dir(dirs, "2"), str(self.root / "src"))
         self.assertEqual(data.pick_dir(dirs, "3"), "")
         self.assertEqual(shlex.split(data.claude_command(main, str(self.root / "src"))),
-                         ["claude", "--model", "demo", "--add-dir", str(self.external)])
+                         ["MEME_WORKFLOW_GUIDE=" + data.guide_env()["MEME_WORKFLOW_GUIDE"], "claude", *data.guide_args(),
+                          "--model", "demo", "--add-dir", str(self.external)])
         self.assertEqual(shlex.split(data.add_dir_args(main, str(self.external))), ["--add-dir", str(self.root)])

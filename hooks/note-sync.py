@@ -13,6 +13,8 @@ PostToolUse(Write / Edit / MultiEdit の後。Bash を matcher に足しても�
 - Claude が自分の Note を書き換えたら、何も出さずに、渡し済みの印(.state/<session_id>)だけを最新にする。
     これで、Claude が自分で書いた Note が次の発言で送り返されない。
 
+Worker(環境変数 MEME_WORKFLOW_DISPATCH のある実行)では何もしない。Note を作らず、指示も出さない。
+
 標準出力は Claude のコンテクストに入る。出す文は短く保つ。
 """
 import hashlib
@@ -44,17 +46,9 @@ GUIDE = (
     "Note に経緯は積まない。20〜30 行以内の、現在のスナップショットに保つ。"
 )
 
-
-# 利用者と話すセッションに、最初の発言のときに1回だけ渡す
-PARENT_GUIDE = (
-    "[meme-workflow] このセッションは親(オーケストレーター)として動く。ユーザはこのセッションとだけ話す。\n"
-    "- 調査・実装・検証などの作業は自分で抱えず、始める前に meme-workflow-orchestration の skill を読み、"
-    "独立 Worker か標準サブエージェントに任せる。結果は自分で確かめてからユーザに返す。\n"
-    "- 作業を fable や astra にさせない。Worker と標準サブエージェントには、それ以外のモデル(opus など)を指定する。\n"
-    "- ユーザに、親を開く操作・Worker の起動・コマンドの実行・キー操作を求めない。必要な操作は自分で行う。\n"
-    "- その場で答えられる短い質問だけは、任せずに自分で答える。\n"
-    "- 対象の Project と話題は `meme-workflow project current --json` で確かめる。"
-)
+# meme-workflow が起動時に --append-system-prompt-file で渡すものと同じファイル
+PACKAGE = Path(__file__).resolve().parent.parent
+PARENT_GUIDE = PACKAGE / "meme_workflow" / "parent_guide.md"
 
 
 def notes_dir() -> Path:
@@ -202,22 +196,63 @@ def in_project(cwd: str) -> bool:
 
 
 def parent_guide(payload: dict, told: Path) -> None:
-    """利用者と話すセッションに、親(オーケストレーター)として動く指示を1回だけ渡す。
+    """親として動く指示がまだ届いていないセッションに、1回だけ渡す。
 
-    利用者は親とだけ話す。p で開いたか、n や手で起動したかを問わない(利用者に親を開く操作をさせない)。
+    meme-workflow が新しく開いたセッションには、起動時に渡してある(MEME_WORKFLOW_GUIDE がその中身のハッシュ)。
+    ここで渡すのは、手で起動したものと、再開したもの(再開では、引数で渡した指示が会話に届かない)。
     対象は、親として開かれたセッション(MEME_WORKFLOW_PARENT_ID)と、登録済みの Project の中で動いているセッション。
-    Worker(MEME_WORKFLOW_DISPATCH のある実行)には渡さない。
+    印は中身のハッシュで持ち、指示を書き換えたときは新しいものをもう1回渡す。
     """
-    if os.environ.get("MEME_WORKFLOW_DISPATCH") or told.exists():
+    text = read_text(PARENT_GUIDE)
+    if not text:
+        return
+    digest = digest_of(text)[:16]
+    known = (read_text(told) or os.environ.get("MEME_WORKFLOW_GUIDE") or "").strip()
+    if known == digest:
+        if not told.exists():
+            remember(told, digest)
         return
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
     if not (os.environ.get("MEME_WORKFLOW_PARENT_ID") or in_project(cwd)):
         return
-    print(PARENT_GUIDE)
-    remember(told, "told")
+    print(text.strip())
+    remember(told, digest)
+
+
+def pending_notices(payload: dict, sid: str) -> None:
+    """入力欄から伝えられなかった担当の知らせを渡す(親が tmux の外にいた、入力途中が続いた、閉じていた)。
+
+    発言を待たせないよう、DB が無い・壊れている・使用中のときは何も出さない。次の発言でまた試す。
+    """
+    home = os.environ.get("MEME_WORKFLOW_CLAUDE_HOME")
+    folder = os.environ.get("MEME_WORKFLOW_STATE_DIR") or (
+        os.path.join(home, "state") if home else "~/.local/state/meme-workflow")
+    path = Path(folder).expanduser() / "workflow.db"
+    if not path.is_file():
+        return
+    import sqlite3
+    sys.path.insert(0, str(PACKAGE))
+    from meme_workflow import notice
+    db = sqlite3.connect(str(path), isolation_level=None, timeout=0.3)
+    try:
+        text = notice.take(db, sid, str(payload.get("prompt") or ""))
+    finally:
+        db.close()
+    if text:
+        print(text)
+
+
+def quietly(action, *args) -> None:
+    """1つが失敗しても、ほかの同期とユーザの発言を止めない。"""
+    try:
+        action(*args)
+    except Exception:
+        pass
 
 
 def main() -> int:
+    if os.environ.get("MEME_WORKFLOW_DISPATCH"):
+        return 0
     try:
         payload = json.load(sys.stdin)
     except ValueError:
@@ -234,7 +269,8 @@ def main() -> int:
     if event == "PostToolUse" or (not event and "tool_name" in payload):
         post_tool_use(payload, note, seen)
     else:
-        parent_guide(payload, notes / ".state" / (sid + ".parent"))
+        quietly(parent_guide, payload, notes / ".state" / (sid + ".parent"))
+        quietly(pending_notices, payload, sid)
         user_prompt_submit(payload, note, seen)
     return 0
 

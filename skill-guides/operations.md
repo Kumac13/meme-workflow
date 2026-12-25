@@ -5,6 +5,7 @@
 - `project current` の対応理由を確認する。決まらない場合は `project list` と `project show NAME` から候補を絞り、必要なら最初だけ人に確認する。
 - Claude Code は TUI の Project 行で p、または `parent open --project NAME --context ID` で開く。既存の親を残して追加するときだけ --new。Codex Desktop は開いている会話から直接 CLI を使う。キー送信や内部 DB 操作でチャットを切り替えない。
 - `session list --project NAME` と `session show ID` で親、独立 Worker、従来の対話セッションを区別する。表示上の所属変更で Project のアクセス範囲は広がらない。
+- 新しいセッションに作業を引き継ぐときは `session handoff`。書き方は `--reference delegation` の「引き継ぎ」。
 - `context list --project NAME` から話題を選ぶ。新規なら `context create --project NAME --title TEXT`。Issue 番号が分かる場合のみ --task NUMBER を添える。本文が必要なら許可された接続や貼り付け、手元のファイルを使う。番号から内容を補わない。
 - `events --context ID` で未処理の報告を読み、`worker result DISPATCH_ID` で必要な試行を確認する。途中に保留があればそこを越えて既読にしない。
 - CLI や tmux が欠けていれば doctor の結果に沿ってできる範囲を選ぶ。導入や設定変更は依頼の範囲で行う。入口の導入は `skills install --agent both --dry-run` で差分を確認し、競合を残す。

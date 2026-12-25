@@ -5,22 +5,17 @@ _COMMON = ["--print", "--output-format", "stream-json", "--verbose", "--permissi
            "--model", "--tools", "--strict-mcp-config", "--disallowedTools"]
 REQUIRED = {
     "read-only": _COMMON + ["--restricted", "dontAsk"],
-    "edit": _COMMON + ["acceptEdits"],
+    "inspect": _COMMON + ['"auto"', "--allowedTools"],
+    "edit": _COMMON + ['"auto"', "--allowedTools"],
 }
-
-
-# p / parent open で開いた親に、起動のたびに渡す。再開(--resume)でも引き継がれないので毎回渡す。
-PARENT_PROMPT = (
-    "このセッションは meme-workflow の親(Parent)として開かれた。"
-    "調査・実装・検証を担当(Worker)に任せるとき、担当の結果や指摘を扱うとき、話題の記録や再開をするときは、"
-    "始める前に meme-workflow-orchestration の skill を使う。"
-    "対象の Project と話題は `meme-workflow project current --json` で確かめる。"
-)
+# meme-workflow report / ask を実行できる mode。ほかは最終応答で返す
+REPORTS = ("inspect", "edit")
+_TOOLS = {"inspect": "Read,Glob,Grep,Bash", "edit": "Read,Glob,Grep,Edit,Write,Bash"}
 
 
 def parent_argv(session_id, model, resume, extra_dirs):
-    args = ["claude", "--resume" if resume else "--session-id", session_id,
-            "--append-system-prompt", PARENT_PROMPT]
+    from .. import data
+    args = ["claude", "--resume" if resume else "--session-id", session_id, *data.guide_args()]
     if model:
         args.extend(["--model", model])
     for path in extra_dirs:
@@ -34,7 +29,9 @@ def command(mode, model, resume):
     if mode == "read-only":
         args.extend(["--restricted", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"])
     else:
-        args.extend(["--tools", "Read,Glob,Grep,Edit,Write,Bash", "--permission-mode", "acceptEdits"])
+        # acceptEdits は --print ではテストの実行も report も拒否する。auto は1つずつ判定して通す
+        args.extend(["--tools", _TOOLS[mode], "--permission-mode", "auto",
+                     "--allowedTools", "Bash(meme-workflow report *)", "Bash(meme-workflow ask *)"])
     if model:
         args.extend(["--model", model])
     if resume:

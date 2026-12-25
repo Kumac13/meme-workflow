@@ -1,6 +1,6 @@
 """Project と、その中の Claude Code セッションを管理する画面。
 
-管理用の tmux セッション(MANAGER)に2つのペインを左右に並べる。
+管理用の tmux セッション(MANAGER)に2つのペインを左右に並べる。利用者が開けば、右の会話の隣に tig / vim / シェルのペインが加わる。
   左 : 一覧(LIST)と、選んだ Claude Code セッションの目的の md(NOTE)。このファイルの Screen が1つの画面に描く
   右 : 選んだセッションの本物のペイン。元の場所から swap-pane で借りてくる
 
@@ -11,48 +11,69 @@ from __future__ import annotations
 
 import atexit
 import curses
+import fcntl
+import hashlib
+import json
 import locale
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
-from . import data, sessions, store
+from . import checkouts, data, sessions, shells, store, wake, workers
 
 MANAGER = "meme-workflow"
-LAYOUT = "16"   # 管理用のセッションの作りの版。違う版で作られていたら作り直す(一覧のプログラムも新しくなる)
+# 管理用のセッションの作り(ペインの並びと置き場)の版。違う版で作られていたら作り直す。
+# 一覧のコードを変えただけなら上げなくてよい(source_version で見分けて、一覧だけを入れ替える)
+LAYOUT = "17"
 SWITCH_KEYS = (("C-j", "F11"), ("C-k", "F12"))   # 隣の Project へ(次, 前)。(利用者が押すキー, 一覧へ届けるキー)
 OLD_SWITCH_KEYS = ("C-n", "C-p")                  # 以前に割り当てていたキー。割り当てを外す
 BACK_KEY = "C-q"       # 右のセッションの中から一覧へ戻るキー
+KEY_TABLE = MANAGER    # 管理画面の中で、prefix の後のキーを引く tmux の表
+OPEN_KEYS = ("t", "e", "s", "v")   # prefix の後に押して、会話の隣にペインを開くキー(tig, vim, シェルを下 / 横)
+OPEN_SENT = "F10"      # 上のキーが押されたことを一覧へ届けるキー。何を頼まれたかは @mw_request に入る
+NOTICE_MS = 4000       # notify の知らせを出しておく時間。キーを押すと、それより早く消える
+SIDES = shells.SIDES   # 出していない会話の、隣のペインを置いておく tmux セッション
 TICK_MS = 300          # キー入力が無いときに状態を見直す間隔
 RELOAD_TICKS = 3       # 何回に1回、一覧を読み直すか
+REPLACE_WAIT = 5.0     # 一覧を入れ替えるとき、前の一覧の終了を待つ秒数。過ぎても動いていれば、新しい一覧は起動しない
 ROTATE_WAIT = 5.0      # R で元のセッションを閉じた後、終了を待つ秒数。過ぎても動いていれば、新しいセッションは起動しない
 
 NEXT_KEY, PREV_KEY = curses.KEY_F0 + 11, curses.KEY_F0 + 12   # SWITCH_KEYS が一覧に届いたときの値
+OPEN_KEY = curses.KEY_F0 + 10                                  # OPEN_SENT が一覧に届いたときの値
 
 # いま操作している場所
 PROJECTS, SESSIONS, PANE = 0, 1, 2
 MODE = {PROJECTS: "PROJECTS", SESSIONS: "SESSIONS", PANE: "INPUT", "inside": "INPUT"}
-INSIDE_HELP = ("keys go to the session on the right", "%s: back to list" % BACK_KEY,
-               "C-j/C-k: next/prev project")
 
 
-def help_parts(level, all_ended: bool, plain: bool) -> tuple:
-    """その階層で使えるキーの案内。"""
+def inside_help(prefix: str = "prefix") -> tuple:
+    """右の中にいるときの案内。"""
+    return ("keys go to the session on the right", "%s: back to list" % BACK_KEY,
+            "%s then t: tig, e: vim, s/v: shell" % prefix, "%s then q: close tig/vim/shell" % prefix,
+            "%s then h/j/k/l: move, [: copy" % prefix, "C-j/C-k: next/prev project")
+
+
+def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix") -> tuple:
+    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。"""
+    after = ("%s then t: tig, e: vim, s/v: shell" % prefix, "%s then h/j/k/l: move" % prefix)
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
     if level == PROJECTS:
-        return ("j/k: move", "Enter: sessions", "i: input", "n: new claude", "s: shell",
-                "e: edit project", "N: new project") + toggles + (
+        return ("j/k: move", "Enter: sessions", "i: input", "n: new claude",
+                "e: edit project", "N: new project") + after + toggles + (
             "q: leave", "J/K: scroll note", "C-j/C-k: next/prev project")
-    return ("j/k: move", "Enter/i: input", "n: new claude", "s: shell", "x: close", "e: edit note",
-            "r: resume", "f: fork", "R: rotate", "o: go there", "m: move project", "N: new project") + toggles + (
+    return ("j/k: move", "Enter/i: input", "n: new claude", "x: close", "e: edit note",
+            "r: resume", "f: fork", "R: rotate", "o: go there", "m: move project", "N: new project") + after + toggles + (
         "q: back to projects", "J/K: scroll note", "C-j/C-k: next/prev project")
 
 
@@ -85,17 +106,44 @@ def switch_to(target: str) -> bool:
 def open_window(group: str, cwd: str, command: str = "") -> str:
     """Project の tmux セッション(mw-<Project 名>。無ければ作る)に、cwd で新しい窓を作る。
 
-    command があれば、その窓のシェルに打ち込む。新しいペインの ID を返す。
+    command があれば、終わった後の片付け(shells.py)を付けて、その窓のシェルに打ち込む。新しいペインの ID を返す。
     """
     name = data.tmux_session_name(group)
+    pane = ""
     if tmux_ok("has-session", "-t", "=" + name):
         pane = tmux("new-window", "-d", "-t", "=" + name + ":", "-c", cwd, "-P", "-F", "#{pane_id}").strip()
-    else:
+    if not pane:     # 無いか、確かめた直後に最後の窓が閉じて消えた
         pane = tmux("new-session", "-d", "-s", name, "-c", cwd, "-P", "-F", "#{pane_id}").strip()
+    if pane:
+        tmux("set-option", "-p", "-t", pane, "@mw_pane", "starting" if command else "shell")
     if pane and command:
-        tmux("send-keys", "-t", pane, "-l", command)
+        tmux("send-keys", "-t", pane, "-l", command + "; " + cleanup_command(pane))
         tmux("send-keys", "-t", pane, "Enter")
     return pane
+
+
+def cleanup_command(pane: str) -> str:
+    """claude の後に続けて打ち込む、窓を片付けるコマンド。最後に claude の終了コードを渡す。"""
+    shell = os.path.basename(tmux("display-message", "-p", "-t", pane, "#{default-shell}").strip())
+    code = "$status" if shell in ("fish", "tcsh", "csh") else "$?"
+    return " ".join(shlex.quote(a) for a in (sys.executable, "-I", os.path.abspath(shells.__file__))) + " " + code
+
+
+def mark_pane(pane_id: str, old: str, new: str) -> None:
+    """@mw_pane が old で始まるときだけ new にする。"""
+    tmux("if-shell", "-F", "-t", pane_id, "#{m:%s*,#{@mw_pane}}" % old,
+         "set-option -p -t %s @mw_pane '%s'" % (pane_id, new))
+
+
+def idle_panes() -> dict:
+    """一覧に出さなくてよい、何も動いていないシェルのペイン。ペイン ID → @mw_pane。"""
+    found = {}
+    for line in tmux("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{@mw_pane}").splitlines():
+        pane_id, pid, command, tag = (line.split("\t") + [""] * 3)[:4]
+        if command.lstrip("-") in shells.SHELLS and tag not in shells.LISTED:
+            found[pane_id] = (int(pid), tag)
+    table = shells.processes() if found else {}
+    return {pane_id: tag for pane_id, (pid, tag) in found.items() if shells.is_idle(table, pid)}
 
 
 def adopt() -> list:
@@ -122,33 +170,136 @@ def set_option(name: str, value: str) -> None:
     tmux("set-option", "-t", "=" + MANAGER + ":", name, value)
 
 
-def reload_manager():
-    """Refresh the detached list only. Never recreate or kill a session here."""
-    ui = option("@mw_ui")
-    if not ui:
-        raise store.Error("not_found", "No manager. Run meme-workflow inside tmux to open it.")
-    if (not re.fullmatch(r"%[0-9]+", ui) or option("@mw_layout") != LAYOUT
-            or option("@mw_borrowed")):
-        raise store.Error("busy", "Check the manager and leave it with Ctrl-q then q before reload.")
+def source_version() -> str:
+    """パッケージの *.py の内容から決まる値。動いている一覧のコードと、いまのソースを比べるのに使う。"""
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        body = path.read_bytes()
+        digest.update(("%s %d\n" % (path.relative_to(root), len(body))).encode() + body)
+    return digest.hexdigest()
+
+
+@contextmanager
+def manager_lock():
+    """管理画面を作る・入れ替える処理を、同時に1つだけにする。"""
+    fd = os.open(os.path.dirname(os.path.abspath(__file__)), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def ui_process(pane_pid: int) -> int:
+    """一覧のペインの中で動いている、一覧の Python の pid。無ければ 0。
+
+    ペインの先頭のプロセスは、既定のシェルによって Python 自身のことも、その親のシェル(fish -c ...)のこともある。
+    """
+    try:
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="],
+                             capture_output=True, text=True, errors="replace", timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    rows = [(int(f[0]), int(f[1]), f[2]) for f in (line.split(None, 2) for line in out.splitlines()) if len(f) == 3]
+    level = [r for r in rows if r[0] == pane_pid]
+    while level:
+        for pid, _, command in level:
+            if re.search(r"/python[0-9.]* -m meme_workflow ui\s*$", command, re.I) and " -c " not in command:
+                return pid
+        parents = {r[0] for r in level}
+        level = [r for r in rows if r[1] in parents]
+    return 0
+
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def wait_until(check, seconds: float):
+    """check が真になるまで待って、その値を返す。間に合わなければ最後の値を返す。"""
+    end = time.time() + seconds
+    while True:
+        found = check()
+        if found or time.time() >= end:
+            return found
+        time.sleep(0.05)
+
+
+def stop_ui(pane_pid: int) -> None:
+    """前の一覧を、後始末(slot.restore)をさせずに止め、終わるまで待つ。
+
+    SIGTERM や respawn-pane -k の SIGHUP で止めると、前の一覧が終わり際に右のペインを元の場所へ戻し、
+    新しい一覧の入れ替えとぶつかる。SIGKILL なら、借りたペインは右に出たままになり、新しい一覧が引き継げる。
+    """
+    pid = wait_until(lambda: ui_process(pane_pid), REPLACE_WAIT)     # 起動した直後は、まだシェルしかいない
+    if not pid:
+        raise store.Error("conflict", "Could not find the process of the list")
+    try:
+        group = os.getpgid(pid)
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    if not wait_until(lambda: not data.pid_alive(pid), REPLACE_WAIT):
+        raise store.Error("unavailable", "The running list did not stop. Run meme-workflow again")
+    # 前の一覧が出しかけていた tmux のコマンドも終わるのを待つ。Note のエディタが残っていれば、待ちきらずに進む
+    wait_until(lambda: not group_alive(group), 1.0)
+
+
+def replace_ui(ui: str) -> None:
+    """左の一覧だけを、いまのソースで起動し直す。端末・右のペイン・フォーカスは動かさない。"""
     details = tmux("display-message", "-p", "-t", ui,
-                   "#{session_name} #{session_attached} #{pane_id} #{pane_start_command}").strip()
-    expected = f"{MANAGER} 0 {ui} "
-    if not details.startswith(expected):
-        raise store.Error("busy", "Only a detached manager can reload. Leave the manager first.")
+                   "#{session_name} #{pane_id} #{pane_dead} #{pane_pid} #{pane_start_command}").strip().split(" ", 4)
+    if len(details) != 5 or details[:2] != [MANAGER, ui]:
+        raise store.Error("conflict", "Could not find the list pane in the manager")
     # tmux may quote a single shell-command; the interpreter may belong to an older venv.
-    argv = shlex.split(details[len(expected):])
+    argv = shlex.split(details[4])
     if len(argv) == 1:
         argv = shlex.split(argv[0])
     if (len(argv) != 4 or argv[1:] != ["-m", "meme_workflow", "ui"]
             or not os.path.isabs(argv[0]) or not re.fullmatch(r"python(?:3(?:[.]\d+)?)?", os.path.basename(argv[0]))):
         raise store.Error("conflict", "Refusing to replace an unrecognized pane")
+    source = source_version()      # 起動より先に求める。間にソースが変わったら、次の実行でもう一度入れ替わる
+    if not tmux_ok("set-option", "-p", "-t", ui, "remain-on-exit", "on"):     # 止めてもペインを残す
+        raise store.Error("unavailable", "Could not reload the manager")
+    if details[2] != "1":
+        stop_ui(int(details[3]))
     if not tmux_ok("respawn-pane", "-k", "-t", ui, "-c", os.path.expanduser("~"), self_command("ui")):
         raise store.Error("unavailable", "Could not reload the manager")
-    return {"pane": ui, "message": "List reloaded. Run meme-workflow to reopen it."}
+    set_option("@mw_source", source)
+
+
+def reload_manager():
+    """左の一覧を起動し直す。管理画面を表示していても、右にペインを借りていてもよい。"""
+    with manager_lock():
+        ui = option("@mw_ui")
+        if not ui:
+            raise store.Error("not_found", "No manager. Run meme-workflow inside tmux to open it.")
+        if not re.fullmatch(r"%[0-9]+", ui) or option("@mw_layout") != LAYOUT:
+            raise store.Error("busy", "The manager has another layout. Run meme-workflow inside tmux to rebuild it.")
+        replace_ui(ui)
+    return {"pane": ui, "message": "List reloaded."}
+
+
+def ui_outdated(ui: str) -> bool:
+    """一覧が落ちているか、いまのソースと違うコードで動いているか。記録の無い前の版は、違うものとして扱う。"""
+    dead = tmux("display-message", "-p", "-t", ui, "#{pane_dead}").strip() == "1"
+    return dead or option("@mw_source") != source_version()
 
 
 def open_manager() -> bool:
-    """管理用のセッションへ移る。無ければ左右2つのペインを並べて作る。"""
+    """管理用のセッションへ移る。動いている一覧がいまのソースと違えば、先に一覧だけをその場で入れ替える。"""
+    with manager_lock():
+        ready = prepare_manager()
+    return switch_to("=" + MANAGER) and ready
+
+
+def prepare_manager() -> bool:
+    """管理用のセッションを、いまのソースの一覧が動いている状態にする。無ければ左右2つのペインを並べて作る。"""
     alive = {p.pane_id for p in raw_panes()}
     if tmux_ok("has-session", "-t", "=" + MANAGER) and (
             option("@mw_ui") not in alive or option("@mw_layout") != LAYOUT):
@@ -160,7 +311,7 @@ def open_manager() -> bool:
         park = "=" + MANAGER + "-old"
         tmux("rename-session", "-t", "=" + MANAGER, MANAGER + "-old")
         others = [n for n in tmux("list-sessions", "-F", "#{session_name}").split("\n")
-                  if n and n != MANAGER + "-old"]
+                  if n and n not in (MANAGER + "-old", SIDES)]
         clients = [c for c in tmux("list-clients", "-t", park, "-F", "#{client_name}").split("\n") if c]
         if clients and not others:
             tmux("new-session", "-d", "-s", "home", "-c", os.path.expanduser("~"))
@@ -168,7 +319,14 @@ def open_manager() -> bool:
         for client in clients:
             tmux("switch-client", "-c", client, "-t", "=" + others[0])
         tmux("kill-session", "-t", park)
+    elif tmux_ok("has-session", "-t", "=" + MANAGER) and ui_outdated(option("@mw_ui")):
+        try:
+            replace_ui(option("@mw_ui"))
+        except store.Error as e:
+            sys.stderr.write("meme-workflow: %s\n" % e)
+            return False
     if not tmux_ok("has-session", "-t", "=" + MANAGER):
+        source = source_version()
         ui = tmux("new-session", "-d", "-s", MANAGER, "-c", os.path.expanduser("~"),
                   "-P", "-F", "#{pane_id}", self_command("ui")).strip()
         if not ui:
@@ -179,13 +337,60 @@ def open_manager() -> bool:
         set_option("@mw_placeholder", slot)
         set_option("@mw_borrowed", "")
         set_option("@mw_layout", LAYOUT)
-    return switch_to("=" + MANAGER)
+        set_option("@mw_source", source)
+        tmux("set-option", "-p", "-t", ui, "remain-on-exit", "on")   # 一覧が落ちたらエラーを残し、次の実行で起動し直す
+    return True
+
+
+@dataclass
+class Side:
+    """会話の隣に開いたペイン。どの会話のものかは、ペインの @mw_owner(会話のペイン ID)に書いておく。"""
+    session: str       # いま居る tmux セッション。出していれば MANAGER、裏なら SIDES
+    owner: str
+    kind: str          # tig / vim / shell
+    flag: str          # 会話を分けた向き(split-window の -h / -v)
+    talked: bool       # 持ち主のペインで Claude Code が動いているのを見た
+    path: str
+
+
+def side_panes():
+    """(いまあるペインの ID の集合, {隣のペインの ID: Side})"""
+    alive, sides = set(), {}
+    fmt = "#{pane_id}\t#{session_name}\t#{@mw_owner}\t#{@mw_side}\t#{@mw_flag}\t#{@mw_talked}\t#{pane_current_path}"
+    for line in tmux("list-panes", "-a", "-F", fmt).splitlines():
+        pane_id, session, owner, kind, flag, talked, path = (line.split("\t", 6) + [""] * 6)[:7]
+        alive.add(pane_id)
+        if owner:
+            sides[pane_id] = Side(session, owner, kind, flag, bool(talked), path)
+    return alive, sides
+
+
+def mark_side(pane_id: str, owner: str, kind: str, flag: str, title: str) -> None:
+    # 枠では # が書式の始まりになるので、重ねて文字として出す
+    for name, value in (("@mw_owner", owner), ("@mw_side", kind), ("@mw_flag", flag),
+                        ("@mw_title", title.replace("#", "##"))):
+        tmux("set-option", "-p", "-t", pane_id, name, value)
+
+
+def put_away(pane_id: str) -> None:
+    """隣のペインを裏の置き場へ移す。プロセスは動いたまま。"""
+    if tmux_ok("has-session", "-t", "=" + SIDES) and tmux_ok("break-pane", "-d", "-s", pane_id, "-t", "=%s:" % SIDES):
+        return
+    # 置き場が無いか、確かめた直後に最後のペインが終わって消えた。空のペインで作り、移したら消す
+    size = tmux("display-message", "-p", "-t", "=%s:" % MANAGER, "#{window_width} #{window_height}").split() or ["200", "50"]
+    empty = tmux("new-session", "-d", "-s", SIDES, "-x", size[0], "-y", size[1], "-P", "-F", "#{pane_id}", "exec cat").strip()
+    tmux("break-pane", "-d", "-s", pane_id, "-t", "=%s:" % SIDES)
+    if empty:
+        tmux("kill-pane", "-t", empty)
 
 
 class Slot:
-    """右の枠。選んだセッションの本物のペインを、置き場のペインと入れ替えて借りる。"""
+    """右の枠。選んだセッションの本物のペインを、置き場のペインと入れ替えて借りる。
 
-    moved = False      # 置き場を一覧の右へ置き直した。幅を決め直す必要がある
+    会話の隣に開いたペインは、その会話を借りている間だけ右に並べ、返すときに裏(SIDES)へ移す。
+    """
+
+    moved = False      # 右のペインを置き直した。一覧の幅を決め直す必要がある
 
     def __init__(self):
         self.placeholder = option("@mw_placeholder")
@@ -203,17 +408,38 @@ class Slot:
             return
         if option("@mw_ui") != self.ui:
             return      # 管理用のセッションが作り直された。新しいほうの状態には触らない
+        self.hide_sides()
         panes = {p.pane_id: p for p in raw_panes()}
         slot = panes.get(self.placeholder)
         if slot is not None and slot.session != MANAGER:
-            if self.borrowed in panes:
-                tmux("swap-pane", "-d", "-s", self.borrowed, "-t", self.placeholder)
+            if self.borrowed in panes and tmux_ok("swap-pane", "-d", "-s", self.borrowed, "-t", self.placeholder):
+                pass
             elif self.ui in panes:
                 # 借りていたペインが無くなっていた。置き場だけを一覧の右隣へ戻す。幅は apply_layout が決め直す
                 tmux("move-pane", "-d", "-h", "-s", self.placeholder, "-t", self.ui)
                 self.moved = True
         self.borrowed = ""
         set_option("@mw_borrowed", "")
+
+    def take_over(self) -> None:
+        """前の一覧が右に出していたペインを、動かさずに引き継ぐ。出していなければ、残っている入れ替えを戻す。
+
+        前の一覧は入れ替えの途中で止められて、@mw_borrowed が実際と違うことがある。ペインの居場所で決める。
+        """
+        if not self.ready():
+            return
+        panes = raw_panes()
+        away = any(p.pane_id == self.placeholder and p.session != MANAGER for p in panes)
+        sides = side_panes()[1]
+        right = [p.pane_id for p in panes
+                 if p.session == MANAGER and p.pane_id not in (self.ui, self.placeholder) and p.pane_id not in sides]
+        if not away or not right:
+            self.restore()
+        elif self.borrowed not in right:
+            self.borrowed = right[0]
+            set_option("@mw_borrowed", self.borrowed)
+        if self.borrowed:
+            self.show_sides()           # 前の一覧が、並べている途中で止められた分
 
     def show(self, pane_id: str) -> None:
         """pane_id のペインを右に出す。空文字なら何も借りない。"""
@@ -223,15 +449,79 @@ class Slot:
         if pane_id and tmux_ok("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder):
             self.borrowed = pane_id
             set_option("@mw_borrowed", pane_id)
+            self.show_sides()
+
+    def hide_sides(self) -> None:
+        """右に並んでいる隣のペインを裏へ移す。戻すときのために、並びと配置を会話のペインに書いておく。"""
+        alive, sides = side_panes()
+        shown = [k for k, s in sides.items() if s.session == MANAGER]
+        if not shown:
+            return
+        if self.borrowed in alive:
+            layout = tmux("display-message", "-p", "-t", self.ui, "#{window_layout}").strip()     # 一覧が落ちていれば空
+            tmux("set-option", "-p", "-t", self.borrowed, "@mw_layout", ",".join(self.order()) + "|" + layout)
+        for pane_id in shown:
+            if sides[pane_id].owner in alive:
+                put_away(pane_id)
+            else:
+                tmux("kill-pane", "-t", pane_id)      # 会話が終わっている
+        self.moved = True
+
+    def order(self) -> list:
+        """右に並んでいるペインの ID を、tmux の中の並びの順に。"""
+        return [p for p in tmux("list-panes", "-t", self.borrowed, "-F", "#{pane_id}").split() if p != self.ui]
+
+    def show_sides(self) -> None:
+        """借りた会話の隣のペインを裏から戻し、前と同じ配置に並べる。"""
+        sides = side_panes()[1]
+        hidden = {k: s for k, s in sides.items() if s.owner == self.borrowed and s.session != MANAGER}
+        if not hidden:
+            return
+        saved, _, layout = tmux("display-message", "-p", "-t", self.borrowed, "#{@mw_layout}").strip().partition("|")
+        order = saved.split(",")
+        at = order.index(self.borrowed) if self.borrowed in order else 0
+        before = [p for p in order[:at] if p in hidden]
+        after = [p for p in order[at:] if p in hidden]
+        after += [p for p in hidden if p not in before + after]
+        # 並びの順が前と同じなら、配置の文字列をそのまま当てられる。新しいペインは会話のすぐ隣に入るので、後ろのものから入れる
+        for pane_id in before:
+            tmux("join-pane", "-d", "-b", hidden[pane_id].flag or "-h", "-s", pane_id, "-t", self.borrowed)
+        for pane_id in reversed(after):
+            tmux("join-pane", "-d", hidden[pane_id].flag or "-h", "-s", pane_id, "-t", self.borrowed)
+        if layout and self.order() == order:
+            tmux("select-layout", "-t", self.ui, layout)
+        self.moved = True
+
+    def open_side(self, kind: str, flag: str, folder: str, title: str, command=()) -> str:
+        """借りている会話の隣にペインを開いて、その中へ入る。command が無ければシェル。flag が空なら、会話の形から向きを決める。"""
+        if not flag:
+            size = tmux("display-message", "-p", "-t", self.borrowed, "#{pane_width} #{pane_height}").split()
+            flag = "-v" if len(size) == 2 and int(size[1]) * 1.5 > int(size[0]) else "-h"
+        pane_id = tmux("split-window", flag, "-t", self.borrowed, "-c", folder, "-P", "-F", "#{pane_id}", *command).strip()
+        if pane_id:
+            mark_side(pane_id, self.borrowed, kind, flag, title)
+        return pane_id
 
     def focus(self) -> bool:
         return bool(self.borrowed) and tmux_ok("select-pane", "-t", self.borrowed)
 
     def focused(self) -> bool:
-        """利用者がいま右のペインにいるか。"""
+        """利用者がいま右にいるか。会話の隣のペインにいるときも含む。"""
         if not self.borrowed:
             return False
-        return tmux("display-message", "-p", "-t", self.borrowed, "#{pane_active}").strip() == "1"
+        active = tmux("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id} #{@mw_owner}").split()
+        return self.borrowed in active
+
+    def leave_placeholder(self) -> None:
+        """何も借りていないのに利用者が置き場にいたら、一覧へ戻す。
+
+        swap-pane で置き場を右に戻しても、フォーカスは右に残る。置き場はキーを受け取っても何もしない。
+        """
+        if not self.ready() or self.borrowed:
+            return
+        active = tmux("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id}").strip()
+        if active == self.placeholder:
+            tmux("select-pane", "-t", self.ui)
 
 
 def apply_layout(ui: str, last=None):
@@ -252,9 +542,13 @@ def setup_window(ui: str) -> None:
     キーは管理用のセッションの中でだけ一覧へ移り、ほかのセッションではそのまま届く。
     """
     target = "=" + MANAGER + ":"
-    # ペインの位置は入れ替えても変わらない: 0 が左(一覧と md)、それ以外が右
-    fmt = (" #{?#{==:#{pane_index},0},LIST / NOTE,"
-           "SESSION   C-j/C-k: next/prev project   back to list: %s} " % BACK_KEY)
+    # 一覧と隣のペインは、ペインに付けた名前を出す。ペイン ID で見分けると、枠の書式では % が時刻の書式になって比べられない
+    tmux("set-option", "-p", "-t", ui, "@mw_title", "LIST / NOTE")
+    tmux("set-option", "-pu", "-t", ui, "@mw_editing")          # 前の一覧が、エディタを開いたまま終わった分
+    # 一覧がコピーモードに入ると、抜けるまでキーが一覧に届かない。ホイールやドラッグで入っても、すぐ抜ける
+    tmux("set-hook", "-p", "-t", ui, "pane-mode-changed",
+         "if-shell -F -t %s '#{pane_in_mode}' 'send-keys -X -t %s cancel'" % (ui, ui))
+    fmt = " #{?#{@mw_title},#{@mw_title},SESSION   C-j/C-k: next/prev project   back to list: %s} " % BACK_KEY
     tmux("set-option", "-w", "-t", target, "pane-border-status", "top")
     tmux("set-option", "-w", "-t", target, "pane-border-format", fmt)
     tmux("bind-key", "-n", BACK_KEY, "if-shell", "-F", "#{==:#{session_name},%s}" % MANAGER,
@@ -266,6 +560,80 @@ def setup_window(ui: str) -> None:
     for key, sent in SWITCH_KEYS:
         tmux("bind-key", "-n", key, "if-shell", "-F", "#{==:#{session_name},%s}" % MANAGER,
              "send-keys -t %s %s" % (ui, sent), "send-keys %s" % key)
+
+
+def bind_prefix(ui: str, last=None):
+    """管理画面の中で、利用者の prefix の後に効くキーを、決めたものだけにする。外では prefix t で tig を開く。
+
+    管理用のセッションは prefix を持たず、利用者の prefix のキーを root の表で受けて、専用の表(KEY_TABLE)へ移る。
+    いまの状態を返す。last(前に返したもの)と同じなら何もしない。利用者が ~/.tmux.conf を読み直して変わっていれば、入れ直す。
+    """
+    def state():
+        prefixes = [tmux("show-options", "-gv", name).strip() for name in ("prefix", "prefix2")]
+        keys = [line for line in tmux("list-keys").splitlines()
+                if re.search(r"-T %s\b|^bind-key\s+(-r\s+)?-T prefix\s+t\s" % KEY_TABLE, line)]
+        return [p for p in prefixes if p not in ("", "None")], keys
+    now = state()
+    if now == last or not now[0]:
+        return last
+    unwrap_old_keys()
+    for key in OPEN_KEYS:
+        # 一覧のペインで Note のエディタを開いている間は、一覧へのキーがエディタに届いてしまうので送らない
+        tmux("bind-key", "-T", KEY_TABLE, key, "if-shell", "-F", "-t", ui, "#{@mw_editing}",
+             "display-message -d %d 'Editing a note in the list pane. Close the editor first'" % NOTICE_MS,
+             "set-option -aF -t '=%s:' @mw_request ' %s:#{pane_id}' ; send-keys -t %s %s" % (MANAGER, key, ui, OPEN_SENT))
+    for key, side in (("h", "-L"), ("j", "-D"), ("k", "-U"), ("l", "-R")):
+        tmux("bind-key", "-T", KEY_TABLE, key, "select-pane", side)
+    tmux("bind-key", "-T", KEY_TABLE, "q", "if-shell", "-F", "#{@mw_owner}", "kill-pane")
+    tmux("bind-key", "-T", KEY_TABLE, "[", "if-shell", "-F", "#{!=:#{pane_id},%s}" % ui, "copy-mode")
+    # 割り当ての無いキーは root の表に落ちて、ペインに届く。すべて受けて捨てる
+    # マウスの移動も Any に来る(名前では割り当てられない)。捨てたうえで、次のキーまで待つ。mouse_x は境界の上で空になる
+    tmux("bind-key", "-T", KEY_TABLE, "Any", "if-shell", "-F", "#{mouse_pane}", "switch-client -T %s" % KEY_TABLE, "")
+    for key in ("WheelUpPane", "WheelDownPane"):
+        tmux("bind-key", "-T", KEY_TABLE, key, "switch-client", "-T", KEY_TABLE)
+    for line in now[1]:                       # 利用者が prefix を変えた後の、前のキー
+        m = re.match(r"bind-key\s+(?:-r\s+)?-T root\s+(\S+)\s", line)
+        if m and m[1] not in now[0]:
+            tmux("unbind-key", "-n", m[1])
+    for key in now[0]:
+        tmux("bind-key", "-n", key, "if-shell", "-F", "#{==:#{session_name},%s}" % MANAGER,
+             "switch-client -T %s" % KEY_TABLE, "send-keys %s" % key)
+    for name in ("prefix", "prefix2"):
+        set_option(name, "None")
+    split = 'split-window %%s -c "#{pane_current_path}" %s status' % shlex.quote(shutil.which("tig") or "tig")
+    tmux("bind-key", "-T", "prefix", "t", "if-shell",
+         "git -C #{q:pane_current_path} rev-parse --show-toplevel >/dev/null 2>&1",
+         'if-shell -F "#{e|>:#{e|*:#{pane_height},3},#{e|*:#{pane_width},2}}" { %s } { %s }' % (split % "-v", split % "-h"),
+         'display-message "Not a git repository"')
+    return state()
+
+
+def unwrap_old_keys() -> None:
+    """試用した前の版は、prefix の表の t / e / s / v を包み、元の割り当てを @mw_key_<キー> に残した。元へ戻す。"""
+    for key in OPEN_KEYS:
+        saved = tmux("show-options", "-gqv", "@mw_key_" + key).strip()
+        if saved:
+            repeat, command = json.loads(saved)
+            if command:
+                # コマンドの並びを文字のまま渡せる形。if-shell は、中の #{...} を展開しない
+                tmux("if-shell", "-F", "1", "bind-key %s -T prefix %s { %s }" % ("-r" if repeat else "", key, command))
+            else:
+                tmux("unbind-key", "-T", "prefix", key)
+            tmux("set-option", "-gu", "@mw_key_" + key)
+
+
+def notify(text: str) -> None:
+    """管理画面を映している端末の、一番下の行に知らせを出す。右を見ている利用者の目に入るように。"""
+    for client in tmux("list-clients", "-t", "=" + MANAGER, "-F", "#{client_name}").splitlines():
+        tmux("display-message", "-d", str(NOTICE_MS), "-c", client, "-l", text)     # -l: # や % も文字のまま出す
+
+
+def take_requests() -> list:
+    """押された OPEN_KEYS と、そのとき居たペイン。読んだら消す。"""
+    requests = [tuple(r.split(":", 1)) for r in option("@mw_request").split() if ":" in r]
+    if requests:
+        tmux("set-option", "-u", "-t", "=" + MANAGER + ":", "@mw_request")
+    return requests
 
 
 def manager_visible() -> bool:
@@ -285,7 +653,8 @@ def list_panes(slot=None) -> list:
 
 def resume_command(session_id: str, project=None, cwd: str = "") -> str:
     """終了したセッションを再開するコマンド。Project の範囲のうち cwd の外にあるディレクトリを --add-dir で渡す。"""
-    return "claude --resume " + shlex.quote(session_id) + data.add_dir_args(project, cwd)
+    return ("claude --resume " + shlex.quote(session_id)
+            + "".join(" " + shlex.quote(a) for a in data.guide_args()) + data.add_dir_args(project, cwd))
 
 
 def is_claude_process(pid: int) -> bool:
@@ -304,6 +673,8 @@ def close_session(row) -> bool:
     """セッションのプロセスに終了シグナルを送る。"""
     if not is_claude_process(row.pid):
         return False
+    if row.pane:
+        mark_pane(row.pane, "started", "closing")
     try:
         os.kill(row.pid, signal.SIGTERM)
     except OSError:
@@ -334,16 +705,58 @@ def edit_note(stdscr, row) -> None:
 # ---------- 左のペイン: 一覧(LIST)と md(NOTE) ----------
 
 # 新しい Project の入力欄の項目。(名前, 空のときに出す案内)
-ADD_FIELDS = (("", "フォルダのパス"),
-              ("名前", "メインフォルダ名"),
-              ("説明", "任意"),
-              ("モデル", "任意・n で起動する Claude 用"))
+ADD_FIELDS = (("", "Folder path"),
+              ("Name", "Defaults to the folder name"),
+              ("Description", "Optional"),
+              ("Model", "Optional, used by n"))
 F_PATH, F_NAME, F_DESC, F_MODEL = range(len(ADD_FIELDS))
-# その下に、Project に含めるディレクトリを1行に1つずつ並べる。最後の行はいつも空(そこに打つと、また下に空の行が足される)
+# 値の並びではその後ろに、Project に含めるディレクトリを1行に1つずつ並べる。最後の行はいつも空(そこに打つと、また下に空の行が足される)
 F_DIRS = len(ADD_FIELDS)
+
+
+def field_order(values) -> list:
+    """入力欄を画面に並べる順(項目の番号)。名前 → メインフォルダ → サブフォルダ → 説明 → モデル。"""
+    return [F_NAME, F_PATH, *range(F_DIRS, len(values)), F_DESC, F_MODEL]
+
 
 NO_NOTE = "No note yet. Press e to create and edit it."
 NO_SESSIONS = "No sessions here. Press n to start Claude Code."
+
+
+JOB = "mw-job-"         # Worker を動かす tmux セッションの名前の先頭(workers.launch が付ける)
+
+
+def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False):
+    """一覧の行を組み立てる。(行の並び, 残した rows, dashboard の結果, Worker のペイン ID の集合, エラー) を返す。
+
+    Worker のペインと会話は、担当の行としてだけ出す。普通のセッションやペインとしては出さない。
+    """
+    sides = side_panes()[1]        # 会話の隣に開いたペイン。行にしない
+    panes = [p for p in panes if p.pane_id not in sides]
+    rows = [r for r in rows if r.pane not in sides]
+    managed, parents, unread, talks, error = {}, {}, {}, set(), ""
+    try:
+        if (store.state_dir() / "workflow.db").is_file():
+            with closing(store.connect()) as db:
+                talks = {r[0] for r in db.execute("SELECT provider_id FROM workers "
+                                                  "WHERE provider='claude' AND provider_id IS NOT NULL")}
+                managed, parents, unread = sessions.dashboard(db, projects, rows)
+    except (OSError, sqlite3.Error, store.Error) as exc:
+        error = str(exc)
+    tasks = {}
+    launched = [(k, v) for k, v in managed.items() if v["role"] == "worker"]
+    for pane_id, v in sorted(launched, key=lambda e: e[1].get("created_at") or ""):
+        # 終わったもの(成功・失敗・取り消し・中断)は all_ended のときだけ出す。状態の分からないものと返事待ちは含めない
+        finished = v["state"] not in workers.ACTIVE + ("waiting_input",)
+        if finished and not all_ended:
+            continue
+        tasks[pane_id] = data.Task(" ".join((v.get("title") or "").split()) or v["id"][:8], v["state"], finished,
+                                   v["project"], v.get("parent_session") or "")
+    jobs = {k for k, _ in launched} | {p.pane_id for p in panes if p.session.startswith(JOB)}
+    rows = [r for r in rows if r.pane in tasks or not (r.pane in jobs or r.session_id in talks)]
+    keep = dict(keep or {}, **{k: v["project"] for k, v in managed.items()})
+    items = data.build_items([p for p in panes if p.pane_id not in jobs], rows, projects, keep, all_ended, plain, tasks)
+    return items, rows, (managed, parents, unread), jobs, error
 
 
 def put(win, y, x, text, attr=0):
@@ -354,6 +767,10 @@ def put(win, y, x, text, attr=0):
         win.addstr(y, x, data.clip(text, w - x - 1), attr)
     except curses.error:
         pass
+
+
+# 一覧を入れ替えても引き継ぐもの(Screen の属性の名前)。@mw_view に JSON で置く
+KEPT = ("ws", "level", "back_level", "inner", "homes", "pending", "all_ended", "plain")
 
 
 class Screen:
@@ -375,15 +792,23 @@ class Screen:
         self.groups = []       # (Project の行, 中の行の並び)
         self.rows = []
         self.managed, self.parents, self.unread = {}, {}, {}
+        self.jobs = set()      # Worker のペイン ID。一覧から選ばず、右にも出さない
         self.level = PROJECTS
         self.ws = None         # 選んでいる Project の名前
         self.inner = {}        # Project の名前 → その中で選んでいる行の key
         self.homes = {}        # この画面で作ったペインの ID → Project の名前。Claude Code が無くても一覧に出す
         self.all_ended = False # 終了済みをすべて出す(偽なら Project ごとに直近の数件)
         self.plain = False     # Claude Code の無いペインも出す
-        self.picker = None     # ディレクトリを選んでいる間の (Project の名前, [(表示名, パス)], claude を起動するか, Project)
+        self.picker = None     # ディレクトリを選んでいる間の (場所の名前, [(表示名, パス)], 選んだパスを受け取る関数)
+        self.chooser = None    # vim で開くファイルを選んでいる間の [題, 名前の並び, 選んだ番号を受け取る関数, 選んでいる番号]
+        self.side_of = ""      # 隣のペインを開こうとしている会話のペイン
+        self.asked_inside = False      # chooser を出したとき、利用者は右にいた
+        self.over = set()      # 直前に見たとき、Claude Code が終わっていたペイン
+        self.bound = None      # 直前に見た、prefix とその後のキーの割り当て
+        self.prefix = "prefix"
         self.mover = None      # セッションを移す先を選んでいる間の (行の key, Row, その時点の Project の並び)
         self.modeler = None    # f / R でモデルを選んでいる間の ("fork" / "rotate", Row, Project の名前, Project)
+        self.started = set()   # Claude Code が動いているのを見たペイン
         self.pending = {}      # f / R で作ったペインの ID → Project の名前。cwd だけではその Project に入らないもの
         self.adder = None      # 新しい Project を足している間の [段階("path" / "name"), 打ち込んだ文, 決まったパス]
         self.top = 0
@@ -397,11 +822,110 @@ class Screen:
         self.inside = False    # 利用者が右のペインの中にいる
         self.back_level = SESSIONS
         self.labelled = False
+        self.saved = ""        # 直前に @mw_view へ書いた内容
+
+    # --- 一覧の入れ替え ---
+
+    def remember(self) -> None:
+        """選んでいる行などを管理用のセッションに書いておく。入れ替えのときは突然止められるので、変わるたびに書く。"""
+        view = json.dumps({name: getattr(self, name) for name in KEPT})
+        if view != self.saved:
+            set_option("@mw_view", view)
+            self.saved = view
+
+    def recall(self) -> bool:
+        """前の一覧が書いたものを読み込む。無いか、読めなければ偽。"""
+        try:
+            view = json.loads(option("@mw_view"))
+            inner = {name: tuple(key) for name, key in view["inner"].items()}
+            if not isinstance(view["ws"], (str, type(None))) or any(
+                    type(view[name]) is not type(getattr(self, name)) for name in KEPT if name != "ws"):
+                return False
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+        for name in KEPT:
+            setattr(self, name, view[name])
+        self.inner = inner
+        return True
+
+    def take_over(self) -> None:
+        """前の一覧の続きから始める。右に出しているペインと利用者の居場所は、いまの画面に合わせる。"""
+        self.slot.take_over()
+        known = self.recall()
+        self.reload()
+        inside = self.slot.focused()
+        borrowed = self.slot.borrowed
+        self.leave_workers()
+        if borrowed in self.jobs:
+            # 前の版が Worker のペインを出していた。元の場所へ戻し、右に居た利用者は一覧へ移す
+            if inside or not known:
+                self.select_parent_of(borrowed)
+                self.level = SESSIONS
+            self.slot.restore()
+            self.slot.leave_placeholder()
+            inside = False
+        elif borrowed and (inside or not known) and self.target_pane() != borrowed:
+            self.select_borrowed()
+        elif borrowed and not known:
+            self.level = SESSIONS
+        if inside:
+            self.level, self.inside = PANE, True
+        elif self.level == PANE:
+            self.level = self.back_level
+        if self.level == SESSIONS and self.current() is None:
+            self.level = PROJECTS             # 担当の行だけの Project には、選べる行が無い
+
+    def leave_workers(self) -> None:
+        """前の版が覚えていた選択から、Worker の行を外す。親の行に移り、親が居なければ既定の行に任せる。"""
+        here = self.ws
+        for name, key in list(self.inner.items()):
+            if key[0] != "pane" or key[1] not in self.jobs:
+                continue
+            del self.inner[name]
+            if name == here:
+                self.select_parent_of(key[1])
+            else:
+                group, row = self.parent_row(key[1])
+                if group == name:
+                    self.inner[name] = row
+
+    def parent_row(self, pane_id: str):
+        """Worker を起動した親の行の (Project の名前, key)。一覧に居なければ (None, None)。"""
+        parent = self.managed.get(pane_id, {}).get("parent_session")
+        return next(((g.group, c.key) for g, children in self.groups for c in children
+                     if parent and c.kind == "session" and c.row.session_id == parent), (None, None))
+
+    def select_parent_of(self, pane_id: str) -> None:
+        """Worker の親の行を選ぶ。親が居なければ、Worker の Project の既定の行にする。"""
+        group, key = self.parent_row(pane_id)
+        if group is not None:
+            self.ws, self.inner[group] = group, key
+        elif self.group(self.managed.get(pane_id, {}).get("project"))[0] is not None:
+            self.ws = self.managed[pane_id]["project"]
+            self.inner.pop(self.ws, None)
+
+    def select_borrowed(self) -> None:
+        """右に出しているペインの行を選ぶ。一覧に出ないペインなら、出るようにする。"""
+        pane_id = self.slot.borrowed
+        group = next((g for g, key in self.lines() if key == ("pane", pane_id)), None)
+        if group is None:
+            pane = next((p for p in list_panes(self.slot) if p.pane_id == pane_id), None)
+            if pane is None:
+                return
+            # 一覧から作った窓なら、置いてある tmux セッションの名前で Project が分かる。ほかは作業ディレクトリで決める
+            home = next((p for p in self.projects if data.tmux_session_name(p.name) == pane.session), None)
+            home = home or data.match_project(pane.path, self.projects)
+            group = home.name if home is not None else data.OTHER
+            self.homes[pane_id] = group
+        self.ws, self.level = group, SESSIONS
+        self.inner[group] = ("pane", pane_id)
+        self.reload()
 
     # --- データ ---
 
     def reload(self):
-        self.rows = data.build_rows()
+        shown = self.current()
+        self.rows = data.build_rows(self.all_ended)
         self.projects, warnings = data.load_projects()
         if warnings != self.warned:
             self.warned = warnings
@@ -412,20 +936,53 @@ class Screen:
         self.homes = {k: v for k, v in self.homes.items() if k in alive}
         self.pending = {k: v for k, v in self.pending.items() if k in alive}
         self.keep_projects()
-        self.managed, self.parents, self.unread = {}, {}, {}
-        try:
-            if (store.state_dir() / "workflow.db").is_file():
-                with closing(store.connect()) as db:
-                    self.managed, self.parents, self.unread = sessions.dashboard(db, self.projects, self.rows)
-        except (OSError, sqlite3.Error, store.Error) as exc:
-            self.message = str(exc)
-        keep = self.homes | {k: v["project"] for k, v in self.managed.items()}
-        self.groups = data.group_items(data.build_items(
-            panes, self.rows, self.projects, keep, self.all_ended, self.plain))
+        live = {r.pane for r in self.rows if r.state != "ended" and r.pane in alive}
+        for pane_id in live - self.started:
+            mark_pane(pane_id, "starting", "started %d" % time.time())
+        self.started = live
+        self.close_sides()
+        hidden = self.hidden_panes() - live
+        panes = [p for p in panes if p.pane_id not in hidden]
+        items, self.rows, (self.managed, self.parents, self.unread), self.jobs, error = arrange(
+            self.rows, panes, self.projects, self.homes, self.all_ended, self.plain)
+        if error:
+            self.message = error
+        self.groups = data.group_items(items)
         names = [g[0].group for g in self.groups]
         if self.ws not in names:
             self.ws = names[0] if names else None
             self.level = PROJECTS
+        self.keep_shown(shown)
+
+    def keep_shown(self, shown) -> None:
+        """行を選んでいない Project で、ほかのセッションが増えて並びが変わっても、右に出していた行のままにする。"""
+        now = self.current()
+        if (shown is None or shown.pane is None or shown.group != self.ws or now is None
+                or now.key in (shown.key, self.inner.get(self.ws))):
+            return
+        if any(c.key == shown.key and c.selectable for c in self.group()[1]):
+            self.inner[self.ws] = shown.key
+
+    def close_sides(self) -> None:
+        """終わった会話の、隣のペインを閉じる。
+
+        会話のペインが無くなったか、ペインは残っていても、その中の Claude Code が続けて2回見当たらないとき。
+        """
+        alive, sides = side_panes()
+        over = {s.owner for s in sides.values() if s.talked and s.owner not in self.started}
+        for pane_id, side in sides.items():
+            if side.owner not in alive or side.owner in over & self.over:
+                tmux("kill-pane", "-t", pane_id)
+            elif side.owner in self.started and not side.talked:
+                tmux("set-option", "-p", "-t", pane_id, "@mw_talked", "1")
+        self.over = over
+
+    def hidden_panes(self) -> set:
+        """一覧に出さないペイン。何も動いていないシェルのうち、利用者がいま中にいるものと、s で開いたものを除く。"""
+        idle = idle_panes() if self.plain or self.homes else {}
+        # 印の無い homes のペインは、前の版が作った。s で開いたものかもしれないので出しておく
+        idle = {k for k, tag in idle.items() if tag or k not in self.homes}
+        return idle - {self.slot.borrowed} if idle and self.slot.focused() else idle
 
     def keep_projects(self) -> None:
         """f / R で作ったペインで Claude Code が起動したら、そのセッションを元と同じ Project の下に出す。
@@ -509,6 +1066,7 @@ class Screen:
     def switch_project(self, delta: int) -> None:
         """C-j / C-k: 操作している場所(階層)を保ったまま、隣の Project へ移る。
 
+        移った先では、前に選んでいた行に関わらず、稼働中のセッションの一番上を選ぶ。無ければ終了済みの一番上。
         右の中にいるときは、移った先でも右の中にいる。
         移った先に右へ出せるペインが無いとき(終了済みだけの Project など)は、一覧へ戻って
         その Project の SESSIONS に居る。
@@ -521,6 +1079,11 @@ class Screen:
             self.ws = names[(names.index(self.ws) + delta) % len(names)]
         else:
             self.ws = names[0]
+        first = data.default_child(self.group()[1])
+        if first is None:
+            self.inner.pop(self.ws, None)
+        else:
+            self.inner[self.ws] = first.key     # 入れておかないと、reload で並びが変わったときに別の行へ移る
         target = self.target_pane()
         if target:
             if inside:
@@ -529,8 +1092,7 @@ class Screen:
                 self.slot.show(target)
         elif inside or self.level == PANE:
             self.slot.show("")
-            if self.slot.ui:
-                tmux("select-pane", "-t", self.slot.ui)
+            self.slot.leave_placeholder()
             self.level, self.inside = SESSIONS, False
             self.message = "No pane to show in %s" % self.ws
         if self.level == SESSIONS and self.current() is None:
@@ -539,9 +1101,6 @@ class Screen:
     def enter_pane(self, pane_id: str) -> None:
         """pane_id のペインを右に出して、その中へ入る。"""
         self.slot.show(pane_id)
-        if self.managed.get(pane_id, {}).get("role") == "worker":
-            self.message = "View only. Use worker send from the parent."
-            return
         if not self.inside and self.level != PANE:
             self.back_level = self.level       # 右から戻ったときに居る階層
         if self.slot.focus():
@@ -549,56 +1108,208 @@ class Screen:
         else:
             self.message = "Could not open the session"
 
+    def label(self, ui: str) -> None:
+        """枠の名前とキーの割り当てを、1度だけ行う。"""
+        if not self.labelled:
+            setup_window(ui)
+            self.bind(ui)
+            self.labelled = True
+
+    def bind(self, ui: str) -> None:
+        self.bound = bind_prefix(ui, self.bound)
+        self.prefix = self.bound[0][0] if self.bound else self.prefix
+
     def tick(self):
         """キー入力が途切れたときに行う。右のペインの入れ替えと、利用者の居場所の確認。"""
         self.ticks += 1
         ui = self.slot.ui if self.slot.ready() else ""
         if ui:
-            if not self.labelled:
-                setup_window(ui)
-                self.labelled = True
+            self.label(ui)
             if self.slot.moved:
                 self.slot.moved, self.window_size = False, None    # 置き場を置き直したので、幅を決め直す
             self.window_size = apply_layout(ui, self.window_size)
         self.adopt_strays(ui)
         if not manager_visible():
             self.slot.restore()       # 見ていない間は、借りたペインを元の場所に置いておく
-        elif self.confirm is None:
-            self.slot.show(self.target_pane())
+        else:
+            if self.confirm is None:
+                self.slot.show(self.target_pane())
+            self.slot.leave_placeholder()
         inside = self.slot.focused()
         if inside:
+            if not self.inside and self.level != PANE:
+                self.back_level = self.level       # prefix h/j/k/l やマウスで右へ入った
             self.level = PANE
         elif self.inside:
             # 右から一覧へ戻ってきた
             self.level = self.back_level
         self.inside = inside
         if self.ticks % RELOAD_TICKS == 0:
+            if ui:
+                self.bind(ui)                      # 利用者が ~/.tmux.conf を読み直すと変わる
             self.reload()
 
     def adopt_strays(self, ui: str) -> None:
-        """管理画面の中で利用者が分けて作ったペインを、右に出しているセッションと同じ Project のペインにする。
+        """管理画面の中で、tmux のコマンドやメニューで分けたペインを、右に出している会話の隣のシェルにする。
 
-        管理画面のペインは左(一覧と md)と右の2つだけ。それ以外は、借りているペインの元の場所
-        (置き場のペインの隣)へ移し、一覧にその Project のペインとして出す。
-        利用者がそのペインにいたなら、選んでいる行をそのペインにして、右に出して中に入ったままにする。
+        会話の側に無いもの(一覧を分けたものなど)は、会話の隣へ移す。
+        別の会話や、この画面が作った窓のペインが紛れていたときは、借りているペインの元の場所(置き場のペインの隣)へ移す。
         """
         slot = self.slot
         if not ui or not slot.borrowed:
             return
-        known = {ui, slot.placeholder, slot.borrowed}
-        strays = [p.pane_id for p in raw_panes() if p.session == MANAGER and p.pane_id not in known]
+        # 隣のペインを先に調べる。後だと、間に閉じたものが、よそのペインに見える
+        known = {ui, slot.placeholder, slot.borrowed, *side_panes()[1]}
+        panes = raw_panes()
+        if sum(p.session == MANAGER for p in panes) <= 2:
+            return
+        strays = [p for p in panes if p.session == MANAGER and p.pane_id not in known]
         if not strays:
             return
         active = tmux("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id}").strip()
-        for pane_id in strays:
-            tmux("move-pane", "-d", "-h", "-s", pane_id, "-t", slot.placeholder)
-            self.homes[pane_id] = self.ws
-        self.window_size = None            # ペインが抜けたので、大きさを決め直す
-        if active in strays:
-            self.select_pane(self.ws, active)
-            self.enter_pane(active)
+        right = tmux("display-message", "-p", "-t", slot.borrowed, "#{window_index} #{pane_left}").split()
+        for pane in strays:
+            window, left, made = (tmux("display-message", "-p", "-t", pane.pane_id,
+                                       "#{window_index} #{pane_left} #{@mw_pane}").split(None, 2) + [""] * 3)[:3]
+            if made or pane.pane_id in self.started:
+                tmux("move-pane", "-d", "-h", "-s", pane.pane_id, "-t", slot.placeholder)
+                self.homes[pane.pane_id] = self.ws
+                continue
+            if [window] != right[:1] or int(left) < int(right[1]):
+                tmux("join-pane", "-d", "-h", "-s", pane.pane_id, "-t", slot.borrowed)
+                if pane.pane_id == active:
+                    tmux("select-pane", "-t", pane.pane_id)
+            mark_side(pane.pane_id, slot.borrowed, "shell", "-h",
+                      checkouts.title("shell", pane.path, checkouts.find(pane.path)))
+        self.window_size = None            # ペインが動いたので、大きさを決め直す
+        self.reload()
+
+    # --- 会話の隣のペイン ---
+
+    def handle_requests(self) -> None:
+        """OPEN_KEYS が押された。選んでいる会話の隣に、tig / vim / シェルを開く。"""
+        requests = take_requests()
+        for state, doing in ((self.confirm, "Waiting for y or n to close"), (self.picker, "Choosing a folder for a new session"),
+                             (self.mover, "Choosing where to move a session"), (self.modeler, "Choosing a model"),
+                             (self.adder, "Editing a project")):
+            if state is not None:          # 画面の知らせの行は、その途中の問いに使っている
+                notify("%s. Press %s first" % (doing, "n" if state is self.confirm else "Esc"))
+                return
+        for key, origin in requests:
+            if key in OPEN_KEYS:
+                if self.chooser is not None:
+                    self.chooser = None    # 選ぶのをやめ、押したキーの動きをする
+                    self.answered()
+                self.message = ""
+                self.start_side(key, origin)
+
+    def refuse(self, reason: str) -> None:
+        """開けなかった理由を、左の下に出す。利用者が右にいるなら、そちらでも目に入るように知らせる。"""
+        self.message = reason
+        if self.slot.focused():
+            notify(reason)
+
+    def start_side(self, key: str, origin: str) -> None:
+        """開くフォルダを決める。origin はキーを押したペイン。"""
+        item, target = self.current(), self.target_pane()
+        if target:
+            self.slot.show(target)
+        if not target or self.slot.borrowed != target:
+            self.refuse("No running session to open a pane beside")
+            return
+        self.side_of = target
+        pressed = side_panes()[1].get(origin)
+        if pressed is not None and pressed.kind == "shell":
+            self.side_at(key, pressed.path)
+        elif item.row is not None:
+            self.side_at(key, checkouts.latest(item.row.session_id) or item.row.cwd)
         else:
-            self.reload()
+            self.side_at(key, item.pane.path)
+
+    def side_at(self, key: str, folder: str) -> None:
+        """フォルダが決まった後。vim は、変更中のファイルが2つ以上あれば選ばせる。"""
+        if not os.path.isdir(folder):
+            self.refuse("Directory not found: %s" % data.short_path(folder))
+            return
+        checkout = checkouts.find(folder)
+        if key in ("s", "v"):
+            self.show_side("shell", "-v" if key == "s" else "-h", folder, checkout)
+        elif checkout is None:
+            self.refuse("Not a git repository")
+        elif key == "t":
+            self.show_side("tig", "", folder, checkout, "status")
+        else:
+            files = checkouts.changed_files(checkout.top)
+            if files is None:
+                self.refuse("Could not read the changed files")
+            elif not files:
+                self.refuse("No changed files in %s" % os.path.basename(checkout.top))
+            elif len(files) == 1:
+                self.edit_side(folder, checkout, files[0])
+            else:
+                self.ask("Open in vim   %s" % os.path.basename(checkout.top), files,
+                         lambda at: self.edit_side(folder, checkout, files[at]))
+
+    def edit_side(self, folder: str, checkout, name: str) -> None:
+        self.show_side("vim", "", folder, checkout, "--", os.path.join(checkout.top, name))
+
+    def show_side(self, kind: str, flag: str, folder: str, checkout, *args) -> None:
+        if self.slot.borrowed != self.side_of:       # 選んでいる間に会話が終わった
+            self.refuse("The session has ended")
+            return
+        command = ()
+        if kind != "shell":
+            program = shutil.which(kind)
+            if not program:
+                self.refuse("%s is not installed" % kind)
+                return
+            command = (program, *args)
+        if not self.slot.open_side(kind, flag, folder, checkouts.title(kind, folder, checkout), command):
+            self.refuse("Could not open a pane. The window may be too small")
+            return
+        if not self.inside and self.level != PANE:
+            self.back_level = self.level
+        self.level, self.inside = PANE, True
+
+    def ask(self, title: str, names: list, done) -> None:
+        """左の画面の上から names を出して選ばせる。右にいる利用者は一覧へ移す。選んだら done(番号) を呼ぶ。"""
+        self.chooser = [title, names, done, 0]
+        self.asked_inside = self.slot.focused()
+        if self.asked_inside:
+            tmux("select-pane", "-t", self.slot.ui)
+            self.level, self.inside = self.back_level, False
+
+    def answered(self) -> None:
+        """選び終わったか、やめた。右にいたなら、会話の中へ戻す。"""
+        if self.asked_inside and self.slot.borrowed:
+            self.enter_pane(self.slot.borrowed)
+        self.asked_inside = False
+
+    def handle_chooser(self, ch) -> None:
+        """vim で開くファイルを選んでいる間のキー。"""
+        _, names, done, at = self.chooser
+        number = "123456789".find(ch) if isinstance(ch, str) else -1
+        if ch in ("\x1b", "q", NEXT_KEY, PREV_KEY):
+            self.chooser, self.message = None, "Cancelled"
+            self.answered()
+        elif ch in ("\n", "\r") or ch == curses.KEY_ENTER or 0 <= number < len(names):
+            self.chooser, self.message = None, ""
+            self.answered()
+            done(number if number >= 0 else at)
+        else:
+            step = {"j": 1, curses.KEY_DOWN: 1, "k": -1, curses.KEY_UP: -1, "g": -len(names), "G": len(names)}.get(ch, 0)
+            self.chooser[3] = max(0, min(len(names) - 1, at + step))
+
+    def draw_chooser(self, height, width) -> None:
+        title, names, _, at = self.chooser
+        put(self.scr, 0, 1, data.pad("%s   %d/%d" % (title, at + 1, len(names)), width), curses.A_REVERSE | curses.A_BOLD)
+        room = height - 4
+        top = max(0, at - room + 1)
+        for y, name in enumerate(names[top:top + room]):
+            number = "[%d] " % (top + y + 1) if top + y < 9 else "    "
+            shown = number + data.tail("".join(c if c.isprintable() else "?" for c in name), width - len(number))
+            put(self.scr, 2 + y, 1, data.pad(shown, width), curses.A_REVERSE if top + y == at else 0)
+        put(self.scr, height - 1, 1, "j/k: move  Enter/1-9: open  Esc: cancel", curses.A_BOLD)
 
     # --- 描画 ---
 
@@ -607,6 +1318,8 @@ class Screen:
             return curses.A_DIM
         if row.state == "busy":
             return curses.color_pair(1)
+        if row.shown_state == "waiting":
+            return curses.color_pair(4)
         if row.state == "idle":
             return curses.color_pair(2)
         return curses.A_DIM
@@ -623,6 +1336,10 @@ class Screen:
             self.draw_adder(h, w - 2)
             scr.refresh()
             return
+        if self.chooser is not None:
+            self.draw_chooser(h, w - 2)
+            scr.refresh()
+            return
         width = w - 1
         if self.picker is not None:
             help_lines = data.pack(["Dir:"] + data.picker_parts(self.picker[1]) + ["Esc: cancel"], width - 1)
@@ -631,12 +1348,9 @@ class Screen:
         elif self.modeler is not None:
             help_lines = data.pack(["Model:"] + data.model_parts(self.modeler[3]) + ["Esc: cancel"], width - 1)
         elif self.inside or self.level == PANE:
-            help_lines = data.pack(INSIDE_HELP, width - 1)
-        elif self.level == SESSIONS and (self.management(self.current()) or {}).get("role") == "worker":
-            help_lines = data.pack(("j/k: move", "p: parent", "q: back to projects",
-                                    "J/K: scroll", "C-j/C-k: next/prev project"), width - 1)
+            help_lines = data.pack(inside_help(self.prefix), width - 1)
         else:
-            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain), width - 1)
+            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain, self.prefix), width - 1)
         foot = len(help_lines) + 2
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
         list_h, note_h = data.split_heights(body_h)
@@ -673,35 +1387,40 @@ class Screen:
                 put(scr, y, 1, data.clip(item.group, max(1, width - 2 - (rw + 2 if rw else 0))), attr)
                 if right:
                     put(scr, y, width - rw, right,
-                        curses.A_REVERSE if chosen else (curses.A_DIM if away else self.state_attr(row)))
+                        curses.A_REVERSE if chosen else self.state_attr(row))
                 continue
-            indent = 5 if item.kind == "sub" else 3
+            indent = data.indent_of(item)
             room = max(0, width - indent - 12)                       # 題名に 12 桁は残す
+            if item.kind == "sub":
+                room = max(0, width - indent - data.text_width(item.tree))     # 題を切ってでも、状態は全部出す
             left, full = data.item_parts(item, room=room)
             managed = self.management(item)
-            replaced = False                                         # 右端を Worker / Parent の状態に差し替えた
+            replaced = item.kind == "sub"                            # 右端が、セッションの稼働ではない
             if managed:
-                if managed["role"] == "worker":
-                    left = "Worker " + managed["provider"] + " " + managed["id"][:8]
-                    full, replaced = managed["state"], True
-                else:
-                    left = "Parent " + left
-                    if managed["state"] == "starting":
-                        full, replaced = "starting", True
+                left = "Parent " + left
+                if managed["state"] == "starting":
+                    full, replaced = "starting", True
+            left = item.tree + left
             here = mine and current is not None and item.key == current.key
             chosen = here and self.level == SESSIONS
             held = here and self.level == PANE
             if chosen:
                 put(scr, y, 0, " " * width, curses.A_REVERSE)
-            dim = (away or item.kind == "sub" or self.level == PANE
-                   or (item.row is not None and item.row.state == "ended"))
+            # 動いているセッション・担当・Parent は、どの階層にいても薄くしない
+            if item.kind == "sub":
+                dim = item.sub.finished
+            elif item.row is not None:
+                dim = item.row.state == "ended"
+            else:
+                dim = not managed and (away or self.level == PANE)
             attr = curses.A_REVERSE if chosen else (curses.A_BOLD if held else (curses.A_DIM if dim else 0))
             right = data.clip(full, room)
             rw = data.text_width(right)
             put(scr, y, indent, data.clip(left, max(1, width - indent - (rw + 2 if rw else 0))), attr)
             if right:
-                put(scr, y, width - rw, right,
-                    curses.A_REVERSE if chosen else (curses.A_DIM if away else self.state_attr(item.row)))
+                state = self.state_attr(item.row) if item.kind != "sub" else (
+                    curses.color_pair(1) if item.sub.state == "running" else curses.A_DIM)
+                put(scr, y, width - rw, right, curses.A_REVERSE if chosen else state)
             if right and right == full and not replaced and data.context_warning(item.row):
                 # キャッシュ切れ・肥大化のセッションは、コンテキスト量だけを警告色で描き直す
                 x = width - rw
@@ -768,13 +1487,7 @@ class Screen:
         unknown = row.project_warning if row is not None else ""   # Note の project: が登録に無い名前
         text_w = max(4, width - 2)
         lines, plain = [], False
-        managed = self.management(item)
-        worker = managed and managed["role"] == "worker"
-        if worker:
-            lines = data.wrap("View only. Use worker send or worker stop from the parent.", text_w)
-            for key in ("id", "dispatch_id", "context_id", "cwd"):
-                lines.extend(data.wrap(key + ": " + managed[key], text_w))
-        elif item is None:
+        if item is None:
             if self.ws is not None:
                 lines = data.wrap(NO_SESSIONS, text_w)
         elif row is None:
@@ -788,7 +1501,6 @@ class Screen:
         self.note_top = max(0, min(self.note_top, len(lines) - height))
         position = data.scroll_position(self.note_top, height, len(lines))
         put(self.scr, y, 0, data.note_rule(width, task, status, position, unknown,
-                                           title="WORKER" if worker else "NOTE",
                                            context=data.context_label(row),
                                            worktree=row.worktree if row is not None else ""))
         for i, line in enumerate(lines[self.note_top:self.note_top + height]):
@@ -801,7 +1513,7 @@ class Screen:
     def draw_adder(self, height, width) -> None:
         """入力中は一覧や選択中の別プロジェクトの設定を隠す。"""
         field, values = self.adder["field"], self.adder["values"]
-        title = "プロジェクトを編集" if self.adder["edit"] is not None else "プロジェクトを作成"
+        title = "Edit project" if self.adder["edit"] is not None else "Create project"
         put(self.scr, 0, 1, data.pad(title, width), curses.A_REVERSE | curses.A_BOLD)
 
         rows = []
@@ -814,27 +1526,28 @@ class Screen:
             attr = curses.A_REVERSE | curses.A_BOLD if active else (0 if values[i] else curses.A_DIM)
             rows.append((i, data.pad(label + text, width), attr))
 
-        rows.append((None, "メインフォルダ（必須・1つ）", curses.A_BOLD))
-        entry(F_PATH, "  ", ADD_FIELDS[F_PATH][1])
-        rows.append((None, "", 0))
-        for i in range(F_NAME, F_DIRS):
-            name, hint = ADD_FIELDS[i]
-            entry(i, data.pad(name, 8), hint)
-        rows.append((None, "", 0))
-        rows.append((None, "サブフォルダ（任意・複数）", curses.A_BOLD))
-        rows.append((None, "1行に1件。相対パスはメインが起点", curses.A_DIM))
-        for i in range(F_DIRS, len(values)):
-            if i == len(values) - 1:
-                entry(i, " ＋ ", "フォルダを追加")
+        for i in field_order(values):
+            if i == F_PATH:
+                rows.append((None, "", 0))
+                rows.append((None, "Primary folder (one required)", curses.A_BOLD))
+                entry(i, "  ", ADD_FIELDS[i][1])
+                rows.append((None, "", 0))
+                rows.append((None, "Additional folders (optional)", curses.A_BOLD))
+                rows.append((None, "One per row, absolute or from Primary", curses.A_DIM))
+            elif i < F_DIRS:
+                name, hint = ADD_FIELDS[i]
+                entry(i, data.pad(name, 13), hint)
+            elif i < len(values) - 1:
+                entry(i, " %2d  " % (i - F_DIRS + 1), "Clear to remove")
             else:
-                entry(i, " %2d  " % (i - F_DIRS + 1), "空欄で削除")
+                entry(i, "  + ", "Add folder")
+                rows.append((None, "", 0))
 
         # 多数のサブフォルダや小さい端末でも入力中の行を表示する。
         start = 2 if height >= 18 else 1
-        hints = ["上下で移動   Tab 補完   Ctrl-u 消去", "Enter 次へ   Esc 取消"]
-        if field == len(values) - 1:
-            hints[-1] = "Enter 保存   Esc 取消"
-        hints.insert(0, "最後の空行で Enter を押すと保存")
+        hints = ["Enter on the blank folder row: save",
+                 "Up/Down: move  Tab: complete  C-u: clear",
+                 "Enter: %s  Esc: cancel" % ("save" if field == len(values) - 1 else "next")]
         if height < 15:
             hints = [hints[-1]]
         end = height - len(hints) - 1
@@ -854,24 +1567,26 @@ class Screen:
 
     # --- 新しく作る ---
 
-    def start(self, ws, claude: bool) -> None:
-        """Project ws で新しい窓を作る。root の下の subdirs があれば、先にディレクトリを選ばせる。
+    def start(self, ws) -> None:
+        """Project ws で新しい窓を作り、claude を起動する。root の下の subdirs があれば、先にディレクトリを選ばせる。
 
-        claude が真なら、窓のシェルに claude のコマンドを打ち込む。偽ならシェルだけ。
         コマンドは起動する場所が決まってから作る(Project の範囲のうち、その場所の外を --add-dir で渡すため)。
         """
         if ws is None:
             self.message = "No project selected"
             return
         dirs = data.project_dirs(ws.project)
+
+        def launch(cwd):
+            self.launch(ws.group, cwd, data.claude_command(ws.project, cwd))
         if len(dirs) == 1:
-            self.launch(ws.group, dirs[0][1], data.claude_command(ws.project, dirs[0][1]) if claude else "")
+            launch(dirs[0][1])
         else:
-            self.picker = (ws.group, dirs, claude, ws.project)
+            self.picker = (ws.group, dirs, launch)
 
     def handle_picker(self, ch) -> None:
         """ディレクトリを選んでいる間のキー。1〜9 で決める。Esc で取り消す。ほかのキーは受けない。"""
-        group, dirs, claude, project = self.picker
+        _, dirs, done = self.picker
         if ch == "\x1b":
             self.picker = None
             self.message = "Cancelled"
@@ -880,7 +1595,7 @@ class Screen:
         if cwd:
             self.picker = None
             self.message = ""
-            self.launch(group, cwd, data.claude_command(project, cwd) if claude else "")
+            done(cwd)
 
     def launch(self, group: str, cwd: str, command: str) -> str:
         """Project の tmux セッション(mw-<Project 名>)に cwd で窓を作り、選んでいる行をその窓にして、右に出して中へ入る。
@@ -971,7 +1686,7 @@ class Screen:
     # --- 新しい Project を足す ---
 
     def start_add(self, item) -> None:
-        """N: 新しい Project を足す。先にパス、次に名前を打ち込ませる。
+        """N: 新しい Project を足す。パスの欄から始め、名前にはそのディレクトリ名を入れておく。
 
         (other) の行を選んでいるときは、その行の作業ディレクトリを最初から入れておく。
         """
@@ -1015,25 +1730,28 @@ class Screen:
     def handle_adder(self, ch) -> None:
         """Project を足している間のキー。文字は打っている項目に入る。
 
-        Enter で次の項目へ(最後の空の DIR の行では足す)。上下で項目を移る。Esc で取り消す。
+        Enter で次の項目へ(最後の空の DIR の行では保存)。上下で項目を移る。Esc で取り消す。
+        空の DIR の行より下にある説明とモデルへは、下で移る。モデルの次は、保存できる空の DIR の行に戻る。
         """
         adder = self.adder
         field = adder["field"]
         text = adder["values"][field]
-        last = len(adder["values"]) - 1
+        last = len(adder["values"]) - 1       # 最後の空の DIR の行
+        order = field_order(adder["values"])
+        at = order.index(field)
         self.message = ""
         if ch == "\x1b":
             self.adder = None
             self.message = "Cancelled"
         elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
-            if field < last:
-                adder["field"] = field + 1
-            else:
+            if field == last:
                 self.submit_add()
+            else:
+                adder["field"] = order[at + 1] if at + 1 < len(order) else last
         elif ch == curses.KEY_DOWN:
-            adder["field"] = min(last, field + 1)
+            adder["field"] = order[min(len(order) - 1, at + 1)]
         elif ch == curses.KEY_UP:
-            adder["field"] = max(0, field - 1)
+            adder["field"] = order[max(0, at - 1)]
         elif ch in ("\x7f", "\x08") or ch == curses.KEY_BACKSPACE:
             self.set_add_value(text[:-1])
         elif ch == "\x15":
@@ -1044,7 +1762,7 @@ class Screen:
             elif field >= F_DIRS:
                 root = data.input_path(adder["values"][F_PATH])
                 if not root or not os.path.isdir(root):
-                    self.message = "先にメインフォルダを指定してください"
+                    self.message = "Set the Primary folder first"
                     return
                 done, names = data.complete_subdir(text, data.normalize_dir(root))
             else:
@@ -1174,7 +1892,8 @@ class Screen:
             self.message = "Could not switch"
 
     def management(self, item):
-        if item is not None:
+        """親として開いたセッションの記録。それ以外の行では None。"""
+        if item is not None and item.kind != "sub":
             if item.pane and item.pane.pane_id in self.managed:
                 return self.managed[item.pane.pane_id]
             if item.row:
@@ -1186,7 +1905,7 @@ class Screen:
             self.message = "Press N to register a project"
             return
         current = self.management(item) if self.level == SESSIONS else None
-        parent_id = current["id"] if current and current["role"] == "parent" else None
+        parent_id = current["id"] if current else None
         try:
             with closing(store.connect()) as db:
                 result = sessions.open_parent(db, ws.group, parent_id=parent_id)
@@ -1222,11 +1941,7 @@ class Screen:
         """1つの Project の中の行でのキー。"""
         row = item.row
         pane = item.pane
-        managed = self.management(item)
-        if managed and managed["role"] == "worker":
-            self.message = "View only. Use worker send or worker stop from the parent."
-            return
-        if managed and ch == "r" and row and row.state == "ended":
+        if self.management(item) and ch == "r" and row and row.state == "ended":
             self.parent(self.group()[0], item)
             return
         if row is None:
@@ -1255,7 +1970,11 @@ class Screen:
                 self.message = 'Close Claude Code session "%s"%s? (y/n)' % (
                     data.clip(row.title, 40), " (busy)" if row.state == "busy" else "")
         elif ch == "e":
-            edit_note(self.scr, row)
+            tmux("set-option", "-p", "-t", self.slot.ui, "@mw_editing", "1")
+            try:
+                edit_note(self.scr, row)
+            finally:
+                tmux("set-option", "-pu", "-t", self.slot.ui, "@mw_editing")
             self.reload()
         elif ch == "m":
             self.start_move(item)
@@ -1276,16 +1995,29 @@ class Screen:
             else:
                 # 元の作業ディレクトリで、同じ Project の窓として再開する
                 self.launch(item.group, row.cwd, resume_command(row.session_id, item.project, row.cwd))
+                wake.ensure(row.session_id)     # 閉じている間に動いていた担当の分
 
     def run(self):
         self.reload()
+        if self.slot.ready():
+            self.label(self.slot.ui)      # 画面が出た時点で C-q などが効くよう、描く前に割り当てる
         while True:
             self.draw()
+            self.remember()
             try:
                 ch = self.scr.get_wch()   # 文字は str、矢印などは int で返る
             except curses.error:
                 self.tick()
                 continue
+            if ch == curses.KEY_RESIZE:
+                continue                  # 大きさが変わった知らせ。キー入力ではないので、描き直すだけにする
+            if ch == OPEN_KEY:
+                self.handle_requests()
+                continue
+            if self.chooser is not None:
+                self.handle_chooser(ch)
+                if ch not in (NEXT_KEY, PREV_KEY):       # 隣の Project へ移るキーは、選ぶのをやめて、下でいつもどおり動く
+                    continue
             if self.picker is not None:
                 self.handle_picker(ch)
                 continue
@@ -1333,9 +2065,7 @@ class Screen:
             elif ch == "p":
                 self.parent(ws, item)
             elif ch == "n":
-                self.start(ws, True)
-            elif ch == "s":
-                self.start(ws, False)
+                self.start(ws)
             elif ch == "N":
                 self.start_add(item)
             elif self.level == PROJECTS:
@@ -1348,15 +2078,51 @@ class Screen:
                 self.key_session(ch, item)
 
 
+class Canvas:
+    """curses の画面に被せ、描く内容が変わったら、差分ではなく全部の行を書き直す。
+
+    curses が覚えている画面は、実際の画面とずれることがある(全角文字の消し残しと、tmux がペインの大きさを
+    変えたときの行の移動)。差分だけを書くと、ずれた行が残る。
+    """
+
+    def __init__(self, window):
+        self.window = window
+        self.lines, self.shown = [], None      # いま描いている内容と、端末へ出した内容
+
+    def __getattr__(self, name):
+        return getattr(self.window, name)
+
+    def erase(self):
+        self.lines = []
+        self.window.erase()
+
+    def addstr(self, *args):
+        self.lines.append(args)
+        self.window.addstr(*args)
+
+    def refresh(self):
+        if self.lines != self.shown:
+            self.shown = self.lines
+            self.window.redrawwin()
+        self.window.refresh()
+
+    def get_wch(self):
+        ch = self.window.get_wch()
+        if ch == curses.KEY_RESIZE:
+            self.shown = None      # 元の大きさに戻っていても、tmux が行を動かしている
+        return ch
+
+
 def _main(stdscr):
     curses.curs_set(0)
     curses.use_default_colors()
     curses.init_pair(1, curses.COLOR_GREEN, -1)
     curses.init_pair(2, curses.COLOR_YELLOW, -1)
     curses.init_pair(3, curses.COLOR_RED, -1)      # キャッシュ切れ・肥大化のコンテキスト量
+    curses.init_pair(4, curses.COLOR_CYAN, -1)     # 担当を待っている親
     stdscr.timeout(TICK_MS)
-    screen = Screen(stdscr)
-    screen.slot.restore()                 # 前回の入れ替えが残っていれば戻す
+    screen = Screen(Canvas(stdscr))
+    screen.take_over()
     atexit.register(screen.slot.restore)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))

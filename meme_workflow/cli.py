@@ -27,25 +27,30 @@ Additional commands (use --json for machine-readable output):
   meme-workflow parent open --project NAME [--context ID] [--new]
   meme-workflow context create | list | show | history | append
   meme-workflow session list | show
+  meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID
+                              start a new session on the instructions in FILE
   meme-workflow worker start | list | result | wait | send | stop
   meme-workflow report --file FILE
   meme-workflow ask --file FILE
   meme-workflow events [ack] --context ID
   meme-workflow skills list | get | install
   meme-workflow doctor
-  meme-workflow reload        refresh the detached manager list
+  meme-workflow reload        restart the manager list in place
 Use --help after an additional command for its options.
 """
 
 
 def print_list() -> None:
-    from .tui import Slot, list_panes
+    from .tui import Slot, arrange, list_panes
     projects, warnings = data.load_projects()
     for w in warnings:
         sys.stderr.write("meme-workflow: %s\n" % w)
-    for item in data.build_items(list_panes(Slot()), data.build_rows(), projects, all_ended=True):
+    items, *_, error = arrange(data.build_rows(True), list_panes(Slot()), projects, all_ended=True)
+    if error:
+        sys.stderr.write("meme-workflow: %s\n" % error)
+    for item in items:
         line = data.format_item(item)
-        if item.row is not None:
+        if item.kind == "session":
             line += "  [" + item.row.session_id + "]"
         print(line)
 
@@ -177,7 +182,7 @@ def workflow_cli(argv):
 
     parser = Parser(prog="meme-workflow", allow_abbrev=False)
     groups = parser.add_subparsers(dest="command", required=True)
-    groups.add_parser("reload", help="refresh a detached manager list after upgrading")
+    groups.add_parser("reload", help="restart the manager list in place")
     journal.register(groups)
     workers.register(groups)
     skills_cli.register(groups)

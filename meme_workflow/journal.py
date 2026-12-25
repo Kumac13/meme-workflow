@@ -3,7 +3,7 @@ import os
 import sys
 from uuid import uuid4
 
-from . import data
+from . import data, handoffs
 from .store import Error, project, project_by_id
 
 
@@ -21,6 +21,7 @@ def register(groups):
     sessions = commands("session")
     sessions.add_parser("list").add_argument("--project", required=True)
     sessions.add_parser("show").add_argument("id")
+    handoffs.register(sessions)
     parent = commands("parent").add_parser("open")
     parent.add_argument("--project", required=True)
     parent.add_argument("--context")

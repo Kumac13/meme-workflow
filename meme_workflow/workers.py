@@ -3,7 +3,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import providers, store
+from . import data, notice, providers, store, view
 from .store import Error
 
 SCHEMA = """
@@ -26,6 +28,7 @@ CREATE TABLE IF NOT EXISTS dispatches(
     checkout TEXT, state TEXT NOT NULL, pane TEXT, pid INTEGER, child_pid INTEGER, token_hash TEXT,
     report TEXT, question TEXT, result TEXT, error TEXT, exit_code INTEGER,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    parent_session TEXT, notified TEXT, title TEXT,
     UNIQUE(context_id,request_id));
 CREATE INDEX IF NOT EXISTS attempts ON dispatches(worker_id);
 CREATE INDEX IF NOT EXISTS pending ON dispatches(state);
@@ -37,6 +40,16 @@ ACTIVE = ("starting", "running", "stopping", "unknown")
 PARENT_ONLY_MODELS = ("fable", "astra")
 # モデルの指定が無いときに Worker に使うモデル。無い製品は、その CLI の既定のモデルで動く
 DEFAULT_MODELS = {"claude": "opus"}
+# 失敗したときに、親が次に何をすればよいか
+HINTS = {
+    "authentication": "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、projects.json の "
+                      "worker.command_prefix に同じものを書く(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
+                      "その CLI のログインが切れている。直した後、新しい request-id で worker start する。",
+    "limit": "利用上限に達している。回復を待つか、許された別の model / provider で新しく worker start する。",
+    "resume_failed": "前の会話を再開できない。worker result で前の結果を読み、要点を添えて新しく worker start する。",
+    "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor と projects.json の worker.command_prefix を確かめる。",
+    "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないか確かめてから、同じ依頼を出し直す。",
+}
 JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model
           FROM dispatches d JOIN workers w ON w.id=d.worker_id """
 
@@ -51,6 +64,7 @@ def register(subparsers):
         p = commands.add_parser(action)
         p.add_argument("--request-id", required=True)
         p.add_argument("--prompt-file", required=True)
+        p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
             p.add_argument("worker_id")
         else:
@@ -58,12 +72,48 @@ def register(subparsers):
             p.add_argument("--cwd", required=True)
             p.add_argument("--model")
             p.add_argument("--provider", choices=providers.ADAPTERS)
-            p.add_argument("--mode", choices=["edit", "read-only"], default="read-only")
+            p.add_argument("--mode", choices=["read-only", "inspect", "edit"], default="read-only")
+        p.add_argument("--parent-session", help="session to wake (default: CLAUDE_CODE_SESSION_ID)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
         p.add_argument("dispatch_id")
         if action == "wait":
             p.add_argument("--timeout", type=float, required=True)
+        if action != "stop":
+            p.add_argument("--parent-session")
+
+
+def migrate(db):
+    """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
+    def missing():
+        have = {r["name"] for r in db.execute("PRAGMA table_info(dispatches)")}
+        return [c for c in ("parent_session", "notified", "title") if c not in have]
+
+    if missing():
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            for column in missing():
+                db.execute("ALTER TABLE dispatches ADD COLUMN %s TEXT" % column)
+
+
+def received(db, row, parent):
+    """親が自分で結果を読んだ。入力欄や hook では、もう伝えない。"""
+    if parent and row["parent_session"] == parent and row["state"] in notice.WORDS:
+        db.execute("""UPDATE dispatches SET notified='read'
+                      WHERE id=? AND state=? AND (notified IS NULL OR notified LIKE 'typing:%')""",
+                   (row["id"], row["state"]))
+
+
+def headline(title, prompt):
+    """この回の作業を表す題。指定が無ければ、依頼の最初の意味のある行から作る。作れなければ None。"""
+    lines = [] if not title else [view.line_of(title)]
+    for line in view.clean(prompt).split("\n"):
+        line = re.sub(r"^(?:[#>]+\s*|[-*・]\s+)*", "", line.replace("**", "").strip())
+        line = re.sub(r"^目的\s*(?:[:\uff1a]\s*|$)", "", line)
+        if not line.startswith("```") and line != "依頼" and any(c.isalnum() for c in line):
+            lines.append(view.line_of(line))
+            break
+    return next((data.clip(line, 80) for line in lines if line), None)
 
 
 def attempt(db, dispatch):
@@ -74,9 +124,12 @@ def attempt(db, dispatch):
 
 
 def public(row):
-    return dict(dispatch_id=row["id"], **{key: row[key] for key in (
+    value = dict(dispatch_id=row["id"], **{key: row[key] for key in (
         "worker_id", "context_id", "provider", "provider_id", "state", "mode", "cwd",
-        "model", "history_seq", "pane", "pid", "error", "created_at", "updated_at")})
+        "model", "history_seq", "pane", "pid", "error", "parent_session", "title", "created_at", "updated_at")})
+    if row["error"] in HINTS:
+        value["hint"] = HINTS[row["error"]]
+    return value
 
 
 def sessions(db, project_id):
@@ -87,7 +140,8 @@ def sessions(db, project_id):
 
 
 def transition(db, row, state, error=None):
-    db.execute("""UPDATE dispatches SET state=?,error=?,updated_at=CURRENT_TIMESTAMP
+    # 状態が変われば、親にはあらためて伝える
+    db.execute("""UPDATE dispatches SET state=?,error=?,notified=NULL,updated_at=CURRENT_TIMESTAMP
                   WHERE id=?""", (state, error, row["id"]))
     store.emit(db, row["context_id"], row["id"], state, error or state)
 
@@ -194,6 +248,23 @@ def check_directory(project, path):
     return str(cwd), str(checkout)
 
 
+def check_editable(checkout):
+    """ファイルを変える担当は、git の本体の checkout では動かさない。git 管理外のフォルダは対象にしない。
+
+    リンク worktree の .git は、本体の側の置き場を指すファイルで、その置き場に commondir がある。
+    """
+    mark = Path(checkout) / ".git"
+    if not mark.exists():
+        return
+    if mark.is_file():
+        folder = mark.read_text(encoding="utf-8", errors="replace").partition("gitdir:")[2].strip()
+        if folder and (Path(checkout) / folder / "commondir").is_file():
+            return
+    here = shlex.quote(str(checkout))
+    raise Error("invalid", "Edit workers do not run in the main checkout (%s). Create a worktree and pass it to --cwd: "
+                "git -C %s worktree add -b NAME .claude/worktrees/NAME" % (checkout, here))
+
+
 def context_project(db, context):
     row = db.execute("SELECT project_id FROM contexts WHERE id=?", (context,)).fetchone()
     if not row:
@@ -201,7 +272,18 @@ def context_project(db, context):
     return store.project_by_id(db, row["project_id"])
 
 
-def reserve(db, args, prompt):
+def command_prefix(project, name):
+    """担当の CLI の前に付けるコマンド。シェルの関数を通らない担当に、認証などのラッパーを付けるための設定。"""
+    settings = (project.get("worker") or {}).get("command_prefix")
+    value = settings.get(name, []) if isinstance(settings, dict) else [] if settings is None else None
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise Error("invalid", 'worker.command_prefix must look like {"claude": ["wrapper", "--"]}')
+    if value and not shutil.which(os.path.expanduser(value[0])):
+        raise Error("unavailable", "worker.command_prefix not found: " + value[0])
+    return [os.path.expanduser(value[0])] + value[1:] if value else []
+
+
+def reserve(db, args, prompt, parent_session=None):
     if os.getenv("MEME_WORKFLOW_DISPATCH"):
         raise Error("forbidden", "Nested workers are not supported")
     if not args.request_id.strip():
@@ -231,6 +313,8 @@ def reserve(db, args, prompt):
         return previous, False
     project = context_project(db, context)
     cwd, checkout = check_directory(project, path)
+    if mode == "edit":
+        check_editable(checkout)
     settings = project.get("worker") or {}
     parent = (project.get("orchestrator") or {}).get("provider", "claude")
     default = settings.get("provider", parent)
@@ -247,6 +331,10 @@ def reserve(db, args, prompt):
     info = providers.probe(name)
     if not info["path"] or not shutil.which("tmux"):
         raise Error("unavailable", "Install tmux and " + name)
+    command_prefix(project, name)
+    if mode not in providers.ADAPTERS[name].REQUIRED:
+        raise Error("unsupported", "%s does not support --mode %s. Choose from: %s" % (
+            name, mode, ", ".join(providers.ADAPTERS[name].REQUIRED)))
     if mode not in info["modes"] or (worker_id and not info["resume"]):
         raise Error("unsupported", "CLI does not advertise required execution or permission flags")
     reconcile(db)
@@ -271,9 +359,10 @@ def reserve(db, args, prompt):
                           VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
-                      checkout,state,history_seq) VALUES(?,?,?,?,?,?,?,'starting',
+                      checkout,parent_session,title,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,'starting',
                       (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
-                   (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, context))
+                   (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
+                    headline(args.title, prompt), context))
         store.emit(db, context, dispatch, "starting", "starting")
         return attempt(db, dispatch), True
 
@@ -308,6 +397,7 @@ def launch(db, row):
 
 
 def handle(args):
+    from . import wake              # wake がこのファイルを import しているので、ここで読む
     db = store.connect()
     if args.command == "doctor":
         from . import skills_cli
@@ -319,14 +409,20 @@ def handle(args):
     if args.command in ("report", "ask"):
         return report(db, args)
     if args.action in ("start", "send"):
-        row, new = reserve(db, args, read_body(args.prompt_file))
-        return launch(db, row) if new else public(row)
+        parent = wake.caller(args.parent_session)
+        row, new = reserve(db, args, read_body(args.prompt_file), parent)
+        result = launch(db, row) if new else public(row)
+        if result["state"] not in ACTIVE:
+            received(db, attempt(db, row["id"]), parent)    # 起動の失敗などは、この応答で伝わる
+        wake.ensure(row["parent_session"])
+        return result
     if args.action == "list":
         project = context_project(db, args.context)
         return {"workers": [r for r in sessions(db, project["id"]) if r["context_id"] == args.context]}
     dispatch = args.dispatch_id
     if args.action == "stop":
         return stop(db, dispatch)
+    parent = wake.caller(args.parent_session)
     if args.action == "wait":
         if not math.isfinite(args.timeout) or args.timeout < 0:
             raise Error("invalid", "Expected finite non-negative timeout")
@@ -335,6 +431,7 @@ def handle(args):
         while True:
             row = attempt(db, dispatch)
             if row["state"] not in ACTIVE:
+                received(db, row, parent)
                 return dict(public(row), timed_out=False)
             if time.monotonic() >= until:
                 return dict(public(row), timed_out=True)
@@ -344,6 +441,7 @@ def handle(args):
             time.sleep(min(0.1, max(0, until - time.monotonic())))
     reconcile(db)
     row = attempt(db, dispatch)
+    received(db, row, parent)
     artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
     return dict(public(row), result=row["result"], question=row["question"],
                 exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts])

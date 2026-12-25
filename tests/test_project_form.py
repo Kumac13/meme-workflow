@@ -37,35 +37,49 @@ class ProjectForm(unittest.TestCase):
     def test_new_project_hides_previous_details(self):
         self.screen.start_add(None)
         text = self.frame()
-        self.assertIn("プロジェクトを作成", text)
+        self.assertIn("Create project", text)
         self.assertNotIn("demo", text)
         self.assertNotIn("shared files", text)
         self.assertNotIn("PATH", text)
         self.assertNotIn("DIR", text)
-        self.assertIn("メインフォルダ（必須・1つ）\n   ~/_", text)
-        self.assertIn("サブフォルダ（任意・複数）", text)
-        self.assertIn("1行に1件", text)
-        self.assertIn("＋ フォルダを追加", text)
-        self.assertIn("最後の空行で Enter を押すと保存", text)
-        self.assertIn("Tab 補完", text)
-        self.assertIn("Ctrl-u 消去", text)
+        self.assertIn("Primary folder (one required)\n   ~/_", text)
+        self.assertIn("Additional folders (optional)", text)
+        self.assertIn("One per row, absolute or from Primary", text)
+        self.assertIn("+ Add folder", text)
+        self.assertIn("Enter on the blank folder row: save", text)
+        self.assertIn("Up/Down: move  Tab: complete  C-u: clear", text)
+        self.assertIn("Enter: next  Esc: cancel", text)
+        self.assertTrue(text.isascii(), text)
         self.screen.handle_adder("\x15")
-        for _ in range(4):
-            self.screen.handle_adder("\n")
+        for ch in "~/main":
+            self.screen.handle_adder(ch)
+        self.assertIn("Name         main\n", self.frame())      # 名前にはフォルダ名が入る
+        self.screen.handle_adder("\x15")
+        self.screen.handle_adder("\n")
         self.screen.handle_adder("\t")
-        self.assertIn("先にメインフォルダを指定してください", self.frame())
+        self.assertIn("Set the Primary folder first", self.frame())
 
     def test_edit_and_detail_use_the_same_folder_order(self):
-        self.assertIn("# メインフォルダ（必須・1つ）\n   ~/main\n"
-                      " # サブフォルダ（任意・複数）\n   1  src\n   2  ~/shared files", self.frame())
+        self.assertIn("# Primary folder (one required)\n   ~/main\n"
+                      " # Additional folders (optional)\n   1  src\n   2  ~/shared files", self.frame())
         self.screen.start_edit(self.screen.group()[0])
         text = self.frame()
-        self.assertIn("プロジェクトを編集", text)
-        self.assertIn("メインフォルダ（必須・1つ）\n   ~/main", text)
-        self.assertIn("   1  src\n   2  ~/shared files\n  ＋ フォルダを追加", text)
-        for _ in range(5):
+        self.assertIn("Edit project", text)
+        self.assertIn("Primary folder (one required)\n   ~/main", text)
+        self.assertIn("   1  src\n   2  ~/shared files\n   + Add folder", text)
+        labels = ["Name ", "Primary folder", "Additional folders", "Add folder", "Description ", "Model "]
+        self.assertEqual(sorted(labels, key=text.index), labels)
+        for _ in range(4):
             self.screen.handle_adder(curses.KEY_DOWN)
-        self.assertIn("Enter 保存", self.frame())
+        self.assertIn("Enter: save", self.frame())
+        order = []
+        for _ in range(3):
+            self.screen.handle_adder(curses.KEY_DOWN)
+            order.append(self.screen.adder["field"])
+        self.assertEqual(order, [tui.F_DESC, tui.F_MODEL, tui.F_MODEL])
+        for _ in range(9):
+            self.screen.handle_adder(curses.KEY_UP)
+        self.assertEqual(self.screen.adder["field"], tui.F_NAME)
 
     def test_long_paths_and_many_subfolders(self):
         main = str(self.home / ("長い名前" * 15 + "main-folder"))
@@ -74,13 +88,13 @@ class ProjectForm(unittest.TestCase):
         project = data.Project("long", main, subs)
         lines = data.project_lines(project, width=41)
         self.assertTrue(lines[2].endswith("main-folder"))
-        self.assertEqual(lines[3], "# サブフォルダ（任意・複数）")
+        self.assertEqual(lines[3], "# Additional folders (optional)")
         self.assertIn(data.short_path(main), lines)
         self.assertIn(subs[-1], lines)
         self.screen.start_edit(data.Item("project", ("project", "long"), project=project))
         self.assertIn("main-folder", self.frame())
-        for _ in range(33):
+        for _ in range(32):
             self.screen.handle_adder(curses.KEY_DOWN)
         self.assertIn("last-folder_", self.frame())
         self.screen.handle_adder(curses.KEY_DOWN)
-        self.assertIn("フォルダを追加", self.frame())
+        self.assertIn("Add folder", self.frame())

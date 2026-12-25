@@ -1,11 +1,12 @@
 """Managed Claude parents, Worker panes and standalone Claude sessions."""
 import os
+import shlex
 import shutil
 import subprocess
 import time
 import uuid
 
-from . import data, workers
+from . import data, providers, wake, workers
 from .store import Error, project
 
 
@@ -24,15 +25,38 @@ def tmux_ok(*args) -> bool:
         return False
 
 
-def open_parent_window(group, cwd, argv, env):
-    name = data.tmux_session_name(group)
-    if tmux_ok("has-session", "-t", "=" + name):
-        args = ["new-window", "-d", "-t", "=" + name + ":"]
-    else:
-        args = ["new-session", "-d", "-s", name]
-    # new-session -e would also bind unrelated future shells to this parent.
-    argv = ["/usr/bin/env", *(key + "=" + value for key, value in env.items()), *argv]
-    return tmux(*args, "-c", cwd, "-P", "-F", "#{pane_id}", *argv).strip()
+START_GRACE = 30   # 打ち込んだ行をシェルが実行し始めるまで待つ秒数
+
+
+def parent_line(parent_id, argv, resume=False) -> str:
+    """親を起動するためにシェルへ打ち込む 1 行。
+
+    環境変数は行の前置きで渡す。tmux の -e だと、その窓やセッションで後から開くシェルまでこの親に結び付く。
+    """
+    env = {"MEME_WORKFLOW_PARENT_ID": parent_id, **({} if resume else data.guide_env())}
+    for key in ("MEME_WORKFLOW_CLAUDE_HOME", "MEME_WORKFLOW_STATE_DIR"):
+        if os.getenv(key):
+            env[key] = os.environ[key]
+    return " ".join([key + "=" + shlex.quote(value) for key, value in env.items()]
+                    + [shlex.quote(a) for a in argv])
+
+
+def is_starting(parent) -> bool:
+    """稼働中の一覧に無い親が、まだ起動の途中か。
+
+    claude が終わってもシェルのペインは残るので、印だけでは決められない。
+    """
+    mark, _, rest = tmux("display-message", "-p", "-t", parent["pane"],
+                         "#{@mw_parent}|#{@mw_parent_at}|#{pane_pid}").strip().partition("|")
+    if mark != parent["id"]:
+        return False
+    if parent["pid"]:
+        return data.pid_alive(parent["pid"])     # 一度登録された。プロセスが無ければ終わっている
+    at, _, shell = rest.partition("|")
+    if time.time() - float(at or time.time()) < START_GRACE:
+        return True
+    # シェルが入力待ちに戻っていれば、claude は起動に失敗したか、登録を見る前に終わっている
+    return providers.output("ps", "-o", "tpgid=", "-p", shell) != shell
 
 
 def refresh(db, parent, live):
@@ -42,7 +66,7 @@ def refresh(db, parent, live):
     if registered:
         row.update(state="busy" if registered.get("status") == "busy" else "idle",
                    pid=registered["pid"], pane=data._pane_id(registered.get("tmux")) or pane)
-    elif pane and tmux("display-message", "-p", "-t", pane, "#{@mw_parent}").strip() == row["id"]:
+    elif pane and is_starting(row):
         row.update(state="starting")
     else:
         row.update(state="ended", pid=None, pane=None)
@@ -53,6 +77,7 @@ def refresh(db, parent, live):
 
 
 def open_parent(db, name, context_id=None, new=False, provider=None, model=None, parent_id=None):
+    from . import tui      # tui がこのファイルを import しているので、ここで読む
     from .providers.claude import parent_argv
 
     with db:
@@ -90,14 +115,12 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
             # Relative subdirs must not grant access outside the root through a link.
             cfg = data.Project(name, p["root"], [s for s in p["subdirs"] if s.startswith(("/", "~"))])
             argv = parent_argv(sid, row["model"], bool(old), data.outer_dirs(cfg))
-            env = {"MEME_WORKFLOW_PARENT_ID": row["id"]}
-            for key in ("MEME_WORKFLOW_CLAUDE_HOME", "MEME_WORKFLOW_STATE_DIR", "PATH"):
-                if os.getenv(key):
-                    env[key] = os.environ[key]
-            pane = open_parent_window(name, p["root"], argv, env)
+            # n と同じく利用者のシェルに打ち込む。シェルの claude 関数(認証や利用者の指示を足すもの)を通すため
+            pane = tui.open_window(name, p["root"], parent_line(row["id"], argv, bool(old)))
             if not pane:
                 raise Error("unavailable", "Could not open a tmux pane")
             tmux_ok("set-option", "-p", "-t", pane, "@mw_parent", row["id"])
+            tmux_ok("set-option", "-p", "-t", pane, "@mw_parent_at", str(int(time.time())))
             row.update(pane=pane, state="starting")
         row.update(role="parent", provider="claude", project_id=pid,
                    context_id=context_id, selected=time.time_ns())
@@ -105,6 +128,8 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
             VALUES(:id,:project_id,:provider_id,:context_id,:cwd,:model,:pane,:pid,:selected,:state)
             ON CONFLICT(id) DO UPDATE SET context_id=excluded.context_id, model=excluded.model,
               pane=excluded.pane, pid=excluded.pid, selected=excluded.selected,state=excluded.state""", row)
+    if old:
+        wake.ensure(sid)            # 閉じている間に動いていた担当の分
     note = data.ensure_note(sid, row["cwd"])
     if context_id:
         text = note.read_text(encoding="utf-8")
@@ -146,6 +171,9 @@ def handle(db, args):
     if args.command == "parent":
         caller = os.getenv("MEME_WORKFLOW_PARENT_ID") if args.context and not args.new else None
         return open_parent(db, args.project, args.context, args.new, args.provider, args.model, caller)
+    if args.action == "handoff":
+        from . import handoffs      # handoffs がこのファイルを import しているので、ここで読む
+        return handoffs.handoff(db, args)
     if args.action == "list":
         project(db, args.project)
         return dict(sessions=list_sessions(db, args.project))
@@ -157,8 +185,12 @@ def handle(db, args):
 
 def dashboard(db, projects, rows):
     """Read pane ownership and unacknowledged counts without advancing a cursor."""
+    from . import handoffs
+    handoffs.name_rows(db, rows)
     live = data.load_live_sessions()
     by_pane, parents, counts = {}, {}, {}
+    # 起動したサブエージェントか Worker が動いている会話
+    delegating = {row.session_id for row in rows if any(not a.finished for a in row.subagents)}
     tags = {}
     for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{@mw_dispatch}").splitlines():
         if len(line.split()) == 2:
@@ -172,12 +204,17 @@ def dashboard(db, projects, rows):
         counts[p.name] = db.execute("""SELECT count(*) FROM events e
             JOIN contexts c ON e.context_id=c.id WHERE c.project_id=? AND e.id>c.ack""",
                                     (pid,)).fetchone()[0]
+        titles = {r["id"]: r["title"] for r in db.execute("SELECT id,title FROM contexts WHERE project_id=?", (pid,))}
         for item in managed(db, pid, live):
             item["project"] = p.name
             if item["role"] == "parent":
                 parents[item["provider_id"]] = item
-            elif item["dispatch_id"] != tags.get(item["pane"]):
-                continue
+            else:
+                item["title"] = item["title"] or titles.get(item["context_id"], "")     # 古い試行には題が無い
+                if item["state"] in ("starting", "running", "stopping"):
+                    delegating.add(item["parent_session"])
+                if item["dispatch_id"] != tags.get(item["pane"]):
+                    continue
             if item["pane"]:
                 by_pane[item["pane"]] = item
     for row in rows:
@@ -186,4 +223,7 @@ def dashboard(db, projects, rows):
             row.pane = parent["pane"]
             row.project = parent["project"]
             row.state = parent["state"]
+        # 承認や質問の画面(waiting)は、ユーザの返事が要るので含めない
+        row.waiting = (row.session_id in delegating
+                       and live.get(row.session_id, {}).get("status") in wake.WAITING)
     return by_pane, parents, counts

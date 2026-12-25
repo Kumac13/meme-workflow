@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -150,16 +152,16 @@ class ProjectInputTest(unittest.TestCase):
     def test_project_lines(self):
         project = data.Project("mine", self.root, ["alpha", "beta"], "fable", "what it is")
         lines = data.project_lines(project)
-        self.assertEqual(lines[:3], ["# mine", "# メインフォルダ（必須・1つ）", "  " + data.short_path(self.root)])
-        at = lines.index("# サブフォルダ（任意・複数）")
+        self.assertEqual(lines[:3], ["# mine", "# Primary folder (one required)", "  " + data.short_path(self.root)])
+        at = lines.index("# Additional folders (optional)")
         self.assertEqual(lines[at + 1:at + 3], ["  1  alpha", "  2  beta"])
-        self.assertIn("説明    what it is", lines)
-        self.assertIn("モデル  fable", lines)
+        self.assertIn("Description  what it is", lines)
+        self.assertIn("Model        fable", lines)
         empty = data.project_lines(data.Project("mine", os.path.join(self.root, "gone")))
-        self.assertIn("説明    なし", empty)
-        self.assertIn("モデル  指定なし", empty)
-        self.assertEqual(empty[empty.index("# サブフォルダ（任意・複数）") + 1], "  なし")
-        self.assertTrue(empty[2].endswith("（見つかりません）"))
+        self.assertIn("Description  None", empty)
+        self.assertIn("Model        Default", empty)
+        self.assertEqual(empty[empty.index("# Additional folders (optional)") + 1], "  None")
+        self.assertTrue(empty[2].endswith(" (missing)"))
         self.assertEqual(data.project_lines(None)[0], "# " + data.OTHER)
 
     def test_note_rule_title(self):
@@ -181,8 +183,8 @@ class ProjectInputTest(unittest.TestCase):
         self.assertEqual(data.subdir_label(alpha, project), "")
         # 起動する場所の選択には出さず、Claude Code に --add-dir で渡す
         self.assertEqual(data.project_dirs(project), [(". (root)", alpha)])
-        self.assertEqual(data.claude_command(project, alpha), "claude --add-dir " + beta)
-        self.assertEqual(data.claude_command(project), "claude --add-dir " + beta)
+        self.assertEqual(data.claude_command(project, alpha), GUIDED + " --add-dir " + beta)
+        self.assertEqual(data.claude_command(project), GUIDED + " --add-dir " + beta)
         # 外のディレクトリで起動する(再開する)ときは、root のほうを渡す
         self.assertEqual(data.add_dir_args(project, os.path.join(beta, "deep")), " --add-dir " + alpha)
         self.assertEqual(data.add_dir_args(None, alpha), "")
@@ -193,7 +195,7 @@ class ProjectInputTest(unittest.TestCase):
         project = data.Project("mine", os.path.join(self.root, "alpha"), ["sub"])
         self.assertEqual(data.outer_dirs(project), [])
         self.assertEqual(data.project_dirs(project)[1], ("sub", os.path.join(self.root, "alpha", "sub")))
-        self.assertEqual(data.claude_command(project, os.path.join(self.root, "alpha", "sub")), "claude")
+        self.assertEqual(data.claude_command(project, os.path.join(self.root, "alpha", "sub")), GUIDED)
 
     def test_parse_subdirs_keeps_outer_paths(self):
         self.assertEqual(data.parse_subdirs("sub/, /abs/dir/, ~/repo/"), ["sub", "/abs/dir", "~/repo"])
@@ -221,6 +223,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        # 親セッションの中から試験を動かしても、その印や保存先を引き継がない
+        for key in ("MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_STATE_DIR", "CLAUDE_CODE_SESSION_ID"):
+            os.environ.pop(key, None)
         os.environ["MEME_WORKFLOW_CLAUDE_HOME"] = str(self.home)
         (self.home / "sessions").mkdir()
         (self.home / "session-notes").mkdir()
@@ -484,12 +489,68 @@ class RowsTest(Base):
         self.subagent(BUSY, "other", agentType="x", description="別セッション")
 
         subs = data.build_rows()[0].subagents
-        self.assertEqual([(s.label, s.description, s.finished) for s in subs], [
-            ("general-purpose", "済み2", True),
-            ("general-purpose", "済み3", True),
-            ("general-purpose", "済み4", True),
-            ("実装担当", "フィルタを直す", False),
-        ])
+        self.assertEqual([(s.label, s.title, s.finished) for s in subs],
+                         [("done%d" % i, "済み%d" % i, True) for i in range(5)] + [("実装担当", "フィルタを直す", False)])
+
+    def log(self, agent, *entries, age=0, tail=""):
+        """サブエージェントの会話記録。entries は (type, stop_reason, content)。"""
+        d = self.home / "projects" / "-work" / LIVE / "subagents"
+        path = d / ("agent-%s.jsonl" % agent)
+        path.write_text("".join(json.dumps(dict(type=t, isSidechain=True, message=dict(stop_reason=r, content=c))) + "\n"
+                                for t, r, c in entries) + json.dumps({"type": "attachment"}) + "\n" + tail, encoding="utf-8")
+        for f in (path, d / ("agent-%s.meta.json" % agent)):
+            os.utime(f, (time.time() - age,) * 2)
+
+    def test_subagents_that_ended_without_the_finished_mark(self):
+        self.session(LIVE)
+        text = lambda t: [{"type": "text", "text": t}]
+        logs = {
+            "working": dict(entries=[("assistant", "tool_use", [{"type": "tool_use"}])]),
+            "result": dict(entries=[("user", None, [{"type": "tool_result", "content": "[Request interrupted by user]"}])]),
+            "partial": dict(entries=[("user", None, "go")], tail='{"type": "assist'),
+            "quiet": dict(entries=[("user", None, "go")], age=3600),
+            "answered": dict(entries=[("assistant", "end_turn", text("done"))]),
+            "stopped": dict(entries=[("user", None, text("[Request interrupted by user]"))]),
+            "silent": dict(entries=[("user", None, "go")], age=7 * 3600),
+        }
+        for agent, log in logs.items():
+            self.subagent(LIVE, agent, description=agent)
+            self.log(agent, *log.pop("entries"), **log)
+        self.subagent(LIVE, "new", description="new")           # 起動した直後で、会話記録がまだ無い
+
+        def running(**kw):
+            return {s.title for s in data.load_subagents(LIVE, **kw) if not s.finished}
+        self.assertEqual(running(), {"working", "result", "partial", "quiet", "new"})
+        # 前のプロセスで動いていたものは、再開しても戻らない
+        self.assertEqual(running(started_ms=int((time.time() - 1800) * 1000)), {"working", "result", "partial", "new"})
+        self.assertEqual(running(live=False), set())
+        self.log("stopped", ("user", None, "続けて"))            # 続きを頼まれて、また動き出した
+        self.assertIn("stopped", running())
+        self.subagent(LIVE, "working", description="working", finished=True)
+        self.assertNotIn("working", running())
+
+    def test_parent_waits_for_its_subagents(self):
+        self.session(LIVE)
+        record = next((self.home / "sessions").glob("*.json"))
+        self.subagent(LIVE, "a", description="a")
+        for status, shown in (("idle", "waiting"), ("shell", "waiting"), ("waiting", "idle"), ("busy", "busy")):
+            record.write_text(json.dumps(dict(json.loads(record.read_text()), status=status)))
+            self.assertEqual(data.build_rows()[0].shown_state, shown)
+        started = int((time.time() + 60) * 1000)            # 親が起動し直した
+        record.write_text(json.dumps(dict(json.loads(record.read_text()), status="idle", startedAt=started)))
+        self.assertEqual(data.build_rows()[0].shown_state, "idle")
+
+    def test_subagents_of_subagents_are_not_listed(self):
+        self.session(LIVE)
+        self.subagent(LIVE, "direct", description="direct", spawnDepth=1)
+        self.subagent(LIVE, "inner", description="inner", spawnDepth=2)
+        self.assertEqual([s.title for s in data.build_rows()[0].subagents], ["direct"])
+
+    def test_ended_session_loads_its_subagents_on_request(self):
+        self.note(LIVE)
+        self.subagent(LIVE, "a", description="a")
+        self.assertEqual(data.build_rows()[0].subagents, [])
+        self.assertEqual([s.finished for s in data.build_rows(True)[0].subagents], [True])
 
     def test_find_cwd_from_transcript(self):
         d = self.home / "projects" / "-work"
@@ -598,7 +659,7 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual([p.pane_id for p in data.home_view(idle, "mgr")], ["%1"])
 
     def test_names_from_directories(self):
-        self.assertEqual(data.dir_name("/a/freee-semantic-layer"), "freee-semantic-layer")
+        self.assertEqual(data.dir_name("/a/example-semantic-layer"), "example-semantic-layer")
         self.assertEqual(data.dir_name("/a/my.repo v2/"), "my_repo_v2")
         self.assertEqual(data.dir_name(os.path.expanduser("~")), "home")
         self.assertEqual(data.unique_name("x", {"y"}), "x")
@@ -618,6 +679,9 @@ class WorkspaceTest(unittest.TestCase):
 
 
 HR = data.Project("hr", "/w/hr", ["lookml"])
+# 対話セッションの起動コマンドの、どれにも共通の部分
+GUIDED = " ".join(["MEME_WORKFLOW_GUIDE=" + data.guide_env()["MEME_WORKFLOW_GUIDE"], "claude",
+                   *map(shlex.quote, data.guide_args())])
 TOOLS = data.Project("tools", "/w/tools")
 
 
@@ -664,9 +728,9 @@ class ProjectMatchTest(unittest.TestCase):
         self.assertEqual(data.tmux_session_name("hr-data.analytics v2"), "mw-hr-data_analytics_v2")
         self.assertEqual(data.tmux_session_name(data.OTHER), "mw-other")
         self.assertEqual(data.claude_command(data.Project("p", "/w/p", default_model="fable")),
-                         "claude --model fable")
-        self.assertEqual(data.claude_command(TOOLS), "claude")
-        self.assertEqual(data.claude_command(None), "claude")
+                         GUIDED + " --model fable")
+        self.assertEqual(data.claude_command(TOOLS), GUIDED)
+        self.assertEqual(data.claude_command(None), GUIDED)
 
 
 class ProjectItemsTest(unittest.TestCase):
@@ -705,7 +769,7 @@ class ProjectItemsTest(unittest.TestCase):
         text = [data.format_item(i, 0) for i in items]
         self.assertEqual(text[0], " hr")
         self.assertEqual(text[1], "   [lookml] PR を出す  #7 実装  busy")
-        self.assertEqual(text[2], "     └ 実装担当  直す")
+        self.assertEqual(text[2], "   └ 直す  running")
         self.assertEqual(text[3], "   外のセッション  idle")
         self.assertEqual(text[4], "   終わり1  ended")
         self.assertEqual(text[8], " (other)")
@@ -802,6 +866,13 @@ class ProjectItemsTest(unittest.TestCase):
         self.assertEqual((text, row.session_id), ("+1  idle   2h", "s2"))
         self.assertEqual(data.project_summary(tools, now), ("", None))
         self.assertEqual(data.project_summary(other, now), ("", None))
+        # Worker を待っている親は、返事待ちにも作業中にも数えない。Worker の会話は、セッションがあれば数えない
+        rows[1].waiting = True
+        self.assertEqual(data.project_summary(hr, now)[0], "+1  busy   1m")
+        hr[0].kind = "sub"
+        self.assertEqual(data.project_summary(hr, now), ("waiting  2h", rows[1]))
+        rows[1].state = "ended"
+        self.assertEqual(data.project_summary(hr, now), ("busy   1m", rows[0]))      # 担当だけが動いている
 
 
 class ProjectsFileTest(Base):
@@ -1034,18 +1105,41 @@ class HookTest(Base):
             {"version": 1, "projects": [{"name": "proj", "root": str(root)}]}), encoding="utf-8")
         inside = {"session_id": LIVE, "prompt": "x", "cwd": str(root / "sub")}
         first = self.run_hook(inside)
-        self.assertIn("親(オーケストレーター)", first)
+        self.assertIn("このセッションは親として動く", first)
         self.assertIn("meme-workflow-orchestration", first)
-        self.assertNotIn("オーケストレーター", self.run_hook(inside))          # 1回だけ
+        self.assertNotIn("親として動く", self.run_hook(inside))          # 1回だけ
         # Project の外のセッションには渡さない
-        self.assertNotIn("オーケストレーター", self.run_hook({"session_id": BUSY, "prompt": "x", "cwd": str(self.home)}))
+        self.assertNotIn("親として動く", self.run_hook({"session_id": BUSY, "prompt": "x", "cwd": str(self.home)}))
         # Worker には渡さない。親として開かれたセッションには、Project の外でも渡す
         for env, told in (({"MEME_WORKFLOW_DISPATCH": "d"}, False), ({"MEME_WORKFLOW_PARENT_ID": "p"}, True)):
             sid = "0f" * 4 + ("a" if told else "b") * 4
             with unittest.mock.patch.dict(os.environ, env):
                 out = self.run_hook({"session_id": sid, "prompt": "x",
                                      "cwd": str(self.home if told else root)})
-            self.assertEqual("オーケストレーター" in out, told)
+            self.assertEqual("親として動く" in out, told)
+
+    def test_guide_is_not_repeated_when_given_at_launch(self):
+        env = dict(data.guide_env(), MEME_WORKFLOW_PARENT_ID="p")
+        self.assertEqual(env["MEME_WORKFLOW_GUIDE"], hashlib.sha256(data.PARENT_GUIDE.read_bytes()).hexdigest()[:16])
+        payload = {"session_id": LIVE, "prompt": "x", "cwd": str(self.home)}
+        with unittest.mock.patch.dict(os.environ, env):
+            self.assertNotIn("親として動く", self.run_hook(payload))
+        # 後で再開しても(起動時の印は付かない)、その会話には届いているので出さない
+        with unittest.mock.patch.dict(os.environ, {"MEME_WORKFLOW_PARENT_ID": "p"}):
+            self.assertNotIn("親として動く", self.run_hook(payload))
+            # 指示が書き換わったら、新しいものを1回だけ渡す(以前の版の hook が付けた印も同じ)
+            (self.home / "session-notes" / ".state" / (LIVE + ".parent")).write_text("told")
+            self.assertIn(data.PARENT_GUIDE.read_text(encoding="utf-8").strip(), self.run_hook(payload))
+            self.assertNotIn("親として動く", self.run_hook(payload))
+
+    def test_does_nothing_in_a_worker(self):
+        # Worker の会話に Note を作ると、終了済みの普通のセッションとして一覧に出てしまう
+        with unittest.mock.patch.dict(os.environ, {"MEME_WORKFLOW_DISPATCH": "d", "MEME_WORKFLOW_PARENT_ID": "p"}):
+            for payload in ({"hook_event_name": "UserPromptSubmit", "prompt": "x"},
+                            {"hook_event_name": "PostToolUse", "tool_name": "Write",
+                             "tool_input": {"file_path": str(self.path())}}):
+                self.assertEqual(self.run_hook(dict(payload, session_id=LIVE, cwd="/w/hr")), "")
+        self.assertEqual(list((self.home / "session-notes").iterdir()), [])
 
     def test_tells_to_create_every_time_while_note_is_missing(self):
         # cwd が分からないときは作らず、作られるまで毎回、短い指示を出す
@@ -1399,7 +1493,7 @@ class ContextViewTest(unittest.TestCase):
         self.assertIn("  wt:…ee-name ", rule)                    # 先頭を切って、後ろの名前を残す
         self.assertTrue(rule.endswith(" 1-25/48 ─"))
         # 別のリポジトリの worktree(<repo 名>/<名前>)が長いときも、後ろの名前が残る
-        far = self.row(worktree="freee-semantic-layer/hr-data-interview-evaluations")
+        far = self.row(worktree="example-semantic-layer/hr-data-interview-evaluations")
         self.assertEqual(data.item_parts(self.item(far), self.NOW)[0], "n [wt:…a-interview-evaluations]")
         rule = data.note_rule(49, "1067", "実装", worktree=far.worktree)
         self.assertIn("  wt:…", rule)
@@ -1492,11 +1586,11 @@ class HandoffTest(Base):
             marker, marker, marker)
         command = data.claude_command(project, "/w/p", model="opus", prompt=prompt)
         self.assertNotIn("\n", command)
-        self.assertEqual(self.run_sh(command), [prompt, "--model", "opus", "--add-dir", "/w/other dir"])
+        self.assertEqual(self.run_sh(command), [prompt, *data.guide_args(), "--model", "opus", "--add-dir", "/w/other dir"])
         self.assertFalse(marker.exists())
         # prompt はオプションより前(--add-dir は後ろの引数をいくつでもディレクトリとして取る)
         self.assertEqual(self.run_sh(data.claude_command(project, "/w/p", model="", prompt="続き")),
-                         ["続き", "--add-dir", "/w/other dir"])
+                         ["続き", *data.guide_args(), "--add-dir", "/w/other dir"])
         # 実際の引き継ぎの文(Note のパスに空白や引用符があっても壊れない)
         from unittest import mock
         odd = self.home / "it's a \"dir\""
@@ -1504,16 +1598,16 @@ class HandoffTest(Base):
             row = data.Row(session_id=LIVE, state="idle", task="1099", has_note=True)
             text = data.handoff_prompt(row, "fork")
             self.assertIn(str(odd / "session-notes" / (LIVE + ".md")), text)
-            self.assertEqual(self.run_sh(data.claude_command(None, "", prompt=text)), [text])
+            self.assertEqual(self.run_sh(data.claude_command(None, "", prompt=text)), [text, *data.guide_args()])
 
     def test_command_model(self):
         fable = data.Project("p", "/w/p", default_model="fable")
         # model を渡さなければ default_model(n の動き。これまでどおり)
-        self.assertEqual(data.claude_command(fable), "claude --model fable")
-        self.assertEqual(data.claude_command(fable, model="opus"), "claude --model opus")
-        self.assertEqual(data.claude_command(fable, model=""), "claude")
-        self.assertEqual(data.claude_command(TOOLS, model=None), "claude")
-        self.assertEqual(data.claude_command(None, model="sonnet", prompt="a b"), "claude 'a b' --model sonnet")
+        self.assertEqual(data.claude_command(fable), GUIDED + " --model fable")
+        self.assertEqual(data.claude_command(fable, model="opus"), GUIDED + " --model opus")
+        self.assertEqual(data.claude_command(fable, model=""), GUIDED)
+        self.assertEqual(data.claude_command(TOOLS, model=None), GUIDED)
+        self.assertEqual(data.claude_command(None, model="sonnet", prompt="a b"), GUIDED.replace(" claude", " claude 'a b'") + " --model sonnet")
 
     def test_model_choices(self):
         fable = data.Project("p", "/w/p", default_model="fable")
@@ -1580,6 +1674,7 @@ class HandoffKeysTest(Base):
         self.calls = []
         for name, fake in (
                 ("Slot", FakeSlot),
+                ("tmux", lambda *args: ""),
                 ("open_window", lambda group, cwd, command="": (self.calls.append(("open", group, cwd, command)),
                                                                 self.new_pane)[1]),
                 ("close_session", lambda row: (self.calls.append(("close", row.session_id)), self.close_ok)[1]),

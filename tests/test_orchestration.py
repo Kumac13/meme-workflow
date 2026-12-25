@@ -324,7 +324,8 @@ input()
             path.chmod(0o755)
         config = self.home / ".config/fish/config.fish"
         config.parent.mkdir(parents=True)
-        config.write_text("function claude\n"
+        # tmux の fish はログインシェルになり、macOS では /etc/paths の分が PATH の前に来て、本物の claude が先に見つかる
+        config.write_text("set -gx PATH '%s' /usr/bin /bin\n" % bin_dir + "function claude\n"
                           "    env VIA_FUNCTION=yes claude --append-system-prompt 'user rule' $argv\nend\n")
         os.environ.update(PATH="%s:/usr/bin:/bin" % bin_dir, SHELL=FISH, TERM="xterm-256color", LANG="en_US.UTF-8")
         self.addCleanup(subprocess.run, ["tmux", "kill-server"], capture_output=True)

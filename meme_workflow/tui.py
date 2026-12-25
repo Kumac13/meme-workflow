@@ -970,13 +970,29 @@ class Screen:
             self.confirm, self.message = None, "Cancelled"      # 待っている間に、選んでいる行か、その中の会話が変わった
 
     def keep_shown(self, shown) -> None:
-        """行を選んでいない Project で、ほかのセッションが増えて並びが変わっても、右に出していた行のままにする。"""
+        """並びや key が変わっても、右に出していたペインの行を選んだままにする。
+
+        行を選んでいない Project で、ほかのセッションが増えたときは、右に出していた行のまま。
+        同じペインの会話が増減して、選んでいた行の key が消えたか、行が終了済みになったときは、そのペインに残っている会話。
+        元の会話があればその行、無ければ ID が最小の行にする。残っていなければ何もせず、既定の行に任せる。
+        """
         now = self.current()
-        if (shown is None or shown.pane is None or shown.group != self.ws or now is None
-                or now.key in (shown.key, self.inner.get(self.ws))):
+        if shown is None or shown.pane is None or shown.group != self.ws:
             return
-        if any(c.key == shown.key and c.selectable for c in self.group()[1]):
+        if now is not None and (now.key == shown.key and now.pane is not None
+                                or now.key != shown.key and now.key == self.inner.get(self.ws)):
+            return
+        if any(c.key == shown.key and c.pane is not None for c in self.group()[1]):
             self.inner[self.ws] = shown.key
+            return
+        talk = shown.row.session_id if shown.row is not None else ""
+        # 会話ごとに Project が違うことがある。PROJECTS にいる間は、選んでいる Project を動かさない
+        left = [(c.row.session_id != talk, c.row.session_id, g.group, c.key) for g, children in self.groups
+                for c in children if c.kind == "session" and c.pane is not None and c.pane.pane_id == shown.pane.pane_id
+                and (self.level != PROJECTS or g.group == self.ws)]
+        if left:
+            self.ws, key = min(left)[2:]
+            self.inner[self.ws] = key
 
     def close_sides(self) -> None:
         """終わった会話の、隣のペインを閉じる。

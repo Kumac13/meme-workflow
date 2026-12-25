@@ -836,20 +836,57 @@ class OriginalScreen(unittest.TestCase):
                     self.assertIs(after.current().row, row)
                     self.assertEqual((after.ws, after.target_pane()), ("main", borrowed))
 
-    def test_selection_returns_to_the_default_row_when_sharing_changes(self):
+    def test_selection_stays_on_the_shown_pane_when_sharing_changes(self):
+        """右の中にいる間に同じペインの会話が増減しても、右のペインは別の会話のものに替わらない。"""
         self.share_pane()
-        for name, before, chosen, after in (("one to two", [self.last, self.small], self.small, [self.last, self.live, self.small]),
-                                            ("two to one", [self.last, self.live, self.small], self.small, [self.last, self.small])):
-            with self.subTest(name):
-                self.rows[:] = before
-                self.press("g", *"j" * (before.index(chosen) + 1))
-                self.assertIs(self.screen.current().row, chosen)
-                self.rows[:] = after
-                frame = self.press()
-                self.assertIs(self.screen.current().row, self.last)
-                self.assertIn("NOTE-TALK-C", frame)
-                self.press("j")                          # そこから続けて動ける
-                self.assertIs(self.screen.current().row, after[1])
+        a, b, c = self.rows
+        third = data.Row("00000000-0000-0000-0000-000000000005", "idle", name="TALK-D", cwd=str(self.main), pane="%1")
+        away = data.Row("00000000-0000-0000-0000-000000000006", "idle", name="TALK-E", cwd=str(self.home / "other"), pane="%1")
+        gone = data.Row(a.session_id, "ended", name="TALK-A", cwd=str(self.main))       # 終わった会話の行。key は残る
+        self.replace(tui, "manager_visible", return_value=True)
+        self.replace(tui, "apply_layout")
+        for name in ("label", "bind", "adopt_strays"):
+            self.replace(self.screen, name)
+        slot = self.screen.slot
+        slot.borrowed = "%1"
+        for inside, level in ((True, tui.PANE), (False, tui.SESSIONS)):
+            for name, before, chosen, after, row in (
+                    ("one to two", [c, a], a, [c, a, b], a), ("two to one, chosen stays", [c, a, b], a, [c, a], a),
+                    ("two to one, chosen left", [c, a, b], a, [c, b], b), ("two to one, chosen ended", [c, a, b], a, [c, b, gone], b),
+                    ("smallest of the rest", [c, a, third, b], a, [c, third, b], b), ("replaced by two", [c, a], a, [c, third, b], b),
+                    ("other project", [c, a, away], a, [c, away], away)):
+                with self.subTest(name, inside=inside):
+                    slot.focused.return_value = False
+                    self.rows[:] = before
+                    self.screen.ws, self.screen.level, self.screen.inside, self.screen.inner = "main", tui.PROJECTS, False, {}
+                    self.press(*"j" * (before.index(chosen) + 1))
+                    self.assertIs(self.screen.current().row, chosen)
+                    slot.focused.return_value = inside
+                    slot.show.reset_mock()
+                    for rows in (before, after, after):
+                        self.rows[:] = rows
+                        self.screen.ticks = -1               # 次の tick で読み直す
+                        self.screen.tick()
+                        self.assertEqual((self.screen.level, self.screen.target_pane()), (level, "%1"))
+                    self.assertEqual({call.args for call in slot.show.call_args_list}, {("%1",)})
+                    self.assertIs(self.screen.current().row, row)
+                    self.assertEqual(self.screen.ws, "other" if row is away else "main")
+
+    def test_selection_returns_to_the_default_row_without_a_session_in_the_pane(self):
+        self.share_pane()
+        a, b, c = self.rows
+        self.rows[:] = [c, a, b]
+        self.press("j", "j")
+        self.rows[:] = [c]
+        self.panes[:] = [p for p in self.panes if p.pane_id != "%1"]
+        self.press()
+        self.assertIs(self.screen.current().row, c)
+        # Project の一覧にいる間は、残った会話が別の Project のものでも、選んでいる Project は動かない
+        away = data.Row("00000000-0000-0000-0000-000000000006", "idle", name="TALK-E", cwd=str(self.home / "other"), pane="%2")
+        self.press("g")
+        self.rows[:] = [away]
+        self.press()
+        self.assertEqual((self.screen.ws, self.screen.level), ("main", tui.PROJECTS))
 
     def test_confirmation_never_reaches_another_session(self):
         self.share_pane()

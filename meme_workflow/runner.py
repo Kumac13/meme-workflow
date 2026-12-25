@@ -1,0 +1,209 @@
+"""A single tmux pane owns exactly one dispatch and one subprocess group."""
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+
+from . import notice, providers, store, workers
+from .view import Screen, View, structured
+
+
+def preamble(row, title):
+    """依頼の前に付ける、担当への説明。保存する依頼の本文には含めない。"""
+    can_report = (row["mode"] in providers.ADAPTERS[row["provider"]].REPORTS
+                  and shutil.which("meme-workflow") is not None)
+    lines = [
+        "[meme-workflow] あなたは、親のセッションから作業を任された担当。下の「依頼」を行う。",
+        "- dispatch_id: %s / 話題: %s" % (row["id"], notice.label(title, 80)),
+        "- この依頼の作業だけを、自分で最後まで行う。別の担当や孫 Worker は作らない。",
+    ]
+    if row["mode"] != "edit":
+        lines.append("- ファイルは変更しない。")
+    if can_report:
+        lines += [
+            "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",
+            "- 完了したら、報告を `meme-workflow report --file -` の標準入力に渡すか、最終応答に書く。",
+        ]
+    else:
+        lines += [
+            '- ユーザには直接聞けない。判断に必要な問いがあれば、最終応答を `{"question":"問い"}` だけにして終える。',
+            '- 完了したら、最終応答を `{"result":"報告","artifacts":[{"ref":"相対パス","version":"対象版"}]}` だけにする。'
+            "artifacts は無ければ省く。",
+        ]
+    lines.append("- 報告には、結論、変更したファイル、検証した内容と結果、残っていることを書く。")
+    return "\n".join(lines) + "\n\n# 依頼\n\n"
+
+
+def finish(db, dispatch, response, code, screen):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = workers.attempt(db, dispatch)
+        if row["state"] not in workers.ACTIVE or row["pid"] != os.getpid():
+            return
+        error = response.error
+        if row["state"] != "stopping" and workers.identity(row) != "running":
+            error = "interrupted"
+        elif row["provider_id"] and row["provider_id"] != response.conversation:
+            error = error or "resume_failed"
+        elif response.conversation:
+            db.execute("UPDATE workers SET provider_id=? WHERE id=?",
+                       (response.conversation, row["worker_id"]))
+        elif not code and response.complete:
+            error = error or "missing_provider_id"
+        data = structured(row["report"] or response.text)
+        result = data.get("result")
+        question = row["question"] or data.get("question")
+        if not isinstance(result, str) or not result.strip():
+            result = None
+        if not isinstance(question, str) or not question.strip():
+            question = None
+        if row["state"] == "stopping":
+            state, error, result, question = "cancelled", None, None, None
+        elif code or error or not response.complete or not (result or question):
+            state = "interrupted" if error == "interrupted" else "failed"
+            error = error or ("nonzero_exit" if code else "missing_result")
+        else:
+            state = "waiting_input" if question else "succeeded"
+        db.execute("""UPDATE dispatches SET result=?,question=?,exit_code=?,token_hash=NULL
+                      WHERE id=?""", (result, question, code, dispatch))
+        if state in ("waiting_input", "succeeded") and isinstance(data.get("artifacts"), list):
+            for artifact in data["artifacts"]:
+                if isinstance(artifact, dict) and isinstance(artifact.get("ref"), str):
+                    db.execute("INSERT INTO artifacts VALUES(?,?,?)",
+                               (dispatch, artifact["ref"], str(artifact.get("version", ""))))
+        workers.transition(db, row, state, error)
+    screen.show("end", state, error, question or result, workers.HINTS.get(error))
+
+
+def terminate(process):
+    # Only a still-owned, unreaped process group. Never signal a PID from SQLite.
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        except ProcessLookupError:
+            pass
+
+
+def execute(db, row, title, response, token, interrupted, screen):
+    adapter = providers.ADAPTERS[row["provider"]]
+    env = dict(os.environ, MEME_WORKFLOW_DISPATCH=row["id"], MEME_WORKFLOW_TOKEN=token)
+    project = store.project_by_id(db, row["project_id"])
+    args = (workers.command_prefix(project, row["provider"])
+            + adapter.command(row["mode"], row["model"], row["provider_id"]))
+    prompt = preamble(row, title) + row["prompt"]
+    if workers.check_directory(project, row["cwd"]) != (row["cwd"], row["checkout"]):
+        response.error = "directory_changed"
+        return None
+    if row["mode"] not in providers.probe(row["provider"])["modes"]:
+        response.error = "unsupported"
+        return None
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        current = workers.attempt(db, row["id"])
+        if interrupted.is_set() or current["state"] != "running" or current["pid"] != os.getpid():
+            response.error = "interrupted"
+            return None
+        process = subprocess.Popen(args, cwd=row["cwd"], env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        db.execute("UPDATE dispatches SET child_pid=? WHERE id=?", (process.pid, row["id"]))
+    diagnostics = []
+
+    def stderr():
+        for line in process.stderr:
+            reason = providers.failure(line)
+            if reason != "provider_error":
+                diagnostics[:] = [reason]
+
+    def write():
+        try:
+            with process.stdin:
+                process.stdin.write(prompt.encode())
+        except BrokenPipeError:
+            pass
+
+    def read():
+        for line in process.stdout:
+            try:
+                event = json.loads(line)
+                adapter.consume(response, event)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                response.error = "invalid_output"
+                continue
+            screen.show("event", row["provider"], event)
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (read, write, stderr)]
+    try:
+        for thread in threads:
+            thread.start()
+        while process.poll() is None:
+            if interrupted.wait(0.15):
+                response.error = "interrupted"
+                break
+            fresh = workers.attempt(db, row["id"])
+            if fresh["state"] == "stopping" and fresh["pid"] == os.getpid():
+                break
+    finally:
+        terminate(process)
+    for thread in threads:
+        thread.join(2)
+        if thread.is_alive():
+            response.error = "incomplete_stream"
+    if diagnostics and (process.returncode or response.error):
+        response.error = diagnostics[0]
+    return process.returncode
+
+
+def main(dispatch):
+    db = store.connect()
+    interrupted = threading.Event()
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: interrupted.set())
+    pane = os.environ["TMUX_PANE"]
+    token = secrets.token_hex(32)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = workers.attempt(db, dispatch)
+        if row["state"] == "stopping" and not row["pid"]:
+            workers.transition(db, row, "cancelled")
+            return
+        if row["state"] != "starting" or row["pid"]:
+            return
+        db.execute("UPDATE dispatches SET pid=?,pane=?,token_hash=? WHERE id=?",
+                   (os.getpid(), pane, hashlib.sha256(token.encode()).hexdigest(), dispatch))
+        if workers.identity(workers.attempt(db, dispatch)) != "running":
+            workers.transition(db, row, "failed", "runner_identity")
+            return
+        workers.transition(db, row, "running")
+    response = providers.Response()
+    code = None
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    screen = Screen(View(sys.stdout))
+    screen.start()
+    try:
+        providers.output("tmux", "set-option", "-p", "-t", pane, "@mw_dispatch", dispatch)
+        providers.output("tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on")
+        topic = db.execute("SELECT title FROM contexts WHERE id=?", (row["context_id"],)).fetchone()[0]
+        screen.show("head", row["title"] or topic, row["mode"], row["prompt"], dispatch, row["cwd"])
+        code = execute(db, row, topic, response, token, interrupted, screen)
+    except (OSError, store.Error):
+        response.error = "launch_failed"
+    finally:
+        try:
+            finish(db, dispatch, response, code, screen)
+        finally:
+            screen.close()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

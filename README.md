@@ -1,1 +1,758 @@
 # meme-workflow
+
+Project と、その中の Claude Code セッションを1つの画面で管理する。
+
+- どの Project で、どの Claude Code セッションが、何をしているかを一覧する
+- セッションごとの目的を md(Note)に持ち、画面で見て直す
+- 選んだセッションの本物の tmux ペインを同じ画面に出し、そのまま入力する
+
+端末の窓は1枚にして、セッションの切り替えをこの画面で行う使い方を想定している。tmux セッションは裏側の置き場所で、一覧には出ない。
+
+同じ Project で複数の話題を扱い、親との対話から調査や修正を担当に任せるためのローカル CLI と tmux 管理画面。
+ユーザは親セッションとだけ話す。調査・実装・検証は裏の担当が行い、終わると親を起こす。
+話題ごとに発言、仮説、根拠、訂正と試行結果を残す。親が交代しても、必要な記録だけを読み直せる。
+meme-gtd の番号は任意の参照。MCP 接続、常駐サービス、専用の API キーは不要。
+
+## 最初の設定
+
+Python 3.9 以上で、チェックアウトしたディレクトリから実行する。動作時の依存は Python 標準ライブラリだけ。
+TUI と独立 Worker には tmux と利用する製品の CLI が必要。各製品の認証と利用権限はその環境のものを使う。
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -e .
+# fish でこのターミナルに反映する
+source .venv/bin/activate.fish
+meme-workflow doctor --json
+meme-workflow skills install --agent both --dry-run
+meme-workflow skills install --agent both
+```
+
+fish の別のターミナルでも使うには、PATH にある `~/.local/bin` に `.venv/bin/meme-workflow` へのリンクを置く。既存のコマンドがある場合は `type -a meme-workflow` で先に確認する。
+`.venv/bin/python -m pip list --editable` で参照先がこのチェックアウトになっているか確認できる。
+親のシェルからも同じ meme-workflow が PATH 上に見えるようにする。
+一方だけなら both を claude または codex に替える。導入先は Claude の `~/.claude/skills/` と Codex の `~/.agents/skills/`。
+手編集や同名の別 skill があれば競合箇所を確認する。全体設定や hook は自動変更しない。
+
+### プロジェクトを作成する
+
+**メインフォルダを1つ選ぶだけで登録できる。** サブフォルダは任意で、後からいくつでも追加できる。
+
+1. tmux 内で `meme-workflow` を開き、**Shift + n** を押す。小文字の `n` は Claude Code の起動に使う。
+2. カーソルのあるメインフォルダ欄(Primary folder)を `Ctrl-u` で空にして、作業するフォルダを入力する。例えば `~/work/demo` と入力すると、名前(Name)に `demo` が入る。
+3. `Enter` でサブフォルダ欄(Additional folders)へ進む。名前を変えるときは `↑`、説明(Description)とモデル(Model)を入れるときは `↓` で移る。
+4. サブフォルダの最後の空欄(Add folder)で **Enter** を押して保存する。登録時に Claude Code は起動しない。
+
+コマンドで登録する場合は、メインフォルダに移動して次を実行する。以降は `demo` という名前で登録した例を使う。
+
+```sh
+meme-workflow project add "$PWD" --name demo
+meme-workflow project current --json
+```
+
+### 更新版を既存の管理画面に反映する
+
+管理画面を表示したまま、もう一度 `meme-workflow` を実行する。tmux の `:` からなら次のとおり。
+
+```tmux
+run-shell "~/.local/bin/meme-workflow"
+```
+
+動いている一覧のコードがいまのソース(パッケージの `*.py`)と違えば、左の一覧だけをその場で新しいコードに入れ替える。同じなら何も入れ替えない。
+端末は管理画面に居続け、選んでいた Project と行、右に出しているペインとその中のプロセス、フォーカスはそのまま残る。
+保存前のフォーム、番号や y/n を選んでいる途中の操作、NOTE のスクロール位置は引き継がない。フォームは先に保存するか Esc で取り消し、`e` で開いた Note のエディタも先に閉じる。
+
+`meme-workflow reload` は、ソースが同じでも一覧を入れ替える。管理画面を表示していても、別のペインからでも実行できる。
+左のペインが管理用の一覧だと確認できないときは入れ替えない。新しいコードの一覧がエラーで落ちたときは、エラーを左のペインに残す。直してからもう一度 `meme-workflow` を実行すると起動し直す。
+
+## 親を開いて一度差し戻す
+
+**Claude Code** では tmux 内で `meme-workflow` を実行し、Project 行で **p** を押す。
+親に `Worker の再開方法を調べて。変更はまだしないで` と伝える。親は担当を起動して発言を終え、担当が終わると起きて結果を読み、報告する。
+親を選び直すときも p を使う。CLI では `meme-workflow parent open --project demo`。
+別の親を開くときは `--new`、話題を結び付けるときは `--context ID` を付ける。
+親は、Project の窓のシェルに `MEME_WORKFLOW_PARENT_ID=… claude --session-id …`(再開時は `--resume …`)を打ち込んで起動する。シェルで `claude` を関数にしていれば、それを通る。Claude Code が終わると、[窓も閉じる](#claude-code-が終わった窓)。
+
+### 親への指示
+
+親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker には渡さない。
+再開(`r` と、前の親を開き直す `p`)では、Claude Code が会話の最初に記録したシステムプロンプトを使い続けるので、引数の指示は届かない。その分と、手で起動したセッションには、[hook](#任意の-hook) が1回だけ渡す。
+
+### 担当が終わったとき
+
+担当が完了・質問・失敗・停止・中断したとき、または状態を確認できないとき、親の入力欄に次の1行を打ち込んで送る。
+
+```
+[meme-workflow] 担当「再開に使う ID を調べる」が完了しました。meme-workflow worker result <ID> で確認してください
+```
+
+- 宛先は `worker start` / `worker send` を呼んだ会話。Claude Code が Bash に渡す `CLAUDE_CODE_SESSION_ID` で決まる。無い環境では `--parent-session セッションID` で指定する。どちらも無ければ知らせない(応答の `parent_session` が null になる)
+- 打ち込むのは、親が発言を待っていて、入力欄が空のときだけ。作業中、入力の途中、承認や質問の画面、コピーモード、画面を読み取れないときは待つ。承認の画面には入力しない
+- 打ち込んだ後、Enter の前にもう一度、宛先と入力欄を確かめる。その間にユーザが文字を入れていれば、Enter を押さずに残す。知らせの1行は、ユーザが送るか消すまで入力欄に残る
+- 送れなかった分は、ユーザの次の発言のときに hook が渡す。親が `worker wait` / `worker result` で先に読んだ分は知らせない
+- 待つのは、親ごとに1つの裏のプロセス(`python -m meme_workflow.wake`)。モデルを呼ばず、窓も出さない。伝えるものが無くなるか、親がいなくなって60秒たつか、12時間たつと終わる
+
+### 別のセッションに引き継ぐ
+
+親に `引き継ぎして` と伝えると、親が指示文を書き、新しいセッションを起動して作業を始めさせる。指示文を貼る操作は要らない。
+新しいセッションは担当ではなく、普通のセッション。一覧では親と同じ階層に並び、報告も質問もそこで直接受ける。元の親には結果が戻らず、終わっても知らせない。画面の選択と、いま居るペインは動かない。
+
+親が実行するコマンドは次のとおり。端末からも使える。
+
+```sh
+meme-workflow session handoff --title '集計の重複を直す' --request-id fix-01 --prompt-file - --json <<'EOF'
+目的: …
+EOF
+```
+
+```json
+{"v": 1, "ok": true, "data": {"session_id": "4b7e…", "title": "集計の重複を直す", "project": "demo", "cwd": "/Users/me/work/demo", "model": null, "pane": "%41", "state": "started", "source_session": "90c1…", "prompt_file": "/Users/me/.local/state/meme-workflow/handoffs/4b7e….md"}}
+```
+
+- `--project NAME`、`--cwd DIR`、`--model MODEL` は省ける。Project と場所は呼んだセッションと同じ、モデルは Project の `default_model` になる。応答の `model` は `--model` で指定した値
+- 指示文は、引き継ぎ元のセッションと、報告と質問をユーザに直接行うことを先頭に付けて、状態の保存先の `handoffs/<新しいセッション ID>.md` に置く。起動の行に入れるのは、そのファイルを読んで始めるという1行だけ
+- 窓は `n` / `f` と同じく `mw-<Project 名>` に作る。Claude Code がセッションとして登録されるまで、最大60秒待つ
+- 起動しなければ `launch_failed`。シェルに最後に出ていた画面を message に入れ、残った窓を閉じる。60秒たっても起動の途中なら `timeout` で、窓は残る。同じコマンドをもう一度実行すると続きを待つ
+- Project のメインフォルダとサブフォルダのうち、起動する場所の外にあって、Claude Code でまだ信頼していないものは渡さない(渡すと、信頼するかを聞かれて始まらない)。渡さなかったことは指示文の先頭に付く
+- 同じ `--request-id` では二つ起動しない。`launch_failed` の後にやり直すときは新しい値にする
+- 一覧の題は、Note の `# 目的` ができるまで `--title` の文になる
+
+**Codex Desktop** では既存のチャットで
+`$meme-workflow-orchestration demo で Worker の再開方法を独立 Worker に調べてもらって。変更はまだしないで`
+と伝える。親は project current、context list、context show で対象を確かめ、会話ごとに話題 ID を保持する。
+Desktop のチャットを外部から操作する機能はない。tmux が使えないときも照会・記録と、環境で許可された標準サブエージェントを使える。
+
+**どちらも**、結果を読んでから「実行中の追加依頼も同じ担当に確認してもらって」と伝える。
+長く参照する調査には独立 Worker を使うよう初回に伝えると、次の手順を試せる。
+以下は親が行う操作を手動で追う例。対象リポジトリで実行し、実際に CLI を使用できる製品を指定する。
+各 ID は直前の JSON の data から取り出す。Codex CLI で試す場合は `--provider claude` を `--provider codex` に替える。
+
+```sh
+field() { python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][sys.argv[1]])' "$1"; }
+CTX=$(meme-workflow context create --project demo --title 'Worker の再開' --json | field context_id)
+printf '%s\n' '追加依頼で以前の会話をどう再開するか。' |
+  meme-workflow context append "$CTX" --kind question --source 'chat:1' --stdin
+first=$(printf '%s\n' 'worker send が再開に使う ID を調べ、コードの場所と対象版を添えて説明して。' |
+  meme-workflow worker start --context "$CTX" --cwd "$PWD" --provider claude \
+    --mode read-only --title '再開に使う ID を調べる' --prompt-file - --request-id check-01 --json)
+WORKER=$(printf '%s' "$first" | field worker_id)
+D=$(printf '%s' "$first" | field dispatch_id)
+meme-workflow worker wait "$D" --timeout 30 --json
+meme-workflow worker result "$D" --json
+meme-workflow events --context "$CTX" --after 0 --json
+```
+
+timed_out が true なら処理は続いている。結果が必要な時点で再び有限時間だけ待つ。
+成功または質問待ちになり、内容を確認してから同じ担当に返す。
+
+```sh
+D2=$(printf '%s\n' '同じ版で実行中に追加依頼した場合も確認して。未確認点も教えて。' |
+  meme-workflow worker send "$WORKER" --title '実行中の追加依頼を調べる' \
+    --prompt-file - --request-id check-02 --json | field dispatch_id)
+meme-workflow worker wait "$D2" --timeout 30 --json
+meme-workflow worker result "$D2" --json
+meme-workflow context show "$CTX" --json
+meme-workflow events --context "$CTX" --json
+```
+
+前の試行は引き続き `worker result "$D"` で読める。結果と対象版を照合し、判断の根拠を context append で記録する。
+議論に反映したイベントの最後の番号を N として `meme-workflow events ack --context "$CTX" --through N` で既読にする。
+親が閉じている間に終わった分は、管理画面から開き直すと、入力欄が空きしだい届く。入力欄から送れなかった分は、次の発言のときに hook が渡す。承認の画面への自動入力、定期的なモデル呼び出し、Task の完了操作は行わない。
+
+## 話題と実行の管理
+
+| 操作（meme-workflow に続ける） | 用途 |
+|---|---|
+| `project list` / `project show NAME` / `project current` | 設定を確認。親との明示的な対応、次に現在地の最長一致を使う |
+| `context list --project NAME` / `context show ID` | 話題を探し、直近の要点と未確認事項を読む。作成時に任意で `--task NUMBER` を指定できる |
+| `context history ID --after N --limit 20` | 要約後や省略範囲の原文を連番で追う |
+| `context append ID --kind KIND --stdin` | UTF-8 で追記。出所は `--source REF`、訂正は `--supersedes ENTRY_ID` |
+| `session list --project NAME` / `session show ID` | 親・担当・従来のセッションを確認 |
+| `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める |
+| `worker list --context ID` / `worker stop DISPATCH_ID` | 担当の確認と試行の停止要求。stopping 中はまだ終了していない |
+| `report --file -` / `ask --file -` | 実行中の担当から結果・質問を記録。書き込みできない場合は最終応答を使う |
+| `skills list` / `skills get orchestration --full` / `skills get orchestration --reference verification` | 導入前でも同梱ガイドを参照 |
+| `doctor` | モデルを呼ばずに実行環境、対応機能、保存先を確認 |
+
+記録の種類は observation、hypothesis、decision、feedback、question、verification、summary。
+AI が人間の発言を整理した記録には元発言への参照を付ける。
+新しいコマンドの `--json` は stdout に v、ok と data または error を持つ JSON を1個返す。成功は 0、入力不正は 2、その他の失敗は 1。
+同じ話題で同一依頼を再送するときは同じ request-id を使い、内容を変えるときは新しいキーにする。
+実行中の追加依頼は busy。再開に失敗したら前回の結果を参照し、別の会話への引き継ぎを判断する。
+
+| `--mode` | できること | Claude Code の起動 | Codex |
+|---|---|---|---|
+| `read-only`(既定) | ファイルを読む | `--restricted`、Read / Glob / Grep、`dontAsk` | sandbox `read-only` |
+| `inspect` | 読む、Bash(git、テスト) | Read / Glob / Grep / Bash、`auto` | 対応しない(`unsupported`) |
+| `edit` | 読む、Bash、ファイルの変更 | 上に Edit / Write を足す、`auto` | sandbox `workspace-write` |
+
+mode を強制できない環境では起動を拒否する。`auto` は Claude Code がコマンドを1つずつ判定する mode で、権限の確認を無効にするものではない。inspect は Edit / Write を持たないが、Bash からの書き込みを OS で止めるものではない。
+担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、質問と報告の返し方を付ける。保存する依頼の本文は元のまま。
+`edit` は、git の本体の checkout では起動を拒否する。worktree を作って `--cwd` に渡す(エラーにコマンドの形が出る)。前に本体で動かした edit の担当への `worker send` も同じ。git 管理外のフォルダでは、そのまま動く。`read-only` と `inspect` は本体でも動く。
+同一 Git 作業ツリーでの並行編集はできない。表示先の変更はアクセス範囲を変えない。
+最終応答を構造化する場合の例は `{"result":"確認した内容","artifacts":[{"ref":"meme_workflow/workers.py","version":"v1"}]}`。質問は `{"question":"確認したい点"}`。
+succeeded は担当が応答を返したことを示す。内容の検証は親が行う。
+
+状態と依頼本文はローカルの `~/.local/state/meme-workflow/` に保存する。
+`MEME_WORKFLOW_STATE_DIR` で変更できる。試験用に `MEME_WORKFLOW_CLAUDE_HOME` を指定すると既定の状態保存先もその配下になる。
+tmux と親から同じ環境を使うこと。依頼や結果には機微な情報が含まれうるため、状態領域や Note を公開しない。
+
+## 画面
+
+左の一覧には、Project ごとにセッションと未処理イベント数が出る。親として開いたセッションには `Parent` が付く。
+セッションの下には、そのセッションがいま任せている担当が、枝・題・状態だけで並ぶ。独立 Worker も標準サブエージェントも同じ形で出る。
+
+```
+オーケストレーションを直す    実装  F:309k  waiting   8s
+├ 通しテスト3本の実行                          succeeded
+├ 担当の画面を読めるようにする                   running
+└ Orca の実装の調査                              running
+```
+
+- 担当の行は、親が何を任せているかを見せるだけで、選べない。右のペインにも出ない。担当の出力を見たいときは、親に聞くか `meme-workflow worker result DISPATCH_ID` を使う。追加の依頼も親に伝える
+- 担当は、起動方法に関係なく、セッションの下に同じ字下げの1階層で並ぶ。担当がさらに使ったサブエージェントは出ない(`h` や `meme-workflow list` でも同じ)
+- 起動した親がその Project の一覧に居ない Worker は、枝を付けずに出る
+- Worker の題は `worker start` / `worker send` の `--title`。無ければ、依頼の最初の意味のある行(先頭の「目的:」は除く)から作る。send で続きを頼むと新しい題に変わる。題を保存していない古い試行は、話題の題で出る
+- 終わった担当(Worker は succeeded / failed / cancelled / interrupted、サブエージェントは done)は、既定では出ない。`h` ですべて出す
+- Worker の会話は、普通のセッションとしては一覧に出ない
+
+一覧を見るだけでは既読にならない。右ペインから一覧に戻るには Ctrl-q を使う。
+
+`meme-workflow` を実行すると、`meme-workflow` という名前の管理用の tmux セッションへ移る(無ければ作る)。中は左右2つのペイン。右の会話の[隣にペインを開く](#会話の隣にペインを開く)こともできる。
+
+```
+┌ LIST / NOTE ────────────┬ SESSION  C-j/C-k: …  back to list: C-q ┐
+│ hr-data-analytics  idle │ ❯                                      │
+│   [lookml] 集計を直す   │                                        │
+│   PR を出す        実装 │                                        │
+│   古い作業        ended │                                        │
+│ meme-workflow      busy │                                        │
+│   管理画面を作る   修正 │                                        │
+│─ NOTE  #1067  実装 ─────│                                        │
+│ # 目的                  │                                        │
+│ 集計を直す              │                                        │
+│ # いまの状況            │                                        │
+│ ...                     │                                        │
+│                         │                                        │
+│ SESSIONS  hr-data-ana…  │                                        │
+│ j/k: move  Enter/i: …   │                                        │
+└─────────────────────────┴────────────────────────────────────────┘
+```
+
+| 場所 | 内容 |
+|---|---|
+| LIST(左の上) | Project と、その下の Claude Code セッション(稼働中と終了済み)、そのセッションが任せている担当 |
+| NOTE(左の下) | SESSIONS と INPUT では、選んだ行の Claude Code セッションの Note。区切り線に Task 番号とステータス、幅に余りがあれば触っている worktree(`wt:名前`)と本体モデル・コンテキスト量(`fable 214k`)、その下に本文(冒頭の `---` の項目は除く)。PROJECTS では、選んでいる Project の設定(区切り線は `─ PROJECT`) |
+| 左の一番下 | 知らせ、いま操作している階層、その階層で使えるキー |
+| SESSION(右) | 選んだ行の本物の tmux ペイン。写しではなく、元の場所から借りてきたペインそのもの。画面の上から下まで使う |
+
+LIST と NOTE は1つのプログラムが同じペインに描いている。NOTE と SESSION は、どちらも一覧で選んでいる行のものが出る。
+
+大きさは画面から決まる。
+
+- 左のペインの幅は画面の4分の1(44〜72桁)。残りが SESSION。画面の幅が変わると合わせ直す
+- 左のペインの中は、一番下の案内を除いた行を LIST 45% : 区切り線 1 行 : NOTE 55% に分ける
+
+NOTE に出るもの:
+
+| 選んだ行 | NOTE |
+|---|---|
+| Note のある Claude Code セッション | Note の本文。`#` で始まる行は太字。収まらないときは区切り線の右端に行の位置(`1-25/48`) |
+| Note の無い Claude Code セッション | `No note yet. Press e to create and edit it.` |
+| Claude Code の無いペイン(シェルなど) | `No Claude Code session`。同じ Project の別のセッションの Note は出さない |
+| 行の無い Project | `No sessions here. Press n to start Claude Code.` |
+
+### 一覧に出るもの
+
+- 第1階層は Project(`projects.json` に書いたもの)。行の右端に、稼働中のセッションの要約(返事待ちが一番長いものの `idle`、無ければ `busy`、それも無ければ `waiting` と経過。ほかにもあれば `+N`)が出る。Worker の会話は、稼働中のセッションが無いときだけ数える
+- 第2階層は、その Project に入る Claude Code セッション。行には、目的(Note の `# 目的` の最初の行。無ければ Claude Code が付けた名前)、`status`、稼働(`busy` / `idle` / `waiting` / `ended`)、その状態になってからの時間が出る
+- `waiting`(水色)は、発言を終えたセッションが起動した Worker(starting / running / stopping)かサブエージェント(`running`)が動いていること。どちらも終わると `idle`(黄色)に戻る。承認や質問の画面で止まっているときは `idle` のまま
+- メインフォルダの下の階層で動いているセッションは、行の先頭に `[client]` のように相対パスが付く
+- 稼働中のセッションは、行の右端(稼働の左)に、本体モデルの頭文字とコンテキスト量が `F:214k` / `O:136k` のように出る。幅が足りなければ量だけ(`214k`)。量が分からないときは出ない
+- コンテキスト量は、次のどちらかのときに赤で出る
+  - `idle` が1時間以上続いていて、10万トークン以上(プロンプトキャッシュが切れていて、このまま発言すると大きな `cache_write` が起きる。`R` で入れ替える目安)
+  - 20万トークン以上(稼働に関係なく)
+- worktree(`<リポジトリ>/.claude/worktrees/<名前>`)を触っているセッションは、題名の後ろに `[wt:名前]` が付く。別のリポジトリの worktree なら `[wt:リポジトリ名/名前]`
+- どの Project にも入らないセッションは `(other)` にまとまる
+- 終了して Note だけ残ったセッションも、その cwd の Project の下に出る。既定では Project ごとに直近3件。`h` ですべて出す
+- Claude Code の無いペイン(開発サーバーなど、コマンドが動いているもの)は、既定では出ない。`a` で出す。何も動いていないシェルは、`a` でも出ない
+- この画面で `n` で作った窓は、Claude Code が起動する前でも、起動に失敗したときも出る
+- 会話の隣に開いたペインは、中で何が動いていても出ない
+- 管理用の tmux セッション自身は出ない
+
+## Project
+
+1つのプロジェクトに、作業の中心となるメインフォルダを1つ登録する。メインフォルダ内のファイルは、それだけでプロジェクトに含まれる。
+
+例えば `~/work/demo` で作業し、必要に応じてその中の `client` と別のリポジトリ `~/work/shared` も使う場合は、次のように登録できる。
+
+```text
+demo
+  メインフォルダ       ~/work/demo
+  サブフォルダ 1       client
+  サブフォルダ 2       ~/work/shared
+```
+
+- **メインだけで使う**　サブフォルダを空のまま保存する。`n` では `~/work/demo` で起動する。
+- **起動場所を増やす**　サブフォルダに `client` を追加する。`n` で `~/work/demo` と `~/work/demo/client` から選べる。
+- **別のフォルダも一緒に使う**　サブフォルダに `~/work/shared` を追加する。このフォルダも同じプロジェクトで管理し、Claude Code には `--add-dir` で渡す。メインの外にあるフォルダは起動場所の選択肢には入らない。
+
+### 画面から追加・編集する
+
+プロジェクト行に移動すると、メインフォルダと登録済みの各サブフォルダが表示される。収まらないときは `J` / `K` でスクロールする。`e` で編集、`Shift + n` で新規作成を開く。
+
+| 項目 | 入力する内容 |
+|---|---|
+| Name(プロジェクト名) | 作成時はメインフォルダ名を自動入力。別の名前にする場合は `Ctrl-u` で消してから入力する |
+| Primary folder(メインフォルダ) | 必須。実在するフォルダを1つ指定する。作成時はこの欄から始まる。`(other)` から追加するときは、選択中のセッションの作業場所が初期値になることがある |
+| Additional folders(サブフォルダ) | 任意。1行に1つ。最後の空欄に入力すると、その下に次の空欄ができる |
+| Description(説明) | 任意。プロジェクトの用途など |
+| Model(モデル) | 任意。小文字の `n` で起動する Claude Code に使用する |
+
+`Tab` でフォルダ名を補完する。メインフォルダでは `/` や `~` で始まらない入力をホームから探す。サブフォルダでは同じ入力をメインフォルダから探す。候補が複数なら共通部分まで補い、候補を表示する。
+
+`↑` と `↓` で項目を移動し、`Backspace` で1文字、`Ctrl-u` で欄全体を消す。サブフォルダを外すにはその行を空にする。サブフォルダの最後の空欄で `Enter` を押すと保存し、`Esc` で変更を取り消す。説明とモデルへは、その空欄から `↓` で移る。モデルで `Enter` を押すと、保存できる空欄に戻る。
+
+既に登録されたメインフォルダや名前、存在しないフォルダは保存できない。名前を変えると Note の `project:` も更新される。設定ファイルに追加したほかの項目は維持される。
+
+### 設定ファイル
+
+Project は `projects.json` に書く。
+
+| 場所 | 条件 |
+|---|---|
+| `~/.config/meme-workflow/projects.json` | 通常 |
+| `$MEME_WORKFLOW_CLAUDE_HOME/projects.json` | 環境変数 `MEME_WORKFLOW_CLAUDE_HOME` があるとき(試験用) |
+
+```json
+{
+  "version": 1,
+  "projects": [
+    {
+      "name": "demo",
+      "root": "~/work/demo",
+      "subdirs": ["client", "~/work/shared"],
+      "default_model": "fable"
+    }
+  ]
+}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `name` | 一覧に出す名前。無ければ `root` のディレクトリ名 |
+| `root` | メインフォルダ（必須、1つ）。`~` を展開し、シンボリックリンクを解決して比べる |
+| `description` | Project の説明。PROJECTS の階層で、フォルダ一覧の下に出る。無くてもよい |
+| `subdirs` | サブフォルダの一覧（任意、複数可）。省略または `[]` ならメインのみ |
+| `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
+| `orchestrator` | 親の provider（既定 claude）と任意の model |
+| `worker` | 担当の provider（既定は親と同じ）、model、max_parallel（既定 2）、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
+
+例えば Project 内に `"worker": {"provider":"codex","max_parallel":2}` を追加できる。担当の起動時は `--provider`、`--model` で指定できる。
+
+担当は利用者のシェルを通らないので、シェルで `claude` を関数にして認証用のコマンドを付けていても、担当には付かない。同じものを `command_prefix` に、製品ごとに書く。秘密の値そのものは書かない。
+
+```json
+{
+  "version": 1,
+  "worker": { "command_prefix": { "claude": ["my-auth-wrapper", "exec", "--"] } },
+  "projects": []
+}
+```
+
+### Project の範囲
+
+メインフォルダと、そこに含まれないサブフォルダが対象になる。`n` と `r` では、起動場所を含まない対象フォルダを Claude Code に `--add-dir` で渡す。
+
+- セッションは cwd で振り分ける。cwd が範囲のどれかと同じか、その下にある Project のうち、一致したディレクトリが一番長いものに入る(入れ子の Project では内側が勝つ。同じ長さなら `projects.json` で先に書いたほう)
+- メインフォルダの外で動いているセッションは、行の先頭に `[shared]` のようにそのディレクトリ名が付く
+- cwd は、稼働中なら `~/.claude/sessions/*.json` の `cwd`、終了済みなら Note の冒頭の `cwd:`、それも無ければ会話記録(`~/.claude/projects/*/<セッション ID>.jsonl`)から取る
+- ファイルが無ければ Project は空で、すべて `(other)` に入る
+- JSON として読めないとき、`root` が存在しないとき、名前が重なるときは、画面の下に警告を出して動き続ける(読めないときは Project を空として扱う)
+- 一覧は動いている間もファイルを読み直す。書き換えると1秒ほどで反映される
+
+`project add` で指定できるのはメインフォルダと名前。説明、モデル、サブフォルダは画面の `e` から、または設定ファイルで追加できる。
+
+## 操作
+
+操作する階層は3つ。同じキーが、階層ごとにその階層のものに対して効く。
+
+```
+PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
+    ◀──────q──────          ◀───── Ctrl-q ─────
+    ─────────────────i─────────────────▶
+```
+
+| キー | PROJECTS | SESSIONS |
+|---|---|---|
+| `j` / `k` | 一覧の次 / 前の行へ(Project の行もセッションの行も区別しない。担当の行は飛ばす。Project の行に来たら PROJECTS、セッションの行に来たら SESSIONS) | 同左 |
+| `Enter` | SESSIONS へ | 右のペインに入って入力する |
+| `i` | 右のペインに入って入力する | 右のペインに入って入力する |
+| `q` | 管理用のセッションを離れ、直前の tmux セッションへ戻る | PROJECTS へ戻る |
+| `p` | 最後に選んだ親を開く。いなければ作る | 親の行ならその親に切り替える |
+| `n` | その Project で Claude Code を新しく起動する | 同左 |
+| `x` | — | Claude Code セッションを、この画面で起動した窓ごと閉じる(それ以外の行ではペインを閉じる) |
+| `e` | Project の設定を直す | Note を `$EDITOR` で開く |
+| `r` | — | 終了したセッションを再開する |
+| `f` | — | 分岐(fork)。元のセッションを残したまま、その Note を引き継ぐ新しいセッションを起動する |
+| `R`(Shift + r) | — | 入れ替え(rotate)。稼働中のセッションを閉じて、その Note を引き継ぐ新しいセッションを起動する |
+| `o` | — | そのペインへ画面ごと切り替える |
+| `m` | — | セッションを別の Project の下へ移す(表示上の所属だけ) |
+| `N` | 新しい Project を足す | 同左 |
+| `h` | 終了済みを、直近3件だけ / すべて で切り替える。終わった担当は すべて のときだけ出る | 同左 |
+| `a` | Claude Code の無いペイン(コマンドが動いているもの)を、出さない / 出す で切り替える | 同左 |
+| `J` / `K` | NOTE を1行ずつ送る / 戻す | 同左 |
+| `Ctrl-d` / `Ctrl-u` | NOTE を半分ずつ送る / 戻す | 同左 |
+| `Ctrl-j` / `Ctrl-k` | 次 / 前の Project へ | 次 / 前の Project へ |
+| prefix の後に `t` / `e` / `s` / `v` | 会話の隣に tig / vim / シェルを開く([詳しく](#会話の隣にペインを開く)) | 同左 |
+| prefix の後に `h` / `j` / `k` / `l` | 左 / 下 / 上 / 右のペインへ移る([prefix の後のキー](#prefix-の後のキー)) | 同左 |
+
+- `x` は確認が出る。`y` で確定、それ以外で取り消し
+- `g` / `G` で一覧の先頭 / 末尾の選べる行へ
+- NOTE の送りは、選んでいる行が変わると先頭に戻る
+- 終了済みの行や、tmux の外で動いているセッションの行を選んでいる間は、右には何も出ない
+
+### 新しく作る(`n`)
+
+- メインの中のサブフォルダを登録している場合、`Dir:  [1] . (root)  [2] client` のように起動場所が表示される。`1` はメインフォルダ。番号を押すと起動し、`Esc` で取り消す。
+- 選択肢がメインフォルダだけならそこで起動する。`(other)` ではホームディレクトリで起動する。
+- 窓は、`mw-<Project 名>` という tmux セッション(無ければ作る)に `new-window` で作る。`(other)` は `mw-other`。この名前を利用者が意識する必要はない
+- `n` は、その窓のシェルに `claude`(`default_model` があれば `--model <値>`)を打ち込む。前に `MEME_WORKFLOW_GUIDE=…`、後ろに `--append-system-prompt-file …` が付く([親への指示](#親への指示))。行の最後には、終わった窓を片付けるコマンド(`; python … shells.py …`)が付く
+- 作った窓は右に出て、そのまま中に入る。選んでいる行もその窓に移るので、NOTE にはその窓のもの(Claude Code が起動するまでは `No Claude Code session`)が出る。Claude Code が起動すると、同じ行がそのセッションになる
+- `r` も同じ仕組みで、元の作業ディレクトリの窓を作り、`claude --resume <セッション ID> …` を打ち込む。作業ディレクトリが分からない、または無くなっているセッションは再開しない
+- `mw-*` 以外の tmux セッションで動いている Claude Code も、ペインが分かれば同じように右に出せる
+
+### Claude Code が終わった窓
+
+`n` / `r` / `f` / `R` / `p` と `session handoff` で作った窓は、Claude Code が終わると閉じる。`x`、`R`、中での `/exit`、異常終了のどれでも同じ。右に出していた窓なら、一覧に戻る。
+
+次の窓は閉じない。
+
+- 起動に失敗した窓。エラーが読めるように、シェルのまま一覧に残る。`x` か、中で `exit` を打つと閉じる。起動を一覧が見届ける前に終わったものと、見届けてから5秒のうちに異常終了したものを、失敗として扱う
+- 利用者が自分で開いた窓やペイン。その中で `claude` を起動して終わっても閉じない
+- Claude Code が終わって3秒たっても、ほかのプロセスがその端末で動いている窓
+- Claude Code を `Ctrl-z` で止めてシェルに戻った窓や、終わる前に次の行を打ってあった窓
+
+残った窓は、起動に失敗したものを除き、何も動いていない間は一覧に出ない。
+窓を閉じると tmux セッションごと消える場合、それを直接映している端末(`o` で移ったとき)は、先に管理画面へ移す。
+
+### 分岐(`f`)と入れ替え(`R`)
+
+作業の途中で、Note の文脈だけを引き継いだ新しい Claude Code セッションを起動する。Task 番号の無いセッション(調査、PR 起点の作業)でも、Note の無いセッションでも使える。
+
+| キー | 元のセッション | 使いどころ |
+|---|---|---|
+| `f` | 残す(稼働中でも終了済みでもよい) | ここから別のセッション(別のモデルの作業者、別件の窓口)に切り出す |
+| `R` | 閉じる(Note は残る)。稼働中のセッションだけ。終了済みでは `r` か `f` を案内する | 数時間〜数日空いて大きくなったセッションを、Note だけ引き継いだ新品に入れ替える(キャッシュ切れの大きな `cache_write` を避ける) |
+
+- 押すと、左の一番下に `Model:  [1] default (fable)  [2] fable  [3] opus  [4] sonnet   Esc: cancel` と出る。`1` か `Enter` で Project の既定(`default_model`。無ければ Claude Code の既定で、`--model` を付けない)、`2`〜`4` でそのモデル。`Esc` で取り消し。選んでいる間、ほかのキーは受けない
+- 起動する場所は、元のセッションの cwd(分からない、または無くなっていれば Project の `root`。`(other)` ではホームディレクトリ)。`subdirs` のある Project でも、ディレクトリは選ばせない
+- 窓は `n` と同じく `mw-<Project 名>` に作り、右に出して中に入る。打ち込むコマンドは `claude '<引き継ぎの文>' --append-system-prompt-file … [--model <モデル>] [--add-dir ...]`(`--add-dir` は後ろの引数をいくつでもディレクトリとして取るので、文はオプションより前に置く)
+- 引き継ぎの文は1行。Note の中身は埋め込まず、元のセッションの Note のパスを渡して読ませる。Task 番号と worktree が分かっていれば末尾に添える
+
+  ```
+  前セッション <ID> から分岐した新しいセッション(元のセッションは別に残っている)。引き継ぎ元の Note <パス> を読んで文脈を引き継ぎ、このセッションの Note を作成して、状況を簡潔に確認してから指示を待ってください。(task: #1099, worktree: fix-agg)
+  ```
+
+- Note の無いセッションでは、Note が無いことと、分かっていること(会話記録のパス、cwd、worktree)だけを渡す
+- `R` を作業中(`busy`)のセッションで押すと、知らせの行が `Rotate (busy) = close it, ...` になる
+- `R` は、元のセッションを閉じられなかったとき、終了シグナルを送って 5 秒待ってもプロセスが終わらないときは、新しいセッションを起動しない(2つ同時に動かさない)。後者は、終了した後にその行で `f` を押す
+- 元のセッションが Note の `project:` で Project に入っていた(cwd だけではその Project に入らない)ときは、新しいセッションが起動した時点で、その Note にも同じ `project:` を書く。新しいセッションも同じ Project の下に出る
+
+### 別の Project へ移す(`m`)
+
+ホームディレクトリなど、Project の外で起動したセッションを、Project の下に出すための操作。
+
+- SESSIONS でセッションの行を選んで `m` を押すと、左の一番下に `Move to:  [1] hr  [2] tools  [0] clear (use cwd)` と出る。番号で決める。`Esc` で取り消し
+- 選んだ名前を、そのセッションの Note の冒頭の `project:` に書く(Note が無ければ雛形から作る)。`task:` / `status:` / `cwd:` と本文は変えない
+- `[0]` を選ぶと `project:` の行を消し、cwd で決まる Project(無ければ `(other)`)に戻る。cwd だけで入る Project を選んだときも、`project:` は書かずに消す
+- 変わるのは表示上の所属だけ。`r`(再開)は元の作業ディレクトリを使う
+- 移した行は選んだままになり、一覧はその行が入った Project に付いていく
+- `project:` に登録に無い名前が書かれている Note は、cwd で振り分けたうえで、NOTE の区切り線に `(unknown project: 名前)` と出る
+
+コマンドでもできる。
+
+```sh
+meme-workflow project assign <セッション ID> <Project 名>
+meme-workflow project clear <セッション ID>
+```
+
+### prefix の後のキー
+
+管理画面の中では、tmux の prefix の後に効くキーは次のものだけになる。ほかのキー(分割、幅の変更、並べ替え、`c`、`z`、`x`、prefix をもう一度、など)は何も起こさず、右のペインにも一覧にも届かない。prefix は利用者の tmux の設定から読み、左の下の案内に出す。
+
+| prefix の後 | 動き | 効く場所 |
+|---|---|---|
+| `t` / `e` / `s` / `v` | [会話の隣に tig / vim / シェルを開く](#会話の隣にペインを開く) | どこでも。開く場所は、いつも会話の隣(右側) |
+| `q` | いまいる隣のペインを閉じる | 隣のペインにいるときだけ。会話と一覧では何も起きない |
+| `h` / `j` / `k` / `l` | 左 / 下 / 上 / 右のペインへ移る | どこでも |
+| `[` | コピーモード | 右(会話か、隣のペイン)にいるときだけ |
+
+- 一覧は、マウスのホイールやドラッグでもコピーモードに入らない(入ると、抜けるまで一覧のキーが効かない)
+- ペインの幅は、境界をマウスでドラッグして変える(tmux の `mouse on` のとき)
+- 管理画面の外では、利用者の元の割り当てのまま動く。`t` だけは、そのペインのいまのフォルダで tig を隣に開く(tmux の既定の時計は出ない)
+
+### 会話の隣にペインを開く
+
+prefix の後に次のキーを押すと、選んでいる会話の隣にペインを開いて、その中に入る。一覧にいても、右の中にいても同じ。一覧のペインは分割しない。
+
+| prefix の後 | 開くもの | 向き |
+|---|---|---|
+| `t` | `tig status` | 会話のペインの高さ × 1.5 が幅より大きければ下、そうでなければ横 |
+| `e` | 変更中のファイル(未追跡を含み、vim の swap を除く)を vim で。1つならそのまま、2つ以上なら[左の画面で選ぶ](#vim-で開くファイルを選ぶ) | 同上 |
+| `s` | シェル | 下 |
+| `v` | シェル | 横 |
+
+開くフォルダは4つとも同じで、最初に当てはまったものになる。
+
+1. 隣に開いたシェルの中で押したら、そのシェルのいまのフォルダ
+2. 会話に取り込み前の worktree があれば、その中で、最後に担当を動かしたもの(続きの依頼を出したものも含む)
+3. 無ければ、会話を始めたフォルダ
+
+ほかの worktree を見たいときは、`s` か `v` でシェルを開いて `cd` し、その中で `t` や `e` を押す。
+
+取り込み前の worktree は、その会話が `worker start` / `worker send` で動かした担当の作業フォルダから求める。フォルダが残っているリンク worktree で、担当が動いている、未コミットの変更がある、本体に出ているブランチに入っていない commit がある、のどれかに当たるもの。
+
+- ペインの上の枠に、開いたものと場所とブランチが出る。`tig   meme-workflow / wt:fix-agg (fix-agg)`、本体なら `tig   meme-workflow (main)`。開いた時点のもの
+- `q` / `:q` / `exit` で終わるか、prefix の後の `q` で閉じるとペインごと消え、会話が元の大きさに戻る
+- 別の会話へ移ると一緒に裏へ回り、戻ると、プロセスを保ったまま同じ配置で並ぶ。管理画面を離れたときも同じ
+- 会話が終わると、隣のペインも閉じる。中で動いているコマンドも終わる
+- 一覧に行は増えない
+- git 管理外のフォルダでは tig と vim を開かない。動いていない会話の隣には開かない
+- 開けなかったときは、理由(`Not a git repository`、`No changed files in …` など)が左の下に出る。右にいるときは、端末の一番下の行にも4秒出る(キーを押すと消える)
+- 閉じる確認やモデル選びなど、ほかのことを選んでいる途中と、Note のエディタを開いている間は、開かずに、何の途中かを端末の一番下の行に出す
+
+#### vim で開くファイルを選ぶ
+
+変更中のファイルが2つ以上あるときは、左の画面が一覧から選ぶ画面に替わり、上から `[1] a.py`、`[2] b.py` のように並ぶ。右の中で押したときは、左へ移って選ぶ。
+
+| キー | 動き |
+|---|---|
+| `j` / `k`(`↓` / `↑`)、`g` / `G` | 下 / 上へ動く、先頭 / 末尾へ |
+| `Enter` | 選んでいるものを開く |
+| `1`〜`9` | その番号のものをすぐ開く |
+| `Esc` / `q` | やめる。右の中で押していたなら、会話の中へ戻る |
+| `Ctrl-j` / `Ctrl-k` | やめて、次 / 前の Project へ移る |
+
+選ぶ途中で右のペインへ移っても、選ぶ画面は出たままで、左へ戻ると続きから選べる。選ぶ画面を出したまま prefix の後の `t` / `e` / `s` / `v` を押すと、選ぶのをやめて、そのキーの動きをする。
+
+### 右の中(INPUT)
+
+右のペインに入っている間は、キーはすべてそのセッション(Claude Code やシェル)に届く。次の3つと、[prefix とその後のキー](#prefix-の後のキー)だけは管理画面が受ける。
+
+| キー | 動き |
+|---|---|
+| `Ctrl-q` | 一覧へ戻る(入る前にいた階層へ) |
+| `Ctrl-j` / `Ctrl-k` | 次 / 前の Project へ。移った先でも右の中にいる。移った先に右へ出せるペインが無いとき(終了済みだけの Project など)は、一覧へ戻ってその Project の SESSIONS に居る |
+
+右のペインの上の枠にも同じ案内が出ている。
+
+### Project の切り替え(`Ctrl-j` / `Ctrl-k`)
+
+どの階層でも、次 / 前の Project へ移る。すべての Project を順に巡る(`(other)` も含む)。階層は変わらない(右の中から、ペインの無い Project へ移ったときだけ SESSIONS になる)。移った先では、前に選んでいた行に関わらず、稼働中のセッションの一番上を選ぶ。稼働中のセッションが無い Project では、終了済みの一番上を選ぶ。
+
+### 右のペインの仕組み
+
+- 右のペインは、選んでいる間だけ元の場所から借りている(`tmux swap-pane`)。プロセスも履歴もそのまま
+- 借りている間、元の場所には meme-workflow の置き場のペインが入っている
+- 選択を変えると、前のペインは元の場所へ戻り、新しく選んだペインが右に入る
+- Worker のペインは借りない
+- 管理用のセッションを離れると(`q`、`o`)、借りていたペインは元の場所へ戻る。一覧のプログラムが終了したときも戻す
+- 会話の隣のペインには、どの会話のものかの印を付ける。出していない間は `meme-workflow-side` という tmux セッションに置く。置くものが無くなると、このセッションも消える
+
+### 管理画面が tmux に入れる設定
+
+一覧のプログラムは、起動時に次を tmux に設定する。tmux を再起動すると消え、`meme-workflow` を開くとまた入る。
+
+| 設定 | 範囲 | 内容 |
+|---|---|---|
+| `Ctrl-q`、`Ctrl-j`、`Ctrl-k` | プレフィックス無しのキー | 管理用のセッションの中でだけ上の動きをする。ほかの tmux セッションでは、キーはそのまま届く |
+| `prefix`、`prefix2` | 管理用のセッション | `None`。tmux の prefix の表を使わない |
+| 利用者の prefix のキー | プレフィックス無しのキー | 管理用のセッションの中でだけ、`meme-workflow` という専用のキーの表へ移る。[上のキー](#prefix-の後のキー)だけがそこにある。ほかの tmux セッションでは、元の prefix として動く |
+| `t` | prefix の後のキー | そのペインのいまのフォルダで tig を隣に開く |
+| `pane-mode-changed` の hook | 一覧のペイン | コピーモードに入ったら、すぐ抜ける |
+| ペインの枠の名前 | 管理用のセッションのウィンドウ | `LIST / NOTE` と `SESSION`、戻り方、隣に開いたものの名前を枠に出す |
+
+`~/.tmux.conf` を読み直して prefix や `t` の割り当てが変わっても、管理画面が動いていれば入れ直す。
+
+管理用のセッションの中では、`Ctrl-q`、`Ctrl-j`、`Ctrl-k` は Claude Code やシェルに届かない。
+
+ペインの並びが違う版(`LAYOUT`)で作られた管理用のセッションが残っているときは、`meme-workflow` を実行すると作り直す(一覧のプログラムも新しい版になる)。借りていたペインは先に元の場所へ戻す。並びが同じで一覧のコードだけが違うときは、一覧だけをその場で入れ替える。
+
+## Note
+
+セッションの目的を書く md。meme-workflow のディレクトリの中の `session-notes/<セッション ID>.md` に置く(`~/.claude` の中に置くと、Claude Code が書くたびに確認が出るため)。
+
+```markdown
+---
+task: 1067
+status: 実装
+cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
+---
+# 目的
+ワークフローの PR を出して Task に結ぶ
+
+# やらないこと
+- merge はしない
+
+# いまの状況
+- PR 作成済み、CI 待ち
+```
+
+| 項目 | 内容 |
+|---|---|
+| `task` | meme-gtd の Task 番号。無ければ空 |
+| `status` | 検討 / 計画 / 実装 / 修正 |
+| `project` | 登録済みの Project の名前。書くと、cwd に関係なくその Project の下に出る(ホームディレクトリで起動したセッションを Project に入れるとき)。登録に無い名前は無視する |
+| `cwd` | セッションの作業ディレクトリ。終了した後に、どの Project の下に出すかを決める。無くてもよい(会話記録から探す) |
+| `worktree` | 触っている worktree。名前、または `<リポジトリ>/.claude/worktrees/<名前>` のパス。書くと、会話記録から読み取ったものより優先して一覧と区切り線に出る。無くてもよい |
+| `# 目的` | 最初の行が一覧に出る |
+
+- `e` で開くと、md が無ければ雛形から作る。このとき、分かっている作業ディレクトリを `cwd:` に入れる。既にある Note は書き換えない
+- ユーザも Claude も同じファイルを直す
+- Note に経緯は積まない。20〜30 行以内の、現在のスナップショットに保つ(hook が Claude にそう伝える)
+
+### いまできていないこと
+
+- meme-gtd-workflow の skill は Note を書かない
+
+### 任意の hook
+
+既に登録されていれば、その設定を維持し、二重登録しない。
+
+`hooks/note-sync.py` は、Note を Claude と同期する hook。`UserPromptSubmit` と `PostToolUse` の両方に登録する(同じスクリプトが、標準入力の `hook_event_name` で動きを分ける)。Worker の中では何もしない(Note を作らず、指示も渡さない)。
+
+`UserPromptSubmit`(ユーザの発言のたび):
+
+| Note の状態 | 動き |
+|---|---|
+| 無い | 発言の `cwd` が分かれば、雛形(`cwd:` 付き)を作り、パスと記入の指示(6 行)を渡す。`cwd` が分からなければ作成の指示を渡す(作られるまで毎回) |
+| 雛形のまま(本文に見出しと空行しか無い) | 記入の指示を渡す(記入されるまで毎回)。`e` や `m` が作った雛形でも同じ |
+| 前回渡したときから変わっている | 全文を渡す(人間が `e` / `m` やエディタで、外から書き換えたとき) |
+| 変わっていない | 何も渡さない |
+
+同じ `UserPromptSubmit` で、次の2つも渡す。どちらも失敗したときは何も出さず、ユーザの発言を止めない。
+
+- 親として動く指示。起動時に届いていないセッション(手で起動したものと、再開したもの)に1回だけ。`parent_guide.md` をそのまま読む。書き換えると、次の発言で新しいものをもう1回渡す。対象は、登録済みの Project の中(メインフォルダと、その外にあるサブフォルダ)で動いているセッションと、親として開かれたセッション
+- 入力欄から伝えられなかった担当の知らせ。1つにつき1回。DB が無い・壊れている・使用中(0.3 秒待つ)なら次の発言に回す
+
+`PostToolUse`(`Write` / `Edit` / `MultiEdit` の後):
+
+- Claude が書き換えたファイルがそのセッション自身の Note なら、何も出さずに、渡し済みの印(`session-notes/.state/<セッション ID>` の SHA-256)だけを最新にする。これで、Claude が自分で書いた Note が、次の発言で送り返されない
+- 書き換えたファイルは `tool_input.file_path` で見る。`~`、相対パス(発言の `cwd` から見る)、シンボリックリンクは解決してから比べる
+- ほかのファイル(ほかのセッションの Note を含む)を書き換えたときは、何もしない。Claude の作業中に人間が外から Note を書き換えた分を、次の発言で渡すため
+- matcher に `Bash` を足すと(`"Write|Edit|MultiEdit|Bash"`)、コマンドに Note のファイル名(`<セッション ID>.md`)が出てくる Bash の後にも印を最新にする。Bash のたびに hook が動くので、Claude が Note を Bash で書くことがあるときだけ足す
+
+登録は `~/.claude/settings.json` の `hooks` に、次の2つを足す。`PostToolUse` を登録しないと、Claude が Note を書くたびに、次の発言でその全文が Claude に送り返される。
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "python3 -I ~/projects/meme-workflow/hooks/note-sync.py", "timeout": 10 } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Write|Edit|MultiEdit",
+        "hooks": [ { "type": "command", "command": "python3 -I ~/projects/meme-workflow/hooks/note-sync.py", "timeout": 10 } ] }
+    ]
+  }
+}
+```
+
+## 導入
+
+```sh
+uv tool install --editable ~/projects/meme-workflow   # ~/.local/bin/meme-workflow が入る
+```
+
+`--editable` なので、ソースを変えるとそのまま反映される。動いている一覧に反映するには、管理画面を表示したまま `meme-workflow` をもう一度実行する(「更新版を既存の管理画面に反映する」を参照)。
+
+tmux のキーから開く(`~/.tmux.conf`。未設定):
+
+```tmux
+bind-key g run-shell "meme-workflow"
+```
+
+## コマンド
+
+| コマンド | 内容 |
+|---|---|
+| `meme-workflow` | 管理用の tmux セッションへ移る(無ければ作る)。一覧のコードがいまのソースと違えば、一覧だけを入れ替える。tmux の中で実行する |
+| `meme-workflow reload` | ソースが同じでも、左の一覧をその場で起動し直す |
+| `meme-workflow list` | 一覧をテキストで出す(終了済みはすべて) |
+| `meme-workflow project add <パス> [--name 名前]` | ディレクトリを Project として `projects.json` に足す。名前を省くとディレクトリ名。同じディレクトリ・同じ名前があるとき、ファイルが JSON として読めないときは足さない |
+| `meme-workflow project assign <セッション ID> <Project 名>` | そのセッションを Project の下に出す(Note の `project:` に書く)。`projects.json` に無い名前なら、何も書かずに終了コード 1 |
+| `meme-workflow project clear <セッション ID>` | `project:` を外す。`project assign <セッション ID> --clear` も同じ |
+| `meme-workflow adopt` | 番号だけの名前の tmux セッションを、ディレクトリから付けた名前に変える(ホームは `home`、同名があれば `-2`、`-3`)。一覧の操作からは使わない |
+| `meme-workflow adopt --dry` | 変える前に、新しい名前だけ出す |
+| `meme-workflow path <セッション ID>` | そのセッションの Note のパスを出す |
+
+`ui`、`placeholder` は、管理用のセッションの各ペインが内部で使う。
+
+## 読んでいるもの
+
+| 内容 | 場所 |
+|---|---|
+| Project | `~/.config/meme-workflow/projects.json` |
+| tmux のペイン | `tmux list-panes -a` |
+| Claude Code セッションの稼働(`busy` / `idle`)、ペイン、名前、cwd | `~/.claude/sessions/*.json` |
+| Note | `~/projects/meme-workflow/session-notes/*.md` |
+| 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |
+| サブエージェントの題と状態 | `~/.claude/projects/*/<セッション ID>/subagents/agent-*.meta.json` と、同じ名前の `.jsonl` の末尾 |
+| 会話が動かした担当の作業フォルダ | 状態の保存先の `workflow.db` |
+| 稼働中のセッションの本体モデル、コンテキスト量、触っている worktree | `~/.claude/projects/*/<セッション ID>.jsonl` の末尾 |
+
+Claude Code セッションが動いているかは、`~/.claude/sessions/` に記録があり、その pid のプロセスが生きていることで判断する。
+
+サブエージェントは、`meta.json` の `finished` が真なら終わっている。止められたときや、セッションごと終わったときは、この印が付かない。印が無くても、次のものは終わったとみなす。
+
+- セッションが動いていない、または最後の記録が、いまのプロセスの起動より前(前のプロセスと一緒に終わった)
+- サブエージェントの会話記録が、最後の応答か中断(`[Request interrupted by user]`)で終わっている
+- 記録が6時間進んでいない
+
+会話記録からの読み取り:
+
+- 本体モデルは、最後の assistant メッセージの `message.model`。コンテキスト量は、最後の assistant メッセージの `usage` の `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`。サブエージェントの行は数えない
+- worktree は、直近の tool の入力(ファイルパスやコマンド)にある `<リポジトリ>/.claude/worktrees/<名前>`。Note に `worktree:` があれば、そちらを使う
+- 会話記録は先頭から読まない。末尾 128KB を逆順に見る(大きな tool の結果が続いて `usage` が見つからないときだけ、2MB まで広げる)。結果は(パス、更新時刻、大きさ)ごとに覚えていて、会話記録が変わるまで読み直さない
+- worktree は、読んだ範囲にある一番新しいものを出す(別の worktree に移れば変わる)。サブエージェントの一時 worktree(名前が `agent-` で始まる)は拾わない。Edit / Write が書いている中身(`old_string` / `new_string` / `content` など)に出てくるパスも拾わない
+- 末尾 128KB に worktree が1つも無いときは、その会話記録を初めて読むときに1回だけ、末尾 2MB まで広げて探す(実際の会話記録は1行が大きく、128KB には数ターン分しか入らない)。2回目からは、前に見つけたものを出し続ける
+- worktree の表示が長いときは、先頭を切って後ろの名前を残す(`[wt:…a-interview-evaluations]`)
+
+## 依存
+
+依存は Python 標準ライブラリだけ(Python 3.9 以上)。tmux が必要。隣のペインには git、tig、vim を使う。
+
+## テスト
+
+原本の挙動を検証する `test_compatibility.py`、`test_original_data.py`、`test_original_tui.py` と、追加機能の試験をまとめて実行する。テストには一時ディレクトリ、偽の CLI、隔離した tmux サーバーを使う。
+
+リポジトリのルートから実行する場合
+
+```sh
+python3 -m unittest discover -s tests                          # 単体テスト
+python3 -m unittest discover -s tests -p test_project_form.py  # 1ファイルだけ
+bash tests/e2e.sh                                              # 通しテスト(全部を同時に)
+```
+
+通しテストには、本物の tmux と画面を通さないと確かめられない流れだけを置く。画面の出し分けや入力の検査は単体テストで確かめる。
+
+流れは `tests/e2e/flows/` に1本1ファイルで置く。ファイル名が名前になり、置くだけで集まる。先頭の docstring の1行目が `--list` に出る説明、`run(w)` が中身。
+
+```sh
+bash tests/e2e.sh open launch     # 選んだものだけ
+bash tests/e2e.sh -v open         # 確認を1つずつ出す
+bash tests/e2e.sh --list          # 一覧
+```
+
+通しテストは、`tests/e2e.sh` のあるチェックアウトのコードを動かす。導入済みの `meme-workflow` は使わない。
+1本ごとに一時フォルダ、HOME、tmux サーバー、状態の置き場を分け、`claude` は引数を記録する偽物にする。利用者の `~/.tmux.conf`、シェルの履歴、`~/.claude` は読み書きしない。
+成功、失敗、中断のどれでも、作ったプロセスと一時フォルダを消す。失敗したときは、落ちた確認、期待した値と実際の値、全部のペインの画面を出す。
+
+どのディレクトリからでも実行できる。
+
+```sh
+python3 -m unittest discover -s ~/projects/meme-workflow/tests
+bash ~/projects/meme-workflow/tests/e2e.sh
+```

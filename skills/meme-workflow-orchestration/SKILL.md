@@ -1,0 +1,68 @@
+---
+name: meme-workflow-orchestration
+description: 「調べて」「実装して」「直して」「確認して」「検証して」など、ファイルを開いて進める作業をユーザに頼まれたとき、対象のファイルを開く前に使う。担当からの知らせ(`[meme-workflow]` で始まる1行)が届いたとき、結果への指摘を担当に返すとき、別の会話の続きを始めるとき、「引き継ぎして」「別のセッションにやらせて」と言われたときにも使う。
+---
+
+調査・実装・検証は、対象のファイルを開く前に担当へ渡す。短い質問と小さな確認は親が自分で答える。
+ユーザに、`p`、Worker の起動、コマンド、キー操作、「Worker に任せて」の一言を求めない。
+1回で終わる短い独立作業は標準サブエージェント(opus など。fable と astra は使わない)、同じ担当に続きを頼む作業は Worker に渡す。Worker は次の順で進める。
+
+1. 話題を決める。`meme-workflow project current --json` の name を使い、`meme-workflow context list --project NAME --json` から選ぶ。無ければ `meme-workflow context create --project NAME --title 題 --json`。
+2. 担当を起動する。依頼には、目的、対象の場所と版、許された変更、返してほしい証拠、止まって聞く条件を書く。
+   `--title` には、この回の作業を表す短い題を書く。一覧と知らせに出て、ユーザはこれで、親がいま何を任せているかを知る。話題の題をそのまま使わない。
+
+   ```sh
+   meme-workflow worker start --context ID --cwd 作業場所 --mode inspect --title '再開に使う ID を調べる' \
+     --request-id 新しいキー --prompt-file - --json <<'EOF'
+   依頼
+   EOF
+   ```
+
+   mode は、読むだけなら read-only、git やテストを動かす調査・検証は inspect、ファイルを変える実装は edit。
+   edit は git の本体の checkout では起動しない。下の「ファイルを変えるとき」に従い、worktree を `--cwd` に渡す。
+   応答の parent_session が null なら知らせは届かない。`worker wait DISPATCH_ID --timeout 30` で結果を待つ。
+3. 何を任せたかをユーザに短く伝えて、発言を終える。待ち続けず、定期的に見に行かない。
+4. 担当が終わるか質問で止まると、`[meme-workflow] 担当「題」が…` の1行が届く。ユーザの発言ではない。書かれた `meme-workflow worker result DISPATCH_ID` で読む。
+5. 結果を自分で確かめる。変更は差分と検証結果を照合する。succeeded は「応答が返った」という意味で、正しさは示さない。
+- 足りない、違っている: `meme-workflow worker send WORKER_ID --title 今回の題 --request-id 新しいキー --prompt-file - --json` で同じ担当に返し、3 に戻る。
+  - 質問: 親が答えられるなら同じ `worker send` で答える。ユーザの判断が要るときだけユーザに聞く。
+  - 失敗: 応答の error と hint に従う。
+6. 確かめた結論、変更、検証結果、残りをユーザに報告する。
+
+## ファイルを変えるとき
+
+会話は本体の checkout に置く。相談・調査・検討では worktree を作らない。親は本体のファイルを編集しない。
+
+1. 変えると決まったら、最新の本体のブランチから worktree を作る。1つの依頼に1つ。
+
+   ```sh
+   git -C リポジトリ worktree add -b 名前 リポジトリ/.claude/worktrees/名前 本体のブランチ
+   ```
+
+2. edit の担当を、その worktree を `--cwd` にして動かす。実装中の変更を調べる read-only / inspect も、同じ worktree で動かす。
+3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテストを通す → 親が差分と結果を確かめる → 本体で `git merge --ff-only 名前`。commit と取り込みは、ユーザの指示や Project の決まりに従う。
+4. 取り込んだら `git worktree remove` と `git branch -d` で片付ける。未コミットの変更か、取り込んでいない commit があれば消さない。
+
+## 引き継ぎ
+
+「引き継ぎして」「別のセッションにやらせて」と言われたら、確認を取らず、その場で新しいセッションに渡して始めさせる。指示文をユーザに見せて貼らせない。
+担当への委任は、結果を親が受け取ってユーザに返す作業。引き継ぎは、以後ユーザが新しいセッションと直接話す作業で、親には結果が戻らない。
+
+1. 直前の話題から対象を決める。1つの依頼につき1セッション。依頼が複数なら、その数だけ渡す。
+2. 指示文を書いて渡す。新しいセッションはこの会話を知らない。書く項目は、目的、確かめた事実と再現の仕方、場所(ファイルと行)、直し方の案、守る条件(ユーザの制約、コミットの扱い、並行している作業)、テスト、返すもの。未確認のことは未確認と書く。
+
+   ```sh
+   meme-workflow session handoff --title '集計の重複を直す' --request-id 新しいキー --prompt-file - --json <<'HANDOFF_END'
+   指示文
+   HANDOFF_END
+   ```
+
+   Project と場所は、省けばこのセッションと同じ。別の場所なら `--project NAME --cwd DIR`、モデルは `--model opus`。
+3. 応答の state が started なら、何を渡したかを短く伝えて終える。error なら message に従う。timeout は同じキーでもう一度実行すると続きを待つ。
+
+## 詳しい条件
+
+詳しい条件は `meme-workflow skills get orchestration --reference 名前` で読む。
+担当への頼み方と引き継ぎの指示文の書き方は delegation、検証は verification、指摘への対応は feedback、曖昧な相談は exploration、話題の記録と引き継ぎは context、ほかのコマンドは operations。
+コマンドが動かないときは `meme-workflow doctor --json` で確かめ、標準サブエージェントで続ける。失敗を隠して別の製品や権限に切り替えない。
+Codex Desktop では今のチャットが親になる。知らせは届かないので、`worker wait` か次の発言で結果を読む。

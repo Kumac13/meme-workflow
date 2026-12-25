@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+.venv/
+# 各セッションの Note(データ。コードではない)
+session-notes/

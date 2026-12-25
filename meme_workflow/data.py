@@ -524,6 +524,44 @@ def load_transcript(session_id: str) -> Transcript:
     return info
 
 
+_TALKED = set()     # 利用者の発言を見つけた会話記録のパス。発言は消えないので、2回目からは読まない
+
+
+def _user_talk(raw: bytes) -> bool:
+    """会話記録の1行が、利用者の発言か。tool の結果、Claude Code が足した文(isMeta)、サブエージェントの行は数えない。"""
+    if b'"user"' not in raw:
+        return False
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return False
+    if not isinstance(d, dict) or d.get("type") != "user" or d.get("isMeta") or d.get("isSidechain"):
+        return False
+    message = d.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, list):
+        return any(isinstance(part, dict) and part.get("type") != "tool_result" for part in content)
+    return isinstance(content, str) and bool(content.strip())
+
+
+def has_talk(session_id: str) -> bool:
+    """会話記録に利用者の発言があるか。記録が無ければ偽、あるのに読めなければ真(話している会話を隠さない)。
+
+    最初の発言は記録の先頭の近くにあるので、先頭から見つかるまで読む。
+    """
+    path = transcript_path(session_id)
+    if not path or path in _TALKED:
+        return bool(path)
+    try:
+        with open(path, "rb") as fh:
+            found = any(_user_talk(raw) for raw in fh)
+    except OSError:
+        return True
+    if found:
+        _TALKED.add(path)
+    return found
+
+
 def worktree_label(worktree: str, cwd: str = "") -> str:
     """worktree の短い表示。<repo>/.claude/worktrees/<name> は、cwd がその repo の中なら <name>、外なら <repo 名>/<name>。
 
@@ -1177,6 +1215,7 @@ class Row:
     model: str = ""       # 本体モデルの短い名前(fable / opus / sonnet)。会話記録から。稼働中だけ
     context_tokens: int = 0   # 直近のコンテキスト量(トークン数)。会話記録から。稼働中だけ
     worktree: str = ""    # 触っている worktree の短い表示。Note の `worktree:`、無ければ会話記録から
+    talked: bool = True   # 利用者の発言がある。claude rc が用意しただけの会話では偽
     waiting: bool = False # 発言待ちで、自分が起動したサブエージェントか Worker(sessions.dashboard が入れる)が動いている
 
     @property
@@ -1223,6 +1262,8 @@ def build_rows(ended_subagents: bool = False) -> list:
         )
         # 承認や質問の画面(waiting)は、ユーザの返事が要るので含めない
         row.waiting = d.get("status") in ("idle", "shell") and any(not a.finished for a in row.subagents)
+        # promptedAt は最後の発言の時刻。会話記録に書かれる前でも分かるが、claude -p で始めた会話には無い
+        row.talked = bool(d.get("promptedAt")) or has_talk(sid)
         info = load_transcript(sid)
         row.model = model_short(info.model)
         row.context_tokens = info.context_tokens
@@ -1432,6 +1473,23 @@ def unique_name(base: str, existing) -> str:
     return "%s-%d" % (base, n)
 
 
+def drop_silent(rows: list) -> list:
+    """同じペインに稼働中の会話が2つ以上あるとき、発言のないものを除く。
+
+    claude rc は、利用者が話す会話のほかに、誰も話していない会話を1つ用意しておく。
+    発言のある会話が1つも無ければ、ペインが一覧から消えないように、ID が最小のものを残す。
+    """
+    shared = {}
+    for r in rows:
+        if r.state != "ended" and r.pane:
+            shared.setdefault(r.pane, []).append(r)
+    dropped = set()
+    for group in shared.values():
+        kept = [r for r in group if r.talked] or [min(group, key=lambda r: r.session_id)]
+        dropped |= {r.session_id for r in group} - {r.session_id for r in kept}
+    return [r for r in rows if r.session_id not in dropped]
+
+
 def build_items(panes: list, rows: list, projects=(), keep=None,
                 all_ended: bool = False, plain: bool = False, tasks=None) -> list:
     """Project ごとに、その中の Claude Code セッションをまとめた行の並び。
@@ -1440,6 +1498,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     Note に `project: <登録済みの名前>` があれば、cwd より優先してその Project に入れる。
     Project の中の並びは、稼働中のセッション → 親が並びに居ない担当 → Claude Code の無いペイン → 終了済み(新しい順)。
     親が居る担当は、親のすぐ下に枝を付けて、1階層で並べる。担当が使ったサブエージェントは出さない。
+    同じペインに会話が2つ以上あれば、発言のないものは出さない(drop_silent)。
 
     keep       : {ペイン ID: Project 名}。Claude Code が無くても、その Project の行として出すペイン
                  (管理画面で作ったばかりの窓。claude が起動するまでの間も選んだままにするため)
@@ -1448,6 +1507,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     tasks      : {Worker のペイン ID: Task}。このペインと、そこで動いている会話は、セッションとしては出さない
     """
     keep, tasks = keep or {}, tasks or {}
+    rows = drop_silent(rows)
     by_id = {p.pane_id: p for p in panes}
     by_name = {p.name: p for p in projects}
     children = {p.name: [] for p in projects}

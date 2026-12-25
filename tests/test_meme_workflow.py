@@ -816,6 +816,27 @@ class ProjectItemsTest(unittest.TestCase):
         rows[0].state = "ended"
         self.assertEqual(keys(rows), [(("pane", "%1"), "%1"), alone, (("session", "s2"), None), ended])
 
+    def test_silent_sessions_sharing_a_pane_are_not_listed(self):
+        """claude rc が用意しただけで、誰も話していない会話は行にしない。"""
+        def row(sid, talked, state="idle", pane_id="%1"):
+            return data.Row(session_id=sid, state=state, pane=pane_id, cwd="/w/hr", talked=talked)
+        def listed(*rows):
+            items = data.build_items(self.PANES, list(rows), [HR, TOOLS])
+            return [(i.row.session_id, i.key) for i in items if i.row], data.project_summary(items[1:-1])[0]
+        only = [("s2", ("pane", "%1"))]
+        quiet, talk = row("s1", False), row("s2", True)
+        self.assertEqual(listed(quiet, talk)[0], only)
+        # Project の要約も、話している会話だけのときと同じ
+        self.assertEqual(listed(quiet, talk), listed(talk))
+        self.assertEqual(listed(quiet, talk, row("s3", True))[0], [("s2", ("session", "s2")), ("s3", ("session", "s3"))])
+        # 全部が発言なしなら ID が最小の1行、1つだけなら今までどおり出す
+        self.assertEqual(listed(row("s3", False), quiet, row("s2", False))[0], [("s1", ("pane", "%1"))])
+        self.assertEqual(listed(quiet)[0], [("s1", ("pane", "%1"))])
+        # 別のペイン、ペインの無い会話、終了済みの会話とは比べない
+        for other in (row("s2", True, pane_id="%2"), row("s2", True, pane_id=""), row("s2", True, state="ended")):
+            self.assertEqual([sid for sid, _ in listed(quiet, other)[0]], ["s1", "s2"])
+        self.assertEqual([sid for sid, _ in listed(row("s1", False, pane_id=""), row("s2", True, pane_id=""))[0]], ["s1", "s2"])
+
     def test_note_project_overrides_cwd(self):
         rows = [
             data.Row(session_id="s1", state="idle", name="ホームで起動", cwd="/elsewhere", project="tools"),
@@ -1345,6 +1366,40 @@ class TranscriptTest(Base):
         self.assertEqual(data.load_transcript(LIVE).worktree, wt + "third")
         self.write(BUSY, [usage_line((1, 2, 3), content=tool_use(file_path=wt + "agent-ffff/a.py"))])
         self.assertEqual(data.load_transcript(BUSY).worktree, "")
+
+    def test_rows_know_whether_the_user_has_talked(self):
+        def user(content, **kw):
+            return json.dumps(dict(type="user", message=dict(role="user", content=content), **kw))
+        def talked():
+            row, = data.build_rows()
+            return row.talked
+        self.session(LIVE)
+        self.assertFalse(talked())                                       # 会話記録が無い
+        silent = ['{"type":"session-owner"}', "", '{"type":"user","message":', '{"type":"user","message":null}', user(""),
+                  user("足された文", isMeta=True), user("担当への依頼", isSidechain=True),
+                  user([dict(type="tool_result", content="x")]), usage_line((1, 2, 3))]
+        self.write(LIVE, silent)
+        self.assertFalse(talked())
+        for content in ("始めたい", [dict(type="text", text="始めたい")], [dict(type="image", source={})]):
+            with self.subTest(content=content):
+                data._TALKED.clear()
+                self.write(LIVE, silent + [user(content)])               # 同じ会話に発言が入れば、次に読んだときに変わる
+                self.assertTrue(talked())
+        # 会話記録に書かれる前でも、発言の時刻が記録されていれば分かる
+        data._TALKED.clear()
+        self.write(LIVE, silent)
+        path, = (self.home / "sessions").glob("*.json")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), promptedAt=1)))
+        self.assertTrue(talked())
+
+    def test_unreadable_transcript_counts_as_talk(self):
+        path = self.write(LIVE, ['{"type":"session-owner"}'])
+        self.assertFalse(data.has_talk(LIVE))
+        path.chmod(0)
+        try:
+            self.assertTrue(data.has_talk(LIVE))
+        finally:
+            path.chmod(0o600)
 
     def test_worktree_label(self):
         wt = "/w/hr/.claude/worktrees/fix-agg"

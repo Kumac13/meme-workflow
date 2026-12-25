@@ -173,10 +173,10 @@ class Workflow(unittest.TestCase):
         self.assertIn("Run meme-workflow", self.cli("reload", status=1)["message"])
 
     def test_open_replaces_only_an_outdated_list(self):
-        settings = {"@mw_ui": "%17", "@mw_layout": tui.LAYOUT}
-        pane = data.TmuxPane(tui.MANAGER, 0, 0, "%17", "python", "/", True, 80, 24)
+        settings = {"@mw_ui": "%17", "@mw_placeholder": "%18", "@mw_layout": tui.LAYOUT}
+        panes = [data.TmuxPane(tui.MANAGER, 0, n, "%%%d" % (17 + n), "python", "/", True, 80, 24) for n in (0, 1)]
         with patch.object(tui, "option", side_effect=lambda name: settings.get(name, "")), \
-                patch.object(tui, "raw_panes", return_value=[pane]), \
+                patch.object(tui, "raw_panes", return_value=panes), \
                 patch.object(tui, "tmux", return_value="0\n") as tmux, \
                 patch.object(tui, "tmux_ok", return_value=True) as ok, \
                 patch.object(tui, "replace_ui") as replace:
@@ -188,6 +188,11 @@ class Workflow(unittest.TestCase):
                     self.assertTrue(tui.open_manager())
                     self.assertEqual(replace.called, replaced)
                     ok.assert_called_with("switch-client", "-t", "=" + tui.MANAGER)
+            settings["@mw_source"], tmux.return_value = tui.source_version(), "0"
+            settings["@mw_placeholder"] = "%2"                # 置き場のペインが無くなっている
+            replace.reset_mock()
+            self.assertTrue(tui.open_manager())
+            replace.assert_called_once_with("%17")
             replace.side_effect = store.Error("conflict", "refused")
             with patch("sys.stderr") as stderr:
                 self.assertFalse(tui.open_manager())

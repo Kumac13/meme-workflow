@@ -904,10 +904,20 @@ class Screen:
             self.ws = self.managed[pane_id]["project"]
             self.inner.pop(self.ws, None)
 
+    def pane_row(self, pane_id: str, name=None):
+        """ペインに居る行の (Project の名前, key)。会話が2つ以上居れば、ID が最小のもの。無ければ (None, None)。
+
+        name を渡すと、その Project の中だけで探す。
+        """
+        found = [(c.row.session_id if c.row is not None else "", g.group, c.key) for g, children in self.groups
+                 for c in children if name in (None, g.group) and c.selectable
+                 and c.pane is not None and c.pane.pane_id == pane_id]
+        return min(found)[1:] if found else (None, None)
+
     def select_borrowed(self) -> None:
         """右に出しているペインの行を選ぶ。一覧に出ないペインなら、出るようにする。"""
         pane_id = self.slot.borrowed
-        group = next((g for g, key in self.lines() if key == ("pane", pane_id)), None)
+        group, key = self.pane_row(pane_id)
         if group is None:
             pane = next((p for p in list_panes(self.slot) if p.pane_id == pane_id), None)
             if pane is None:
@@ -915,16 +925,17 @@ class Screen:
             # 一覧から作った窓なら、置いてある tmux セッションの名前で Project が分かる。ほかは作業ディレクトリで決める
             home = next((p for p in self.projects if data.tmux_session_name(p.name) == pane.session), None)
             home = home or data.match_project(pane.path, self.projects)
-            group = home.name if home is not None else data.OTHER
+            group, key = home.name if home is not None else data.OTHER, ("pane", pane_id)
             self.homes[pane_id] = group
         self.ws, self.level = group, SESSIONS
-        self.inner[group] = ("pane", pane_id)
+        self.inner[group] = key
         self.reload()
 
     # --- データ ---
 
     def reload(self):
         shown = self.current()
+        target = shown.row.session_id if shown is not None and shown.row is not None else ""
         self.rows = data.build_rows(self.all_ended)
         self.projects, warnings = data.load_projects()
         if warnings != self.warned:
@@ -953,6 +964,10 @@ class Screen:
             self.ws = names[0] if names else None
             self.level = PROJECTS
         self.keep_shown(shown)
+        now = self.current()
+        if self.confirm is not None and (now is None or now.key != self.confirm
+                                         or target != (now.row.session_id if now.row is not None else "")):
+            self.confirm, self.message = None, "Cancelled"      # 待っている間に、選んでいる行か、その中の会話が変わった
 
     def keep_shown(self, shown) -> None:
         """行を選んでいない Project で、ほかのセッションが増えて並びが変わっても、右に出していた行のままにする。"""
@@ -1033,6 +1048,7 @@ class Screen:
         self.homes[pane_id] = group
         self.inner[group] = ("pane", pane_id)
         self.reload()
+        self.inner[group] = self.pane_row(pane_id, group)[1] or ("pane", pane_id)
 
     def lines(self) -> list:
         """一覧に並ぶ選べる行を、上から順に。(Project 名, 行の key)。Project の行は key が None。"""

@@ -10,6 +10,7 @@ import re
 import shlex
 import time
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -1381,8 +1382,10 @@ class Item:
 
     sub は、親が何を任せているかを見せるだけの行。選べず、ペインも持たない。
 
-    key は、tmux のペインに居る行なら ("pane", ペイン ID)、居ない行(終了済みなど)なら ("session", セッション ID)。
+    key は、tmux のペインに1つだけ居る行なら ("pane", ペイン ID)、居ない行(終了済みなど)なら ("session", セッション ID)。
     ペインで後から Claude Code が起動しても、同じ key のまま session の行になる。
+    同じペインに稼働中の会話が2つ以上あるとき(claude rc の下の会話)は、その全行を ("session", セッション ID) にする。
+    その行にも pane は入れるので、ペインから行を探すときは key ではなく pane を見る。
     """
     kind: str
     key: tuple
@@ -1462,8 +1465,11 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         row.project_warning = "" if known or not row.project else row.project
         return row.project if known else group_of(row.cwd)
 
+    sharing = Counter(r.pane for r in rows if r.state != "ended")      # ペイン ID → そこに居る稼働中の会話の数
+
     def session_item(row, name, pane=None):
-        key = ("pane", pane.pane_id) if pane is not None else ("session", row.session_id)
+        alone = pane is not None and sharing[pane.pane_id] == 1
+        key = ("pane", pane.pane_id) if alone else ("session", row.session_id)
         return Item("session", key, group=name, project=by_name.get(name), pane=pane, row=row,
                     label=subdir_label(row.cwd, by_name.get(name)))
 

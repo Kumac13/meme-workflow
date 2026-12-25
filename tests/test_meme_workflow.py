@@ -804,6 +804,18 @@ class ProjectItemsTest(unittest.TestCase):
                  if i.group == "tools" and i.kind != "project"]
         self.assertEqual((item.kind, item.key, item.row.session_id), ("session", ("pane", "%5"), "s9"))
 
+    def test_sessions_sharing_a_pane_have_their_own_keys(self):
+        """claude rc の下の会話は、すべて同じペインに居る。"""
+        rows = [data.Row(session_id=sid, state=state, pane=pane_id, cwd="/w/hr") for sid, state, pane_id in (
+            ("s2", "idle", "%1"), ("s1", "busy", "%1"), ("s3", "idle", "%2"), ("e1", "ended", "%2"))]
+        def keys(rows):
+            return [(i.key, i.pane and i.pane.pane_id) for i in data.build_items(self.PANES, rows, [HR]) if i.row]
+        alone, ended = (("pane", "%2"), "%2"), (("session", "e1"), None)
+        self.assertEqual(keys(rows), [(("session", "s2"), "%1"), (("session", "s1"), "%1"), alone, ended])
+        # 1つだけになれば、ペインの key に戻る。終了済みの会話は数えない
+        rows[0].state = "ended"
+        self.assertEqual(keys(rows), [(("pane", "%1"), "%1"), alone, (("session", "s2"), None), ended])
+
     def test_note_project_overrides_cwd(self):
         rows = [
             data.Row(session_id="s1", state="idle", name="ホームで起動", cwd="/elsewhere", project="tools"),

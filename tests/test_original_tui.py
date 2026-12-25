@@ -788,6 +788,94 @@ class OriginalScreen(unittest.TestCase):
                 self.assertIn((" SESSIONS  " + ws) if level == tui.SESSIONS else " PROJECTS", frame)
                 self.assertEqual("No more rows" in frame, step == 9)
 
+    def share_pane(self):
+        """%1 に2つ、%2 に1つの会話を置く。%1 では、後ろの行の ID のほうが小さい。"""
+        self.live.purpose = "TALK-A"
+        self.small = data.Row("00000000-0000-0000-0000-000000000000", "idle", name="TALK-B", cwd=str(self.main), pane="%1")
+        self.last = data.Row("00000000-0000-0000-0000-000000000009", "idle", name="TALK-C", cwd=str(self.main), pane="%2")
+        self.rows += [self.small, self.last]
+        for row in self.rows:
+            row.has_note, row.note_text = True, "NOTE-" + row.title
+
+    def test_walk_sessions_sharing_a_pane(self):
+        self.share_pane()
+        marked = []
+        def addstr(y, x, value, attr):
+            if x == 0 and attr & curses.A_REVERSE and value and not value.strip():
+                marked.append(y)                         # 選択表示は、行の全体を反転の空白で塗ってから書く
+            Terminal.addstr(self.window, y, x, value, attr)
+        self.replace(self.window, "addstr", create=True, side_effect=addstr)
+        self.press()
+        for key, title, pane in (("j", "TALK-A", "%1"), ("j", "TALK-B", "%1"), ("j", "TALK-C", "%2"), ("k", "TALK-B", "%1")):
+            with self.subTest(key=key, title=title):
+                self.press()
+                marked.clear()
+                frame = self.press(key)
+                lines = frame.splitlines()
+                self.assertEqual([title in lines[y] for y in marked[-1:]], [True])
+                self.assertEqual(len(marked), 2)         # キーの前と後の2回の描画で、1行ずつ
+                self.assertEqual([t for t in ("TALK-A", "TALK-B", "TALK-C") if "NOTE-" + t in frame], [title])
+                self.assertEqual((self.screen.current().row.title, self.screen.target_pane()), (title, pane))
+        self.press("j", "j")
+        self.assertEqual((self.screen.ws, self.screen.level), ("other", tui.PROJECTS))      # 最下行まで進める
+        # 2行目に使うキーは、2行目の会話に効く
+        edit = self.replace(tui, "edit_note")
+        self.press("k", "k", "e")
+        edit.assert_called_once_with(self.window, self.small)
+
+    def test_pane_selection_picks_the_smallest_session_in_a_shared_pane(self):
+        self.share_pane()
+        self.screen.reload()
+        self.screen.select_pane("main", "%1")
+        self.assertIs(self.screen.current().row, self.small)
+        self.rows[:] = [self.last, self.live, self.small]       # 既定の行を、%1 の会話ではなくする
+        for borrowed, row in (("%1", self.small), ("%2", self.last)):
+            for inside in (False, True):
+                with self.subTest(borrowed=borrowed, inside=inside):
+                    after = self.replacement({}, borrowed, inside)
+                    self.assertIs(after.current().row, row)
+                    self.assertEqual((after.ws, after.target_pane()), ("main", borrowed))
+
+    def test_selection_returns_to_the_default_row_when_sharing_changes(self):
+        self.share_pane()
+        for name, before, chosen, after in (("one to two", [self.last, self.small], self.small, [self.last, self.live, self.small]),
+                                            ("two to one", [self.last, self.live, self.small], self.small, [self.last, self.small])):
+            with self.subTest(name):
+                self.rows[:] = before
+                self.press("g", *"j" * (before.index(chosen) + 1))
+                self.assertIs(self.screen.current().row, chosen)
+                self.rows[:] = after
+                frame = self.press()
+                self.assertIs(self.screen.current().row, self.last)
+                self.assertIn("NOTE-TALK-C", frame)
+                self.press("j")                          # そこから続けて動ける
+                self.assertIs(self.screen.current().row, after[1])
+
+    def test_confirmation_never_reaches_another_session(self):
+        self.share_pane()
+        close = self.replace(tui, "close_session", return_value=True)
+        self.replace(tui, "wait_exit")
+        a, b, c = self.rows
+        for name, steps in (("one to two", ([a], [a, b])), ("two to one", ([a, b], [b])),
+                            ("one to two to other one", ([a], [a, b], [b])), ("replaced", ([a], [b])),
+                            ("default row is another", ([a, c], [c, a, b]))):
+            with self.subTest(name):
+                self.rows[:] = steps[0]
+                self.press("g", "j", "x")
+                self.assertIsNotNone(self.screen.confirm)
+                for rows in steps[1:]:
+                    self.rows[:] = rows
+                    self.screen.reload()
+                self.assertEqual((self.screen.confirm, self.screen.message), (None, "Cancelled"))
+                self.press("y")
+                close.assert_not_called()
+        # 選んでいる会話が変わらなければ、ほかの会話が増えても確認は続く
+        self.rows[:] = [a, b]
+        self.press("g", "j", "j", "x")
+        self.rows[:] = [c, a, b]
+        self.press("y")
+        close.assert_called_once_with(b)
+
     def test_help_is_complete_in_the_left_pane(self):
         """左のペインの幅(44〜72 桁)で、キーの案内が1つも欠けない。h と a の案内は、いまの向きに合わせて変わる。"""
         for width in (44, 50, 72):

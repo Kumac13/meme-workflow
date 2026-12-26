@@ -54,6 +54,11 @@ description: 「調べて」「実装して」「直して」「確認して」�
 4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push から後ろは、片付ける前に、その worktree の edit の担当に続けて頼む。
 5. 取り込んだら `git worktree remove` と `git branch -d` で片付ける。拒まれたら、強制せずユーザに伝える。
 
+## server
+
+server(裏で動かしておく開発サーバーなど)の起動・停止・再起動は `meme-workflow server …` で行い、tmux を直接操作しない。
+対象は `meme-workflow server list --json` の名前(`Project/名前`)で指定する。出力は `meme-workflow server logs Project/名前` で読む。
+
 ## 引き継ぎ
 
 「引き継ぎして」「別のセッションにやらせて」と言われたら、確認を取らず、その場で新しいセッションに渡して始めさせる。指示文をユーザに見せて貼らせない。

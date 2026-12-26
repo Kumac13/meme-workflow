@@ -5,13 +5,14 @@ Project と、その中の Claude Code セッションを1つの画面で管理�
 - どの Project で、どの Claude Code セッションが、何をしているかを一覧する
 - セッションごとの目的を md(Note)に持ち、画面で見て直す
 - 選んだセッションの本物の tmux ペインを同じ画面に出し、そのまま入力する
+- 裏で動かしておく [server](#server) を登録し、状態と出力を見て、起動・停止・再起動する
 
 端末の窓は1枚にして、セッションの切り替えをこの画面で行う使い方を想定している。tmux セッションは裏側の置き場所で、一覧には出ない。
 
 同じ Project で複数の話題を扱い、親との対話から調査や修正を担当に任せるためのローカル CLI と tmux 管理画面。
 ユーザは親セッションとだけ話す。調査・実装・検証は裏の担当が行い、終わると親を起こす。親は作業せず、指示を出し、結果がユーザとのやり取りに沿っているかを確かめる。
 話題ごとに発言、仮説、根拠、訂正と試行結果を残す。親が交代しても、必要な記録だけを読み直せる。
-meme-gtd の番号は任意の参照。MCP 接続、常駐サービス、専用の API キーは不要。
+meme-gtd の番号は任意の参照。MCP 接続、専用の API キーは不要。meme-workflow 自身の常駐サービスも要らない(登録した [server](#server) は、tmux の中で動かす)。
 
 ## 最初の設定
 
@@ -171,6 +172,7 @@ meme-workflow events --context "$CTX" --json
 | `session list --project NAME` / `session show ID` | 親・担当・従来のセッションを確認 |
 | `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める |
 | `worker list --context ID` / `worker stop DISPATCH_ID` | 担当の確認と試行の停止要求。stopping 中はまだ終了していない |
+| `server add` / `list` / `start` / `stop` / `restart` / `logs` / `remove` | [server](#server) の登録と操作 |
 | `report --file -` / `ask --file -` | 実行中の担当から結果・質問を記録。書き込みできない場合は最終応答を使う |
 | `skills list` / `skills get orchestration --full` / `skills get orchestration --reference verification` | 導入前でも同梱ガイドを参照 |
 | `doctor` | モデルを呼ばずに実行環境、対応機能、保存先を確認 |
@@ -276,7 +278,8 @@ NOTE に出るもの:
 - worktree(`<リポジトリ>/.claude/worktrees/<名前>`)を触っているセッションは、題名の後ろに `[wt:名前]` が付く。別のリポジトリの worktree なら `[wt:リポジトリ名/名前]`
 - どの Project にも入らないセッションは `(other)` にまとまる
 - 終了して Note だけ残ったセッションも、その cwd の Project の下に出る。既定では Project ごとに直近3件。`h` ですべて出す
-- Claude Code の無いペイン(開発サーバーなど、コマンドが動いているもの)は、既定では出ない。`a` で出す。何も動いていないシェルは、`a` でも出ない
+- 登録した [server](#server) は、会話とは分けて、一覧の最後の `(servers)` にまとまる
+- Claude Code の無いペイン(登録していない開発サーバーなど、コマンドが動いているもの)は、既定では出ない。`a` で出す。何も動いていないシェルと、登録した server のペインは、`a` でも出ない
 - この画面で `n` で作った窓は、Claude Code が起動する前でも、起動に失敗したときも出る
 - 会話の隣に開いたペインは、中で何が動いていても出ない
 - 管理用の tmux セッション自身は出ない
@@ -347,6 +350,7 @@ Project は `projects.json` に書く。
 | `subdirs` | サブフォルダの一覧（任意、複数可）。省略または `[]` ならメインのみ |
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
 | `orchestrator` | 親の provider（既定 claude）と任意の model |
+| `servers` | 登録した [server](#server) の並び。`server add` が書く |
 | `worker` | 担当の provider（既定は親と同じ）、model、max_parallel（既定 2）、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
 
 例えば Project 内に `"worker": {"provider":"codex","max_parallel":2}` を追加できる。担当の起動時は `--provider`、`--model` で指定できる。
@@ -374,6 +378,52 @@ Project は `projects.json` に書く。
 
 `project add` で指定できるのはメインフォルダと名前。説明、モデル、サブフォルダは画面の `e` から、または設定ファイルで追加できる。
 
+## server
+
+裏で動かしておくもの(開発サーバーなど)を「名前、Project、起動コマンド」の組で登録する。登録は `projects.json` に残り、止めても、マシンを再起動しても消えない。
+
+```sh
+meme-workflow server add mcp --project demo -- env API_URL=http://127.0.0.1:3000 node packages/mcp/dist/index.js
+meme-workflow server start demo/mcp
+```
+
+- `--` の後が起動コマンド。プログラムと引数として、そのまま渡す。パイプや `&&` を使うときは `-- sh -c '…'` にする
+- 動かすフォルダは Project のメインフォルダ。別の場所なら `--cwd DIR` を付ける
+- 普段の端末と同じく、利用者の既定のシェルが設定を読んでから、コマンドを動かす
+- 登録しただけでは起動しない
+
+一覧では、最後の `(servers)` にまとまる。見出しの右には、止まっている数が出る。
+
+```
+ (servers)                            1 stopped
+   demo/api                         running  1d
+   demo/mcp                         running 15h
+   demo/tunnel              stopped (exit 1)  2m
+```
+
+- 状態は `running` か `stopped`。右は、その状態になってからの時間。止まっても行は残る。自分から終わったときは終了コードも出る(シグナルで終わったものは 128 + 番号)。落ちても、自動では起動し直さない
+- 行を選ぶと、右に出力が出る。止まった後も残る。右の中では prefix の後の `[` でさかのぼれる。打ったキーは server に届かない。残るのは tmux の画面の履歴だけで、ファイルには書かない
+
+| `(servers)` の行でのキー | 動き |
+|---|---|
+| `Enter` / `i` | 右の出力に入る |
+| `x` | 止める(y/n) |
+| `r` | 止まっている server を起動する |
+| `R` | 起動し直す(y/n)。止まっていれば起動する |
+
+| コマンド(`meme-workflow server` に続ける) | 内容 |
+|---|---|
+| `add NAME --project PROJECT [--cwd DIR] -- COMMAND...` | 登録する |
+| `list` | 登録したものと、いまの状態 |
+| `start PROJECT/NAME` / `stop PROJECT/NAME` / `restart PROJECT/NAME` | 起動する / 止める / 起動し直す |
+| `start --all` | 「動かしておくもの」で止まっているものを、登録順(`projects.json` に並んでいる順)に起動する |
+| `logs PROJECT/NAME` | 出力を出す |
+| `remove PROJECT/NAME` | 登録を消す。動いていれば消さない。先に `stop` する |
+
+- 起動したものは「動かしておくもの」、`stop` か `x` で止めたものは「自分で止めたもの」として覚える。まだ一度も起動していないものは、`start --all` でも起動しない
+- 止めるときは終了シグナル(SIGTERM)を送り、10秒待つ。終わらなければ、その理由を出し、再起動では新しく起動しない。強制終了はしない
+- 動かす場所は `meme-workflow-server` という tmux セッション。ペインに付けた印で見分けるので、右に出している間も操作できる。tmux を直接操作しない
+
 ## 操作
 
 操作する階層は3つ。同じキーが、階層ごとにその階層のものに対して効く。
@@ -397,7 +447,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 | `r` | — | 終了したセッションを再開する |
 | `f` | — | 分岐(fork)。元のセッションを残したまま、その Note を引き継ぐ新しいセッションを起動する |
 | `R`(Shift + r) | — | 入れ替え(rotate)。稼働中のセッションを閉じて、その Note を引き継ぐ新しいセッションを起動する |
-| `o` | — | そのペインへ画面ごと切り替える |
+| `o` | — | そのペインへ画面ごと切り替える([server](#server) の行では使えない) |
 | `m` | — | セッションを別の Project の下へ移す(表示上の所属だけ) |
 | `N` | 新しい Project を足す | 同左 |
 | `h` | 終了済みを、直近3件だけ / すべて で切り替える。終わった担当は すべて のときだけ出る | 同左 |
@@ -409,6 +459,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 | prefix の後に `h` / `j` / `k` / `l` | 左 / 下 / 上 / 右のペインへ移る([prefix の後のキー](#prefix-の後のキー)) | 同左 |
 
 - `x` は確認が出る。`y` で確定、それ以外で取り消し
+- `(servers)` の行では、`x` / `r` / `R` は [server](#server) を止める / 起動する / 起動し直すキーになる
 - `g` / `G` で一覧の先頭 / 末尾の選べる行へ
 - NOTE の送りは、選んでいる行が変わると先頭に戻る
 - 終了済みの行や、tmux の外で動いているセッションの行を選んでいる間は、右には何も出ない
@@ -539,7 +590,7 @@ prefix の後に次のキーを押すと、選んでいる会話の隣にペイ�
 
 ### 右の中(INPUT)
 
-右のペインに入っている間は、キーはすべてそのセッション(Claude Code やシェル)に届く。次の3つと、[prefix とその後のキー](#prefix-の後のキー)だけは管理画面が受ける。
+右のペインに入っている間は、キーはすべてそのセッション(Claude Code やシェル)に届く([server](#server) には届かない)。次の3つと、[prefix とその後のキー](#prefix-の後のキー)だけは管理画面が受ける。
 
 | キー | 動き |
 |---|---|
@@ -697,6 +748,7 @@ bind-key g run-shell "meme-workflow"
 | Project | `~/.config/meme-workflow/projects.json` |
 | tmux のペイン | `tmux list-panes -a` |
 | Claude Code セッションの稼働(`busy` / `idle`)、ペイン、名前、cwd | `~/.claude/sessions/*.json` |
+| server を「動かしておくもの」か「自分で止めたもの」か | 状態の保存先の `workflow.db` |
 | Note | `~/projects/meme-workflow/session-notes/*.md` |
 | 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |
 | サブエージェントの題と状態 | `~/.claude/projects/*/<セッション ID>/subagents/agent-*.meta.json` と、同じ名前の `.jsonl` の末尾 |

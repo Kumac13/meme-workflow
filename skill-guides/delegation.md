@@ -46,7 +46,8 @@ push、PR の作成と merge、skills install は、親が実行せず担当に�
 発言を終える。担当が終わる・質問する・止まると、親の入力欄が空いているときに `[meme-workflow]` の1行が届く。届いたら `worker result DISPATCH_ID` を読む。
 親が閉じていた間の分は、管理画面から開き直すと、入力欄が空きしだい届く。入力欄が空かなかった分など、送れなかった分は、次の発言のときに hook がまとめて渡す。先に `worker wait` や `worker result` で読んだ分は届かない。
 今すぐ結果が要るときだけ `worker wait DISPATCH_ID --timeout 30` で待つ。timed_out なら続いている。モデルを使った定期的な確認はしない。
-知らせの宛先は、起動した会話(CLAUDE_CODE_SESSION_ID)。応答の parent_session が null なら `--parent-session セッションID` で指定する。
+親が Codex の会話なら、入力欄ではなく `codex queue` で同じ1行が届く。作業中なら、終わってから始まる。
+知らせの宛先は、起動した会話(CLAUDE_CODE_SESSION_ID。Codex では CODEX_SESSION_ID)。応答の parent_session が null なら `--parent-session セッションID` で指定する。
 この1行のほかに、親の入力欄や承認の画面へ自動で入力しない。
 
 止めるときは `worker stop DISPATCH_ID`。unknown は成功扱いにせず、doctor で確かめ、実際のファイルは inspect の担当に確かめてもらう。失敗の hint が変更の確認を求めるときも同じ。

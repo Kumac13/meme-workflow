@@ -1,12 +1,18 @@
 """Codex の会話の行。DB は一時フォルダに作った sqlite、tmux と open は偽物を使う。"""
 from contextlib import closing
+import json
 import os
 import sqlite3
+import subprocess
+import sys
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
 import test_original_tui
-from meme_workflow import codex_threads, data, store, tui, wake
+import test_wake
+from meme_workflow import codex_threads, data, notice, store, tui, wake
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 REFUSED = "Not a Claude Code session"
@@ -234,6 +240,97 @@ class Codex(unittest.TestCase):
             with patch.dict(os.environ, env):
                 self.assertEqual(wake.caller(), sid)
                 self.assertEqual(wake.caller(CHILD), CHILD)
+
+
+class Queue(test_wake.Case):
+    """Codex の親への知らせ。codex は、受け取った引数を記録する偽物にする。"""
+
+    def setUp(self):
+        super().setUp()
+        self.sid = CLI
+        (self.home / "codex").mkdir()
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT)")
+            db.execute("INSERT INTO threads VALUES(?)", (CLI,))
+        (self.home / "bin").mkdir()
+        fake = self.home / "bin/codex"
+        fake.write_text("#!%s\n" % sys.executable + "import json, sys\nfrom pathlib import Path\nhome = Path(%r)\n"
+                        "with open(home / 'calls', 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                        "sys.exit((home / 'fail').exists())\n" % str(self.home))
+        fake.chmod(0o700)
+        for name, value in (("POLL", 0.05), ("RECONCILE", 0.1), ("SETTLE", 0.05), ("GONE", 0.6), ("QUEUE_RETRY", 0.2)):
+            self.patch(patch.object(wake, name, value))
+        self.db = self.connect()
+
+    def calls(self):
+        path = self.home / "calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def queued(self, did, state="succeeded"):
+        return ["queue", "--thread", CLI, "--message", notice.message("題", state, did)]
+
+    def state(self, did):
+        return tuple(self.db.execute("SELECT state,notified FROM dispatches WHERE id=?", (did,)).fetchone())
+
+    def test_each_end_is_queued_once(self):
+        done, asked, other = self.dispatch(self.db), self.dispatch(self.db, "waiting_input"), self.dispatch(self.db, sid=APP)
+        wake.watch(CLI)
+        self.assertEqual(self.calls(), [self.queued(done), self.queued(asked, "waiting_input")])
+        self.assertEqual([self.state(d)[1] for d in (done, asked, other)], ["sent", "sent", None])
+        wake.watch(CLI)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_waits_for_a_running_worker_longer_than_a_missing_parent(self):
+        gone = subprocess.Popen(["sleep", "1.2"])           # GONE より長く動く担当
+        self.addCleanup(gone.kill)
+        threading.Thread(target=gone.wait, daemon=True).start()
+        did = self.dispatch(self.db, "running", pid=gone.pid, pane="%999")
+        with patch.object(wake.workers.providers, "output", return_value="%%999 %d meme_workflow.runner %s" % (gone.pid, did)):
+            wake.watch(CLI)
+        self.assertEqual(self.calls(), [self.queued(did, "interrupted")])
+
+    def test_failure_leaves_the_result_untold(self):
+        did = self.dispatch(self.db)
+        for case in ("fails", "missing"):
+            with self.subTest(case):
+                if case == "fails":
+                    (self.home / "fail").touch()
+                else:
+                    (self.home / "bin/codex").unlink()
+                    os.environ["PATH"] = str(self.home / "bin")
+                wake.watch(CLI)                             # やり直した後、親がいないときと同じく終わる
+                self.assertEqual(self.state(did), ("succeeded", None))
+        self.assertGreater(len(self.calls()), 1)
+        self.assertEqual(wake.remaining(self.db, CLI), [store.project(self.db, "demo")["id"]])
+
+    def test_retry_delivers(self):
+        did = self.dispatch(self.db)
+        (self.home / "fail").touch()
+        thread = threading.Thread(target=wake.watch, args=(CLI,), daemon=True)
+        thread.start()
+        end = time.monotonic() + 5
+        while not self.calls() and time.monotonic() < end:
+            time.sleep(0.02)
+        (self.home / "fail").unlink()
+        thread.join(5)
+        self.assertEqual((self.calls()[-1], self.state(did)[1]), (self.queued(did), "sent"))
+
+    def test_read_by_the_parent_first(self):
+        did = self.dispatch(self.db)
+        row = self.db.execute(notice.SELECT, (CLI,)).fetchone()
+        wake.workers.received(self.db, wake.workers.attempt(self.db, did), CLI)
+        self.assertTrue(wake.enqueue(self.db, row, CLI))
+        self.assertEqual((self.calls(), self.state(did)[1]), ([], "read"))
+
+    def test_other_parents_are_not_queued(self):
+        self.dispatch(self.db, sid=APP)                     # Codex の会話でも、稼働中の Claude Code でもない
+        wake.watch(APP)
+        self.dispatch(self.db)
+        (self.home / "sessions/x.json").write_text(json.dumps(dict(sessionId=CLI, pid=os.getpid(), status="idle", tmux="")))
+        with patch.object(wake, "LIMIT", 0.4), patch.object(wake, "deliver") as deliver:    # Claude Code は入力欄に打ち込む
+            wake.watch(CLI)
+        deliver.assert_called()
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

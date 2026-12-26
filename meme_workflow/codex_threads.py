@@ -39,6 +39,14 @@ def query(name: str, sql: str, values) -> list:
         return db.execute(sql, list(values)).fetchall()
 
 
+def exists(thread_id: str) -> bool:
+    """Codex の会話の ID か。最初の発言をするまで、会話は DB に無い。"""
+    try:
+        return bool(query(STATE_DB, "SELECT 1 FROM threads WHERE id=?", (thread_id,)))
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+
+
 def read_threads(prefixes, ids) -> list:
     """ID の先頭が prefixes のどれかか、ID が ids のどれかの会話。自動審査などの子も含む。"""
     where = ["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids)

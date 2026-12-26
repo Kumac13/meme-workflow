@@ -325,8 +325,9 @@ def reserve(db, args, prompt, parent_session=None):
         model = model or (settings.get("model") if name == default else None) or DEFAULT_MODELS.get(name)
     if isinstance(model, str) and any(word in model.lower() for word in PARENT_ONLY_MODELS):
         raise Error("invalid", "Workers do not run on fable or astra. Choose another model")
-    limit = settings.get("max_parallel", 2)
-    if not isinstance(name, str) or name not in providers.ADAPTERS or type(limit) is not int or limit < 1:
+    limit = settings.get("max_parallel")        # 無ければ上限なし
+    if (not isinstance(name, str) or name not in providers.ADAPTERS
+            or (limit is not None and (type(limit) is not int or limit < 1))):
         raise Error("invalid", "Invalid provider or max_parallel")
     if model is not None and (not isinstance(model, str) or model.startswith("-")):
         raise Error("invalid", "Invalid model")
@@ -353,7 +354,7 @@ def reserve(db, args, prompt, parent_session=None):
                 raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
         if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
             raise Error("conflict", "Checkout already has an editor", True)
-        if sum(r["project_id"] == project["id"] for r in active) >= limit:
+        if limit is not None and sum(r["project_id"] == project["id"] for r in active) >= limit:
             raise Error("busy", "Project parallel limit reached", True)
         if not worker_id:
             worker_id = str(uuid.uuid4())

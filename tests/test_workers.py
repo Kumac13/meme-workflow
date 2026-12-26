@@ -119,6 +119,11 @@ class WorkerCLI(unittest.TestCase):
             {"name": "sample", "root": str(self.root), "worker": {"provider":"claude","model":"opus"}}]}))
         self.cid = self.cli("context", "create", "--project", "sample", "--title", "CLI behavior")["context_id"]
 
+    def limit(self, number):
+        (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [
+            {"name": "sample", "root": str(self.root),
+             "worker": {"provider": "claude", "model": "opus", "max_parallel": number}}]}))
+
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True,
                        env=dict(HOME=str(self.home), PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1"))
@@ -373,7 +378,33 @@ class WorkerCLI(unittest.TestCase):
         (self.home / "release").touch()
         self.wait(row, "interrupted")
 
+    def test_no_limit_unless_configured(self):
+        done = self.start("done", "ok")
+        self.wait(done)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            rows = list(pool.map(lambda k: self.start(k, "slow"), ["1", "2", "3", "4"]))
+        rows.append(self.send(done, "more", "slow"))
+        self.assertEqual(self.query("SELECT count(*) FROM dispatches WHERE state IN ('starting','running')"), 5)
+        for row in rows:
+            self.cli("worker", "stop", row["dispatch_id"])
+            self.wait(row, "cancelled")
+
+    def test_configured_limit(self):
+        self.limit(3)
+        done = self.start("done", "ok")
+        self.wait(done)
+        rows = [self.start(k, "slow") for k in ("1", "2", "3")]
+        self.assertEqual(self.start("4", "slow", error="busy"), "Project parallel limit reached")
+        self.assertEqual(self.send(done, "more", "slow", error="busy"), "Project parallel limit reached")
+        for row in rows:
+            self.cli("worker", "stop", row["dispatch_id"])
+            self.wait(row, "cancelled")
+        for wrong in (0, "3"):
+            self.limit(wrong)
+            self.assertEqual(self.start("wrong", "ok", error="invalid"), "Invalid provider or max_parallel")
+
     def test_races(self):
+        self.limit(2)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             a, b = pool.map(lambda k:self.start(k,"slow",mode="edit",cwd=self.tree), ["same","same"])
         self.assertEqual(a["dispatch_id"], b["dispatch_id"])

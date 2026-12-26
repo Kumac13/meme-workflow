@@ -68,12 +68,12 @@ esac
     def test_text_list_path_and_project_assignment(self):
         self.check_cli("path", self.sid, out=f"{self.note}\n")
         self.add_other()
-        original = f" main\n   [src] CLI の確認  #42 open  ended  [{self.sid}]\n second\n"
+        original = f" main\n   [src] CLI の確認  #42 open  ended  [{self.sid}]\n second\n (servers)\n"
         self.check_cli("list", out=original)
         for clear in (("clear", self.sid), ("assign", self.sid, "--clear")):
             self.check_cli("project", "assign", self.sid, "second",
                            out=f'Session {self.sid} is now shown under "second"\n')
-            self.check_cli("list", out=f" main\n second\n   CLI の確認  #42 open  ended  [{self.sid}]\n")
+            self.check_cli("list", out=f" main\n second\n   CLI の確認  #42 open  ended  [{self.sid}]\n (servers)\n")
             self.check_cli("project", *clear, out=f"Removed the project override of session {self.sid}\n")
             self.assertEqual(self.note.read_text(), self.body)
             self.check_cli("list", out=original)

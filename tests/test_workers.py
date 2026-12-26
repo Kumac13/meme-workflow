@@ -369,10 +369,10 @@ class WorkerCLI(unittest.TestCase):
             if any("running" in line for line in rows):
                 break
             time.sleep(.05)
-        self.assertEqual(rows, [" sample", "   The parent  waiting  [%s]" % sid, "   └ Check the job  running"])
+        self.assertEqual(rows, [" sample", "   The parent  waiting  [%s]" % sid, "   └ Check the job  running", " (servers)"])
         (self.home / "release").touch()
         self.wait(row)
-        self.assertEqual(listed(), [" sample", "   The parent  idle  [%s]" % sid, "   └ Check the job  succeeded"])
+        self.assertEqual(listed(), [" sample", "   The parent  idle  [%s]" % sid, "   └ Check the job  succeeded", " (servers)"])
         self.cli("worker", "result", row["dispatch_id"], extra={"CLAUDE_CODE_SESSION_ID": sid})     # 親が読んだので、知らせる処理も終わる
         for _ in range(100):
             if subprocess.run(["pgrep", "-f", waker], capture_output=True).returncode:

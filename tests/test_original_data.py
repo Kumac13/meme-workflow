@@ -459,7 +459,7 @@ class FailurePaths(Original):
         self.write("projects.json", {"projects": [None, {"name":"demo", "root":"~/work"}]})
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(cli.main(["list"]), 0)
-        self.assertEqual(out.getvalue(), " demo\n")
+        self.assertEqual(out.getvalue(), " demo\n (servers)\n")
         self.assertEqual(err.getvalue(), "meme-workflow: projects.json: entry 1 has no root, skipped\n")
         with patch.object(data, "assign_project", side_effect=OSError("read only")), \
                 contextlib.redirect_stderr(io.StringIO()) as err:

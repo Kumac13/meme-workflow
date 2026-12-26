@@ -114,7 +114,7 @@ class OriginalScreen(unittest.TestCase):
         self.assertEqual(self.screen.level, tui.PROJECTS)
         self.assertIn("No more rows", self.press("k"))
         self.press("G")
-        self.assertEqual(self.screen.ws, "other")
+        self.assertEqual(self.screen.ws, data.SERVERS)
         self.press("g", "a", "j", "j")
         self.assertEqual(self.screen.target_pane(), "%2")
         self.assertIn("No Claude Code session", self.window.text)
@@ -122,11 +122,11 @@ class OriginalScreen(unittest.TestCase):
         self.assertNotIn(("main", ("pane", "%2")), self.screen.lines())
         self.rows.extend(data.Row(str(i), "ended", cwd=str(self.main)) for i in range(5))
         self.press("g")
-        self.assertEqual(len(self.screen.lines()), 6)
+        self.assertEqual(len(self.screen.lines()), 7)
         self.press("h")
-        self.assertEqual(len(self.screen.lines()), 8)
+        self.assertEqual(len(self.screen.lines()), 9)
         self.press("h")
-        self.assertEqual(len(self.screen.lines()), 6)
+        self.assertEqual(len(self.screen.lines()), 7)
 
     def test_live_sessions_keep_their_color_at_every_level(self):
         curses.color_pair.side_effect = lambda n: n << 8
@@ -218,8 +218,8 @@ class OriginalScreen(unittest.TestCase):
         self.assertTrue(rows[0].startswith("   Review") and rows[4].startswith("   Second"), rows)
         # 担当の行は飛ばし、セッションの行だけを動く
         main = [("main", None), ("main", ("pane", "%1")), ("main", ("session", "second"))]
-        self.assertEqual(self.screen.lines(), main + [("other", None)])
-        for keys, key in ((("g", "j"), main[1][1]), (("j",), main[2][1]), (("k",), main[1][1]), (("G", "k"), main[2][1])):
+        self.assertEqual(self.screen.lines(), main + [("other", None), (data.SERVERS, None)])
+        for keys, key in ((("g", "j"), main[1][1]), (("j",), main[2][1]), (("k",), main[1][1]), (("G", "k", "k"), main[2][1])):
             self.press(*keys)
             self.assertEqual((self.screen.ws, self.screen.current().key), ("main", key))
         self.press("g", "j", "\n")
@@ -350,7 +350,7 @@ class OriginalScreen(unittest.TestCase):
 
     def test_tasks_are_never_selected(self):
         self.tree()
-        rows = [("main", None), ("main", ("pane", "%1")), ("other", None)]
+        rows = [("main", None), ("main", ("pane", "%1")), ("other", None), (data.SERVERS, None)]
         self.assertEqual((self.press(), self.screen.lines())[1], rows)
         self.press("h")
         self.assertEqual(self.screen.lines(), rows)
@@ -366,7 +366,7 @@ class OriginalScreen(unittest.TestCase):
         frame = self.press()
         self.assertIn("   Alone", frame)
         self.assertIn("busy", frame.splitlines()[0])        # 要約は、動いている担当から出す
-        self.assertEqual(self.screen.lines(), [("main", None), ("other", None)])
+        self.assertEqual(self.screen.lines(), [("main", None), ("other", None), (data.SERVERS, None)])
         self.assertIn("No sessions in main", self.press("\n"))
         self.assertIn("Nothing to open", self.press("i"))
         self.press("j")
@@ -424,7 +424,8 @@ class OriginalScreen(unittest.TestCase):
         self.panes.append(data.TmuxPane("mw-job-d1", 0, 0, "%7", "python", str(self.main), False, 80, 24))
         self.rows.append(data.Row("talk", "busy", name="Talk", cwd=str(self.main), pane="%7"))
         self.press("a")
-        self.assertEqual(self.screen.lines(), [("main", None), ("main", ("pane", "%1")), ("main", ("pane", "%2")), ("other", None)])
+        self.assertEqual(self.screen.lines(), [("main", None), ("main", ("pane", "%1")), ("main", ("pane", "%2")), ("other", None),
+                                               (data.SERVERS, None)])
         self.assertNotIn("Talk", self.window.text)
 
     def test_text_list_matches_the_screen(self):
@@ -478,7 +479,7 @@ class OriginalScreen(unittest.TestCase):
 
     def test_switch_from_an_ended_row_returns_to_the_first_active(self):
         first, _, ended = self.add_sessions("other", "idle", "busy", "ended")
-        self.press("G")
+        self.press("G", "k")
         self.assertEqual(self.screen.current().key, ended)
         self.press(tui.NEXT_KEY, tui.PREV_KEY)
         self.assertEqual((self.screen.ws, self.screen.level), ("other", tui.SESSIONS))
@@ -486,14 +487,14 @@ class OriginalScreen(unittest.TestCase):
 
     def test_switch_from_the_second_active_returns_to_the_first(self):
         first, second = self.add_sessions("other", "idle", "busy")
-        self.press("G")
+        self.press("G", "k")
         self.assertEqual(self.screen.current().key, second)
         self.press(tui.NEXT_KEY, tui.PREV_KEY)
         self.assertEqual((self.screen.ws, self.screen.current().key), ("other", first))
 
     def test_switch_to_an_ended_only_project_selects_the_first_ended(self):
         first, second = self.add_sessions("other", "ended", "ended")
-        self.press("G")
+        self.press("G", "k")
         self.assertEqual(self.screen.current().key, second)
         self.press(tui.NEXT_KEY, tui.PREV_KEY)
         self.assertEqual((self.screen.ws, self.screen.current().key), ("other", first))
@@ -592,7 +593,7 @@ class OriginalScreen(unittest.TestCase):
         self.assertEqual(shlex.split(self.launch.call_args.args[-1]),
                          ["MEME_WORKFLOW_GUIDE=" + data.guide_env()["MEME_WORKFLOW_GUIDE"], "claude", *data.guide_args(),
                           "--model", "demo", "--add-dir", str(self.home / "shared repo")])
-        self.press("G", "n")
+        self.press("G", "k", "n")
         self.launch.assert_called_with("other", str(self.home / "other"), data.claude_command(None))
 
     def test_unregistered_home_and_new_from_other(self):
@@ -775,18 +776,19 @@ class OriginalScreen(unittest.TestCase):
         top = ("main", tui.PROJECTS, "# main")
         live, done = ("main", tui.SESSIONS, "NOTE-LIVE", "%1"), ("main", tui.SESSIONS, "NOTE-DONE", "")
         lost = (data.OTHER, tui.SESSIONS, "NOTE-LOST", "")
+        servers = (data.SERVERS, tui.PROJECTS, "# (servers)", "")
         self.press()
         for step, (key, (ws, level, note, pane)) in enumerate((
                 ("j", live), ("k", (*top, "%1")), ("j", live), ("j", done),
                 ("j", ("other", tui.PROJECTS, "# other", "%13")), ("j", ("other", tui.SESSIONS, "No note yet", "%13")),
                 ("k", ("other", tui.PROJECTS, "# other", "%13")), ("k", done),
-                ("G", lost), ("j", lost),
+                ("G", servers), ("j", servers), ("k", lost),
                 ("g", (*top, "")),                          # 右は、main で最後に選んだ行(終了済み)のまま
                 ("j", live), ("k", (*top, "%1")), ("\n", live), ("q", (*top, "%1")))):
             with self.subTest(step=step, key=key):
                 frame = self.press(key)
                 self.assertEqual((self.screen.ws, self.screen.level, self.screen.target_pane()), (ws, level, pane))
-                shown = [word for word in ("# main", "# other", "NOTE-LIVE", "NOTE-DONE", "NOTE-LOST", "No note yet") if word in frame]
+                shown = [word for word in ("# main", "# other", "# (servers)", "NOTE-LIVE", "NOTE-DONE", "NOTE-LOST", "No note yet") if word in frame]
                 self.assertEqual(shown, [note])
                 self.assertIn((" SESSIONS  " + ws) if level == tui.SESSIONS else " PROJECTS", frame)
                 self.assertEqual("No more rows" in frame, step == 9)
@@ -995,7 +997,7 @@ class OriginalScreen(unittest.TestCase):
 
     def test_ended_session_without_a_directory_is_not_resumed(self):
         self.live.state, self.live.cwd = "ended", ""
-        self.assertIn("Could not find the directory", self.press("G", "r"))
+        self.assertIn("Could not find the directory", self.press("G", "k", "r"))
         self.launch.assert_not_called()
 
     def test_broken_projects_file_while_running(self):
@@ -1007,13 +1009,13 @@ class OriginalScreen(unittest.TestCase):
         self.screen.draw()
         frame = self.window.text
         self.assertIn("invalid JSON", frame)
-        self.assertEqual([g.group for g, _ in self.screen.groups], [data.OTHER])
+        self.assertEqual([g.group for g, _ in self.screen.groups], [data.OTHER, data.SERVERS])
         self.assertEqual((self.screen.ws, self.screen.level), (data.OTHER, tui.PROJECTS))
         self.assertIn("Review", frame)
         self.assertEqual((self.press("j"), self.screen.target_pane())[1], "%1")
         self.config.write_text(good)
         self.screen.reload()
-        self.assertEqual([g.group for g, _ in self.screen.groups], ["main", "other"])
+        self.assertEqual([g.group for g, _ in self.screen.groups], ["main", "other", data.SERVERS])
 
     def test_process_guard(self):
         kill = self.replace(os, "kill")

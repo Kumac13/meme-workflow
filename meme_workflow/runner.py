@@ -27,8 +27,7 @@ def preamble(row, title):
     if row["mode"] in adapter.TOOL_HINTS:
         lines.append("- " + adapter.TOOL_HINTS[row["mode"]])
     if row["mode"] != "read-only":                             # コマンドを実行できる mode
-        lines.append("- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。"
-                     "報告には、実行したコマンドと結果の要約行(件数、OK / 失敗)を書く。")
+        lines.append("- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。")
     if can_report:
         lines += [
             "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",
@@ -40,7 +39,14 @@ def preamble(row, title):
             '- 完了したら、最終応答を `{"result":"報告","artifacts":[{"ref":"相対パス","version":"対象版"}]}` だけにする。'
             "artifacts は無ければ省く。",
         ]
-    lines.append("- 報告には、結論、変更したファイル、検証した内容と結果、残っていることを書く。")
+    evidence = ["結論と根拠(ファイルと行、該当箇所の抜粋)"]
+    if row["mode"] == "edit":
+        evidence.append("commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)")
+    if row["mode"] != "read-only":
+        evidence.append("実行したコマンドと結果の要約行(テストは件数と OK / 失敗)")
+    evidence.append("依頼のうちやらなかったこと・依頼から外れたこと、残っていること")
+    lines.append("- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: %s。"
+                 % "、".join(evidence))
     return "\n".join(lines) + "\n\n# 依頼\n\n"
 
 

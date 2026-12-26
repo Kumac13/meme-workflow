@@ -1,11 +1,11 @@
 # 担当に渡す
 
-調査・実装・検証は、対象のファイルを開く前に担当へ渡す。短い質問と小さな確認は親が自分で答える。
+親が自分で答えるのは、会話・Note・担当の報告にある情報だけで答えられること。ファイルを開くかコマンドを動かす確認は、小さくても担当に渡す。親が実行してよいコマンドは skill の冒頭にある。
 1回で終わる短い独立作業は標準サブエージェント、後で同じ担当に続きを頼む作業は Worker を選ぶ。両方に同じ作業を出さない。ユーザに依頼票、工程の選択、コマンドやキー操作、子 Task の作成や巡回を求めない。
 
-依頼には「何を知ると判断が変わるか、なぜ必要か、対象版・範囲と資料、許された変更、返す証拠、いったん止まる条件」を書く。実装では試行錯誤を担当に任せ、親は変更と検証結果を読む。Worker は孫 Worker を作れない。
+依頼には「何を知ると判断が変わるか、なぜ必要か、対象版・範囲と資料、許された変更、いったん止まる条件」を書く。実装では試行錯誤を担当に任せ、親は報告を読む。Worker は孫 Worker を作れない。
 
-テストの流し方は、inspect と edit の担当に自動で前置きされる。依頼に書き足さなくてよい。内容は verification にある。
+テストの流し方(inspect と edit のみ)と、報告に入れる証拠は、自動で前置きされる。依頼には、その作業に固有の証拠だけを書き足す。内容は verification にある。
 
 ## 起動
 
@@ -25,7 +25,7 @@ Codex Desktop では親の製品が CLI に伝わらない。worker.provider の
 
 ## worktree と取り込み
 
-会話は本体の checkout に置く。相談・調査・検討では worktree を作らない。親は本体のファイルを編集しない。
+会話は本体の checkout に置く。相談・調査・検討では worktree を作らない。
 
 ファイルを変えると決まったら、最新の本体のブランチから `git -C リポジトリ worktree add -b 名前 リポジトリ/.claude/worktrees/名前 本体のブランチ` で worktree を作り、edit の担当の `--cwd` に渡す。1つの依頼に1つ。続きの修正も同じ worktree で行う。git 管理外のフォルダでは、そのまま edit を動かす。
 実装中の変更を調べる read-only / inspect は、その worktree で動かす。本体で動かすと、変更前のファイルを読む。
@@ -33,11 +33,12 @@ Codex Desktop では親の製品が CLI に伝わらない。worker.provider の
 取り込みは1件ずつ行う。2件目は、1件目を取り込んだ後の本体のブランチに rebase してから始める。
 
 1. 担当が worktree で本体のブランチに rebase し、衝突を直して、テスト全体を1回通し、結果を報告する。
-2. 親が差分と報告にあるテスト結果を照合する。流し直す条件は verification に従う。
-3. 本体で `git merge --ff-only 名前`。できなければ本体が進んでいるので、1 に戻る。
-4. `git worktree remove` と `git branch -d` で片付ける。未コミットの変更か、取り込んでいない commit があれば消さず、ユーザに伝える。
+2. 親が報告を Note と照らす。確かめ方は verification に従う。
+3. 親が本体で `git merge --ff-only 名前`。できなければ本体が進んでいるので、1 に戻る。
+4. 親が `git worktree remove` と `git branch -d` で片付ける。未コミットの変更や取り込んでいない commit があって拒まれたら、強制せず、ユーザに伝える。
 
-commit と取り込みは、ユーザの指示や Project の決まりに従う。
+commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。
+push、PR の作成と merge、skills install は、親が実行せず担当に渡す。その worktree の edit の担当に、worktree を片付ける前に続けて頼む(edit は本体の checkout では起動できない)。PR で取り込むときは、担当が merge と `git fetch` まで行い、親が本体で `git merge --ff-only origin/本体のブランチ` を実行してから片付ける。
 
 ## 渡した後
 
@@ -48,12 +49,12 @@ commit と取り込みは、ユーザの指示や Project の決まりに従う�
 知らせの宛先は、起動した会話(CLAUDE_CODE_SESSION_ID)。応答の parent_session が null なら `--parent-session セッションID` で指定する。
 この1行のほかに、親の入力欄や承認の画面へ自動で入力しない。
 
-止めるときは `worker stop DISPATCH_ID`。unknown は成功扱いにせず、doctor と実際のファイルで確かめる。
+止めるときは `worker stop DISPATCH_ID`。unknown は成功扱いにせず、doctor で確かめ、実際のファイルは inspect の担当に確かめてもらう。失敗の hint が変更の確認を求めるときも同じ。
 authentication の失敗では、応答の hint に従って認証の設定を直す。
 
 ## 担当が返すもの
 
-担当には、担当であること、依頼だけを行うこと、道具の使い分け(Claude のみ)、テストの流し方(inspect と edit のみ)、質問と報告の返し方が自動で前置きされる。依頼に書き足さなくてよい。
+担当には、担当であること、依頼だけを行うこと、道具の使い分け(Claude のみ)、テストの流し方(inspect と edit のみ)、質問と報告の返し方、報告に入れる証拠が自動で前置きされる。
 Bash を使える担当は `report --file -` と `ask --file -`、ほかは最終応答の `{"result":"結論","artifacts":[{"ref":"相対パス","version":"対象版"}]}` か `{"question":"問い"}` で返す。
 
 ## 引き継ぎ

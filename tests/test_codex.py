@@ -249,6 +249,31 @@ class Codex(unittest.TestCase):
                     wait.assert_called_once_with([12])
         self.tmux.assert_any_call("if-shell", "-F", "-t", "%5", "#{m:started*,#{@mw_pane}}", "set-option -p -t %5 @mw_pane 'closing'")
 
+    def test_new_follows_the_provider_of_the_project(self):
+        self.assertIn("No sessions in other. Press n to start Claude Code", self.press("j", "j", "\n"))
+        self.assertIn("n: new claude", self.window.text)
+        settings = json.loads(self.config.read_text())
+        settings["projects"][0]["orchestrator"] = dict(provider="codex", model="gpt")
+        settings["projects"][1]["orchestrator"] = dict(provider="codex")
+        self.config.write_text(json.dumps(settings))
+        self.screen.reload()
+        self.assertIn("No sessions in other. Press n to start Codex", self.press("\n"))
+        self.assertIn("n: new codex", self.window.text)
+        self.press("n")
+        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s'" % TITLE, "Codex")
+        self.launch.reset_mock()
+        self.assertIn("Dir:", self.press("g", "n"))             # 場所の選び方は Claude Code と同じ
+        self.press("2")
+        self.launch.assert_called_once_with("main", str(self.main / "src"), "codex -c '%s' --model gpt --add-dir '%s'" % (
+            TITLE, self.home / "shared repo"), "Codex")
+        self.launch.reset_mock()
+        settings["projects"][0]["orchestrator"] = dict(provider="claude", model="gpt")
+        self.config.write_text(json.dumps(settings))
+        self.screen.reload()
+        self.press("n", "1")
+        project = self.screen.group("main")[0].project
+        self.launch.assert_called_once_with("main", str(self.main), data.claude_command(project, str(self.main)))
+
     def test_parent_opened_in_codex(self):
         self.thread(CLI, name="Fix", cwd="elsewhere")
         self.delegate(("%7", "running", CLI, "Work", False))

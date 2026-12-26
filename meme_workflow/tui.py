@@ -65,19 +65,19 @@ def inside_help(prefix: str = "prefix", server: bool = False) -> tuple:
             "%s then h/j/k/l: move, [: copy" % prefix, "C-j/C-k: next/prev project")
 
 
-def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", server: bool = False) -> tuple:
-    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、選んでいる行が server か。"""
+def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", server: bool = False, new: str = "claude") -> tuple:
+    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、選んでいる行が server か。new は、n で起動するもの。"""
     after = ("%s then t: tig, e: vim, s/v: shell" % prefix, "%s then h/j/k/l: move" % prefix)
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
     if level == PROJECTS:
-        return ("j/k: move", "Enter: sessions", "i: input", "n: new claude",
+        return ("j/k: move", "Enter: sessions", "i: input", "n: new " + new,
                 "e: edit project", "N: new project") + after + toggles + (
             "q: leave", "J/K: scroll note", "C-j/C-k: next/prev project")
     if server:
         return ("j/k: move", "Enter/i: output", "x: stop", "r: start", "R: restart", "N: new project") + after + toggles + (
             "q: back to projects", "C-j/C-k: next/prev project")
-    return ("j/k: move", "Enter/i: input", "n: new claude", "x: close", "e: edit note",
+    return ("j/k: move", "Enter/i: input", "n: new " + new, "x: close", "e: edit note",
             "r: resume", "f: fork", "R: rotate", "o: go there", "m: move project", "N: new project") + after + toggles + (
         "q: back to projects", "J/K: scroll note", "C-j/C-k: next/prev project")
 
@@ -710,9 +710,18 @@ def is_claude_process(pid: int) -> bool:
     return os.path.basename(out.stdout.strip()) == "claude"
 
 
+def starts_codex(project) -> bool:
+    """n で起動するのが Codex CLI か。親の製品の設定(orchestrator の provider)に合わせる。"""
+    return project is not None and project.orchestrator.get("provider") == "codex"
+
+
 def codex_command(project, cwd: str = "", thread_id: str = "") -> str:
-    """Project で Codex CLI を起動するコマンド。thread_id があれば、その会話を再開する。"""
-    return shlex.join(codex.parent_argv(thread_id, "", data.add_dirs(project, cwd)))
+    """Project で Codex CLI を起動するコマンド。thread_id があれば、その会話を再開する。
+
+    新しい会話のモデルは orchestrator の model。default_model は Claude Code のものなので使わない。
+    """
+    model = str(project.orchestrator.get("model") or "") if starts_codex(project) and not thread_id else ""
+    return shlex.join(codex.parent_argv(thread_id, model, data.add_dirs(project, cwd)))
 
 
 def codex_process(pane_id: str) -> int:
@@ -1503,7 +1512,9 @@ class Screen:
         elif self.inside or self.level == PANE:
             help_lines = data.pack(inside_help(self.prefix, on_server), width - 1)
         else:
-            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain, self.prefix, on_server), width - 1)
+            ws = self.group()[0]
+            new = "codex" if ws is not None and starts_codex(ws.project) else "claude"
+            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain, self.prefix, on_server, new), width - 1)
         foot = len(help_lines) + 2
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
         list_h, note_h = data.split_heights(body_h)
@@ -1642,7 +1653,11 @@ class Screen:
         lines, plain = [], False
         if item is None:
             if self.ws is not None:
-                lines = data.wrap(NO_SESSIONS, text_w)
+                ws = self.group()[0]
+                text = NO_SESSIONS
+                if ws is not None and starts_codex(ws.project):
+                    text = text.replace("Claude Code", "Codex")
+                lines = data.wrap(text, text_w)
         elif row is None or row.provider == "codex":
             lines = ["No Claude Code session"]
         elif not row.has_note:
@@ -1721,7 +1736,9 @@ class Screen:
     # --- 新しく作る ---
 
     def start(self, ws) -> None:
-        """Project ws で新しい窓を作り、claude を起動する。root の下の subdirs があれば、先にディレクトリを選ばせる。
+        """Project ws で新しい窓を作り、claude(親の製品が codex の Project では codex)を起動する。
+
+        root の下の subdirs があれば、先にディレクトリを選ばせる。
 
         コマンドは起動する場所が決まってから作る(Project の範囲のうち、その場所の外を --add-dir で渡すため)。
         """
@@ -1734,7 +1751,10 @@ class Screen:
         dirs = data.project_dirs(ws.project)
 
         def launch(cwd):
-            self.launch(ws.group, cwd, data.claude_command(ws.project, cwd))
+            if starts_codex(ws.project):
+                self.launch(ws.group, cwd, codex_command(ws.project, cwd), "Codex")
+            else:
+                self.launch(ws.group, cwd, data.claude_command(ws.project, cwd))
         if len(dirs) == 1:
             launch(dirs[0][1])
         else:
@@ -2115,7 +2135,8 @@ class Screen:
             if data.default_child(children) is not None:
                 self.level = SESSIONS
             else:
-                self.message = "No sessions in %s. Press n to start Claude Code" % ws.group
+                self.message = "No sessions in %s. Press n to start %s" % (
+                    ws.group, "Codex" if starts_codex(ws.project) else "Claude Code")
         elif ch == "e":
             self.start_edit(ws)
         elif ch in ("x", "o", "r", "m", "f", "R"):

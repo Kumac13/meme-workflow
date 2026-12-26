@@ -619,7 +619,28 @@ def context_warning(row, now=None) -> bool:
 # ---------- Project ----------
 
 OTHER = "(other)"          # どの Project にも入らないセッションのまとまり
+SERVERS = "(servers)"      # 登録した server のまとまり。一覧の最後に出す
 RECENT_ENDED = 3           # Project ごとに、既定で出す終了済みセッションの数
+
+
+@dataclass
+class Server:
+    """Project に登録した server。command までが登録の内容で、id から後ろは servers.listing が入れる。"""
+    project: str
+    name: str
+    command: list                               # プログラムと引数
+    folder: str                                 # 動かすフォルダの絶対パス
+    id: str = ""                                # Project の ID/名前。ペインの @mw_server と同じ
+    state: str = "stopped"                      # running / stopped
+    exit_code: object = None                    # 自分から終わったときの終了コード。ほかは None
+    since_ms: int = 0
+    pane: str = ""
+    pid: int = 0
+    keep_running: bool = False                  # 動かしておくもの。自分で止めたものと、まだ起動していないものは偽
+
+    @property
+    def title(self) -> str:
+        return "%s/%s" % (self.project, self.name)
 
 
 @dataclass
@@ -631,6 +652,7 @@ class Project:
     description: str = ""
     orchestrator: dict = field(default_factory=dict)
     worker: dict = field(default_factory=dict)
+    servers: list = field(default_factory=list)  # Server の並び
 
 
 def projects_path() -> Path:
@@ -679,7 +701,7 @@ def load_projects(path=None):
             continue
         root = normalize_dir(e["root"].strip())
         name = str(e.get("name") or os.path.basename(root) or root).strip()
-        if name in seen or name == OTHER:
+        if name in seen or name in (OTHER, SERVERS):
             warnings.append('projects.json: duplicate name "%s", skipped' % name)
             continue
         seen.add(name)
@@ -687,12 +709,32 @@ def load_projects(path=None):
         subdirs = [s.strip() for s in subdirs if isinstance(s, str) and s.strip()] if isinstance(subdirs, list) else []
         if not os.path.isdir(root):
             warnings.append('projects.json: root of "%s" not found: %s' % (name, short_path(root)))
-        projects.append(Project(name=name, root=root, subdirs=subdirs,
+        servers, wrong = read_servers(name, root, e.get("servers"))
+        warnings += wrong
+        projects.append(Project(name=name, root=root, subdirs=subdirs, servers=servers,
                                 orchestrator=e["orchestrator"] if isinstance(e.get("orchestrator"), dict) else {},
                                 worker=dict(shared, **(e["worker"] if isinstance(e.get("worker"), dict) else {})),
                                 default_model=str(e.get("default_model") or "").strip(),
                                 description=str(e.get("description") or "").strip()))
     return projects, warnings
+
+
+SERVER_NAME = re.compile(r"(?!-)[\w.-]+")
+
+
+def read_servers(project: str, root: str, entries):
+    """Project の `servers` を (Server の並び, 警告の並び) にする。"""
+    servers, warnings = [], []
+    for i, e in enumerate(entries if isinstance(entries, list) else [] if entries is None else [None]):
+        name, command, cwd = (e.get(k) for k in ("name", "command", "cwd")) if isinstance(e, dict) else (None,) * 3
+        if (not isinstance(name, str) or not SERVER_NAME.fullmatch(name) or not isinstance(command, list) or not command
+                or not all(isinstance(a, str) for a in command) or not isinstance(cwd, (str, type(None)))):
+            warnings.append('projects.json: server %d of "%s" is invalid, skipped' % (i + 1, project))
+        elif any(s.name == name for s in servers):
+            warnings.append('projects.json: duplicate server "%s/%s", skipped' % (project, name))
+        else:
+            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root))
+    return servers, warnings
 
 
 def resolve_subdir(root: str, sub: str) -> str:
@@ -1047,6 +1089,10 @@ def project_lines(project, children=(), width=None) -> list:
     active = sum(1 for r in rows if r.state != "ended")
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
     if project is None:
+        if any(c.kind == "server" for c in children):
+            running = sum(c.server.state == "running" for c in children)
+            return ["# " + SERVERS, "Servers registered in projects.", "",
+                    "servers: %d running, %d stopped" % (running, len(children) - running)]
         return ["# " + OTHER, "Sessions that belong to no project.", "", count, "", "N: new project"]
     missing = "" if os.path.isdir(project.root) else " (missing)"
     # 一覧はフォルダごとに1行とし、長いパスはスクロール先で全文も読めるようにする。
@@ -1092,6 +1138,51 @@ def rename_note_project(old: str, new: str) -> int:
     return done
 
 
+def entry_name(e) -> str:
+    """projects.json の Project 1つの名前。無ければ root のディレクトリ名。"""
+    r = e.get("root")
+    return str(e.get("name") or (os.path.basename(normalize_dir(r.strip())) if isinstance(r, str) else "")).strip()
+
+
+def edit_servers(project: str, change) -> None:
+    """projects.json の Project の `servers` を change(並び) が返すものにする。ほかの項目は残す。"""
+    config = projects_path()
+    try:
+        raw = json.loads(config.read_text(encoding="utf-8"))
+        entry = next(e for e in raw["projects"] if isinstance(e, dict) and entry_name(e) == project)
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        raise ValueError('cannot read project "%s" in %s' % (project, config)) from None
+    servers = entry.get("servers", [])
+    if not isinstance(servers, list):
+        raise ValueError('"servers" of "%s" in %s is not a list; fix it first' % (project, config))
+    servers = change(servers)
+    if servers:
+        entry["servers"] = servers
+    else:
+        entry.pop("servers", None)
+    config.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def add_server(project: str, name: str, command: list, cwd: str = "") -> None:
+    """projects.json の Project に server を足す。cwd が空ならメインフォルダで動かす。足せないときは ValueError。"""
+    if not SERVER_NAME.fullmatch(name):
+        raise ValueError('"%s" cannot be used as a server name; use letters, digits, ".", "_" and "-"' % name)
+    if not command:
+        raise ValueError("put the command after --")
+    if cwd and not os.path.isdir(cwd):
+        raise ValueError("not a directory: %s" % cwd)
+
+    def change(servers):
+        if any(isinstance(s, dict) and s.get("name") == name for s in servers):
+            raise ValueError('a server named "%s/%s" already exists' % (project, name))
+        return servers + [dict(name=name, command=list(command), **({"cwd": short_path(cwd)} if cwd else {}))]
+    edit_servers(project, change)
+
+
+def remove_server(project: str, name: str) -> None:
+    edit_servers(project, lambda servers: [s for s in servers if not (isinstance(s, dict) and s.get("name") == name)])
+
+
 def update_project(old_name: str, path: str, name: str = "", subdirs=None, default_model: str = "",
                    config=None, description: str = "") -> Project:
     """projects.json の Project old_name の設定を書き換える。書き換えられないときは ValueError。
@@ -1110,16 +1201,12 @@ def update_project(old_name: str, path: str, name: str = "", subdirs=None, defau
     if not isinstance(raw, dict) or not isinstance(raw.get("projects"), list):
         raise ValueError('%s has no "projects" list; fix it first' % config)
 
-    def entry_name(e):
-        r = e.get("root")
-        return str(e.get("name") or (os.path.basename(normalize_dir(r.strip())) if isinstance(r, str) else "")).strip()
-
     entries = [e for e in raw["projects"] if isinstance(e, dict)]
     target = next((e for e in entries if entry_name(e) == old_name), None)
     if target is None:
         raise ValueError('no project named "%s" in %s' % (old_name, config))
     name = name.strip() or os.path.basename(root) or root
-    if name == OTHER:
+    if name in (OTHER, SERVERS):
         raise ValueError('"%s" cannot be used as a project name' % name)
     for e in entries:
         if e is target:
@@ -1165,7 +1252,7 @@ def add_project(path: str, name: str = "", config=None, subdirs=None, default_mo
     if not isinstance(raw, dict) or not isinstance(raw.setdefault("projects", []), list):
         raise ValueError('%s has no "projects" list; fix it first' % config)
     name = name.strip() or os.path.basename(root) or root
-    if name == OTHER:
+    if name in (OTHER, SERVERS):
         raise ValueError('"%s" cannot be used as a project name' % name)
     for e in raw["projects"]:
         if not isinstance(e, dict):
@@ -1419,7 +1506,7 @@ def parse_panes(text: str) -> list:
 
 @dataclass
 class Item:
-    """一覧の1行。kind は project / session(Claude Code)/ pane(Claude Code の無いペイン)/ sub(担当)。
+    """一覧の1行。kind は project / session(Claude Code)/ pane(Claude Code の無いペイン)/ sub(担当)/ server。
 
     sub は、親が何を任せているかを見せるだけの行。選べず、ペインも持たない。
 
@@ -1435,6 +1522,7 @@ class Item:
     pane: object = None      # TmuxPane。右に借りられるのは、これがある行だけ
     row: object = None       # Row(Claude Code のセッション)
     sub: object = None       # Task(Worker)か Subagent
+    server: object = None    # Server
     tree: str = ""           # 起動したセッションの下に並べるときの枝(「├ 」か「└ 」)
     label: str = ""          # Project の root から見た相対パス(サブディレクトリで動いているとき)
 
@@ -1491,7 +1579,7 @@ def drop_silent(rows: list) -> list:
 
 
 def build_items(panes: list, rows: list, projects=(), keep=None,
-                all_ended: bool = False, plain: bool = False, tasks=None) -> list:
+                all_ended: bool = False, plain: bool = False, tasks=None, servers=()) -> list:
     """Project ごとに、その中の Claude Code セッションをまとめた行の並び。
 
     セッションは cwd から Project に振り分ける(match_project)。どれにも入らなければ OTHER。
@@ -1505,6 +1593,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     all_ended  : 偽なら、終了済みは Project ごとに直近 RECENT_ENDED 件だけ出し、終わったサブエージェントは出さない
     plain      : 真なら、keep に無い Claude Code の無いペイン(シェルやサーバー)も出す
     tasks      : {Worker のペイン ID: Task}。このペインと、そこで動いている会話は、セッションとしては出さない
+    servers    : 登録した Server の並び。最後に SERVERS としてまとめる。そのペインは、plain が真でも別の行にしない
     """
     keep, tasks = keep or {}, tasks or {}
     rows = drop_silent(rows)
@@ -1553,9 +1642,10 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
             claude_panes.add(pane.pane_id)
         children[name].append(block(session_item(r, name, pane), r.subagents))
 
+    served = {s.pane for s in servers}
     plain_blocks = []
     for p in sorted(panes, key=lambda p: (natural_key(p.session), p.window, p.index)):
-        if p.pane_id in claude_panes or p.pane_id in tasks:
+        if p.pane_id in claude_panes or p.pane_id in tasks or p.pane_id in served:
             continue
         name = keep.get(p.pane_id)
         if name is None:
@@ -1598,6 +1688,9 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
             for sub in subs:
                 sub.tree = "└ " if sub is subs[-1] else "├ "
             items += [head] + subs
+    if servers:
+        items.append(Item("project", ("project", SERVERS), group=SERVERS))
+        items += [Item("server", ("server", s.id), group=SERVERS, pane=by_id.get(s.pane), server=s) for s in servers]
     return items
 
 
@@ -1610,7 +1703,7 @@ def workspace_dir(members: list, rows: list) -> str:
     return members[0].path if members else ""
 
 
-INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 3}
+INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 3, "server": 3}
 
 
 def indent_of(item: Item) -> int:
@@ -1672,6 +1765,10 @@ def item_parts(item: Item, now=None, room=None):
         return item.group, ""
     if item.kind == "sub":
         return item.sub.title, item.sub.state
+    if item.kind == "server":
+        s = item.server
+        state = s.state if s.exit_code is None else "%s (exit %d)" % (s.state, s.exit_code)
+        return s.title, state_text(state, elapsed(s.since_ms, now))
     row = item.row
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:
@@ -1733,7 +1830,11 @@ def project_summary(children: list, now=None):
     返事待ち(idle)が一番長いものを優先し、無ければ作業中、それも無ければ Worker かサブエージェントを待っているもの(waiting)。
     稼働中のセッションが複数あれば、残りの数を +N で付ける。
     Worker の会話は、稼働中のセッションが無いときだけ数える。
+    server のまとまりでは、止まっている数。
     """
+    stopped = sum(c.kind == "server" and c.server.state == "stopped" for c in children)
+    if stopped:
+        return "%d stopped" % stopped, None
     live = [c for c in children if c.row is not None and c.row.state != "ended"]
     rows = [c.row for c in live if c.kind != "sub"] or [c.row for c in live]
     if not rows:

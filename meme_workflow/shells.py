@@ -8,6 +8,7 @@
   split    前の版で、利用者が管理画面の中で分けたペイン。閉じない
   starting claude を打ち込んだ。started <時刻> 一覧が起動を見届けた。closing x か R で閉じている
   failed   起動に失敗した。エラーを読めるように残す
+  server   server を動かしている(servers.py)
   kept     Claude Code は終わったが、ほかのプロセスが動いているなどの理由で残した
 """
 import array
@@ -21,6 +22,7 @@ import time
 
 MANAGER = "meme-workflow"      # tui.MANAGER と同じ
 SIDES = "meme-workflow-side"   # 出していない会話の、隣のペインを置いておく tmux セッション
+SERVERS = "meme-workflow-server"   # server のペインを置いておく tmux セッション
 SHELLS = ("fish", "bash", "zsh", "sh", "dash", "ksh", "tcsh", "csh")
 LISTED = ("shell", "starting", "failed")      # 何も動いていなくても一覧に出すもの
 EARLY = 5       # 起動を見届けてからこの秒数のうちに異常終了したら、起動の失敗として扱う
@@ -97,7 +99,7 @@ def keep_clients(pane: str) -> bool:
         return True
     clients = tmux("list-clients", "-t", "=" + session, "-F", "#{client_name}").splitlines()
     names = [n for n in tmux("list-sessions", "-F", "#{session_name}").splitlines()
-             if n not in (session, SIDES) and not n.startswith("mw-job-")]
+             if n not in (session, SIDES, SERVERS) and not n.startswith("mw-job-")]
     if clients and not names:
         return False
     for client in clients:

@@ -30,6 +30,12 @@ Additional commands (use --json for machine-readable output):
   meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID
                               start a new session on the instructions in FILE
   meme-workflow worker start | list | result | wait | send | stop
+  meme-workflow server add NAME --project PROJECT [--cwd DIR] -- COMMAND...
+                              register a server; it is not started
+  meme-workflow server list
+  meme-workflow server start | stop | restart | logs | remove PROJECT/NAME
+  meme-workflow server start --all
+                              start the stopped servers you did not stop yourself
   meme-workflow report --file FILE
   meme-workflow ask --file FILE
   meme-workflow events [ack] --context ID
@@ -133,7 +139,7 @@ def main(argv=None) -> int:
     if argv in (["--help"], ["-h"], ["project", "--help"], ["project", "-h"]):
         sys.stderr.write(USAGE + WORKFLOW_USAGE)
         return 2
-    if argv and argv[0] in {"context", "parent", "session", "worker", "report", "ask", "events",
+    if argv and argv[0] in {"context", "parent", "session", "worker", "server", "report", "ask", "events",
                             "skills", "doctor", "reload", "--json"}:
         return workflow_cli(argv)
     if len(argv) > 1 and argv[0] == "project" and argv[1] in {"list", "show", "current", "--json"}:
@@ -174,7 +180,7 @@ def workflow_cli(argv):
     import json
     import sqlite3
     from contextlib import closing
-    from . import journal, sessions, skills_cli, workers, store
+    from . import journal, servers, sessions, skills_cli, workers, store
 
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -186,12 +192,20 @@ def workflow_cli(argv):
     journal.register(groups)
     workers.register(groups)
     skills_cli.register(groups)
+    servers.register(groups)
+    run = []
+    if argv[:2] == ["server", "add"] and "--" in argv:
+        at = argv.index("--")
+        argv, run = argv[:at], argv[at + 1:]      # -- の後は server のコマンド。--json があっても、そのまま渡す
     as_json = "--json" in argv
     try:
         args = parser.parse_args([a for a in argv if a != "--json"])
         if args.command == "reload":
             from .tui import reload_manager
             result = reload_manager()
+        elif args.command == "server":
+            args.run = run
+            result = servers.handle(args)
         elif args.command == "skills":
             result = skills_cli.handle(args)
         elif args.command in ("project", "context", "events", "session", "parent"):

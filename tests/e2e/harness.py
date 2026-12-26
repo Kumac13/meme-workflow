@@ -264,9 +264,9 @@ class World:
             raise Failure(out.stderr)
         return out.stdout.strip()
 
-    def cli(self, *args, body="", **env):
-        """meme-workflow を実行して、--json の data を返す。"""
-        out = subprocess.run([sys.executable, "-m", "meme_workflow", *args, "--json"], env=dict(self.inside_env(), **env),
+    def cli(self, *args, body="", tail=(), **env):
+        """meme-workflow を実行して、--json の data を返す。tail は -- の後に渡すもの。"""
+        out = subprocess.run([sys.executable, "-m", "meme_workflow", *args, "--json", *(("--", *tail) if tail else ())], env=dict(self.inside_env(), **env),
                              cwd=self.home, input=body, capture_output=True, text=True, timeout=30)
         if out.returncode:
             raise Failure("meme-workflow %s: %s%s" % (" ".join(args), out.stdout, out.stderr))

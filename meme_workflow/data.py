@@ -14,6 +14,8 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import shells
+
 STATUSES = ("検討", "計画", "実装", "修正")
 
 NOTE_TEMPLATE = """---
@@ -1379,7 +1381,7 @@ def format_row(row: Row, pane_label: str = "", now=None) -> str:
 PANE_FORMAT = "\t".join([
     "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_id}",
     "#{pane_current_command}", "#{pane_current_path}", "#{session_attached}",
-    "#{pane_width}", "#{pane_height}", "#{pane_title}",
+    "#{pane_width}", "#{pane_height}", "#{pane_start_command}", "#{pane_title}",
 ])
 
 @dataclass
@@ -1394,6 +1396,7 @@ class TmuxPane:
     width: int
     height: int
     title: str = ""
+    start_command: str = ""     # tmux の表記のまま(引用符で包まれていることがある)
 
     @property
     def label(self) -> str:
@@ -1404,13 +1407,13 @@ def parse_panes(text: str) -> list:
     panes = []
     for line in text.splitlines():
         f = line.split("\t")
-        if len(f) < 9:
+        if len(f) < 10:
             continue
         try:
             panes.append(TmuxPane(
                 session=f[0], window=int(f[1]), index=int(f[2]), pane_id=f[3],
                 command=f[4], path=f[5], attached=f[6] not in ("", "0"),
-                width=int(f[7]), height=int(f[8]), title="\t".join(f[9:]),
+                width=int(f[7]), height=int(f[8]), start_command=f[9], title="\t".join(f[10:]),
             ))
         except ValueError:
             continue
@@ -1454,6 +1457,52 @@ def short_path(path: str) -> str:
     if path.startswith(home + os.sep):
         return "~" + path[len(home):]
     return path
+
+
+def short_command(start: str) -> str:
+    """ペインの起動コマンド(#{pane_start_command})を、一覧に出す短い文字にする。解釈できなければ空。
+
+    先頭の env、名前=値、exec と、外側のシェル呼び出し(fish -lc "…")を外し、実行ファイルのフォルダを省く。
+    """
+    # tmux は改行とタブを \n と \t の2文字で返す
+    start = re.sub(r"\\(.)", lambda m: " " if m[1] in "nt" else m[0], start)
+    try:
+        argv = shlex.split(start)
+        if len(argv) == 1:      # シェルに渡す1つの文字列は、全体が引用符で包まれている
+            argv = shlex.split(argv[0])
+        while argv:
+            name = os.path.basename(argv[0])
+            if name in ("env", "exec"):
+                argv = argv[1:]
+                if argv and argv[0].startswith("-"):
+                    return ""
+            elif re.match(r"[A-Za-z_]\w*=", argv[0]):
+                argv = argv[1:]
+            else:
+                script = shell_script(argv) if name in shells.SHELLS else None
+                if script is None:
+                    return " ".join([name] + argv[1:])
+                argv = shlex.split(script)
+    except ValueError:
+        pass
+    return ""
+
+
+def shell_script(argv: list):
+    """シェルの呼び出しが -c(-lc なども)で受け取った文字列。-c が無ければ None。"""
+    found = False
+    for arg in argv[1:]:
+        if not arg.startswith("-"):
+            return arg if found else None
+        found = found or bool(re.fullmatch(r"-[a-z]*c[a-z]*", arg))
+    return None
+
+
+def pane_command(pane: TmuxPane) -> str:
+    """一覧に出すコマンド。シェル経由で動いているものは、見分けられるように起動コマンドを出す。"""
+    if pane.command.lstrip("-") in shells.SHELLS:
+        return short_command(pane.start_command) or pane.command
+    return pane.command
 
 
 def dir_name(path: str) -> str:
@@ -1675,7 +1724,7 @@ def item_parts(item: Item, now=None, room=None):
     row = item.row
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:
-        return "%s%s  %s" % (where, item.pane.command, short_path(item.pane.path)), ""
+        return "%s%s  %s" % (where, pane_command(item.pane), short_path(item.pane.path)), ""
     return (where + row.title + worktree_suffix(item.label, row.worktree),
             join_segments(right_segments(row, now, room)))
 

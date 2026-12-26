@@ -53,7 +53,7 @@ esac
 """)
         stub.chmod(0o700)
         os.environ["PANES"] = "".join(
-            f"{name}\t0\t0\t%{i}\tsh\t{self.root}\t0\t80\t24\ttitle\n"
+            f"{name}\t0\t0\t%{i}\tsh\t{self.root}\t0\t80\t24\t\ttitle\n"
             for i, name in enumerate(("10", "2", "work", "meme-workflow")))
 
     def check_cli(self, *args, out="", err="", status=0):

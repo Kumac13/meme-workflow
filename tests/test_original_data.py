@@ -254,7 +254,7 @@ class PaneGroups(Original):
 
     def test_parse_and_home_view(self):
         panes = data.parse_panes("bad\nwrong\tx\t0\t%1\tsh\t/\t0\t80\t24\n"
-                                 "source\t4\t2\t%2\tsh\t/\t1\t40\t22\ttitle\tmore\n")
+                                 "source\t4\t2\t%2\tsh\t/\t1\t40\t22\t\ttitle\tmore\n")
         self.assertEqual(len(panes), 1)
         self.assertEqual((panes[0].label, panes[0].title), ("4.2", "title\tmore"))
         borrowed = self.pane("manager", "%3")

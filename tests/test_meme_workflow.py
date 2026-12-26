@@ -619,10 +619,38 @@ def pane(session, window, index, pane_id, command="fish", path="/w", attached=Tr
 
 class WorkspaceTest(unittest.TestCase):
     def test_parse_panes(self):
-        text = "\t".join(["repo", "0", "1", "%7", "fish", "/w/repo", "1", "120", "40", "a\ttitle"]) + "\nbroken\n"
+        text = "\t".join(["repo", "0", "1", "%7", "fish", "/w/repo", "1", "120", "40", '"pnpm dev"', "a\ttitle"]) + "\nbroken\n"
+        self.assertEqual(data.PANE_FORMAT.split("\t")[9:], ["#{pane_start_command}", "#{pane_title}"])
         (p,) = data.parse_panes(text)
-        self.assertEqual((p.session, p.label, p.pane_id, p.command, p.path, p.attached, p.width, p.title),
-                         ("repo", "0.1", "%7", "fish", "/w/repo", True, 120, "a\ttitle"))
+        self.assertEqual((p.session, p.label, p.pane_id, p.command, p.path, p.attached, p.width, p.start_command, p.title),
+                         ("repo", "0.1", "%7", "fish", "/w/repo", True, 120, '"pnpm dev"', "a\ttitle"))
+
+    def test_plain_pane_shows_its_start_command(self):
+        """起動コマンドは、tmux の #{pane_start_command} が返すとおりの文字で渡す。"""
+        for start, command, shown in (
+                ('"env MGTD_API_URL=http://127.0.0.1:3000 MGTD_MCP_TRANSPORT=http '
+                 '/opt/homebrew/bin/node packages/mcp/dist/index.js"', "fish", "node packages/mcp/dist/index.js"),
+                ('"env PATH=/Users/me/.asdf/installs/nodejs/22.23.5/bin:/usr/bin:/sbin pnpm server:start"', "fish",
+                 "pnpm server:start"),
+                ('"/opt/homebrew/bin/fish -lc \\"exec /opt/homebrew/bin/tunnel-client run --profile meme-gtd\\""', "fish",
+                 "tunnel-client run --profile meme-gtd"),
+                # tmux に引数を分けて渡したときは、全体は包まれない
+                ('/opt/homebrew/bin/fish -lc "exec /opt/homebrew/bin/tunnel-client run"', "fish", "tunnel-client run"),
+                ('"X=1 bash -l -c \'env Y=2 /bin/sleep 3\'"', "-zsh", "sleep 3"),
+                ('"bash scripts/dev.sh"', "bash", "bash scripts/dev.sh"),
+                ('"sleep 1\\n\\tsleep 2"', "sh", "sleep 1 sleep 2"),      # tmux は改行とタブを \n と \t で返す
+                # 今の表示のまま: 起動コマンドが無い、解釈できない、何も残らない、いまのコマンドがシェルではない
+                ("", "fish", "fish"),
+                ('"echo it\'s"', "fish", "fish"),
+                ('"fish -c \\"echo it\'s\\""', "fish", "fish"),
+                ('"env -u X sleep 3"', "fish", "fish"),
+                ('"env X=1"', "fish", "fish"),
+                ('"echo P-TWO; exec /bin/cat -v"', "cat", "cat")):
+            with self.subTest(start=start, command=command):
+                p = data.TmuxPane("repo", 0, 0, "%7", command, "/w/repo", True, 120, 40, start_command=start)
+                self.assertEqual(data.item_parts(data.Item("pane", ("pane", "%7"), pane=p)), (shown + "  /w/repo", ""))
+                self.assertEqual(data.item_parts(data.Item("pane", ("pane", "%7"), pane=p, label="sub"))[0],
+                                 "[sub] " + shown + "  /w/repo")
 
     def test_item_parts_right_side(self):
         now = 1_000_000

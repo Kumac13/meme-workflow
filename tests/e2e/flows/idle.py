@@ -26,6 +26,13 @@ def run(w):
     w.tmux("send-keys", "-t", mine, "sleep 300 &", "Enter")
     w.expect("裏でコマンドが動いているシェルは出る", list=row)
 
+    # tmux は起動コマンドを既定のシェルで動かすので、いまのコマンドはシェルになる
+    served = w.tmux("new-window", "-d", "-t", "=bb:", "-c", str(w.b), "-P", "-F", "#{pane_id}", "env X=1 sleep 300")
+    if name == "fish":
+        w.until("起動コマンドは fish の下で動く", lambda: w.info(served, "pane_current_command") == "fish")
+    w.expect("シェル経由で動くものは、起動コマンドを短くして出す", list="sleep 300  ~/repo-b")
+    w.tmux("kill-pane", "-t", served)
+
     # 前の版の s で開いたシェルが残っていれば、出し続ける
     w.tmux("set-option", "-p", "-t", mine, "@mw_pane", "shell")
     w.tmux("send-keys", "-t", mine, "kill %1", "Enter")

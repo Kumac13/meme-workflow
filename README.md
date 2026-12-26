@@ -347,9 +347,20 @@ Project は `projects.json` に書く。
 | `subdirs` | サブフォルダの一覧（任意、複数可）。省略または `[]` ならメインのみ |
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
 | `orchestrator` | 親の provider（既定 claude）と任意の model |
-| `worker` | 担当の provider（既定は親と同じ）、model、max_parallel（同じ Project で同時に動かす担当の上限。無ければ上限なし）、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
+| `worker` | 担当の provider（既定は親と同じ）、model、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。同時に動かす数の `max_parallel` は、一番上の階層だけに書ける(下を参照)。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
 
-例えば Project 内に `"worker": {"provider":"codex","max_parallel":2}` を追加できる。担当の起動時は `--provider`、`--model` で指定できる。
+例えば Project 内に `"worker": {"provider":"codex"}` を追加できる。担当の起動時は `--provider`、`--model` で指定できる。
+
+1つの親セッションが同時に動かせる担当は5つまで。別の親の担当は数えず、同じ親の担当は別の Project で動いていても数える。超える `worker start` / `worker send` は busy で断る。`parent_session` が null になる起動は、親が分からないので数えず、断らない。
+数を変えるときは、一番上の階層の `worker` に `max_parallel`(1以上の整数)を書く。Project の `worker` に書いても使わない。
+
+```json
+{
+  "version": 1,
+  "worker": { "max_parallel": 8 },
+  "projects": []
+}
+```
 
 担当は利用者のシェルを通らないので、シェルで `claude` を関数にして認証用のコマンドを付けていても、担当には付かない。同じものを `command_prefix` に、製品ごとに書く。秘密の値そのものは書かない。
 

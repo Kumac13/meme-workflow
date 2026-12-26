@@ -119,10 +119,20 @@ class WorkerCLI(unittest.TestCase):
             {"name": "sample", "root": str(self.root), "worker": {"provider":"claude","model":"opus"}}]}))
         self.cid = self.cli("context", "create", "--project", "sample", "--title", "CLI behavior")["context_id"]
 
-    def limit(self, number):
-        (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [
-            {"name": "sample", "root": str(self.root),
-             "worker": {"provider": "claude", "model": "opus", "max_parallel": number}}]}))
+    def configure(self, shared=None, own=None):
+        """一番上の階層と Project の worker.max_parallel を書く。... は null。"""
+        def worker(value):
+            return {} if value is None else {"max_parallel": None if value is ... else value}
+        (self.home / "other").mkdir(exist_ok=True)
+        (self.home / "projects.json").write_text(json.dumps({"version": 1, "worker": worker(shared), "projects": [
+            {"name": name, "root": str(root), "worker": worker(own)}
+            for name, root in (("sample", self.root), ("other", self.home / "other"))]}))
+
+    def parent(self):
+        """担当を頼む親のセッション ID。知らせる処理は tmux の外で動くので、残さない。"""
+        sid = str(uuid.uuid4())
+        self.addCleanup(subprocess.run, ["pkill", "-f", "meme_workflow.wake " + sid], capture_output=True)
+        return sid
 
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True,
@@ -158,14 +168,14 @@ class WorkerCLI(unittest.TestCase):
         (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [config]}))
         self.assertEqual(start("default")["model"], "opus")
 
-    def start(self, key, prompt, provider="claude", mode="read-only", cwd=None, error=None):
-        return self.cli("worker", "start", "--context", self.cid, "--cwd", str(cwd or self.root),
+    def start(self, key, prompt, provider="claude", mode="read-only", cwd=None, error=None, parent=None, context=None):
+        return self.cli("worker", "start", "--context", context or self.cid, "--cwd", str(cwd or self.root),
                         "--provider", provider, "--mode", mode, "--prompt-file", "-", "--request-id", key,
-                        prompt=prompt, error=error)
+                        prompt=prompt, error=error, extra={"CLAUDE_CODE_SESSION_ID": parent} if parent else None)
 
-    def send(self, row, key, prompt, error=None):
+    def send(self, row, key, prompt, error=None, parent=None):
         return self.cli("worker", "send", row["worker_id"], "--prompt-file", "-", "--request-id", key,
-                        prompt=prompt, error=error)
+                        prompt=prompt, error=error, extra={"CLAUDE_CODE_SESSION_ID": parent} if parent else None)
 
     def wait(self, row, state="succeeded"):
         did = row["dispatch_id"]
@@ -378,42 +388,94 @@ class WorkerCLI(unittest.TestCase):
         (self.home / "release").touch()
         self.wait(row, "interrupted")
 
-    def test_no_limit_unless_configured(self):
-        done = self.start("done", "ok")
-        self.wait(done)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            rows = list(pool.map(lambda k: self.start(k, "slow"), ["1", "2", "3", "4"]))
-        rows.append(self.send(done, "more", "slow"))
-        self.assertEqual(self.query("SELECT count(*) FROM dispatches WHERE state IN ('starting','running')"), 5)
-        for row in rows:
-            self.cli("worker", "stop", row["dispatch_id"])
-            self.wait(row, "cancelled")
+    def stop_all(self):
+        with contextlib.closing(sqlite3.connect(self.home/"state"/"workflow.db")) as db:
+            rows = db.execute("SELECT id FROM dispatches WHERE state IN ('starting','running')").fetchall()
+        for (did,) in rows:
+            self.cli("worker", "stop", did)
+            self.wait({"dispatch_id": did}, "cancelled")
 
-    def test_configured_limit(self):
-        self.limit(3)
-        done = self.start("done", "ok")
+    def test_limit_per_parent(self):
+        full = "Parent session parallel limit reached"
+        me, another = self.parent(), self.parent()
+        done = self.start("done", "ok", parent=me)
         self.wait(done)
-        rows = [self.start(k, "slow") for k in ("1", "2", "3")]
-        self.assertEqual(self.start("4", "slow", error="busy"), "Project parallel limit reached")
-        self.assertEqual(self.send(done, "more", "slow", error="busy"), "Project parallel limit reached")
-        for row in rows:
-            self.cli("worker", "stop", row["dispatch_id"])
-            self.wait(row, "cancelled")
+        rows = [self.start(str(n), "slow", parent=me) for n in range(5)]
+        self.assertEqual(self.start("over", "slow", parent=me, error="busy"), full)
+        self.assertEqual(self.send(done, "over-send", "slow", parent=me, error="busy"), full)
+        # 別の親は、同じ Project でも、同じ担当への続きでも動かせる。その回は頼んだ親で数える
+        self.start("another", "slow", parent=another)
+        self.assertEqual(self.send(done, "another-send", "slow", parent=another)["parent_session"], another)
+        self.assertIsNone(self.start("no-parent", "slow")["parent_session"])
+        self.cli("worker", "stop", rows[0]["dispatch_id"])
+        self.wait(rows[0], "cancelled")
+        self.start("next", "slow", parent=me)
+        self.assertEqual(self.start("over-again", "slow", parent=me, error="busy"), full)
+        self.stop_all()
+
+    def test_limit_spans_projects(self):
+        self.configure()
+        me = self.parent()
+        there = dict(parent=me, cwd=self.home / "other", context=self.cli(
+            "context", "create", "--project", "other", "--title", "Elsewhere")["context_id"])
+        for n in range(3):
+            self.start(str(n), "slow", parent=me)
+        for n in range(2):
+            self.start(str(n), "slow", **there)
+        self.start("over", "slow", parent=me, error="busy")
+        self.start("over", "slow", error="busy", **there)
+        self.stop_all()
+
+    def test_limit_holds_when_started_together(self):
+        me = self.parent()
+
+        def start(key):
+            p = subprocess.run([sys.executable, "-m", "meme_workflow", "worker", "start", "--context", self.cid,
+                                "--cwd", str(self.root), "--prompt-file", "-", "--request-id", key, "--json"],
+                               env=dict(self.env, CLAUDE_CODE_SESSION_ID=me), cwd=self.root, input="slow",
+                               capture_output=True, text=True, timeout=20)
+            error = json.loads(p.stdout).get("error")
+            return (error["code"], error["retryable"]) if error else "started"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(start, "12345678"))
+        self.assertEqual((results.count("started"), results.count(("busy", True))), (5, 3), results)
+        self.stop_all()
+
+    def test_limit_setting(self):
+        me, another = self.parent(), self.parent()
+        self.configure(own=1)                   # Project に書いた値は使わず、既定の5つ
+        for n in range(5):
+            self.start(str(n), "slow", parent=me)
+        self.start("over-5", "slow", parent=me, error="busy")
+        self.configure(shared=6, own="3")       # 使わない値は検査もしない
+        self.start("6", "slow", parent=me)
+        self.start("over-6", "slow", parent=me, error="busy")
+        self.configure(shared=2, own=9)
+        for n in range(2):
+            self.start("another-%d" % n, "slow", parent=another)
+        self.start("another-over-2", "slow", parent=another, error="busy")
+        for dropped in (..., 2.5, True):        # 文字列でも整数でもない値は捨てるので、既定の5つ
+            self.configure(shared=dropped)
+            self.start("me-%s" % dropped, "slow", parent=me, error="busy")
+            self.start("another-%s" % dropped, "slow", parent=another)
         for wrong in (0, "3"):
-            self.limit(wrong)
+            self.configure(shared=wrong)
             self.assertEqual(self.start("wrong", "ok", error="invalid"), "Invalid provider or max_parallel")
+        self.configure()
+        self.stop_all()
 
     def test_races(self):
-        self.limit(2)
+        self.configure(shared=2)
+        me = self.parent()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            a, b = pool.map(lambda k:self.start(k,"slow",mode="edit",cwd=self.tree), ["same","same"])
+            a, b = pool.map(lambda k:self.start(k,"slow",mode="edit",cwd=self.tree,parent=me), ["same","same"])
         self.assertEqual(a["dispatch_id"], b["dispatch_id"])
-        self.start("same","other",error="conflict")
-        self.start("edit","slow",mode="edit",cwd=self.tree/"nested",error="conflict")
-        self.send(a,"more","details",error="busy")
+        self.start("same","other",parent=me,error="conflict")
+        self.start("edit","slow",mode="edit",cwd=self.tree/"nested",parent=me,error="conflict")
+        self.send(a,"more","details",parent=me,error="busy")
         self.assertTrue(self.cli("worker","wait",a["dispatch_id"],"--timeout","0")["timed_out"])
-        second = self.start("two","slow")
-        self.start("three","slow",error="busy")
+        second = self.start("two","slow",parent=me)
+        self.start("three","slow",parent=me,error="busy")
         with sqlite3.connect(self.home/"state"/"workflow.db", isolation_level=None) as db:
             db.execute("UPDATE dispatches SET pid=? WHERE id=?", (os.getpid(),a["dispatch_id"]))
             self.cli("worker","stop",a["dispatch_id"],error="unknown")

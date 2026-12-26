@@ -140,7 +140,7 @@ class Case(unittest.TestCase):
         self.patch(patch.dict(os.environ, dict(clean, MEME_WORKFLOW_CLAUDE_HOME=str(self.home), LANG="en_US.UTF-8",
                                                PATH=str(self.home / "bin") + ":" + os.environ["PATH"]), clear=True))
         (self.home / "projects.json").write_text(json.dumps(
-            {"projects": [{"name": "demo", "root": str(self.root), "worker": {"max_parallel": 9}}]}))
+            {"projects": [{"name": "demo", "root": str(self.root)}]}))
         self.sid = str(uuid.uuid4())
 
     def patch(self, patcher):

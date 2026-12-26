@@ -632,7 +632,7 @@ class Server:
     command: list                               # プログラムと引数
     folder: str                                 # 動かすフォルダの絶対パス
     id: str = ""                                # 動いているペイン(@mw_server)との対応に使う。手で書いた登録では、起動するまで空
-    state: str = "stopped"                      # running / stopped
+    state: str = "stopped"                      # running / stopping(終わるのを待っている)/ stopped
     exit_code: object = None                    # 自分から終わったときの終了コード。ほかは None
     since_ms: int = 0
     pane: str = ""
@@ -1096,7 +1096,7 @@ def project_lines(project, children=(), width=None) -> list:
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
     if project is None:
         if any(c.kind == "server" for c in children):
-            running = sum(c.server.state == "running" for c in children)
+            running = sum(c.server.state != "stopped" for c in children)      # 終わるまでは、動いているほうに数える
             return ["# " + SERVERS, "Servers registered in projects.", "",
                     "servers: %d running, %d stopped" % (running, len(children) - running)]
         return ["# " + OTHER, "Sessions that belong to no project.", "", count, "", "N: new project"]

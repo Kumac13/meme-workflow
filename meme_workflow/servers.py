@@ -5,12 +5,19 @@ id は projects.json の登録に書いてあるので、Project の名前やフ
 右に借りている間は、元の場所に置き場のペインが居るので、tmux のセッション名や窓の位置では決めない。
 止まってもペインは残し(remain-on-exit)、同じペインで起動し直す。状態、終了コード、止まった時刻は tmux から読む。
 「動かしておくもの」か「自分で止めたもの」かは、マシンを再起動しても要るので DB に置く。
+
+1つの server の操作は、server ごとのロック(hold)で同時に1つだけにする。終わるのを待っている間は、そのロックのファイルに
+STOPPING と書いておき、一覧と server list はそれを読む。待つ処理が途中で居なくなればロックも外れるので、stopping のまま残らない。
+一覧からの操作は、`python -m meme_workflow.servers` を裏で動かして待つ。一覧を閉じても入れ替えても、最後まで進む。
 """
+import hashlib
 import json
 import os
 import shlex
 import signal
+import sqlite3
 import subprocess
+import sys
 import time
 from collections import defaultdict
 from contextlib import closing, contextmanager
@@ -23,6 +30,8 @@ from .store import Error
 
 SCHEMA = "CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, keep_running INTEGER NOT NULL)"
 STOP_WAIT = 10.0      # 終了シグナルを送ってから、終わるのを待つ秒数。過ぎても動いていれば、起動し直さない
+STOPPING = b"stopping"
+SAID = "@mw_server_said"      # 裏で待った結果の知らせ。管理用の tmux セッションに、1行に1つの JSON で足していく
 
 
 def register(groups):
@@ -93,7 +102,9 @@ def listing(db, projects=None) -> list:
         pane = panes.get(server.id)
         if pane:
             server.pane, server.pid = pane["id"], int(pane["pid"] or 0)      # 止まったペインの pid は空
-            if pane["dead"] == "1":
+            if stopping(server):
+                server.state = "stopping"
+            elif pane["dead"] == "1":
                 server.exit_code = own_exit(pane)
                 server.since_ms = int(pane["dead_at"] or 0) * 1000
             else:
@@ -122,14 +133,14 @@ def public(server) -> dict:
     return dict(server=server.title, project=server.project, name=server.name, command=server.command,
                 cwd=server.folder, state=server.state, exit_code=server.exit_code,
                 since=since and since.strftime("%Y-%m-%d %H:%M:%S"), keep_running=server.keep_running,
-                pane=server.pane or None, pid=server.pid if server.state == "running" else None)
+                pane=server.pane or None, pid=server.pid or None if server.state != "stopped" else None)
 
 
 # ---------- 起動 ----------
 
 @contextmanager
 def lock():
-    """起動と停止を、同時に1つだけにする。"""
+    """projects.json の id の書き込みと、ペインを作る処理を、同時に1つだけにする。終わるのを待つ間は持たない。"""
     fd = os.open(store.state_dir(), os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -146,6 +157,66 @@ def identify(server) -> str:
         except ValueError as e:
             raise Error("invalid", str(e)) from e
     return server.id
+
+
+def lock_path(server):
+    return store.state_dir() / "servers" / (hashlib.sha256(server.id.encode()).hexdigest() + ".lock")
+
+
+def take(fd) -> bool:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def stopping(server) -> bool:
+    """この server が終わるのを、どれかの処理が待っているか。"""
+    try:
+        fd = os.open(lock_path(server), os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    try:
+        if not os.pread(fd, 1, 0):
+            return False
+        if take(fd):
+            os.ftruncate(fd, 0)      # 待っていた処理が、途中で居なくなった
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+def reread(db, server):
+    """同じ登録の、いまの内容と状態。待っている間に、Project の名前やフォルダが変わることがある。"""
+    now = next((s for s in listing(db) if s.id == server.id), None)
+    if now is None:
+        raise Error("not_found", '"%s" is no longer registered' % server.title)
+    return now
+
+
+@contextmanager
+def hold(db, title, wait=True):
+    """この server の操作を、同時に1つだけにする。(server, ロックのファイル) を渡す。
+
+    ほかの処理が終わるのを待っている間は、一緒に待つ。wait が偽なら待たずに Error。
+    """
+    with lock():
+        server = find(db, title)
+        identify(server)
+    path = lock_path(server)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        while not take(fd):
+            if not wait and os.pread(fd, 1, 0):
+                raise Error("busy", '"%s" is already stopping' % title, True)
+            time.sleep(0.05)
+        os.ftruncate(fd, 0)
+        yield reread(db, server), fd
+    finally:
+        os.close(fd)
 
 
 def remember(db, server, keep) -> None:
@@ -194,6 +265,11 @@ def leftover(pane) -> list:
 
 
 def launch(db, server) -> None:
+    with lock():
+        respawn(db, server)
+
+
+def respawn(db, server) -> None:
     if not os.path.isdir(server.folder):
         raise Error("invalid", 'Directory of "%s" not found: %s' % (server.title, server.folder))
     alive = leftover(server.pane)
@@ -215,30 +291,30 @@ def launch(db, server) -> None:
     remember(db, server, True)
 
 
-def start(db, title):
-    with lock():
-        server = find(db, title)
+def start(db, title, wait=True):
+    with hold(db, title, wait) as (server, _):
         if server.state == "running":
             remember(db, server, True)
         else:
             launch(db, server)
-        return find(db, title)
+        return reread(db, server)
 
 
 def start_all(db) -> list:
     """「動かしておくもの」で止まっているものを、登録順に起動する。起動できないものがあっても、残りは起動する。"""
     started, failed = [], []
-    with lock():
-        for server in listing(db):
-            if server.keep_running and server.state != "running":
-                try:
-                    launch(db, server)
-                    started.append(server.title)
-                except Error as e:
-                    failed.append(str(e))
-        if failed:
-            raise Error("launch_failed", "; ".join(failed))
-        return [s for s in listing(db) if s.title in started]
+    for listed in listing(db):
+        if listed.keep_running and listed.state != "running":
+            try:
+                with hold(db, listed.title) as (server, _):
+                    if server.keep_running and server.state != "running":     # 待っている間に、止めたか、起動し直した
+                        launch(db, server)
+                        started.append(server.id)
+            except Error as e:
+                failed.append(str(e))
+    if failed:
+        raise Error("launch_failed", "; ".join(failed))
+    return [s for s in listing(db) if s.id in started]
 
 
 # ---------- 停止 ----------
@@ -295,25 +371,74 @@ def terminate(server) -> None:
         time.sleep(0.1)
 
 
-def stop(db, title):
-    with lock():
-        server = find(db, title)
-        remember(db, server, False)
-        if server.state == "running":
+def end(db, action, server, fd):
+    """server を止める(stop)か、起動し直す(restart)。hold の中で呼ぶ。"""
+    again = action == "restart"
+    alive = server.state != "stopped"
+    if alive or not again:
+        remember(db, server, again)      # 途中で居なくなっても、頼まれたことが残るよう、先に覚える
+    if alive:
+        os.pwrite(fd, STOPPING, 0)
+        try:
             terminate(server)
-        return find(db, title)
+        except Error as e:
+            raise Error(e.code, "%s. Not restarted" % e, e.retryable) if again else e
+    if again:
+        launch(db, reread(db, server))
+    os.ftruncate(fd, 0)
+    return reread(db, server)
+
+
+def stop(db, title):
+    with hold(db, title) as (server, fd):
+        return end(db, "stop", server, fd)
 
 
 def restart(db, title):
-    with lock():
-        server = find(db, title)
-        if server.state == "running":
-            try:
-                terminate(server)
-            except Error as e:
-                raise Error(e.code, "%s. Not restarted" % e, e.retryable) from e
-        launch(db, server)
-        return find(db, title)
+    with hold(db, title) as (server, fd):
+        return end(db, "restart", server, fd)
+
+
+# ---------- 一覧からの停止と再起動 ----------
+
+DONE = dict(stop="Stopped", restart="Restarted")
+
+
+def request(db, action, title) -> str:
+    """止める・起動し直すのを始めて、すぐ戻る。終わるのを待つ必要が無ければ、行った後の知らせを返す。
+
+    待つ必要があれば、ロックごと裏の処理に渡して "" を返す。結果は、裏の処理が SAID に書く。
+    """
+    with hold(db, title, wait=False) as (server, fd):
+        if server.state == "stopped":
+            return '%s "%s"' % (DONE[action], end(db, action, server, fd).title)
+        os.pwrite(fd, STOPPING, 0)
+        subprocess.Popen([sys.executable, "-m", "meme_workflow.servers", action, server.id, str(fd)],
+                         cwd=str(data.Path(__file__).resolve().parent.parent), start_new_session=True, pass_fds=(fd,),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return ""
+
+
+def background(action, id, fd) -> None:
+    """裏の処理。request が渡したロックを持ったまま、終わるのを待つ。"""
+    try:
+        with closing(store.connect()) as db:
+            server = next((s for s in listing(db) if s.id == id), None)
+            if server is None:
+                raise Error("not_found", "The server is no longer registered")
+            said = [True, '%s "%s"' % (DONE[action], end(db, action, server, fd).title)]
+    except (Error, sqlite3.Error, OSError, ValueError) as e:
+        said = [False, str(e)]
+    finally:
+        os.close(fd)
+    tmux("set-option", "-a", "-t", "=%s:" % shells.MANAGER, SAID, json.dumps(said) + "\n")
+
+
+def take_said() -> list:
+    """裏の処理が書いた知らせ [うまくいったか, 文] の並び。読んだら消す。"""
+    target = "=%s:" % shells.MANAGER
+    out = tmux("show-options", "-qv", "-t", target, SAID, ";", "set-option", "-qu", "-t", target, SAID)
+    return [json.loads(line) for line in out.splitlines() if line]
 
 
 # ---------- 登録とログ ----------
@@ -326,14 +451,15 @@ def add(db, args):
 
 
 def remove(db, title):
-    with lock():
-        server = find(db, title)
+    with hold(db, title) as (server, _):
         if server.state == "running":
             raise Error("busy", '"%s" is running. Stop it first with server stop' % title)
-        data.remove_server(server.project, server.name)
+        with lock():
+            data.remove_server(server.project, server.name)
         db.execute("DELETE FROM servers WHERE id=?", (server.id,))
         if server.pane:
             tmux("kill-pane", "-t", server.pane)
+        lock_path(server).unlink()
         return dict(server=title, removed=True)
 
 
@@ -357,3 +483,7 @@ def handle(args):
             return dict(servers=[public(s) for s in start_all(db)])
         result = dict(start=start, stop=stop, restart=restart, remove=remove, logs=logs)[args.action](db, args.server)
         return public(result) if isinstance(result, data.Server) else result
+
+
+if __name__ == "__main__":
+    background(sys.argv[1], sys.argv[2], int(sys.argv[3]))

@@ -264,6 +264,54 @@ class Operation(Base):
         error = self.cli("restart", "one/api", status=1)
         self.assertEqual((error["code"], error["message"], self.calls), ("timeout", "did not end. Not restarted", []))
 
+    def test_only_one_operation_at_a_time_while_stopping(self):
+        self.cli("start", "one/api")
+        self.cli("start", "two/web")
+        during = []
+
+        def terminate(server):
+            with closing(store.connect()) as db:
+                during.append([(s["state"], s["keep_running"]) for s in self.cli("list")["servers"][:2]])
+                for again in (lambda: servers.start(db, "one/api", wait=False), lambda: servers.request(db, "stop", "one/api"),
+                              lambda: servers.request(db, "restart", "one/api")):
+                    with self.assertRaises(store.Error) as e:
+                        again()
+                    self.assertEqual((e.exception.code, str(e.exception)), ("busy", '"one/api" is already stopping'))
+                servers.restart(db, "two/web") if server.title == "one/api" else None      # ほかの server は、待たずに操作できる
+            self.pane(server.title, dead="1", stopped="1")
+        self.end.side_effect = terminate
+        self.calls.clear()
+        self.assertEqual(self.cli("stop", "one/api")["state"], "stopped")
+        self.assertEqual(during[0], [("stopping", False), ("running", True)])
+        self.assertEqual((self.calls, self.cli("list")["servers"][1]["state"]), ([("launch", "two/web")], "running"))
+
+    def test_waiting_behind_the_list(self):
+        """一覧からの操作は、ロックごと裏の処理に渡す。その処理が居なくなれば、stopping のまま残らない。"""
+        self.cli("start", "one/api")
+        self.cli("stop", "one/api")
+        said = self.replace(servers, "tmux")
+        with closing(store.connect()) as db, patch.object(servers.subprocess, "Popen") as popen:
+            self.assertEqual(servers.request(db, "restart", "one/api"), 'Restarted "one/api"')      # 待つ必要が無い
+            popen.assert_not_called()
+            held = []
+            popen.side_effect = lambda *args, pass_fds, **_: held.append(os.dup(pass_fds[0]))
+            self.assertEqual(servers.request(db, "restart", "one/api"), "")
+            self.assertEqual(servers.find(db, "one/api").state, "stopping")
+            os.close(held.pop())                                       # 裏の処理が途中で居なくなった
+            self.assertEqual(servers.find(db, "one/api").state, "running")
+            servers.request(db, "restart", "one/api")
+            id = servers.find(db, "one/api").id
+            self.calls.clear()
+            data.update_project("one", str(self.home / "one"), "renamed")
+            servers.background("restart", id, held.pop())
+            self.assertEqual(self.calls, [("terminate", "renamed/api"), ("launch", "renamed/api")])
+            self.assertEqual(json.loads(said.call_args.args[-1]), [True, 'Restarted "renamed/api"'])
+            self.end.side_effect = store.Error("timeout", "did not end", True)
+            servers.request(db, "restart", "renamed/api")
+            servers.background("restart", id, held.pop())
+            self.assertEqual(json.loads(said.call_args.args[-1]), [False, "did not end. Not restarted"])
+            self.assertEqual((servers.find(db, "renamed/api").state, self.keep("renamed/api")), ("running", True))
+
     def test_start_all_starts_only_what_should_be_running(self):
         for title in ("two/web", "one/api", "two/job"):
             self.cli("start", title)
@@ -350,7 +398,10 @@ class Keys(Base):
         self.replace(curses, "color_pair", return_value=0)
         self.replace(tui, "tmux", return_value="")
         self.replace(tui, "tmux_ok", return_value=True)
-        self.actions = {name: self.replace(servers, name) for name in ("start", "stop", "restart")}
+        self.replace(servers, "start", side_effect=lambda db, title, wait: self.act("start", title) or Mock(title=title))
+        self.replace(servers, "request", side_effect=lambda db, action, title: self.act(action, title))
+        self.said = self.replace(servers, "take_said", return_value=[])
+        self.done, self.answer = [], ""
         self.window = Terminal()
         self.window.size = (58, 50)
         self.screen = tui.Screen(self.window)
@@ -363,10 +414,14 @@ class Keys(Base):
             self.screen.run()
         return self.window.text
 
+    def act(self, action, title):
+        self.done.append((action, title))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
     def called(self):
-        done = [(name, call.args[1]) for name, m in self.actions.items() for call in m.call_args_list]
-        for m in self.actions.values():
-            m.reset_mock()
+        done, self.done = self.done, []
         return done
 
     def test_rows(self):
@@ -386,14 +441,15 @@ class Keys(Base):
         self.assertIn("Cancelled", self.press("n"))
         self.assertIn("Only stopped servers can be started", self.press("r"))
         self.assertEqual(self.called(), [])
-        self.assertIn('Stopped "one/api"', self.press("x", "y"))
+        self.press("x", "y")
         self.assertEqual(self.called(), [("stop", "one/api")])
         self.assertIn('Restart server "one/api"? (y/n)', self.press("R"))
-        self.assertIn('Restarted "one/api"', self.press("y"))
+        self.press("y")
         self.assertEqual(self.called(), [("restart", "one/api")])
-        self.actions["restart"].side_effect = store.Error("timeout", "NOT-ENDED")
-        self.assertIn("NOT-ENDED", self.press("R", "y"))
+        self.answer = store.Error("busy", "NOT-NOW")
+        self.assertIn("NOT-NOW", self.press("R", "y"))
         self.called()
+        self.answer = ""
         self.press("\n")
         self.assertEqual((self.screen.level, self.screen.slot.show.call_args.args), (tui.PANE, ("%7",)))
         self.assertIn("keys do not reach the server", self.window.text)
@@ -406,12 +462,39 @@ class Keys(Base):
         with closing(store.connect()) as db:                           # 動かしておくものなのに、落ちている
             servers.remember(db, servers.find(db, "two/web"), True)
         self.assertIn('Stop server "two/web"? (y/n)', self.press("x"))
+        self.answer = 'Stopped "two/web"'                              # 待つ必要が無ければ、すぐ知らせが返る
         self.assertIn('Stopped "two/web"', self.press("y"))
         self.assertEqual(self.called(), [("stop", "two/web")])
         for key in "efmo":
             self.assertIn("Not available on a server", self.press(key))
         self.assertIn("Select a project", self.press("n"))
         self.assertIn("(servers) has no settings", self.press("q", "e"))
+
+    def test_stopping(self):
+        self.replace(servers, "stopping", side_effect=lambda server: server.title == "one/api")
+        self.press("G", "k")
+        self.assertRegex(self.window.text, r"one/api +stopping\n")
+        for key in ("x", "r", "R"):
+            text = self.press("j", "k", key)
+            self.assertIn('"one/api" is already stopping', text)
+            self.assertNotIn("(y/n)", text)
+        self.assertEqual(self.called(), [])
+        self.assertIn("servers: 1 running, 1 stopped", self.press("q"))      # 終わるまでは、止まったほうに数えない
+
+    def test_results_from_behind(self):
+        """裏で待った結果の知らせ。失敗を優先し、問いの途中では出さず、右に居る利用者にも見せる。"""
+        self.press("G", "k")
+        self.said.return_value = [[False, "NOT-ENDED"], [True, "STOPPED"]]
+        with patch.object(tui, "notify") as notify:
+            self.press("R")
+            self.screen.hear()
+            self.assertEqual((self.said.call_count, "Restart server" in self.screen.message), (0, True))
+            self.press("n")
+            self.screen.hear()
+            self.assertEqual((self.screen.message, notify.call_count), ("NOT-ENDED", 0))
+            self.screen.slot.focused.return_value = True
+            self.screen.hear()
+            notify.assert_called_once_with("NOT-ENDED")
 
 
 if __name__ == "__main__":

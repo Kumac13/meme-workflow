@@ -1227,7 +1227,7 @@ class Screen:
         if self.ticks % RELOAD_TICKS == 0:
             if ui:
                 self.bind(ui)                      # 利用者が ~/.tmux.conf を読み直すと変わる
-            self.reload()
+            self.hear()
 
     def follow(self) -> None:
         """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。"""
@@ -1980,10 +1980,7 @@ class Screen:
         if ch != "y" or item is None or target != item.key:
             self.message = "Cancelled"
         elif item.kind == "server":
-            if self.restarting:
-                self.operate(servers.restart, item.server, "Restarted")
-            else:
-                self.operate(servers.stop, item.server, "Stopped")
+            self.operate(lambda db, title: servers.request(db, "restart" if self.restarting else "stop", title), item.server)
         elif item.row is None:
             self.slot.restore()
             ok = tmux_ok("kill-pane", "-t", item.pane.pane_id)
@@ -1996,15 +1993,31 @@ class Screen:
                 wait_exit([item.row.pid])
             self.reload()
 
-    def operate(self, action, server, done: str) -> None:
-        """server を起動する・止める・起動し直す。できなければ理由を出す。"""
+    def operate(self, action, server) -> None:
+        """server を起動する・止める・起動し直す。action は知らせを返す。できなければ理由を出す。
+
+        終わるのを待つものは裏で進み、知らせは後から hear が出す。
+        """
         try:
             with closing(store.connect()) as db:
-                action(db, server.title)
-            self.message = '%s "%s"' % (done, server.title)
+                self.message = action(db, server.title)
         except (store.Error, sqlite3.Error, OSError) as exc:
             self.message = str(exc)
         self.reload()
+
+    def asking(self) -> bool:
+        """知らせの行を、問いや入力の案内に使っているか。"""
+        return any(state is not None for state in (self.confirm, self.picker, self.mover, self.modeler, self.adder, self.chooser))
+
+    def hear(self) -> None:
+        """裏で server を止め終わったか、止められなかった知らせを出す。問いの途中なら、済むまで待つ。"""
+        said = [] if self.asking() else servers.take_said()
+        self.reload()                              # 知らせと行の状態を合わせる
+        failed = [text for ok, text in said if not ok]
+        if failed:
+            self.refuse("; ".join(failed))
+        elif said:
+            self.message = "; ".join(text for _, text in said)
 
     def leave(self, target: str = "") -> None:
         """借りているペインを戻してから、管理用のセッションを離れる。"""
@@ -2069,6 +2082,8 @@ class Screen:
                 self.enter_pane(item.pane.pane_id)
         elif ch == "x" and server.state == "stopped" and not server.keep_running:     # 落ちたものは「自分で止めたもの」にできる
             self.message = "Server has already stopped"
+        elif ch in ("x", "r", "R") and server.state == "stopping":
+            self.message = '"%s" is already stopping' % data.clip(server.title, 40)
         elif ch in ("x", "R"):
             self.confirm, self.restarting = item.key, ch == "R"
             self.message = '%s server "%s"? (y/n)' % ("Restart" if self.restarting else "Stop", data.clip(server.title, 40))
@@ -2076,7 +2091,7 @@ class Screen:
             if server.state == "running":
                 self.message = "Only stopped servers can be started"
             else:
-                self.operate(servers.start, server, "Started")
+                self.operate(lambda db, title: 'Started "%s"' % servers.start(db, title, wait=False).title, server)
         elif ch in ("e", "f", "m", "o"):
             self.message = "Not available on a server"
 

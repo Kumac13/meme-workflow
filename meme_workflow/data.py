@@ -10,6 +10,7 @@ import re
 import shlex
 import time
 import unicodedata
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -625,12 +626,12 @@ RECENT_ENDED = 3           # Project ごとに、既定で出す終了済みセ�
 
 @dataclass
 class Server:
-    """Project に登録した server。command までが登録の内容で、id から後ろは servers.listing が入れる。"""
+    """Project に登録した server。id までが登録の内容で、state から後ろは servers.listing が入れる。"""
     project: str
     name: str
     command: list                               # プログラムと引数
     folder: str                                 # 動かすフォルダの絶対パス
-    id: str = ""                                # Project の ID/名前。ペインの @mw_server と同じ
+    id: str = ""                                # 動いているペイン(@mw_server)との対応に使う。手で書いた登録では、起動するまで空
     state: str = "stopped"                      # running / stopped
     exit_code: object = None                    # 自分から終わったときの終了コード。ほかは None
     since_ms: int = 0
@@ -693,7 +694,7 @@ def load_projects(path=None):
     entries = raw.get("projects") if isinstance(raw, dict) else None
     if not isinstance(entries, list):
         return [], ['projects.json: no "projects" list, ignored']
-    projects, warnings, seen = [], [], set()
+    projects, warnings, seen, ids = [], [], set(), set()
     shared = raw["worker"] if isinstance(raw.get("worker"), dict) else {}      # すべての Project の担当の既定
     for i, e in enumerate(entries):
         if not isinstance(e, dict) or not isinstance(e.get("root"), str) or not e["root"].strip():
@@ -709,7 +710,7 @@ def load_projects(path=None):
         subdirs = [s.strip() for s in subdirs if isinstance(s, str) and s.strip()] if isinstance(subdirs, list) else []
         if not os.path.isdir(root):
             warnings.append('projects.json: root of "%s" not found: %s' % (name, short_path(root)))
-        servers, wrong = read_servers(name, root, e.get("servers"))
+        servers, wrong = read_servers(name, root, e.get("servers"), ids)
         warnings += wrong
         projects.append(Project(name=name, root=root, subdirs=subdirs, servers=servers,
                                 orchestrator=e["orchestrator"] if isinstance(e.get("orchestrator"), dict) else {},
@@ -722,8 +723,11 @@ def load_projects(path=None):
 SERVER_NAME = re.compile(r"(?!-)[\w.-]+")
 
 
-def read_servers(project: str, root: str, entries):
-    """Project の `servers` を (Server の並び, 警告の並び) にする。"""
+def read_servers(project: str, root: str, entries, ids: set):
+    """Project の `servers` を (Server の並び, 警告の並び) にする。
+
+    ids は、ここまでに読んだ server の id。書き写して重なったものは、id が無いものとして扱う。
+    """
     servers, warnings = [], []
     for i, e in enumerate(entries if isinstance(entries, list) else [] if entries is None else [None]):
         name, command, cwd = (e.get(k) for k in ("name", "command", "cwd")) if isinstance(e, dict) else (None,) * 3
@@ -733,7 +737,9 @@ def read_servers(project: str, root: str, entries):
         elif any(s.name == name for s in servers):
             warnings.append('projects.json: duplicate server "%s/%s", skipped' % (project, name))
         else:
-            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root))
+            id = e["id"] if isinstance(e.get("id"), str) and e["id"] not in ids else ""
+            ids.add(id)
+            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id))
     return servers, warnings
 
 
@@ -1175,8 +1181,23 @@ def add_server(project: str, name: str, command: list, cwd: str = "") -> None:
     def change(servers):
         if any(isinstance(s, dict) and s.get("name") == name for s in servers):
             raise ValueError('a server named "%s/%s" already exists' % (project, name))
-        return servers + [dict(name=name, command=list(command), **({"cwd": short_path(cwd)} if cwd else {}))]
+        return servers + [dict(id=str(uuid.uuid4()), name=name, command=list(command),
+                               **({"cwd": short_path(cwd)} if cwd else {}))]
     edit_servers(project, change)
+
+
+def identify_server(project: str, name: str) -> str:
+    """手で書いた登録に id を付けて、その id を返す。"""
+    id = str(uuid.uuid4())
+
+    def change(servers):
+        entry = next((s for s in servers if isinstance(s, dict) and s.get("name") == name), None)
+        if entry is None:
+            raise ValueError('no server named "%s/%s"' % (project, name))
+        entry["id"] = id
+        return servers
+    edit_servers(project, change)
+    return id
 
 
 def remove_server(project: str, name: str) -> None:
@@ -1690,7 +1711,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
             items += [head] + subs
     if servers:
         items.append(Item("project", ("project", SERVERS), group=SERVERS))
-        items += [Item("server", ("server", s.id), group=SERVERS, pane=by_id.get(s.pane), server=s) for s in servers]
+        items += [Item("server", ("server", s.title), group=SERVERS, pane=by_id.get(s.pane), server=s) for s in servers]
     return items
 
 

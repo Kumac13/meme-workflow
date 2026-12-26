@@ -2067,7 +2067,7 @@ class Screen:
                 self.message = "Server is stopped. Press r to start"
             else:
                 self.enter_pane(item.pane.pane_id)
-        elif ch == "x" and server.state == "stopped":
+        elif ch == "x" and server.state == "stopped" and not server.keep_running:     # 落ちたものは「自分で止めたもの」にできる
             self.message = "Server has already stopped"
         elif ch in ("x", "R"):
             self.confirm, self.restarting = item.key, ch == "R"

@@ -1,6 +1,7 @@
 """裏で動かしておく server。登録は projects.json、動かす場所は tmux のペイン。
 
-ペインは shells.SERVERS という tmux セッションに作り、@mw_server に「Project の ID/名前」を付ける。操作の対象は、いつもこの印で探す。
+ペインは shells.SERVERS という tmux セッションに作り、@mw_server に登録の id を付ける。操作の対象は、いつもこの印で探す。
+id は projects.json の登録に書いてあるので、Project の名前やフォルダを変えても、動いているものとの対応は切れない。
 右に借りている間は、元の場所に置き場のペインが居るので、tmux のセッション名や窓の位置では決めない。
 止まってもペインは残し(remain-on-exit)、同じペインで起動し直す。状態、終了コード、止まった時刻は tmux から読む。
 「動かしておくもの」か「自分で止めたもの」かは、マシンを再起動しても要るので DB に置く。
@@ -20,9 +21,7 @@ from . import data, shells, store
 from .sessions import tmux, tmux_ok
 from .store import Error
 
-SCHEMA = """CREATE TABLE IF NOT EXISTS servers(
-    project_id TEXT NOT NULL REFERENCES projects, name TEXT NOT NULL,
-    keep_running INTEGER NOT NULL, PRIMARY KEY(project_id,name))"""
+SCHEMA = "CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, keep_running INTEGER NOT NULL)"
 STOP_WAIT = 10.0      # 終了シグナルを送ってから、終わるのを待つ秒数。過ぎても動いていれば、起動し直さない
 
 
@@ -71,34 +70,35 @@ def exit_code(pane) -> int:
         return 128
 
 
-def project_id(db, project) -> str:
-    row = db.execute("SELECT id FROM projects WHERE root=?", (project.root,)).fetchone()
-    return row["id"] if row else store.project(db, project.name)["id"]
+def own_exit(pane):
+    """自分から終わったときの終了コード。止めたもの(@mw_server_stopped がある)なら None。
+
+    止めるのに失敗した後(late)に終わったものは、送ったシグナルによる終わり方(143 か 0)でなければ、自分から落ちたとみなす。
+    """
+    code = exit_code(pane)
+    asked = pane["stopped"]
+    return None if asked and (asked != "late" or code in (0, 128 + signal.SIGTERM)) else code
 
 
 def listing(db, projects=None) -> list:
     """登録した server を、登録順に、いまの状態を入れて返す。"""
     projects = data.load_projects()[0] if projects is None else projects
-    if not any(p.servers for p in projects):
+    found = [s for p in projects for s in p.servers]
+    if not found:
         return []
     panes = server_panes()
-    keep = {(r["project_id"], r["name"]): bool(r["keep_running"]) for r in db.execute("SELECT * FROM servers")}
-    found = []
-    for project in projects:
-        owner = project_id(db, project) if project.servers else ""
-        for server in project.servers:
-            server.id = owner + "/" + server.name
-            server.keep_running = keep.get((owner, server.name), False)
-            pane = panes.get(server.id)
-            if pane:
-                server.pane, server.pid = pane["id"], int(pane["pid"] or 0)      # 止まったペインの pid は空
-                if pane["dead"] == "1":
-                    server.exit_code = None if pane["stopped"] else exit_code(pane)
-                    server.since_ms = int(pane["dead_at"] or 0) * 1000
-                else:
-                    server.state = "running"
-                    server.since_ms = int(pane["started_at"] or 0) * 1000
-            found.append(server)
+    keep = {r["id"]: bool(r["keep_running"]) for r in db.execute("SELECT * FROM servers")}
+    for server in found:
+        server.keep_running = keep.get(server.id, False)
+        pane = panes.get(server.id)
+        if pane:
+            server.pane, server.pid = pane["id"], int(pane["pid"] or 0)      # 止まったペインの pid は空
+            if pane["dead"] == "1":
+                server.exit_code = own_exit(pane)
+                server.since_ms = int(pane["dead_at"] or 0) * 1000
+            else:
+                server.state = "running"
+                server.since_ms = int(pane["started_at"] or 0) * 1000
     return found
 
 
@@ -138,9 +138,18 @@ def lock():
         os.close(fd)
 
 
+def identify(server) -> str:
+    """登録の id。手で書いた登録に無ければ、ここで付ける。"""
+    if not server.id:
+        try:
+            server.id = data.identify_server(server.project, server.name)
+        except ValueError as e:
+            raise Error("invalid", str(e)) from e
+    return server.id
+
+
 def remember(db, server, keep) -> None:
-    db.execute("""INSERT INTO servers VALUES(?,?,?) ON CONFLICT(project_id,name)
-                  DO UPDATE SET keep_running=excluded.keep_running""", (server.id.split("/")[0], server.name, int(keep)))
+    db.execute("INSERT OR REPLACE INTO servers VALUES(?,?)", (identify(server), int(keep)))
 
 
 def shell_argv(shell, command) -> list:
@@ -155,16 +164,19 @@ def shell_argv(shell, command) -> list:
 
 def make_pane(server) -> str:
     """server を動かすペインを作る。すぐ終わっても残り、キーが届かず、印が付いた状態にしてから返す。"""
+    id = identify(server)
     where = ("new-window", "-d", "-t", "=%s:" % shells.SERVERS)
     if not tmux_ok("has-session", "-t", "=" + shells.SERVERS):
         where = ("new-session", "-d", "-s", shells.SERVERS, "-x", "200", "-y", "50")
     pane = tmux(*where, "-P", "-F", "#{pane_id}", "exec cat").strip()
     if not pane:
         raise Error("unavailable", "Could not open a tmux pane")
+    # 終わったことを知らせる tmux の文は出さない。画面の一番下に出るので、ペインが低くなると、上にある短い出力が画面の外へ出てしまう
+    tmux("set-option", "-p", "-t", pane, "remain-on-exit-format", "")
     if not all((tmux_ok("set-option", "-p", "-t", pane, "remain-on-exit", "on"),
                 tmux_ok("select-pane", "-d", "-t", pane),                          # -d: キーを受け取らない
                 tmux_ok("set-option", "-p", "-t", pane, "@mw_pane", "server"),
-                tmux_ok("set-option", "-p", "-t", pane, "@mw_server", server.id))):
+                tmux_ok("set-option", "-p", "-t", pane, "@mw_server", id))):
         tmux("kill-pane", "-t", pane)
         raise Error("unavailable", "Could not prepare a tmux pane")
     return pane
@@ -277,6 +289,7 @@ def terminate(server) -> None:
         if time.monotonic() >= end:
             # シェルだけが先に終わると、ペインは止まって見える。次に起動するときに確かめられるよう、残ったものを書いておく
             tmux("set-option", "-p", "-t", server.pane, "@mw_server_left", json.dumps({p: table[p][2] for p in left}))
+            tmux("set-option", "-p", "-t", server.pane, "@mw_server_stopped", "late")      # この後の終わり方は own_exit で見る
             raise Error("timeout", '"%s" did not end within %d seconds (pid %s)' % (
                 server.title, STOP_WAIT, ", ".join(map(str, left)) or server.pid), True)
         time.sleep(0.1)
@@ -309,9 +322,7 @@ def add(db, args):
     folder = str(data.Path(args.cwd).expanduser().resolve()) if args.cwd else ""
     store.project(db, args.project)          # 無い名前なら、ここで not_found
     data.add_server(args.project, args.name, args.run, folder)
-    server = find(db, "%s/%s" % (args.project, args.name))
-    db.execute("DELETE FROM servers WHERE project_id=? AND name=?", tuple(server.id.split("/", 1)))    # 同じ名前の、前の登録の分
-    return find(db, server.title)
+    return find(db, "%s/%s" % (args.project, args.name))
 
 
 def remove(db, title):
@@ -320,7 +331,7 @@ def remove(db, title):
         if server.state == "running":
             raise Error("busy", '"%s" is running. Stop it first with server stop' % title)
         data.remove_server(server.project, server.name)
-        db.execute("DELETE FROM servers WHERE project_id=? AND name=?", tuple(server.id.split("/", 1)))
+        db.execute("DELETE FROM servers WHERE id=?", (server.id,))
         if server.pane:
             tmux("kill-pane", "-t", server.pane)
         return dict(server=title, removed=True)

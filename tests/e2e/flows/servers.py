@@ -81,7 +81,7 @@ def run(w):
     w.expect("n: 取り消す", screen="Cancelled", list="running")
     w.keys("x", "y")
     w.expect("y: 止まり、後始末までの出力が右に残る", list="2 stopped", no_list=("running", "exit"),
-             borrowed=first["pane"], right=("CLEANUP api", "Pane is dead"))
+             borrowed=first["pane"], right="CLEANUP api")
     w.keys("a")
     w.expect("止まっているときの a", list=("cat  ", "2 stopped"))
     w.keys("a")
@@ -146,6 +146,11 @@ def run(w):
         said = str(error)
     w.until("終わらなければ、起動し直さずに理由を出す", lambda: "did not end within 10 seconds" in said and "Not restarted" in said, said)
     w.until("前のプロセスのまま、二つは動かない", lambda: state("alpha/deaf")["pid"] == deaf["pid"] and alive(deaf["pid"]))
+
+    (w.a / "deaf.die").touch()
+    w.until("止めるのに失敗した後で自分から落ちたら、終了コードが出る",
+            lambda: (state("alpha/deaf")["state"], state("alpha/deaf")["exit_code"]) == ("stopped", 3))
+    w.cli("server", "remove", "alpha/deaf")
 
     w.cli("server", "remove", "alpha/new")
     w.expect("登録を消すと、行が消える", list="1 stopped", no_list="alpha/new")

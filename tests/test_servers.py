@@ -74,7 +74,9 @@ class Registration(Base):
                          ("one/api", "stopped", False, str(self.home / "one"), None))
         self.add("web", "one", "--cwd", str(self.home / "one/sub"))
         saved = json.loads(self.config.read_text())
-        self.assertEqual(saved["projects"][0].pop("servers"), [
+        entries = saved["projects"][0].pop("servers")
+        self.assertEqual(len({e.pop("id") for e in entries}), 2)
+        self.assertEqual(entries, [
             dict(name="api", command=["env", "A=b c", "npm", "run", "dev", "--", "--json"]),
             dict(name="web", command=["node", "x.js"], cwd="~/one/sub")])
         self.assertEqual(saved, before)
@@ -131,7 +133,12 @@ class State(Base):
                 (dict(dead="1", status="0", dead_at=str(NOW - 120)), "stopped", 0, NOW - 120, "stopped (exit 0)  2m"),
                 (dict(dead="1", signal="kill", dead_at=str(NOW - 120)), "stopped", 137, NOW - 120, "stopped (exit 137)  2m"),
                 (dict(dead="1", signal="9", dead_at=str(NOW - 120)), "stopped", 137, NOW - 120, "stopped (exit 137)  2m"),
-                (dict(dead="1", status="143", stopped="1", dead_at=str(NOW - 120)), "stopped", None, NOW - 120, "stopped  2m")):
+                (dict(dead="1", status="143", stopped="1", dead_at=str(NOW - 120)), "stopped", None, NOW - 120, "stopped  2m"),
+                # 止めるのに失敗した後で終わったもの。送ったシグナルによる終わり方でなければ、自分から落ちた
+                (dict(dead="1", status="7", stopped="late", dead_at=str(NOW - 120)), "stopped", 7, NOW - 120, "stopped (exit 7)  2m"),
+                (dict(dead="1", status="143", stopped="late", dead_at=str(NOW - 120)), "stopped", None, NOW - 120, "stopped  2m"),
+                (dict(dead="1", signal="term", stopped="late", dead_at=str(NOW - 120)), "stopped", None, NOW - 120, "stopped  2m"),
+                (dict(dead="1", status="0", stopped="late", dead_at=str(NOW - 120)), "stopped", None, NOW - 120, "stopped  2m")):
             with self.subTest(right):
                 self.pane("one/api", **change)
                 server, = servers.shown(data.load_projects()[0])
@@ -210,6 +217,46 @@ class Operation(Base):
         data.update_project("one", str(self.home / "one"), "renamed")   # 名前を変えても、同じ server のまま
         self.assertEqual((self.cli("list")["servers"][0]["state"], self.keep("renamed/api")), ("running", True))
 
+    def test_moving_a_project_keeps_its_servers(self):
+        """Project のフォルダ・名前・両方のどれを変えても、動いている server と「動かしておくもの」の対応が切れない。"""
+        self.cli("start", "one/api")
+        name = "one"
+        for folder, new in (("two/moved", "one"), ("two/moved", "named"), ("one", "both")):
+            with self.subTest(folder=folder, name=new):
+                (self.home / folder).mkdir(exist_ok=True)
+                pane = self.cli("list")["servers"][0]["pane"]
+                data.update_project(name, str(self.home / folder), new)
+                name, title = new, new + "/api"
+                now = next(s for s in self.cli("list")["servers"] if s["server"] == title)
+                self.assertEqual((now["state"], now["pane"], now["keep_running"], now["cwd"]),
+                                 ("running", pane, True, str(self.home / folder)))
+                self.calls.clear()
+                self.cli("start", title)                                   # 二つは起動しない
+                self.assertEqual(self.calls, [])
+                self.cli("restart", title)
+                self.assertEqual(self.calls, [("terminate", title), ("launch", title)])
+                self.cli("stop", title)
+                self.assertFalse(self.keep(title))
+                self.cli("start", title)
+        self.panes.clear()                                                 # マシンを再起動した
+        self.assertEqual([s["server"] for s in self.cli("start", "--all")["servers"]], ["both/api"])
+
+    def test_servers_written_by_hand(self):
+        """id の無いものと、写して id が重なったものも、別々の server として動かせる。"""
+        raw = json.loads(self.config.read_text())
+        entry = raw["projects"][0]["servers"][0]
+        raw["projects"][0]["servers"] = [entry, dict(name="hand", command=["true"], note="mine"), dict(entry, name="copy")]
+        self.config.write_text(json.dumps(raw))
+        self.cli("start", "one/api")
+        self.assertEqual([(s["server"], s["state"]) for s in self.cli("list")["servers"][:3]],
+                         [("one/api", "running"), ("one/hand", "stopped"), ("one/copy", "stopped")])
+        self.cli("start", "one/hand")
+        self.cli("start", "one/copy")
+        listed = self.cli("list")["servers"][:3]
+        self.assertEqual(([s["state"] for s in listed], len({s["pane"] for s in listed})), (["running"] * 3, 3))
+        saved = json.loads(self.config.read_text())["projects"][0]["servers"]
+        self.assertEqual((len({s["id"] for s in saved}), saved[0], saved[1]["note"]), (3, entry, "mine"))
+
     def test_restart_does_not_start_what_has_not_ended(self):
         self.cli("start", "one/api")
         self.end.side_effect = store.Error("timeout", "did not end", True)
@@ -280,6 +327,7 @@ class Process(unittest.TestCase):
         with self.assertRaises(store.Error) as e:
             self.terminate([{10: (1, "t1", "/bin/sh -l -i -c x"), 12: (10, "t1", "node")}, left])
         self.assertEqual((e.exception.code, "pid 12" in str(e.exception)), ("timeout", True))
+        self.assertEqual([c.args[-1] for c in self.tmux.call_args_list if "@mw_server_stopped" in c.args], ["1", "late"])
         saved = next(c.args[-1] for c in self.tmux.call_args_list if "@mw_server_left" in c.args)
         for table, alive in ((left, [12]), ({12: (1, "?", "another")}, []), ({1: (0, "?", "launchd")}, [])):
             with patch.object(servers, "tmux", return_value=saved), patch.object(shells, "processes", return_value=table):
@@ -355,6 +403,11 @@ class Keys(Base):
         self.assertIn("Press r to start", self.press("\n"))
         self.assertIn('Started "two/web"', self.press("r"))
         self.assertEqual(self.called(), [("start", "two/web")])
+        with closing(store.connect()) as db:                           # 動かしておくものなのに、落ちている
+            servers.remember(db, servers.find(db, "two/web"), True)
+        self.assertIn('Stop server "two/web"? (y/n)', self.press("x"))
+        self.assertIn('Stopped "two/web"', self.press("y"))
+        self.assertEqual(self.called(), [("stop", "two/web")])
         for key in "efmo":
             self.assertIn("Not available on a server", self.press(key))
         self.assertIn("Select a project", self.press("n"))

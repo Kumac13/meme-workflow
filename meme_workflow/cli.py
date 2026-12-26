@@ -36,6 +36,8 @@ Additional commands (use --json for machine-readable output):
   meme-workflow server start | stop | restart | logs | remove PROJECT/NAME
   meme-workflow server start --all
                               start the stopped servers you did not stop yourself
+  meme-workflow server autostart install | remove
+                              do that when you log in to macOS
   meme-workflow report --file FILE
   meme-workflow ask --file FILE
   meme-workflow events [ack] --context ID

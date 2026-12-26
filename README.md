@@ -172,7 +172,7 @@ meme-workflow events --context "$CTX" --json
 | `session list --project NAME` / `session show ID` | 親・担当・従来のセッションを確認 |
 | `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める |
 | `worker list --context ID` / `worker stop DISPATCH_ID` | 担当の確認と試行の停止要求。stopping 中はまだ終了していない |
-| `server add` / `list` / `start` / `stop` / `restart` / `logs` / `remove` | [server](#server) の登録と操作 |
+| `server add` / `list` / `start` / `stop` / `restart` / `logs` / `remove` / `autostart` | [server](#server) の登録と操作 |
 | `report --file -` / `ask --file -` | 実行中の担当から結果・質問を記録。書き込みできない場合は最終応答を使う |
 | `skills list` / `skills get orchestration --full` / `skills get orchestration --reference verification` | 導入前でも同梱ガイドを参照 |
 | `doctor` | モデルを呼ばずに実行環境、対応機能、保存先を確認 |
@@ -429,12 +429,26 @@ meme-workflow server start demo/mcp
 | `start PROJECT/NAME` / `stop PROJECT/NAME` / `restart PROJECT/NAME` | 起動する / 止める / 起動し直す |
 | `start --all` | 「動かしておくもの」で止まっているものを、登録順(`projects.json` に並んでいる順)に起動する |
 | `logs PROJECT/NAME` | 出力を出す |
+| `autostart install` / `autostart remove` | ログインしたときの[自動起動](#ログイン時の自動起動)を入れる / 外す |
 | `remove PROJECT/NAME` | 登録を消す。動いていれば消さない。先に `stop` する |
 
 - 起動したものは「動かしておくもの」、`stop` か `x` で止めたものは「自分で止めたもの」として覚える。まだ一度も起動していないものは、`start --all` でも起動しない
 - 止めるときは終了シグナル(SIGTERM)を送り、10秒待つ。終わらなければ、`Not stopped:` か `Not restarted:` で始まる理由を出し、再起動では新しく起動しない。強制終了はしない
 - 一覧の `x` / `R` は裏で待つ。一覧を閉じても、入れ替えても、最後まで進む。`stopping` の間は、同じ server の `x` / `r` / `R` を受け付けない。コマンドの `stop` / `restart` は、終わるまで待ってから結果を返す
 - 動かす場所は `meme-workflow-server` という tmux セッション。ペインに付けた印で見分けるので、右に出している間も操作できる。tmux を直接操作しない
+
+### ログイン時の自動起動
+
+```sh
+meme-workflow server autostart install
+```
+
+次に Mac にログインしたときから、「動かしておくもの」が自動で起動する(`start --all` と同じ)。自分で止めたものと、まだ一度も起動していないものは起動しない。
+
+- 動くのはログインしたときの1回だけ。落ちたものを見張ったり、起動し直したりはしない
+- `~/Library/LaunchAgents/meme-workflow.server-autostart.plist` を置くだけで、その場では何も起動しない。外すときは `meme-workflow server autostart remove`。動いている server はそのまま
+- tmux の既定のシェルが設定を読んでから動かす。`install` は普段の tmux の中で行う。既定のシェルか、meme-workflow の置き場所を変えたら、もう一度 `install` する
+- 結果は、状態の保存先の `autostart.log` に、ログインごとに日時付きで1行足す。起動したものは `started:`、起動できないものがあれば `failed:` とその理由。1つ起動できなくても、残りは起動する。起動した後に落ちたものは `server list` と `server logs` で見る
 
 ## 操作
 

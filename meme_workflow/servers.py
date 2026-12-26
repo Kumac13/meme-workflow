@@ -46,6 +46,8 @@ def register(groups):
     start = commands.add_parser("start")
     start.add_argument("server", metavar="PROJECT/NAME", nargs="?")
     start.add_argument("--all", action="store_true", help="start the stopped servers you did not stop yourself")
+    commands.add_parser("autostart", help="start them when you log in to macOS").add_argument(
+        "change", choices=("install", "remove"))
 
 
 # ---------- 状態 ----------
@@ -493,6 +495,9 @@ def logs(db, title) -> str:
 
 
 def handle(args):
+    if args.action == "autostart":
+        from . import autostart      # autostart がこのファイルを import しているので、ここで読む
+        return autostart.handle(args)
     with closing(store.connect()) as db:
         if args.action == "add":
             return public(add(db, args))

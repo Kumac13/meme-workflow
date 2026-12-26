@@ -13,13 +13,13 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from .data import Row
+from .data import SUBAGENT_SILENCE, Row, Subagent
 from .shells import tmux
 
 STATE_DB, HISTORY_DB = "state_5.sqlite", "thread_history_1.sqlite"
 # ペインの題に出る会話の ID。Codex は先頭の 29 文字に切り詰める
 THREAD_ID = re.compile(r"(?<![0-9a-f-])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{5,12}(?![0-9a-f-])")
-APPROVAL = "approval"       # 承認や質問の画面。一覧では、Claude Code と同じく idle のまま出す
+APPROVAL = "approval"       # 承認や質問の画面。一覧では、Claude Code と同じく idle のまま出す。作業が続いていれば busy(asking)
 TITLE_STATES = ((re.compile(r"\[ . \] Action Required"), APPROVAL),
                 (re.compile(r"Working(\s+\S)?"), "busy"), (re.compile("Ready"), "idle"))
 
@@ -194,13 +194,55 @@ def title_of(thread) -> str:
     return " ".join(str(thread[1] or thread[2] or "").split())
 
 
-def read_threads(prefixes, ids, places=()) -> list:
-    """ID の先頭が prefixes のどれか、ID が ids のどれか、cwd が places のどれかの会話。自動審査などの子も含む。"""
-    where = ["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids) + ["archived=0 AND cwd=?"] * len(places)
+SPAWNED = '{"subagent":{"thread_spawn":{"parent_thread_id":"'       # サブエージェントの会話の source の先頭。親の会話の ID が続く
+
+
+def read_threads(prefixes=(), ids=(), places=(), parents=()) -> list:
+    """ID の先頭が prefixes のどれか、ID が ids のどれか、cwd が places のどれかの会話と、parents のどれか(ID の先頭でもよい)が
+    起動したサブエージェント。自動審査などの子も含む。
+    """
+    where = (["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids) + ["archived=0 AND cwd=?"] * len(places)
+             + ["source>=? AND source<?"] * len(parents))
     # g は、ID に使われるどの文字よりも後ろ。title は最初の発言の全文なので、題に使う分だけ読む
-    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator "
+    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator,updated_at_ms "
                            "FROM threads WHERE " + " OR ".join(where),
-                 [v for prefix in prefixes for v in (prefix, prefix + "g")] + list(ids) + list(places))
+                 [v for prefix in prefixes for v in (prefix, prefix + "g")] + list(ids) + list(places)
+                 + [v for parent in parents for v in (SPAWNED + parent, SPAWNED + parent + "g")])
+
+
+def subagents_of(sid: str, threads: list, turns: dict, live) -> list:
+    """会話 sid が直接起動したサブエージェント。古い順。終わったとみなす決まりは data.load_subagents と同じ。
+
+    Codex の親子の記録(thread_spawn_edges)の status は、終わっても open のままなので、最新の発言で決める。
+    強制終了では inProgress が残る。動いている間は親の Codex が子のロックを開いているので、live(ID の集合)に無ければ終わっている。
+    """
+    found = []
+    for t in sorted(t for t in threads if str(t[5]).startswith(SPAWNED + sid)):
+        path = str(json.loads(t[5])["subagent"]["thread_spawn"].get("agent_path") or "")
+        moved = (t[8] or 0) / 1000
+        found.append(Subagent(path.rpartition("/")[2] or t[0][:8], "", mtime=moved, finished=(
+            not working(turns.get(t[0])) or t[0] not in live or time.time() - moved > SUBAGENT_SILENCE)))
+    return found
+
+
+def working(turn) -> bool:
+    """最新の発言が終わっていないか。まだ発言の記録が無い、起動した直後のものも含む。"""
+    return turn is None or turn[0] == "inProgress"
+
+
+def asking(ids) -> set:
+    """会話 ids のうち、作業を止めずに出した質問に、ユーザがまだ返事をしていないもの。
+
+    承認や、作業を止める質問は、返事があるまで記録に残らない。
+    """
+    try:
+        return {row[0] for row in query(HISTORY_DB, """
+            SELECT DISTINCT i.thread_id FROM thread_items i WHERE i.thread_id IN (%s) AND i.item_type='agentMessage'
+            AND i.item_json LIKE '%%"delivery":"async"%%' AND i.rollout_ordinal > (
+                SELECT coalesce(MAX(rollout_ordinal),-1) FROM thread_items WHERE thread_id=i.thread_id AND item_type='userMessage')
+            """ % ",".join("?" * len(ids)), ids)} if ids else set()
+    except sqlite3.Error:       # 分からなければ、承認待ちとして扱う
+        return set()
 
 
 def read_turns(ids) -> dict:
@@ -236,15 +278,25 @@ def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list
     if not shown and not ids and not guesses:
         return []
     try:
-        threads = read_threads(list(shown), sorted(ids), sorted({pane.path for pane, *_ in guesses.values()}))
+        threads = read_threads(list(shown), sorted(ids), sorted({pane.path for pane, *_ in guesses.values()}),
+                               list(shown) + sorted(ids))
         people = [t for t in threads if (t[6] or "user") == "user" and not str(t[5]).startswith('{"subagent"')]
         at = {t[0]: place for t in people for prefix, place in shown.items() if t[0].startswith(prefix)}
-        for pane_id, sid in link(guesses, [t for t in people if t[0] not in at]).items():
+        linked = link(guesses, [t for t in people if t[0] not in at])
+        for pane_id, sid in linked.items():
             at[sid] = guesses[pane_id][0], guesses[pane_id][3]
+        children = [t for t in threads if str(t[5]).startswith(SPAWNED)]
+        if set(linked.values()) - ids:              # ID が分かったのは今なので、まだ読んでいない
+            children = list({t[0]: t for t in children + read_threads(parents=sorted(set(linked.values()) - ids))}.values())
         stay = set(past) if all_ended else set(at) | opened({t[0] for t in people if t[0] in near and t[0] not in at})
         people = [t for t in people if t[0] in at or t[0] in parents or t[0] in stay]
-        turns = read_turns([t[0] for t in people])
-        rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False), *at.get(t[0], (None, ""))) for t in people]
+        children = [t for t in children if any(t[5].startswith(SPAWNED + p[0]) for p in people)]
+        turns = read_turns([t[0] for t in people + children])
+        live = opened({t[0] for t in children if working(turns.get(t[0])) and locked(t[0])})
+        for sid in asking([sid for sid, (_, state) in at.items() if state == APPROVAL and turns.get(sid, ("",))[0] == "inProgress"]):
+            at[sid] = at[sid][0], "busy"            # 題は承認待ちと同じだが、作業は続いている
+        rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False), subagents_of(t[0], children, turns, live),
+                           *at.get(t[0], (None, ""))) for t in people]
         for row in rows:
             row.projects = past.get(row.session_id, ()) if row.session_id in stay else ()
     except (OSError, sqlite3.Error, ValueError, TypeError):
@@ -254,11 +306,12 @@ def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list
                    for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)]
 
 
-def thread_row(thread, turn, delegating: bool, pane, state: str) -> Row:
-    sid, _, _, cwd, recency, _, _, originator = thread
+def thread_row(thread, turn, delegating: bool, subagents: list, pane, state: str) -> Row:
+    sid, _, _, cwd, recency, _, _, originator, _ = thread
+    delegating = delegating or any(not a.finished for a in subagents)
     status, started, completed = turn or ("", None, None)
     state = state or ("busy" if status == "inProgress" else "idle")
     since = started if state == "busy" else completed
     return Row(sid, "busy" if state == "busy" else "idle", name=title_of(thread), cwd=str(cwd),
                pane=pane.pane_id if pane is not None else "", since_ms=int(since * 1000 if since else recency or 0),
-               waiting=state == "idle" and delegating, provider="codex", desktop=originator == "Codex Desktop")
+               subagents=subagents, waiting=state == "idle" and delegating, provider="codex", desktop=originator == "Codex Desktop")

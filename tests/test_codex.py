@@ -57,14 +57,40 @@ class Case(unittest.TestCase):
             for sql, values in statements:
                 db.execute(sql, values)
 
-    def thread(self, sid, name=None, cwd="main", source="vscode", kind="user", originator="codex-tui", turns=()):
-        self.db("state_5.sqlite", ("CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, "
-                                   "recency_at_ms INTEGER, source TEXT, thread_source TEXT, originator TEXT, archived INTEGER)", ()),
-                ("INSERT INTO threads VALUES(?,?,?,?,1000,?,?,?,0)",
-                 (sid, name, "最初の発言\nの全文", str(self.home / cwd), source, kind, originator)))
+    def thread(self, sid, name=None, cwd="main", source="vscode", kind="user", originator="codex-tui", turns=(), moved=0):
+        self.db("state_5.sqlite", ("CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, recency_at_ms "
+                                   "INTEGER, source TEXT, thread_source TEXT, originator TEXT, archived INTEGER, updated_at_ms INTEGER)", ()),
+                ("INSERT INTO threads VALUES(?,?,?,?,1000,?,?,?,0,?)",
+                 (sid, name, "最初の発言\nの全文", str(self.home / cwd), source, kind, originator, int((moved or time.time()) * 1000))))
         self.db("thread_history_1.sqlite", ("CREATE TABLE IF NOT EXISTS thread_turns(thread_id TEXT, rollout_ordinal INTEGER, "
                                             "status TEXT, started_at INTEGER, completed_at INTEGER)", ()),
                 *(("INSERT INTO thread_turns VALUES(?,?,?,1,2)", (sid, i, status)) for i, status in enumerate(turns)))
+
+    def spawn(self, number, parent, path, status="inProgress", **values):
+        """Codex のサブエージェントの会話。親の Codex がロックを開いている。"""
+        sid = "01a2b0b8-000%d-72c3-9e4f-da849947025a" % number
+        spawned = dict(parent_thread_id=parent, depth=1, agent_path=path, agent_nickname="Huygens", agent_role="explorer")
+        self.thread(sid, source=json.dumps(dict(subagent=dict(thread_spawn=spawned)), separators=(",", ":")), kind="subagent",
+                    cwd="elsewhere", turns=[status] if status else (), **values)
+        self.lock(sid)
+        self.held.setdefault("50", ("ttys05", []))[1].append(sid)
+        return sid
+
+    def item(self, sid, ordinal, kind, **values):
+        self.db("thread_history_1.sqlite", ("CREATE TABLE IF NOT EXISTS thread_items(thread_id TEXT, rollout_ordinal INTEGER, "
+                                            "item_type TEXT, item_json TEXT)", ()),
+                ("INSERT INTO thread_items VALUES(?,?,?,?)", (sid, ordinal, kind, json.dumps(values, separators=(",", ":")))))
+
+    def subs(self):
+        """Codex の会話の行の下に出ている行。(枝と題, 状態)"""
+        rows = self.listed()
+        at = next(i for i, row in enumerate(rows) if " Codex " in row)
+        found = []
+        for row in rows[at + 1:]:
+            if not row.startswith(("   ├ ", "   └ ")):
+                break
+            found.append(tuple(row.strip().rsplit(None, 1)))
+        return found
 
     def pane(self, title, command="codex", pane="%5"):
         self.panes[:] = [p for p in self.panes if p.pane_id != pane]
@@ -107,6 +133,58 @@ class Codex(Case):
                 self.pane(title)
                 self.assertEqual(self.only().row.shown_state, state)
         self.assertEqual(self.only().row.title, "最初の発言 の全文")      # 名前がまだ無い
+
+    def test_question_that_does_not_stop_the_work_is_busy(self):
+        self.thread(CLI, name="Fix", turns=["completed", "inProgress"])
+        self.item(CLI, 1, "userMessage")
+        self.item(CLI, 2, "agentMessage", text='"delivery":"async" と書いただけの発言', delivery=None)
+        asked = "[ ! ] Action Required | " + CLI[:29] + "..."
+        self.pane(asked)
+        self.assertEqual(self.only().row.shown_state, "idle")           # 承認待ちで止まっている
+        self.item(CLI, 3, "agentMessage", text="どちらですか", delivery="async", questions=[])
+        self.item(CLI, 4, "commandExecution")
+        self.assertEqual(self.only().row.shown_state, "busy")           # 質問を出したまま、作業を続けている
+        self.item(CLI, 5, "userMessage")
+        self.assertEqual(self.only().row.shown_state, "idle")           # 返事の後の承認待ち
+        self.item(CLI, 6, "agentMessage", text="もう1つ", delivery="async", questions=[])
+        self.db("thread_history_1.sqlite", ("UPDATE thread_turns SET status='completed'", ()))
+        self.assertEqual(self.only().row.shown_state, "idle")           # 作業は終わり、返事だけを待っている
+
+    def test_subagents_are_listed_under_the_conversation(self):
+        self.thread(CLI, name="Fix", turns=["inProgress"])
+        self.pane(CLI[:29] + "... | Working")
+        first = self.spawn(1, CLI, "/root/preflight")
+        self.spawn(2, CLI, "/root/reference", status="completed")
+        self.spawn(3, CLI, "", status=None)                             # 起動した直後で、発言の記録も名前も無い
+        self.spawn(4, first, "/root/preflight/deeper")                  # サブエージェントが起動したもの
+        self.spawn(5, PAST, "/root/other")                              # 別の会話のもの
+        self.assertEqual(self.subs(), [("├ preflight", "running"), ("└ 01a2b0b8", "running")])
+        self.assertFalse(any(c.selectable for c in self.screen.group("main")[1] if c.kind == "sub" and c.sub.title == "preflight"))
+        self.assertEqual(self.only().row.shown_state, "busy")
+        self.pane(CLI + " | Ready")
+        self.assertEqual(self.only().row.shown_state, "waiting")        # Claude Code のサブエージェントと同じ
+        self.pane("[ ! ] Action Required | " + CLI)
+        self.assertEqual(self.only().row.shown_state, "idle")
+        self.screen.all_ended = True
+        self.assertEqual(self.subs(), [("├ preflight", "running"), ("├ reference", "done"), ("└ 01a2b0b8", "running")])
+        self.screen.all_ended = False
+        self.pane(CLI + " | Ready")
+        self.db("thread_history_1.sqlite", ("UPDATE thread_turns SET status='interrupted' WHERE thread_id=?", (first,)))
+        self.assertEqual(self.subs(), [("└ 01a2b0b8", "running")])
+        self.db("thread_history_1.sqlite", ("INSERT INTO thread_turns VALUES(?,9,'inProgress',1,NULL)", (first,)))
+        self.assertEqual(self.subs()[0], ("├ preflight", "running"))    # 続きを頼まれて、また動いた
+
+    def test_subagents_left_behind_are_finished(self):
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Ready")
+        self.spawn(1, CLI, "/root/silent", moved=time.time() - data.SUBAGENT_SILENCE - 60)
+        self.assertEqual(self.subs(), [])
+        self.spawn(2, CLI, "/root/killed")
+        self.assertEqual(self.subs(), [("└ killed", "running")])
+        self.held = {"51": ("ttys05", [CLI])}                           # 強制終了の後、会話だけを再開した
+        self.later()
+        self.assertEqual(self.subs(), [])
+        self.assertEqual(self.only().row.shown_state, "idle")
 
     def test_waiting_only_when_ready_and_a_worker_runs(self):
         self.thread(CLI)
@@ -548,6 +626,15 @@ class DefaultTitle(Case):
         self.assertRegex(self.press(), r"(?m)^   Fix the build +Codex  waiting.*\n   └ Work +running$")
         self.press("\n")
         self.screen.slot.show.assert_called_with("%5")
+
+    def test_subagents_and_questions_with_the_default_title(self):
+        self.thread(CLI, name="Fix", turns=["inProgress"])
+        self.held = {"50": ("ttys05", [CLI])}
+        self.spawn(1, CLI, "/root/preflight")
+        self.item(CLI, 1, "agentMessage", delivery="async")
+        self.pane("[ ! ] Action Required | Fix | main")
+        self.assertEqual(self.subs(), [("└ preflight", "running")])
+        self.assertEqual(self.only().row.shown_state, "busy")
 
     def test_parent_with_the_default_title(self):
         self.thread(CLI, name="Fix")

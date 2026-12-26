@@ -345,8 +345,12 @@ def terminate(server) -> None:
     seen, sent = set(), set()
     while True:
         table = shells.processes()
-        if not table:
-            raise Error("unavailable", "Could not read the process list")
+        late = time.monotonic() >= end
+        if not table or (late and not seen):      # 負荷が高いと、ps が返らないことがある。期限までは読み直す
+            if late:
+                raise Error("unavailable", "Could not read the process list")
+            time.sleep(0.1)
+            continue
         now = family(table, server.pid)
         wrapped = server.pid in table and " -i -c " in table[server.pid][2]
         # 2回目からは、シェルが設定を読み終えてから始めたものにだけ送る。server が後始末のために始めたものは止めない

@@ -182,7 +182,7 @@ class State(Base):
             self.assertRaises(store.Error, REAL_PANES)
 
 
-REAL_PANES = servers.server_panes
+REAL_PANES, REAL_TERMINATE = servers.server_panes, servers.terminate
 
 
 class Operation(Base):
@@ -268,6 +268,18 @@ class Operation(Base):
         self.end.side_effect = None                                    # 止めた後に、起動できない
         self.launch.side_effect = store.Error("launch_failed", "Could not start")
         self.assertEqual(self.cli("restart", "one/api", status=1)["message"], "Not restarted: Could not start")
+
+    def test_restart_goes_on_when_processes_are_unreadable_for_a_while(self):
+        """終了シグナルを送った後に ps が一時的に読めなくても、終わるのを見届けて、起動し直す。"""
+        self.cli("start", "one/api")
+        self.calls.clear()
+        self.end.side_effect = REAL_TERMINATE
+        running, ended = {70: (1, "t1", "npm")}, {1: (0, "?", "launchd")}
+        tables = iter([running, {}, {}, running, {}, ended])
+        with patch.object(shells, "processes", side_effect=lambda: next(tables)), patch.object(servers.os, "kill") as kill, \
+                patch.object(servers, "tmux", return_value="1"), patch.object(servers.time, "sleep"):
+            self.assertEqual(self.cli("restart", "one/api")["state"], "running")
+        self.assertEqual((kill.call_count, self.calls), (1, [("launch", "one/api")]))
 
     def test_only_one_operation_at_a_time_while_stopping(self):
         self.cli("start", "one/api")
@@ -390,9 +402,16 @@ class Process(unittest.TestCase):
         # 途中で失敗しても、居なくなっても、終わるのを見届けるまでは「止めた」とは書かない
         self.terminate([{10: (1, "t1", "npm")}, {1: (0, "?", "launchd")}])
         self.assertEqual(marks(), ["late", "1"])
-        with self.assertRaises(store.Error) as e:
+        self.assertEqual(self.terminate([{}, {10: (1, "t1", "npm")}, {}, {1: (0, "?", "launchd")}]), [10])      # 一時的に読めない
+        self.assertEqual(marks(), ["late", "1"])
+        with self.assertRaises(store.Error) as e:                      # 期限まで読めない
             self.terminate([{10: (1, "t1", "npm")}, {}])
         self.assertEqual((str(e.exception), marks()), ("Could not read the process list", ["late"]))
+        # 期限を過ぎてから初めて読めたら、シグナルを送らない。送ってすぐ諦めると、止まったまま起動し直されない
+        with patch.object(shells, "processes", return_value={10: (1, "t1", "npm")}), patch.object(servers, "STOP_WAIT", 0), \
+                patch.object(servers, "tmux", return_value="0"), patch.object(servers.os, "kill") as kill:
+            self.assertRaises(store.Error, servers.terminate, data.Server("p", "s", ["x"], "/", pane="%1", pid=10))
+        kill.assert_not_called()
         for table, alive in ((left, [12]), ({12: (1, "?", "another")}, []), ({1: (0, "?", "launchd")}, [])):
             with patch.object(servers, "tmux", return_value=saved), patch.object(shells, "processes", return_value=table):
                 self.assertEqual(servers.leftover("%1"), alive)

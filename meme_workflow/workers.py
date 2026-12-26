@@ -77,7 +77,7 @@ def register(subparsers):
             p.add_argument("--model")
             p.add_argument("--provider", choices=providers.ADAPTERS)
             p.add_argument("--mode", choices=["read-only", "inspect", "edit"], default="read-only")
-        p.add_argument("--parent-session", help="session to wake (default: the calling Claude Code or Codex session)")
+        p.add_argument("--parent-session", help="session to tell about the result (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
         p.add_argument("dispatch_id")
@@ -104,10 +104,9 @@ def migrate(db):
 
 
 def received(db, row, parent):
-    """親が自分で結果を読んだ。入力欄や hook では、もう伝えない。"""
+    """親が自分で結果を読んだ。もう知らせない。"""
     if parent and row["parent_session"] == parent and row["state"] in notice.WORDS:
-        db.execute("""UPDATE dispatches SET notified='read'
-                      WHERE id=? AND state=? AND (notified IS NULL OR notified LIKE 'typing:%')""",
+        db.execute("""UPDATE dispatches SET notified='read' WHERE id=? AND state=? AND """ + notice.UNREAD,
                    (row["id"], row["state"]))
 
 

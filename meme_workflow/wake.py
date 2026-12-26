@@ -3,6 +3,7 @@
 `python -m meme_workflow.wake <親のセッション ID>` を、親ごとに1つだけ裏で動かす(窓は作らない)。
 モデルは呼ばない。伝えるものが無くなるか、親がいなくなるか、LIMIT を過ぎたら終わる。
 打ち込めなかった分は、次の発言のときに hooks/note-sync.py が渡す。
+親が Codex の会話なら、入力欄には打ち込まず、同じ1行を codex queue で会話の待ち行列に入れる。
 """
 import fcntl
 import os
@@ -14,10 +15,11 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import data, notice, providers, store, workers
+from . import codex_threads, data, notice, providers, store, workers
 
 POLL = 1.5              # 確認の間隔(秒)
 RECONCILE = 4           # runner が落ちていないかを確かめる間隔
+QUEUE_RETRY = 5         # codex queue が失敗したときに、やり直すまでの間
 GONE = 60               # 親がこの秒数見つからなければ終わる(再開の途中と、記録の書き換えの間は待つ)
 LIMIT = 12 * 3600
 SETTLE = 0.4            # 入力欄が空のままかを見直すまでの間
@@ -182,6 +184,25 @@ def deliver(db, row, session_id):
         time.sleep(0.1)
 
 
+def enqueue(db, row, session_id):
+    """知らせを1つ、Codex の会話の待ち行列に入れる。発言を待っていればすぐ始まり、作業中なら終わってから始まる。
+
+    codex が無い、会話がまだ無いなどで入れられなければ偽。
+    """
+    time.sleep(SETTLE)              # 親が worker wait で待っていれば、先にそちらが読む
+    if not mark(db, row, "sent", row["notified"]):
+        return True                 # ほかで伝わった
+    try:
+        done = subprocess.run(["codex", "queue", "--thread", session_id, "--message",
+                               notice.message(row["title"], row["state"], row["id"])],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        done = False
+    if not done:
+        mark(db, row, row["notified"], "sent")
+    return done
+
+
 # ---------- 待つ処理 ----------
 
 def remaining(db, session_id):
@@ -214,14 +235,16 @@ def watch(session_id):
         return
     with lock, closing(store.connect()) as db:
         started = seen = time.monotonic()
-        checked = float("-inf")
+        checked = failed = float("-inf")
         while True:
             now = time.monotonic()
             try:
                 projects = remaining(db, session_id)
                 if not projects or now - started > LIMIT:
                     return
-                if alive(session_id):
+                claude = alive(session_id)
+                codex = not claude and codex_threads.exists(session_id)
+                if claude or (codex and failed < seen):      # 待ち行列に入れられない間は、親がいないのと同じに扱う
                     seen = now
                 elif now - seen > GONE:
                     return
@@ -230,7 +253,10 @@ def watch(session_id):
                         workers.reconcile(db, project)
                     checked = time.monotonic()
                 rows = db.execute(notice.SELECT, (session_id,)).fetchall()
-                if rows:
+                if rows and codex:
+                    if now - failed >= QUEUE_RETRY:
+                        failed = float("-inf") if enqueue(db, rows[0], session_id) else now
+                elif rows:
                     # 打ち込みかけのものを先に片付ける。1回に1つだけ送り、文を混ぜない
                     deliver(db, next((r for r in rows if r["notified"]), rows[0]), session_id)
             except sqlite3.OperationalError:
@@ -254,8 +280,12 @@ def ensure(session_id):
 
 
 def caller(explicit=None):
-    """このコマンドを呼んだ親のセッション ID。Claude Code は Bash に CLAUDE_CODE_SESSION_ID を渡す。"""
-    value = explicit or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+    """このコマンドを呼んだ親のセッション ID。Claude Code は Bash に CLAUDE_CODE_SESSION_ID を渡す。
+
+    Codex は、実行するコマンドに CODEX_SESSION_ID(根元の会話)と CODEX_THREAD_ID(いまの会話)を渡す。
+    """
+    names = ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID")
+    value = explicit or next(filter(None, map(os.environ.get, names)), None)
     if value and not data.SESSION_ID_RE.match(value):
         if explicit:
             raise store.Error("invalid", "Invalid parent session ID")

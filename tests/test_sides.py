@@ -160,13 +160,13 @@ class SideKeys(unittest.TestCase):
         self.assertIsNotNone(self.screen.confirm)
         self.notify.assert_called_once_with("Waiting for y or n to close. Press n first")
         self.press("n")
-        for key, doing in (("m", "Choosing where to move a session"), ("f", "Choosing a model"), ("N", "Editing a project")):
+        for key, doing in (("m", "Choosing where to move a session"), ("f", "Choosing a model"), ("N", "Editing a project"),
+                           ("n", "Choosing what to start")):
             self.press(key)
             self.notify.reset_mock()
             self.ask(("t", "%0"))
             self.notify.assert_called_once_with(doing + ". Press Esc first")
             self.press("\x1b")
-        self.press("n")
         self.notify.reset_mock()
         self.screen.picker = ("demo", [("a", "a"), ("b", "b")], None)
         self.ask(("t", "%0"))

@@ -1,8 +1,8 @@
 # meme-workflow
 
-Project と、その中の Claude Code セッションを1つの画面で管理する。
+Project と、その中の Claude Code と Codex のセッションを1つの画面で管理する。
 
-- どの Project で、どの Claude Code セッションが、何をしているかを一覧する
+- どの Project で、どのセッションが、何をしているかを一覧する。Codex の会話が出る条件は[Codex の会話](#codex-の会話)
 - セッションごとの目的を md(Note)に持ち、画面で見て直す
 - 選んだセッションの本物の tmux ペインを同じ画面に出し、そのまま入力する
 - 裏で動かしておく [server](#server) を登録し、状態と出力を見て、起動・停止・再起動する
@@ -40,7 +40,7 @@ fish の別のターミナルでも使うには、PATH にある `~/.local/bin` 
 
 **メインフォルダを1つ選ぶだけで登録できる。** サブフォルダは任意で、後からいくつでも追加できる。
 
-1. tmux 内で `meme-workflow` を開き、**Shift + n** を押す。小文字の `n` は Claude Code の起動に使う。
+1. tmux 内で `meme-workflow` を開き、**Shift + n** を押す。小文字の `n` は Claude Code と Codex の起動に使う。
 2. カーソルのあるメインフォルダ欄(Primary folder)を `Ctrl-u` で空にして、作業するフォルダを入力する。例えば `~/work/demo` と入力すると、名前(Name)に `demo` が入る。
 3. `Enter` でサブフォルダ欄(Additional folders)へ進む。名前を変えるときは `↑`、説明(Description)とモデル(Model)を入れるときは `↓` で移る。
 4. サブフォルダの最後の空欄(Add folder)で **Enter** を押して保存する。登録時に Claude Code は起動しない。
@@ -75,9 +75,16 @@ run-shell "~/.local/bin/meme-workflow"
 別の親を開くときは `--new`、話題を結び付けるときは `--context ID` を付ける。
 親は、Project の窓のシェルに `MEME_WORKFLOW_PARENT_ID=… claude --session-id …`(再開時は `--resume …`)を打ち込んで起動する。シェルで `claude` を関数にしていれば、それを通る。Claude Code が終わると、[窓も閉じる](#claude-code-が終わった窓)。
 
+**Codex CLI** を親にするときは、Project の `orchestrator` に `"provider": "codex"` を書いて **p** を押すか、`meme-workflow parent open --project demo --provider codex` を実行する。置き場と記録は Claude Code の親と同じで、違うのは次の点。
+
+- 打ち込む行は `MEME_WORKFLOW_PARENT_ID=… codex -c 'tui.terminal_title=…'`(再開時は `codex resume <ID> -c …`)。`-c` を付けた Codex は共有のデーモンを使わず、窓を閉じると作業も止まる
+- 会話の ID は Codex が決めるので、題に出るまでの間、応答の `provider_id` は null になる
+- 話題は親の記録にだけ残し、Note は作らない
+- `p` は、`orchestrator` の provider の親だけから、最後に選んだものを開く
+
 ### 親への指示
 
-親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker には渡さない。
+親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker と Codex には渡さない(Codex の親は skill に従う)。
 再開(`r` と、前の親を開き直す `p`)では、Claude Code が会話の最初に記録したシステムプロンプトを使い続けるので、引数の指示は届かない。その分と、手で起動したセッションには、[hook](#任意の-hook) が1回だけ渡す。
 
 ### 担当が終わったとき
@@ -88,8 +95,9 @@ run-shell "~/.local/bin/meme-workflow"
 [meme-workflow] 担当「再開に使う ID を調べる」が完了しました。meme-workflow worker result <ID> で確認してください
 ```
 
-- 宛先は `worker start` / `worker send` を呼んだ会話。Claude Code が Bash に渡す `CLAUDE_CODE_SESSION_ID` で決まる。無い環境では `--parent-session セッションID` で指定する。どちらも無ければ知らせない(応答の `parent_session` が null になる)
-- 打ち込むのは、親が発言を待っていて、入力欄が空のときだけ。作業中、入力の途中、承認や質問の画面、コピーモード、画面を読み取れないときは待つ。承認の画面には入力しない
+- 宛先は `worker start` / `worker send` を呼んだ会話。`--parent-session セッションID`、Claude Code が Bash に渡す `CLAUDE_CODE_SESSION_ID`、Codex がコマンドに渡す `CODEX_SESSION_ID`、`CODEX_THREAD_ID` の順に、最初にあったもので決まる。どれも無ければ知らせない(応答の `parent_session` が null になる)
+- 親が Codex の会話のときは、入力欄に打ち込まず、同じ1行を `codex queue --thread <会話の ID> --message <文>` で会話の待ち行列に入れる。発言を待っていればすぐ始まり、作業中と承認待ちなら終わってから始まる。`codex -c …` か `--no-daemon` で起動して閉じた会話では、再開したときに始まる。入れられないとき(`codex` が無いなど)は約60秒やり直してやめる。届かなかった分は、次に担当を起動したときか、一覧から会話を再開したときに入れ直す
+- 以下は親が Claude Code のとき。打ち込むのは、親が発言を待っていて、入力欄が空のときだけ。作業中、入力の途中、承認や質問の画面、コピーモード、画面を読み取れないときは待つ。承認の画面には入力しない
 - 打ち込んだ後、Enter の前にもう一度、宛先と入力欄を確かめる。その間にユーザが文字を入れていれば、Enter を押さずに残す。知らせの1行は、ユーザが送るか消すまで入力欄に残る
 - 送れなかった分は、ユーザの次の発言のときに hook が渡す。親が `worker wait` / `worker result` で先に読んだ分は知らせない
 - 待つのは、親ごとに1つの裏のプロセス(`python -m meme_workflow.wake`)。モデルを呼ばず、窓も出さない。伝えるものが無くなるか、親がいなくなって60秒たつか、12時間たつと終わる
@@ -122,7 +130,7 @@ EOF
 **Codex Desktop** では既存のチャットで
 `$meme-workflow-orchestration demo で Worker の再開方法を独立 Worker に調べてもらって。変更はまだしないで`
 と伝える。親は project current、context list、context show で対象を確かめ、会話ごとに話題 ID を保持する。
-Desktop のチャットを外部から操作する機能はない。tmux が使えないときも照会・記録と、環境で許可された標準サブエージェントを使える。
+担当を起動すると、そのチャットが一覧に親として出て、`Enter` で Desktop のそのチャットを開ける。担当が終わっても、Desktop がそのチャットを開いている間は残る([Codex の会話](#codex-の会話))。一覧から Desktop のチャットに文を送る機能はない。tmux が使えないときも照会・記録と、環境で許可された標準サブエージェントを使える。
 
 **どちらも**、結果を読んでから「実行中の追加依頼も同じ担当に確認してもらって」と伝える。
 長く参照する調査には独立 Worker を使うよう初回に伝えると、次の手順を試せる。
@@ -244,7 +252,7 @@ tmux と親から同じ環境を使うこと。依頼や結果には機微な情
 
 | 場所 | 内容 |
 |---|---|
-| LIST(左の上) | Project と、その下の Claude Code セッション(稼働中と終了済み)、そのセッションが任せている担当 |
+| LIST(左の上) | Project と、その下の Claude Code セッション(稼働中と終了済み)と [Codex の会話](#codex-の会話)、そのセッションが任せている担当 |
 | NOTE(左の下) | SESSIONS と INPUT では、選んだ行の Claude Code セッションの Note。区切り線に Task 番号とステータス、幅に余りがあれば触っている worktree(`wt:名前`)と本体モデル・コンテキスト量(`fable 214k`)、その下に本文(冒頭の `---` の項目は除く)。PROJECTS では、選んでいる Project の設定(区切り線は `─ PROJECT`) |
 | 左の一番下 | 知らせ、いま操作している階層、その階層で使えるキー |
 | SESSION(右) | 選んだ行の本物の tmux ペイン。写しではなく、元の場所から借りてきたペインそのもの。画面の上から下まで使う |
@@ -262,8 +270,8 @@ NOTE に出るもの:
 |---|---|
 | Note のある Claude Code セッション | Note の本文。`#` で始まる行は太字。収まらないときは区切り線の右端に行の位置(`1-25/48`) |
 | Note の無い Claude Code セッション | `No note yet. Press e to create and edit it.` |
-| Claude Code の無いペイン(シェルなど) | `No Claude Code session`。同じ Project の別のセッションの Note は出さない |
-| 行の無い Project | `No sessions here. Press n to start Claude Code.` |
+| Codex の会話と、Claude Code の無いペイン(シェルなど) | `No Claude Code session`。同じ Project の別のセッションの Note は出さない |
+| 行の無い Project | `No sessions here. Press n to start Claude Code or Codex.` |
 
 ### 一覧に出るもの
 
@@ -283,6 +291,49 @@ NOTE に出るもの:
 - この画面で `n` で作った窓は、Claude Code が起動する前でも、起動に失敗したときも出る
 - 会話の隣に開いたペインは、中で何が動いていても出ない
 - 管理用の tmux セッション自身は出ない
+
+### Codex の会話
+
+次の Codex の会話が、Claude Code のセッションと同じ階層に出る。行の右端の、モデルとコンテキスト量の場所に `Codex` と出る。
+
+```
+Fix the build         Codex  waiting   8s
+└ 再開に使う ID を調べる           running
+```
+
+| 出るもの | 条件 | 出る場所 |
+|---|---|---|
+| tmux のペインで動いている Codex CLI の会話 | ペインの題に会話の ID が出ているか、題の `会話の名前 \| フォルダ` から1つに決まる | 会話の cwd の Project |
+| 担当を起動した会話(CLI と Desktop) | その担当が一覧に出ているか、会話がまだ開いている。閉じた会話は `h` のときだけ | 担当のある Project ごとに1行。その下に担当が並ぶ |
+
+担当がすべて終わっても、会話が開いている間は、親の行が残る。開いているのは、ペインがあるか、会話のロック(`~/.codex/thread-writer-locks/<ID>.lock`)を Codex のアプリ、CLI、共有のデーモンのどれかが開いているとき。
+
+それ以外の過去の会話と、自動審査などの子の会話は出ない。前面で動いているコマンドが `codex` でないペインも、Codex の会話としては出さない。
+
+ふつうに `codex` と打って起動した会話は、題に ID が出ないので、次のすべてに合う会話が1つだけのときに出る。決まらなければ、`a` で出る「ただのペイン」のまま。
+
+- 題に出ている名前と、ペインの作業ディレクトリが合う
+- 会話のロックを、そのペインの Codex か、共有のデーモンが開いている
+- 同じ会話を、別のペインでも開いていない
+
+最初の発言をするまでと `/new` の直後は、題に名前が無いので出ない。
+
+次の設定で起動すると、題に ID が出て、最初の発言の前から必ず出る。`n`、`r`、`p` で起動する Codex には、これが付く。
+
+```sh
+codex -c 'tui.terminal_title=["thread-id","run-state","activity"]'
+```
+
+- 状態は題から読む。`Ready` は `idle`、`Working` は `busy`、承認待ち(`Action Required`)は Claude Code と同じく `idle`。Codex が作業を止めずに質問を出したときも同じ題になるが、その発言が続いている間は、返事をするまで `busy`(この間に承認待ちで止まっても、記録から区別できないので `busy` のまま)。既定の題では、先頭のスピナーが `busy`。題に状態が無いときとペインの無い会話では、最新の発言が終わっているかで決める。ペインの無い CLI の会話を発言の途中で強制終了すると、`busy` のまま残る
+- 発言を終えていて、起動した Worker かサブエージェントが動いていれば `waiting`
+- Codex のサブエージェント(`spawn_agent`)も、Claude Code のものと同じく、会話の行の下に枝・題・状態で出る。動いている間は `running`。終わったもの(`done`)は `h` のときだけ出る。サブエージェントがさらに起動したものは出ない。題は Codex が付けた名前(`/root/preflight` なら `preflight`)
+- `Enter` / `i` は、ペインがあれば右に出して中に入る。ペインの無い Desktop の会話は、Codex のアプリでその会話を開く(`codex://threads/<ID>`)。ペインの無い CLI の会話(閉じたもの、tmux の外で動いているもの、ペインが1つに決まらないもの)は、`This session is not in a tmux pane` と出る。閉じたものは、`r` で再開してから開く
+- Codex のアプリが開いている会話(ロックをアプリが持っているもの)は、CLI で始めたものも、ペインがあるものも、`Enter` / `i` と `r` でアプリの側を開く。その間は、CLI で開いても読むだけになるため。アプリが持っているかは5秒に1回までしか調べないので、開いた直後と閉じた直後は、前の動きになることがある
+- `x` は、ペインで動いている Codex CLI を終わらせる。ふつうに `codex` で起動した会話は共有のデーモンが持つので、作業中なら画面を閉じた後も続く。`r` は、ペインの無い CLI の会話を、元の作業ディレクトリの窓で `codex resume <ID>` に上の `-c` を付けて再開する。共有のデーモンがまだ持っている会話は、`-c` を付けると読むだけになるので、付けずに再開する。窓の置き場と、終わった窓の片付けは [Claude Code と同じ](#claude-code-が終わった窓)。Desktop で始めた会話では、`x` は使えず、`r` はアプリが開いている間だけ使える
+- 担当を起動したことのない会話の行は、閉じると消える。`h` でも出ない
+- `e` / `f` / `R` / `m` は、Codex の会話では使えない
+- Codex が終わってもペインが残っていれば、会話の隣に開いたペインは閉じない
+- 会話の名前と最新の発言は Codex の DB から読む。Codex の内部の形式なので、版が変わって読めなくなると Codex の会話だけが出なくなる
 
 ## Project
 
@@ -349,7 +400,7 @@ Project は `projects.json` に書く。
 | `description` | Project の説明。PROJECTS の階層で、フォルダ一覧の下に出る。無くてもよい |
 | `subdirs` | サブフォルダの一覧（任意、複数可）。省略または `[]` ならメインのみ |
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
-| `orchestrator` | 親の provider（既定 claude）と任意の model |
+| `orchestrator` | 親の provider（既定 claude）と任意の model。provider が codex なら、`p` は Codex CLI を起動し、`n` の問いの既定は Codex になる。どちらもこの model を `--model` に渡す（`default_model` は使わない） |
 | `servers` | 登録した [server](#server) の並び。`server add` が書く。`id` は、動いているものとの対応に使うので変えない(手で足すときは書かなくてよい) |
 | `worker` | 担当の provider（既定は親と同じ）、model、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。同時に動かす数の `max_parallel` は、一番上の階層だけに書ける(下を参照)。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
 
@@ -467,7 +518,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 | `i` | 右のペインに入って入力する | 右のペインに入って入力する |
 | `q` | 管理用のセッションを離れ、直前の tmux セッションへ戻る | PROJECTS へ戻る |
 | `p` | 最後に選んだ親を開く。いなければ作る | 親の行ならその親に切り替える |
-| `n` | その Project で Claude Code を新しく起動する | 同左 |
+| `n` | その Project で Claude Code か Codex CLI を新しく起動する。どちらにするかは、押した後に選ぶ | 同左 |
 | `x` | — | Claude Code セッションを、この画面で起動した窓ごと閉じる(それ以外の行ではペインを閉じる) |
 | `e` | Project の設定を直す | Note を `$EDITOR` で開く |
 | `r` | — | 終了したセッションを再開する |
@@ -492,10 +543,13 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 
 ### 新しく作る(`n`)
 
+- 押すと、左の一番下に `Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel` と出る。番号で決める。`Enter` は `(default)` の付いたほうで、`orchestrator` の provider が codex の Project では Codex、ほかでは Claude Code。`Esc` で取り消し。選んでいる間、ほかのキーは受けない
+- Codex を選んだときに `codex` が見つからなければ、`Codex CLI executable not found` と出て、何も起動しない
 - メインの中のサブフォルダを登録している場合、`Dir:  [1] . (root)  [2] client` のように起動場所が表示される。`1` はメインフォルダ。番号を押すと起動し、`Esc` で取り消す。
 - 選択肢がメインフォルダだけならそこで起動する。`(other)` ではホームディレクトリで起動する。
 - 窓は、`mw-<Project 名>` という tmux セッション(無ければ作る)に `new-window` で作る。`(other)` は `mw-other`。この名前を利用者が意識する必要はない
-- `n` は、その窓のシェルに `claude`(`default_model` があれば `--model <値>`)を打ち込む。前に `MEME_WORKFLOW_GUIDE=…`、後ろに `--append-system-prompt-file …` が付く([親への指示](#親への指示))。行の最後には、終わった窓を片付けるコマンド(`; python … shells.py …`)が付く
+- Claude Code を選ぶと、その窓のシェルに `claude`(`default_model` があれば `--model <値>`)を打ち込む。前に `MEME_WORKFLOW_GUIDE=…`、後ろに `--append-system-prompt-file …` が付く([親への指示](#親への指示))。行の最後には、終わった窓を片付けるコマンド(`; python … shells.py …`)が付く
+- Codex を選ぶと、代わりに `codex -c 'tui.terminal_title=…'`(`orchestrator` の provider が codex で、model があれば `--model <値>`)を打ち込む。場所の選び方、窓の置き場、`--add-dir`、片付けは同じ
 - 作った窓は右に出て、そのまま中に入る。選んでいる行もその窓に移るので、NOTE にはその窓のもの(Claude Code が起動するまでは `No Claude Code session`)が出る。Claude Code が起動すると、同じ行がそのセッションになる
 - `r` も同じ仕組みで、元の作業ディレクトリの窓を作り、`claude --resume <セッション ID> …` を打ち込む。作業ディレクトリが分からない、または無くなっているセッションは再開しない
 - `mw-*` 以外の tmux セッションで動いている Claude Code も、ペインが分かれば同じように右に出せる
@@ -778,6 +832,9 @@ bind-key g run-shell "meme-workflow"
 | Note | `~/projects/meme-workflow/session-notes/*.md` |
 | 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |
 | サブエージェントの題と状態 | `~/.claude/projects/*/<セッション ID>/subagents/agent-*.meta.json` と、同じ名前の `.jsonl` の末尾 |
+| Codex の会話の題、cwd、最新の発言の状態 | `~/.codex/state_5.sqlite` と `~/.codex/thread_history_1.sqlite`(`CODEX_HOME` があればその中)。読み取り専用で、更新1回につき1回ずつ。題に ID の無いペインのサブエージェントと、`Action Required` のときの質問の有無は、もう1回ずつ読む |
+| Codex のサブエージェントの題と状態 | 同じ2つの DB。最新の発言が終わっているか、6時間記録が進んでいないか、会話のロックを誰も開いていなければ、終わったとみなす |
+| Codex の会話が開いているか、どのペインにあるか | `~/.codex/thread-writer-locks/` を開いているプロセス(`lsof`)と、`~/.codex/app-server-daemon/daemon.pid`。ペインの決まらない会話か、ペインの無い親の会話か、動いているサブエージェントがあるときと、Codex の会話で `Enter` / `i` / `r` を押したときだけ、5秒に1回まで |
 | 会話が動かした担当の作業フォルダ | 状態の保存先の `workflow.db` |
 | 稼働中のセッションの本体モデル、コンテキスト量、触っている worktree | `~/.claude/projects/*/<セッション ID>.jsonl` の末尾 |
 

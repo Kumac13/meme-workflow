@@ -81,4 +81,4 @@ server(裏で動かしておく開発サーバーなど)の起動・停止・再
 詳しい条件は `meme-workflow skills get orchestration --reference 名前` で読む。
 担当への頼み方と引き継ぎの指示文の書き方は delegation、検証は verification、指摘への対応は feedback、曖昧な相談は exploration、話題の記録と引き継ぎは context、ほかのコマンドは operations。
 コマンドが動かないときは `meme-workflow doctor --json` で確かめ、標準サブエージェントで続ける。失敗を隠して別の製品や権限に切り替えない。
-Codex Desktop では今のチャットが親になる。知らせは届かないので、`worker wait` か次の発言で結果を読む。
+Codex(CLI と Desktop)では今の会話が親になる。知らせは `codex queue` で会話に届く。届かなければ、`worker wait` か次の発言で結果を読む。

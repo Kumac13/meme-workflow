@@ -77,7 +77,7 @@ def register(subparsers):
             p.add_argument("--model")
             p.add_argument("--provider", choices=providers.ADAPTERS)
             p.add_argument("--mode", choices=["read-only", "inspect", "edit"], default="read-only")
-        p.add_argument("--parent-session", help="session to wake (default: CLAUDE_CODE_SESSION_ID)")
+        p.add_argument("--parent-session", help="session to wake (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
         p.add_argument("dispatch_id")
@@ -90,14 +90,17 @@ def register(subparsers):
 def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
-        have = {r["name"] for r in db.execute("PRAGMA table_info(dispatches)")}
-        return [c for c in ("parent_session", "notified", "title") if c not in have]
+        # parents.provider が NULL の行は、前の版が書いた Claude Code の親
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title")),
+                                                  ("parents", ("provider",)))
+                for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
+                for c in columns if c not in have]
 
     if missing():
         with db:
             db.execute("BEGIN IMMEDIATE")
-            for column in missing():
-                db.execute("ALTER TABLE dispatches ADD COLUMN %s TEXT" % column)
+            for added in missing():
+                db.execute("ALTER TABLE %s ADD COLUMN %s TEXT" % added)
 
 
 def received(db, row, parent):

@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS parents(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects,
     provider_id TEXT UNIQUE NOT NULL, context_id TEXT REFERENCES contexts,
     cwd TEXT NOT NULL, model TEXT, pane TEXT, pid INTEGER,
-    selected INTEGER NOT NULL, state TEXT NOT NULL);
+    selected INTEGER NOT NULL, state TEXT NOT NULL, provider TEXT);
 CREATE TABLE IF NOT EXISTS events(
     id INTEGER PRIMARY KEY AUTOINCREMENT, context_id TEXT NOT NULL REFERENCES contexts,
     dispatch_id TEXT REFERENCES dispatches(id), kind TEXT NOT NULL, body TEXT NOT NULL,

@@ -1,0 +1,962 @@
+"""Codex の会話の行。DB は一時フォルダに作った sqlite、tmux と open は偽物を使う。"""
+import argparse
+from contextlib import closing
+import curses
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import test_original_tui
+import test_wake
+from meme_workflow import codex_threads, data, journal, notice, sessions, store, tui, wake
+
+CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
+REFUSED = "Not a Claude Code session"
+DESKTOP = "/Applications/Some App.app/Contents/Resources/codex-cli/codex -c features.x=true app-server --analytics-default-enabled"
+TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
+
+
+class Case(unittest.TestCase):
+    base = test_original_tui.OriginalScreen
+    replace, press, delegate, set_state, listed = base.replace, base.press, base.delegate, base.set_state, base.listed
+    del base            # 残すと、元のテストもここで集まる
+
+    def setUp(self):
+        test_original_tui.OriginalScreen.setUp(self)
+        self.codex = self.home / "codex"
+        self.codex.mkdir()
+        self.replace(codex_threads, "_links", new={})
+        self.replace(codex_threads, "_locks", new=(float("-inf"), ({}, set(), set(), set())))
+        self.output = self.replace(codex_threads, "output", side_effect=self.answer)
+        self.clock = self.replace(codex_threads.time, "monotonic", return_value=1000)
+        self.held = {}          # pid → (端末, 開いているロックの ID)。lsof と ps の偽の答え
+        self.thread(PAST, name="Past")
+        self.thread(CHILD, name="Review by guardian", source='{"subagent":{"other":"guardian"}}', kind="guardian_review")
+
+    def answer(self, command, *args):
+        if command == "ps":
+            return "".join("%5s %s\n" % (pid, tty) for pid, (tty, _) in self.held.items())
+        self.assertIn(str(self.codex / "thread-writer-locks"), args)
+        return "".join("p%s\n" % pid + "".join("f5\nn/x/%s.lock\n" % sid for sid in ids) for pid, (_, ids) in self.held.items())
+
+    def later(self):
+        self.clock.return_value += codex_threads.LOOK_EVERY
+
+    def lock(self, sid):
+        (self.codex / "thread-writer-locks").mkdir(exist_ok=True)
+        (self.codex / "thread-writer-locks" / (sid + ".lock")).touch()
+
+    def db(self, name, *statements):
+        with closing(sqlite3.connect(self.codex / name)) as db, db:
+            for sql, values in statements:
+                db.execute(sql, values)
+
+    def thread(self, sid, name=None, cwd="main", source="vscode", kind="user", originator="codex-tui", turns=(), moved=0):
+        self.db("state_5.sqlite", ("CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, recency_at_ms "
+                                   "INTEGER, source TEXT, thread_source TEXT, originator TEXT, archived INTEGER, updated_at_ms INTEGER)", ()),
+                ("INSERT INTO threads VALUES(?,?,?,?,1000,?,?,?,0,?)",
+                 (sid, name, "最初の発言\nの全文", str(self.home / cwd), source, kind, originator, int((moved or time.time()) * 1000))))
+        self.db("thread_history_1.sqlite", ("CREATE TABLE IF NOT EXISTS thread_turns(thread_id TEXT, rollout_ordinal INTEGER, "
+                                            "status TEXT, started_at INTEGER, completed_at INTEGER)", ()),
+                *(("INSERT INTO thread_turns VALUES(?,?,?,1,2)", (sid, i, status)) for i, status in enumerate(turns)))
+
+    def spawn(self, number, parent, path, status="inProgress", **values):
+        """Codex のサブエージェントの会話。親の Codex がロックを開いている。"""
+        sid = "01a2b0b8-000%d-72c3-9e4f-da849947025a" % number
+        spawned = dict(parent_thread_id=parent, depth=1, agent_path=path, agent_nickname="Huygens", agent_role="explorer")
+        self.thread(sid, source=json.dumps(dict(subagent=dict(thread_spawn=spawned)), separators=(",", ":")), kind="subagent",
+                    cwd="elsewhere", turns=[status] if status else (), **values)
+        self.lock(sid)
+        self.held.setdefault("50", ("ttys05", []))[1].append(sid)
+        return sid
+
+    def item(self, sid, ordinal, kind, **values):
+        self.db("thread_history_1.sqlite", ("CREATE TABLE IF NOT EXISTS thread_items(thread_id TEXT, rollout_ordinal INTEGER, "
+                                            "item_type TEXT, item_json TEXT)", ()),
+                ("INSERT INTO thread_items VALUES(?,?,?,?)", (sid, ordinal, kind, json.dumps(values, separators=(",", ":")))))
+
+    def subs(self):
+        """Codex の会話の行の下に出ている行。(枝と題, 状態)"""
+        rows = self.listed()
+        at = next(i for i, row in enumerate(rows) if " Codex " in row)
+        found = []
+        for row in rows[at + 1:]:
+            if not row.startswith(("   ├ ", "   └ ")):
+                break
+            found.append(tuple(row.strip().rsplit(None, 1)))
+        return found
+
+    def pane(self, title, command="codex", pane="%5"):
+        self.panes[:] = [p for p in self.panes if p.pane_id != pane]
+        self.panes.append(data.TmuxPane("work", 0, 0, pane, command, str(self.main), False, 80, 24, title))
+
+    def items(self):
+        self.screen.reload()
+        return [c for _, children in self.screen.groups for c in children if c.row is not None and c.row.provider == "codex"]
+
+    def only(self):
+        item, = self.items()
+        return item
+
+    def select(self):
+        self.screen.reload()
+        self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, self.only().key
+
+
+class Codex(Case):
+    def test_pane_with_the_id_is_a_selectable_row(self):
+        self.thread(CLI, name="Fix the build")
+        self.pane(CLI[:29] + "... | Ready")
+        item = self.only()
+        self.assertEqual((item.group, item.key, item.row.session_id, item.row.title), ("main", ("pane", "%5"), CLI, "Fix the build"))
+        self.assertTrue(item.selectable)
+        self.assertRegex(self.press("g", "j"), r"(?m)^   Fix the build +Codex  idle +\d+d$")
+        self.assertRegex(self.window.text, r"─ NOTE +Codex ─")
+        self.press("\n")
+        self.assertEqual(self.screen.target_pane(), "%5")
+        self.screen.slot.show.assert_called_with("%5")
+        self.screen.slot.focus.assert_called_once_with()
+
+    def test_state_follows_the_title(self):
+        self.thread(CLI, turns=["inProgress"])
+        short = CLI[:29] + "..."
+        for title, state in ((short + " | Ready", "idle"), (short + " | Working", "busy"), (short + " | Working ⠴", "busy"),
+                             ("[ ! ] Action Required | " + short, "idle"), ("[ . ] Action Required | " + short, "idle"),
+                             (short, "busy")):                  # 状態が出ていなければ、最新の発言から
+            with self.subTest(title):
+                self.pane(title)
+                self.assertEqual(self.only().row.shown_state, state)
+        self.assertEqual(self.only().row.title, "最初の発言 の全文")      # 名前がまだ無い
+
+    def test_question_that_does_not_stop_the_work_is_busy(self):
+        self.thread(CLI, name="Fix", turns=["completed", "inProgress"])
+        self.item(CLI, 1, "userMessage")
+        self.item(CLI, 2, "agentMessage", text='"delivery":"async" と書いただけの発言', delivery=None)
+        asked = "[ ! ] Action Required | " + CLI[:29] + "..."
+        self.pane(asked)
+        self.assertEqual(self.only().row.shown_state, "idle")           # 承認待ちで止まっている
+        self.item(CLI, 3, "agentMessage", text="どちらですか", delivery="async", questions=[])
+        self.item(CLI, 4, "commandExecution")
+        self.assertEqual(self.only().row.shown_state, "busy")           # 質問を出したまま、作業を続けている
+        self.item(CLI, 5, "userMessage")
+        self.assertEqual(self.only().row.shown_state, "idle")           # 返事の後の承認待ち
+        self.item(CLI, 6, "agentMessage", text="もう1つ", delivery="async", questions=[])
+        self.db("thread_history_1.sqlite", ("UPDATE thread_turns SET status='completed'", ()))
+        self.assertEqual(self.only().row.shown_state, "idle")           # 作業は終わり、返事だけを待っている
+
+    def test_subagents_are_listed_under_the_conversation(self):
+        self.thread(CLI, name="Fix", turns=["inProgress"])
+        self.pane(CLI[:29] + "... | Working")
+        first = self.spawn(1, CLI, "/root/preflight")
+        self.spawn(2, CLI, "/root/reference", status="completed")
+        self.spawn(3, CLI, "", status=None)                             # 起動した直後で、発言の記録も名前も無い
+        self.spawn(4, first, "/root/preflight/deeper")                  # サブエージェントが起動したもの
+        self.spawn(5, PAST, "/root/other")                              # 別の会話のもの
+        self.assertEqual(self.subs(), [("├ preflight", "running"), ("└ 01a2b0b8", "running")])
+        self.assertFalse(any(c.selectable for c in self.screen.group("main")[1] if c.kind == "sub" and c.sub.title == "preflight"))
+        self.assertEqual(self.only().row.shown_state, "busy")
+        self.pane(CLI + " | Ready")
+        self.assertEqual(self.only().row.shown_state, "waiting")        # Claude Code のサブエージェントと同じ
+        self.pane("[ ! ] Action Required | " + CLI)
+        self.assertEqual(self.only().row.shown_state, "idle")
+        self.screen.all_ended = True
+        self.assertEqual(self.subs(), [("├ preflight", "running"), ("├ reference", "done"), ("└ 01a2b0b8", "running")])
+        self.screen.all_ended = False
+        self.pane(CLI + " | Ready")
+        self.db("thread_history_1.sqlite", ("UPDATE thread_turns SET status='interrupted' WHERE thread_id=?", (first,)))
+        self.assertEqual(self.subs(), [("└ 01a2b0b8", "running")])
+        self.db("thread_history_1.sqlite", ("INSERT INTO thread_turns VALUES(?,9,'inProgress',1,NULL)", (first,)))
+        self.assertEqual(self.subs()[0], ("├ preflight", "running"))    # 続きを頼まれて、また動いた
+
+    def test_subagents_left_behind_are_finished(self):
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Ready")
+        self.spawn(1, CLI, "/root/silent", moved=time.time() - data.SUBAGENT_SILENCE - 60)
+        self.assertEqual(self.subs(), [])
+        self.spawn(2, CLI, "/root/killed")
+        self.assertEqual(self.subs(), [("└ killed", "running")])
+        self.held = {"51": ("ttys05", [CLI])}                           # 強制終了の後、会話だけを再開した
+        self.later()
+        self.assertEqual(self.subs(), [])
+        self.assertEqual(self.only().row.shown_state, "idle")
+
+    def test_waiting_only_when_ready_and_a_worker_runs(self):
+        self.thread(CLI)
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for title, state in ((CLI + " | Ready", "waiting"), ("[ ! ] Action Required | " + CLI, "idle"), (CLI + " | Working", "busy")):
+            self.pane(title)
+            self.assertEqual(self.only().row.shown_state, state)
+        self.set_state("%7", "waiting_input")
+        self.pane(CLI + " | Ready")
+        self.assertEqual(self.only().row.shown_state, "idle")
+
+    def test_new_conversation_is_listed_before_the_first_message(self):
+        self.pane(CLI[:29] + "... | Ready")
+        item = self.only()
+        self.assertEqual((item.group, item.key, item.row.state), ("main", ("pane", "%5"), "idle"))
+
+    def test_other_titles_are_not_conversations(self):
+        self.thread(CLI)
+        for title, command in ((CLI[:29] + "... | Ready", "zsh"),       # 強制終了した後に残った題
+                               (CLI[:29] + "... | Working ⠴", "vim"),   # そのペインで、ほかのプログラムを動かした
+                               ("Fix the build | main", "codex"), (CLI[:20], "codex"), ("f" + CLI, "codex"),
+                               (CHILD[:29] + "... | Working", "codex")):  # 自動審査の子
+            with self.subTest(title):
+                self.pane(title, command)
+                self.assertEqual(self.items(), [])
+
+    def test_workers_are_listed_under_the_codex_parent(self):
+        self.thread(APP, name="Desktop chat", cwd="Documents/Codex/x", originator="Codex Desktop",
+                    turns=["inProgress", "completed"])          # 古い inProgress は見ない
+        self.delegate(("%7", "running", APP, "Fix the list", False), ("%8", "succeeded", APP, "Old work", False))
+        item = self.only()
+        self.assertEqual((item.group, item.pane, item.row.state, item.row.shown_state), ("main", None, "idle", "waiting"))
+        rows = self.listed()
+        at = next(i for i, row in enumerate(rows) if row.startswith("   Desktop chat"))
+        self.assertTrue(rows[at + 1].startswith("   └ Fix the list"), rows)
+        self.assertFalse(any("Past" in row or "guardian" in row or "Old work" in row for row in rows), rows)
+        self.set_state("%7", "succeeded")
+        self.assertEqual(self.items(), [])                      # 担当が一覧から消えれば、親も消える
+        self.screen.all_ended = True
+        self.assertEqual(self.only().row.shown_state, "idle")
+
+    def test_parent_stays_while_it_is_open(self):
+        self.thread(APP, name="Chat", cwd="Documents/Codex/x", originator="Codex Desktop", turns=["completed"])
+        self.delegate(("%7", "running", APP, "Work", False))
+        self.lock(APP)
+        self.held = {"91": ("??", [APP])}                       # Desktop が開いている
+        self.assertEqual(self.only().row.shown_state, "waiting")
+        self.set_state("%7", "succeeded")
+        item = self.only()
+        self.assertEqual((item.group, item.pane, item.row.shown_state), ("main", None, "idle"))
+        self.assertFalse(any("Work" in row for row in self.listed()))
+        self.select()
+        with patch.object(tui, "open_desktop", return_value=True) as opening:
+            self.press("\n")                                    # 担当が終わった後も、親へ行ける
+            opening.assert_called_once_with(APP)
+        self.panes[:] = [p for p in self.panes if p.pane_id != "%7"]
+        self.replace(tui.sessions, "tmux", return_value="")     # 担当のペインが片付いた後も
+        self.assertEqual(self.only().group, "main")
+
+        calls = self.output.call_count
+        self.held = {}                                          # 閉じた。ロックのファイルは残っている
+        self.assertEqual(self.only().row.session_id, APP)
+        self.assertEqual(self.output.call_count, calls)         # 続けては調べない
+        self.later()
+        self.assertEqual(self.items(), [])
+        self.screen.all_ended = True
+        self.assertEqual(self.only().row.title, "Chat")         # 閉じた会話は h のときだけ
+        self.screen.all_ended = False
+        (self.codex / "thread-writer-locks" / (APP + ".lock")).unlink()
+        calls = self.output.call_count
+        self.later()
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.output.call_count, calls)         # ロックのファイルが無ければ、調べるまでもない
+
+    def test_finished_parent_in_a_pane_stays_in_the_project_of_its_workers(self):
+        self.thread(CLI, name="Fix", cwd="other")
+        self.pane(CLI + " | Ready")
+        self.panes[-1].path = str(self.home / "other")
+        self.delegate(("%7", "succeeded", CLI, "Work", False))
+        self.assertEqual([(i.group, i.pane.pane_id) for i in self.items()], [("main", "%5"), ("other", "%5")])
+        self.output.assert_not_called()                         # ペインにあれば、ロックは調べない
+
+    def test_parent_row_in_each_project(self):
+        self.thread(CLI, cwd="other")
+        self.pane(CLI + " | Ready")
+        self.delegate(("%7", "running", CLI, "In main", False), ("%8", "running", CLI, "In other", False))
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO projects(id,name,root) VALUES('o','other',?)", (str(self.home / "other"),))
+            db.execute("UPDATE workers SET project_id='o' WHERE id='worker8'")
+            db.execute("UPDATE dispatches SET title='In other' WHERE id='d8'")      # 話題は main のもの
+        items = self.items()
+        self.assertEqual([(i.group, i.key, i.pane.pane_id) for i in items],
+                         [("main", ("session", CLI, "main"), "%5"), ("other", ("pane", "%5"), "%5")])
+        for group, title in (("main", "In main"), ("other", "In other")):
+            children = self.screen.group(group)[1]
+            at = next(i for i, c in enumerate(children) if c.row is not None and c.row.session_id == CLI)
+            self.assertEqual((children[at + 1].sub.title, children[at + 1].tree), (title, "└ "))
+        self.screen.ws, self.screen.level = "main", tui.SESSIONS
+        self.screen.inner["main"] = items[0].key
+        self.screen.reload()
+        self.assertEqual((self.screen.ws, self.screen.current().key), ("main", items[0].key))
+
+    def test_list_is_unchanged_when_the_database_cannot_be_read(self):
+        self.thread(CLI)
+        self.pane("codex")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for path in self.codex.iterdir():
+            path.unlink()
+        before = self.press()
+        self.pane(CLI + " | Ready")
+        self.thread(CLI)
+        state, history = self.codex / "state_5.sqlite", self.codex / "thread_history_1.sqlite"
+        good = {path: path.read_bytes() for path in (state, history)}
+        self.assertNotEqual(self.press(), before)
+        for path in (state, history):
+            for damage in ("missing", "broken", "columns"):
+                with self.subTest(path=path.name, damage=damage):
+                    for each, body in good.items():
+                        each.write_bytes(body)
+                    path.unlink()
+                    if damage == "broken":
+                        path.write_text("これは DB ではない" * 100)
+                    elif damage == "columns":
+                        self.db(path.name, ("CREATE TABLE threads(id TEXT)", ()), ("CREATE TABLE thread_turns(id TEXT)", ()))
+                    self.assertEqual(self.press(), before)
+                    self.assertEqual(path.exists(), damage != "missing")      # 読むだけで、作らない
+
+    def test_reads_each_database_once_and_starts_nothing(self):
+        self.thread(CLI)
+        self.pane(CLI + " | Ready")
+        self.delegate(("%7", "running", CLI, "Work", False), ("%8", "running", APP, "More", False))
+        self.screen.reload()
+        self.tmux.reset_mock()
+        with patch.object(codex_threads, "query", wraps=codex_threads.query) as query, \
+                patch("subprocess.Popen", side_effect=AssertionError("外部コマンドを起動した")):
+            self.screen.reload()
+        self.assertEqual([c.args[0] for c in query.call_args_list], ["state_5.sqlite", "thread_history_1.sqlite"])
+        with_codex = self.tmux.call_count
+        for path in self.codex.iterdir():
+            path.unlink()
+        self.tmux.reset_mock()
+        self.screen.reload()
+        self.assertEqual(self.tmux.call_count, with_codex)
+
+    def test_a_note_with_the_same_id_does_not_make_a_second_row(self):
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Ready")
+        self.rows.append(data.Row(CLI, "ended", cwd=str(self.main), has_note=True))
+        self.screen.reload()
+        self.assertEqual([c.row.provider for c in self.screen.group("main")[1] if c.row and c.row.session_id == CLI], ["codex"])
+
+    def test_claude_rows_keep_their_order_and_pane(self):
+        self.rows.append(data.Row("later", "idle", name="Later", cwd=str(self.main), since_ms=9 * 10 ** 12))
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Ready")
+        self.screen.reload()
+        self.assertEqual([c.row.title for c in self.screen.group("main")[1] if c.kind == "session"], ["Fix", "Review", "Later"])
+        self.live.pane = "%5"                                   # Claude Code の居るペインは、題に関わらず Claude Code の行
+        self.assertEqual(self.items(), [])
+
+    def test_claude_operations_are_refused(self):
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Ready")
+        self.press("g", "j")
+        self.assertEqual(self.screen.current().row.session_id, CLI)
+        with patch.object(tui, "close_session") as close, patch.object(tui, "edit_note") as edit:
+            for key in ("e", "m", "f", "R"):
+                with self.subTest(key):
+                    self.assertIn(REFUSED, self.press(key))
+                    self.assertEqual((self.screen.confirm, self.screen.mover, self.screen.modeler), (None, None, None))
+            close.assert_not_called()
+            edit.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_resume(self):
+        self.thread(CLI, name="Fix", cwd="main/src")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.select()
+        with patch.object(wake, "ensure") as ensure:
+            self.press("r")
+            self.launch.assert_called_once_with("main", str(self.main / "src"),
+                                                "codex resume %s -c '%s' --add-dir '%s'" % (
+                                                    CLI, TITLE, self.home / "shared repo"), "Codex")
+            ensure.assert_called_once_with(CLI)             # 閉じている間に終わった担当の分
+            self.pane(CLI + " | Ready")
+            self.assertIn("Only ended sessions can be resumed", self.press("r"))
+        self.launch.assert_called_once()
+
+    def test_close(self):
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Working")
+        self.select()
+        self.tmux.side_effect = lambda *args: "/dev/ttys005\n" if "#{pane_tty}" in args else ""
+        foreground = " 11 11 12 -zsh\n 12 12 12 /opt/bin/codex\n 13 13 12 node\n"
+        for table, closed in ((foreground, True), (" 11 11 11 -zsh\n 12 12 11 codex\n", False), ("", False)):
+            with self.subTest(table), patch.object(tui.subprocess, "run") as run, patch.object(os, "kill") as kill, \
+                    patch.object(tui, "wait_exit") as wait:
+                run.return_value.stdout = table
+                self.assertIn('Close Codex session "Fix" (busy)? (y/n)', self.press("x"))
+                kill.assert_not_called()
+                self.assertIn(('Closed "Fix"' if closed else 'Could not close "Fix"'), self.press("y"))
+                self.assertEqual([c.args for c in kill.call_args_list], [(12, tui.signal.SIGTERM)] if closed else [])
+                if closed:
+                    wait.assert_called_once_with([12])
+        self.tmux.assert_any_call("if-shell", "-F", "-t", "%5", "#{m:started*,#{@mw_pane}}", "set-option -p -t %5 @mw_pane 'closing'")
+
+    def test_new_asks_what_to_start(self):
+        """設定が既定の Project で、Claude Code と Codex のどちらでも始められる。"""
+        which = self.replace(tui.shutil, "which", return_value="/bin/codex")
+        self.assertIn("No sessions in other. Press n to start Claude Code or Codex", self.press("j", "j", "\n"))
+        self.assertIn("n: new session", self.window.text)
+        self.assertIn("\n PROJECTS  other\n Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel", self.press("n"))
+        self.press("3", "x", "j", curses.KEY_DOWN)              # ほかのキーは受けない
+        self.assertEqual((self.screen.starter.group, self.screen.ws), ("other", "other"))
+        self.assertIn("Cancelled", self.press("\x1b"))
+        self.assertIsNone(self.screen.starter)
+        self.launch.assert_not_called()
+        self.press("n", "2")
+        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s'" % TITLE, "Codex")
+        for key in ("1", "\n", "\r", curses.KEY_ENTER):
+            with self.subTest(key):
+                self.press("n", key)
+                self.launch.assert_called_with("other", str(self.home / "other"), data.claude_command(None))
+        self.assertIn("Dir:", self.press("g", "n", "2"))        # 場所の選び方は Claude Code と同じ
+        self.press("2")
+        self.launch.assert_called_with("main", str(self.main / "src"), "codex -c '%s' --add-dir '%s'" % (
+            TITLE, self.home / "shared repo"), "Codex")         # default_model は Claude Code のものなので渡さない
+        self.launch.reset_mock()
+        which.return_value = None
+        self.assertIn("Codex CLI executable not found", self.press("n", "2"))
+        self.assertEqual((self.screen.starter, self.screen.picker), (None, None))
+        self.launch.assert_not_called()
+
+    def test_new_outside_projects(self):
+        self.replace(tui.shutil, "which", return_value="/bin/codex")
+        self.config.unlink()
+        self.press("n", "2")
+        self.launch.assert_called_once_with(data.OTHER, str(self.home), "codex -c '%s'" % TITLE, "Codex")
+
+    def test_default_of_new_follows_the_provider_of_the_project(self):
+        self.replace(tui.shutil, "which", return_value="/bin/codex")
+        self.press("G")
+        settings = json.loads(self.config.read_text())
+        settings["projects"][0]["orchestrator"] = dict(provider="codex", model="gpt")
+        settings["projects"][1]["orchestrator"] = dict(provider="codex")
+        self.config.write_text(json.dumps(settings))
+        self.screen.reload()
+        self.assertIn("Start:   [1] Claude Code   [2] Codex (default)   Esc: cancel", self.press("n"))
+        self.press("\n")
+        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s'" % TITLE, "Codex")
+        self.launch.reset_mock()
+        self.press("g", "n", "\n", "2")
+        self.launch.assert_called_once_with("main", str(self.main / "src"), "codex -c '%s' --model gpt --add-dir '%s'" % (
+            TITLE, self.home / "shared repo"), "Codex")
+        self.launch.reset_mock()
+        settings["projects"][0]["orchestrator"] = dict(provider="claude", model="gpt")
+        self.config.write_text(json.dumps(settings))
+        self.screen.reload()
+        self.press("n", "\n", "1")
+        project =self.screen.group("main")[0].project
+        self.launch.assert_called_once_with("main", str(self.main), data.claude_command(project, str(self.main)))
+
+    def test_parent_opened_in_codex(self):
+        self.thread(CLI, name="Fix", cwd="elsewhere")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO parents(id,project_id,provider_id,cwd,pane,selected,state,provider) "
+                       "VALUES('p','p',?,?,'%5',1,'idle','codex')", (CLI, str(self.main)))
+        self.pane(CLI + " | Ready")
+        with patch.object(sessions, "tmux", side_effect=lambda *a: "p|codex|%s | Ready\n" % CLI if "%5" in a else "%7 d7\n"):
+            self.assertEqual((self.only().group, self.only().key), ("main", ("pane", "%5")))    # 開いた Project に出す
+            self.assertRegex(self.press(), r"(?m)^   Parent Fix +Codex  waiting ")
+        self.panes[:] = [p for p in self.panes if p.pane_id != "%5"]
+        self.select()
+        with patch.object(sessions, "open_parent", return_value=dict(pane="%5")) as reopen:
+            self.press("r")                                     # 親の記録ごと開き直す
+            self.assertEqual(reopen.call_args.kwargs, dict(parent_id="p"))
+        self.launch.assert_not_called()
+
+    def test_desktop_is_neither_closed_nor_resumed(self):
+        self.thread(APP, name="Chat", originator="Codex Desktop")
+        self.delegate(("%7", "running", APP, "Work", False))
+        self.select()
+        with patch.object(tui, "close_session") as close:
+            for key in ("x", "r"):
+                self.assertIn("Not a Codex CLI session", self.press(key))
+                self.assertIsNone(self.screen.confirm)
+            close.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_start_is_confirmed_once(self):
+        """一覧が起動を見届けた窓は、終わったときに閉じる。"""
+        self.thread(CLI)
+        self.pane(CLI + " | Ready")
+        for _ in range(2):
+            self.screen.reload()
+        marks = [c.args[-1] for c in self.tmux.call_args_list if c.args[0] == "if-shell" and c.args[3] == "%5"]
+        self.assertEqual(len(marks), 1)
+        self.assertRegex(marks[0], r"@mw_pane 'started \d+'")
+
+    def test_enter_without_a_pane(self):
+        for originator, opened in (("Codex Desktop", True), ("codex-tui", False)):
+            with self.subTest(originator):
+                for path in self.codex.iterdir():
+                    path.unlink()
+                self.thread(APP, name="Chat", originator=originator)
+                if opened:
+                    self.delegate(("%7", "running", APP, "Work", False))
+                self.screen.reload()
+                self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, self.only().key
+                with patch.object(tui.subprocess, "run") as run:
+                    run.return_value.returncode = 0
+                    frame = self.press("\n")
+                    calls = [c.args[0] for c in run.call_args_list if c.args[0][0] == "open"]
+                    self.assertEqual(calls, [["open", "codex://threads/" + APP]] if opened else [])
+                    self.assertEqual("This session is not in a tmux pane" in frame, not opened)
+                    run.return_value.returncode = 1
+                    if opened:
+                        self.assertIn("Could not open the session", self.press("\n"))
+
+    def test_conversation_held_by_desktop_opens_in_the_app(self):
+        held = {"91": ("?? " + DESKTOP, [CLI])}
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for case, originator, pane in (("cli", "codex-tui", False), ("cli in a pane", "codex-tui", True),
+                                       ("desktop", "Codex Desktop", False)):
+            with self.subTest(case):
+                for name in ("state_5.sqlite", "thread_history_1.sqlite"):
+                    (self.codex / name).unlink(missing_ok=True)
+                self.thread(CLI, name="Fix", originator=originator)
+                self.lock(CLI)
+                self.held = held
+                if pane:
+                    self.pane(CLI + " | Ready")
+                else:
+                    self.panes[:] = [p for p in self.panes if p.pane_id != "%5"]
+                self.later()
+                self.select()
+                self.screen.slot.focus.reset_mock()
+                with patch.object(tui.subprocess, "run") as run:
+                    for key in ("\n", "i", "r"):
+                        run.reset_mock()
+                        run.return_value.returncode = 0
+                        self.assertNotIn("not in a tmux pane", self.press(key))
+                        self.assertEqual([c.args[0] for c in run.call_args_list], [["open", "codex://threads/" + CLI]])
+                        run.return_value.returncode = 1
+                        self.assertIn("Could not open the session", self.press(key))
+                self.screen.slot.focus.assert_not_called()
+                self.launch.assert_not_called()
+
+    def test_parent_held_by_desktop_opens_in_the_app(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.held = {"91": ("?? " + DESKTOP, [CLI])}
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.select()
+        with patch.object(self.screen, "management", return_value=dict(state="idle")), patch.object(self.screen, "parent") as parent, \
+                patch.object(tui, "open_desktop", return_value=True) as opening:
+            self.press("r")
+            opening.assert_called_once_with(CLI)
+            parent.assert_not_called()
+
+    def test_conversation_not_held_by_desktop_is_unchanged(self):
+        self.replace(wake, "ensure")
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for held in ({}, {"91": ("?? " + DESKTOP, [PAST])},             # アプリは別の会話を開いている
+                     {"50": ("ttys09 codex", [CLI])},                   # tmux の外の CLI
+                     {"50": ("?? /opt/bin/codex exec app-server", [CLI])},
+                     {"50": ("?? /x/ChatGPT.app/Contents/Resources/codex-cli/codex exec work", [CLI])}):
+            with self.subTest(held=held), patch.object(tui, "open_desktop") as opening:
+                self.held = held
+                self.later()
+                self.select()
+                self.assertIn("This session is not in a tmux pane", self.press("\n"))
+                self.press("r")
+                self.assertIn("codex resume %s -c " % CLI, self.launch.call_args.args[2])
+                opening.assert_not_called()
+
+    def test_desktop_is_looked_for_at_most_every_five_seconds(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.pane(CLI + " | Ready")
+        self.select()
+        self.output.assert_not_called()                         # ペインにあれば、キーを押すまで調べない
+        self.held = {"50": ("ttys05 codex", [CLI])}
+        with patch.object(tui, "open_desktop", return_value=True) as opening:
+            for _ in range(3):
+                self.press("\n")
+            self.assertEqual(self.output.call_count, 2)         # lsof と ps を1回ずつ
+            self.screen.slot.show.assert_called_with("%5")
+            opening.assert_not_called()
+            self.held = {"91": ("?? " + DESKTOP, [CLI])}
+            self.later()
+            self.press("\n")
+            opening.assert_called_once_with(CLI)
+            self.assertEqual(self.output.call_count, 4)
+
+    def test_caller(self):
+        names = ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+        env, ids = {}, (CLI, APP, PAST)
+        self.assertIsNone(wake.caller())
+        for name, sid in zip(names, ids):                       # 後のものほど優先する
+            env[name] = sid
+            with patch.dict(os.environ, env):
+                self.assertEqual(wake.caller(), sid)
+                self.assertEqual(wake.caller(CHILD), CHILD)
+
+
+class DefaultTitle(Case):
+    """設定を変えずに起動した codex。lsof と ps の答えは偽物にする。"""
+
+    def setUp(self):
+        super().setUp()
+        self.replace(codex_threads, "tmux", side_effect=lambda *args: "\n".join(
+            "%s /dev/ttys0%s" % (p.pane_id, p.pane_id[1:]) for p in self.panes))
+        (self.codex / "app-server-daemon").mkdir()
+        (self.codex / "app-server-daemon/daemon.pid").write_text('{"pid": 90}')
+
+    def linked(self):
+        return {c.pane.pane_id: c.row.session_id for c in self.items() if c.pane is not None}
+
+    def test_alone_and_with_the_daemon(self):
+        self.thread(CLI, name="Fix the build")
+        self.thread(APP)                                        # 名前がまだ無い。最初の発言が題に出る
+        self.pane("⠧ Fix the build | main")
+        self.pane("[ ! ] Action Required | 最初の発言 の全文 | main", pane="%6")
+        self.held = {"50": ("ttys05", [CLI, PAST]), "90": ("??", [APP, "spare"])}     # 起動時から余分に1つ開いている
+        self.assertEqual(self.linked(), {"%5": CLI, "%6": APP})
+        for title, state in (("Fix the build | main", "idle"), ("⠧ Fix the build | main", "busy"),
+                             ("[ . ] Action Required | Fix the build | main", "idle")):
+            self.pane(title)
+            row = next(c.row for c in self.items() if c.pane.pane_id == "%5")
+            self.assertEqual((row.shown_state, row.title), (state, "Fix the build"))
+        self.pane("Fix the build | main")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.screen.reload()
+        self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, ("pane", "%5")
+        self.assertRegex(self.press(), r"(?m)^   Fix the build +Codex  waiting.*\n   └ Work +running$")
+        self.press("\n")
+        self.screen.slot.show.assert_called_with("%5")
+
+    def test_subagents_and_questions_with_the_default_title(self):
+        self.thread(CLI, name="Fix", turns=["inProgress"])
+        self.held = {"50": ("ttys05", [CLI])}
+        self.spawn(1, CLI, "/root/preflight")
+        self.item(CLI, 1, "agentMessage", delivery="async")
+        self.pane("[ ! ] Action Required | Fix | main")
+        self.assertEqual(self.subs(), [("└ preflight", "running")])
+        self.assertEqual(self.only().row.shown_state, "busy")
+
+    def test_parent_with_the_default_title(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.held = {"90": ("??", [CLI])}
+        self.pane("Fix | main")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for state, shown in (("running", "waiting"), ("succeeded", "idle")):
+            self.set_state("%7", state)
+            item = self.only()
+            self.assertEqual((item.key, item.row.shown_state), (("pane", "%5"), shown))
+            self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, item.key
+            self.assertNotIn("not in a tmux pane", self.press("\n"))
+            self.screen.slot.show.assert_called_with("%5")
+        self.pane("main")                                       # /new の後。前の会話は、デーモンが開いている間だけ残る
+        self.assertEqual((self.only().pane, self.only().row.session_id), (None, CLI))
+
+    def test_resume_through_the_daemon_that_still_holds_it(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.held = {"90": ("??", [CLI])}
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.select()
+        self.replace(wake, "ensure")
+        self.press("r")
+        self.launch.assert_called_once_with("main", str(self.main), "codex resume " + CLI, "Codex")
+        self.launch.reset_mock()
+        self.held = {}
+        self.press("r")
+        self.assertIn("codex resume %s -c " % CLI, self.launch.call_args.args[2])
+
+    def test_long_name_and_repository_root(self):
+        long = "とても長い名前で | 縦棒も入る。" * 4
+        self.thread(CLI, name=long, cwd="main/src")
+        self.panes.append(data.TmuxPane("work", 0, 0, "%5", "codex", str(self.main / "src"), False, 80, 24, long[:45] + "... | main"))
+        self.held = {"50": ("ttys05", [CLI])}
+        self.assertEqual(self.linked(), {"%5": CLI})
+
+    def test_undecided_panes_stay_plain(self):
+        self.thread(CLI, name="Same")
+        self.thread(APP, name="Same")
+        self.thread("01a2b0b7-0000-72c3-9e4f-da849947025a", name="Elsewhere", cwd="other")
+        for title, command, held in (
+                ("Same | main", "codex", {"90": ("??", [CLI, APP])}),               # 同じ場所に同じ名前が2つ
+                ("Same | main", "codex", {"50": ("ttys05", [CLI, APP])}),
+                ("Same | main", "codex", {"51": ("ttys09", [CLI])}),                # 別の端末の Codex
+                ("Same | main", "codex", {"91": ("??", [CLI])}),                    # Desktop が開いている
+                ("Same | main", "codex", {"50": ("ttys05", [PAST]), "90": ("??", [CLI])}),   # 単独なのに、デーモンの会話
+                ("Same | main", "codex", {}),
+                ("main", "codex", {"50": ("ttys05", [CLI])}),                       # 最初の発言の前、/new の後
+                ("Other | main", "codex", {"50": ("ttys05", [CLI])}),
+                ("Same | elsewhere", "codex", {"50": ("ttys05", [CLI])}),
+                ("Elsewhere | other", "codex", {"50": ("ttys05", ["01a2b0b7-0000-72c3-9e4f-da849947025a"])}),
+                ("Same | main", "zsh", {"50": ("ttys05", [CLI])})):                 # 終わった後に残った題
+            with self.subTest(title=title, held=held):
+                self.held = held
+                self.pane(title, command)
+                self.later()
+                self.assertEqual(self.items(), [])
+                self.screen.plain = True
+                self.screen.reload()
+                self.assertIn(("main", ("pane", "%5")), self.screen.lines())
+                self.screen.plain = False
+
+    def test_same_conversation_in_two_panes(self):
+        self.thread(CLI, name="Fix")
+        self.held = {"90": ("??", [CLI])}
+        self.pane("Fix | main")
+        self.assertEqual(self.linked(), {"%5": CLI})
+        self.pane("Fix | main", pane="%6")
+        self.later()
+        self.assertEqual(self.linked(), {})
+        self.pane(CLI + " | Ready", pane="%6")                  # 片方の題に ID が出ていれば、そちら
+        self.assertEqual(self.linked(), {"%6": CLI})
+
+    def test_commands_run_only_while_undecided(self):
+        self.thread(CLI, name="Fix")
+        self.pane("main")
+        self.items()
+        self.pane("Nothing like this | main")
+        self.items()
+        self.output.assert_not_called()                         # 合う会話が無ければ調べない
+        self.pane("Fix | main")
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.output.call_count, 1)
+        self.held = {"50": ("ttys05", [CLI])}
+        self.clock.return_value += 1
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.output.call_count, 1)             # 続けては調べない
+        self.later()
+        self.assertEqual(self.linked(), {"%5": CLI})
+        self.assertEqual(self.output.call_count, 3)
+        self.db("state_5.sqlite", ("UPDATE threads SET name='Renamed' WHERE id=?", (CLI,)))
+        self.pane("Renamed | main")
+        self.later()
+        self.assertEqual(self.linked(), {"%5": CLI})            # 名前が変わっても、同じ会話のまま
+        self.assertEqual(self.output.call_count, 3)
+
+    def test_moving_to_another_conversation_of_the_same_name(self):
+        self.thread(CLI, name="Same")
+        self.pane("Same | main")
+        self.held = {"50": ("ttys05", [CLI])}
+        self.assertEqual(self.linked(), {"%5": CLI})
+        self.thread(APP, name="Same")                           # /new の後、同じ名前になった
+        self.held = {"50": ("ttys05", [CLI, APP])}
+        self.assertEqual(self.linked(), {})
+        self.held = {"50": ("ttys05", [APP])}
+        self.later()
+        self.assertEqual(self.linked(), {"%5": APP})
+        self.held = {"50": ("ttys05", [CLI, APP])}
+        self.later()
+        self.assertEqual(self.linked(), {})
+
+
+class Parent(test_wake.Case):
+    """親を Codex で開く。tmux の答えは偽物で、ペインの題を差し替えて進める。"""
+
+    def setUp(self):
+        super().setUp()
+        (self.home / "bin").mkdir()
+        for name in ("codex", "claude"):
+            (self.home / "bin" / name).symlink_to("/usr/bin/true")
+        self.locks = self.home / "codex/thread-writer-locks"
+        self.locks.mkdir(parents=True)
+        self.configure()
+        self.opened, self.marks, self.pane = [], {}, ("zsh", "host")
+        self.patch(patch.object(tui, "open_window", self.open_window))
+        self.patch(patch.object(sessions, "tmux", self.tmux))
+        self.patch(patch.object(sessions, "tmux_ok", self.mark))
+        self.patch(patch.object(wake, "ensure"))
+        self.db = self.connect()
+
+    def configure(self, **orchestrator):
+        (self.home / "projects.json").write_text(json.dumps({"projects": [
+            dict(name="demo", root=str(self.root), subdirs=["sub", "/x y"], orchestrator=orchestrator)]}))
+
+    def open_window(self, group, cwd, command="", product=""):
+        self.opened.append((group, cwd, command, product))
+        self.pane = ("zsh", "host")
+        return "%%%d" % (10 + len(self.opened))
+
+    def mark(self, *args):
+        self.marks[args[3], args[4]] = args[5]
+        return True
+
+    def tmux(self, *args):
+        pane = args[args.index("-t") + 1] if "-t" in args else ""
+        if (pane, "@mw_parent") not in self.marks or pane != "%%%d" % (10 + len(self.opened)):
+            return ""
+        values = {"#{@mw_parent}": self.marks[pane, "@mw_parent"], "#{@mw_parent_at}": self.marks[pane, "@mw_parent_at"],
+                  "#{pane_pid}": "7", "#{pane_current_command}": self.pane[0], "#{pane_title}": self.pane[1]}
+        return "|".join(values[name] for name in args[-1].split("|")) + "\n"
+
+    def shown(self, sid, state="Ready"):
+        """codex が起動して、題に会話の ID を出した。"""
+        (self.locks / (sid + ".lock")).touch()
+        self.pane = ("codex", "%s... | %s" % (sid[:29], state))
+
+    def saved(self):
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS threads(id TEXT)")
+            db.execute("INSERT INTO threads VALUES(?)", (CLI,))
+
+    def state(self):
+        row, = self.db.execute("SELECT * FROM parents WHERE provider='codex'")
+        row = sessions.refresh(self.db, row, {})
+        return row["state"], row["provider_id"], row["pane"]
+
+    def test_open_and_record(self):
+        self.db.execute("INSERT INTO contexts(id,project_id,title) VALUES('c',?,'話題')", (store.project(self.db, "demo")["id"],))
+        parent = sessions.open_parent(self.db, "demo", "c", provider="codex", model="gpt")
+        self.assertEqual(self.opened, [("demo", str(self.root), "MEME_WORKFLOW_PARENT_ID=%s MEME_WORKFLOW_CLAUDE_HOME=%s "
+                                        "codex -c '%s' --model gpt --add-dir '/x y'" % (parent["id"], self.home, TITLE), "Codex")])
+        self.assertEqual((parent["provider"], parent["provider_id"], parent["state"], parent["context_id"], parent["pane"]),
+                         ("codex", None, "starting", "c", "%11"))
+        self.assertEqual(self.state(), ("starting", None, "%11"))       # まだシェルが前にいる
+        self.shown(CLI)
+        self.assertEqual(self.state(), ("idle", CLI, "%11"))            # 最初の発言の前でも ID が分かる
+        self.assertEqual(self.db.execute("SELECT provider_id FROM parents").fetchone()[0], CLI)
+        self.shown(CLI, "Working")
+        self.assertEqual(self.state()[0], "busy")
+        again = sessions.open_parent(self.db, "demo", provider="codex")
+        self.assertEqual((again["pane"], again["id"], again["context_id"], len(self.opened)), ("%11", parent["id"], "c", 1))
+        self.assertEqual(list((self.home / "session-notes").glob("*")) if (self.home / "session-notes").exists() else [], [])
+        with patch.dict(os.environ, MEME_WORKFLOW_PARENT_ID=parent["id"]):
+            current = journal.projects(self.db, argparse.Namespace(action="current"))
+        self.assertEqual((current["name"], current["context_id"]), ("demo", "c"))
+
+    def test_reopen(self):
+        parent = sessions.open_parent(self.db, "demo", provider="codex")
+        self.shown(CLI)
+        self.state()
+        self.pane = ("zsh", self.pane[1])                               # 終わった後も題は残る
+        self.assertEqual(self.state(), ("ended", CLI, None))
+        self.assertEqual(sessions.open_parent(self.db, "demo", provider="codex")["provider_id"], None)
+        self.assertNotIn(" resume ", self.opened[-1][2])                # 一度も発言していない会話は再開できない
+        self.shown(CLI)
+        self.state()
+        self.saved()
+        self.pane = ("zsh", self.pane[1])
+        again = sessions.open_parent(self.db, "demo", provider="codex")
+        self.assertIn("codex resume %s -c " % CLI, self.opened[-1][2])
+        self.assertEqual((again["id"], again["provider_id"], self.state()[:2]), (parent["id"], CLI, ("starting", CLI)))
+        wake.ensure.assert_called_with(CLI)
+        self.shown(APP)                                                 # 中で別の会話に移った
+        self.assertEqual(self.state()[:2], ("idle", APP))
+
+    def test_provider_of_the_project(self):
+        self.configure(provider="codex", model="gpt")
+        parent = sessions.open_parent(self.db, "demo")
+        self.assertEqual((parent["provider"], parent["model"]), ("codex", "gpt"))
+        claude = sessions.open_parent(self.db, "demo", provider="claude")
+        self.assertEqual((claude["provider"], claude["model"], self.opened[-1][3]), ("claude", "", ""))
+        self.assertIn(" claude --session-id %s " % claude["provider_id"], self.opened[-1][2])
+        # 後から Claude Code の親を選んでいても、設定の製品の親を開く。親を指定すれば、その親の製品で開く
+        self.assertEqual(sessions.open_parent(self.db, "demo")["id"], parent["id"])
+        self.assertEqual(sessions.open_parent(self.db, "demo", parent_id=claude["id"])["id"], claude["id"])
+        self.assertEqual(sessions.open_parent(self.db, "demo", provider="codex", parent_id=claude["id"])["id"], parent["id"])
+        self.configure(provider="other")
+        with self.assertRaises(store.Error):
+            sessions.open_parent(self.db, "demo", new=True)
+
+    def test_old_records_are_claude(self):
+        claude = sessions.open_parent(self.db, "demo")
+        self.db.execute("ALTER TABLE parents DROP COLUMN provider")
+        before = [tuple(r) for r in self.db.execute("SELECT * FROM parents")]
+        db = self.connect()
+        self.assertEqual([tuple(r)[:-1] for r in db.execute("SELECT * FROM parents")], before)
+        self.assertEqual(sessions.refresh(db, db.execute("SELECT * FROM parents").fetchone(), {})["provider"], "claude")
+        self.assertEqual(sessions.open_parent(db, "demo")["id"], claude["id"])
+
+
+class Queue(test_wake.Case):
+    """Codex の親への知らせ。codex は、受け取った引数を記録する偽物にする。"""
+
+    def setUp(self):
+        super().setUp()
+        self.sid = CLI
+        (self.home / "codex").mkdir()
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT)")
+            db.execute("INSERT INTO threads VALUES(?)", (CLI,))
+        (self.home / "bin").mkdir()
+        fake = self.home / "bin/codex"
+        fake.write_text("#!%s\n" % sys.executable + "import json, sys\nfrom pathlib import Path\nhome = Path(%r)\n"
+                        "with open(home / 'calls', 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                        "sys.exit((home / 'fail').exists())\n" % str(self.home))
+        fake.chmod(0o700)
+        for name, value in (("POLL", 0.05), ("RECONCILE", 0.1), ("SETTLE", 0.05), ("GONE", 0.6), ("QUEUE_RETRY", 0.2)):
+            self.patch(patch.object(wake, name, value))
+        self.db = self.connect()
+
+    def calls(self):
+        path = self.home / "calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def queued(self, did, state="succeeded"):
+        return ["queue", "--thread", CLI, "--message", notice.message("題", state, did)]
+
+    def state(self, did):
+        return tuple(self.db.execute("SELECT state,notified FROM dispatches WHERE id=?", (did,)).fetchone())
+
+    def test_each_end_is_queued_once(self):
+        done, asked, other = self.dispatch(self.db), self.dispatch(self.db, "waiting_input"), self.dispatch(self.db, sid=APP)
+        wake.watch(CLI)
+        self.assertEqual(self.calls(), [self.queued(done), self.queued(asked, "waiting_input")])
+        self.assertEqual([self.state(d)[1] for d in (done, asked, other)], ["sent", "sent", None])
+        wake.watch(CLI)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_waits_for_a_running_worker_longer_than_a_missing_parent(self):
+        gone = subprocess.Popen(["sleep", "1.2"])           # GONE より長く動く担当
+        self.addCleanup(gone.kill)
+        threading.Thread(target=gone.wait, daemon=True).start()
+        did = self.dispatch(self.db, "running", pid=gone.pid, pane="%999")
+        with patch.object(wake.workers.providers, "output", return_value="%%999 %d meme_workflow.runner %s" % (gone.pid, did)):
+            wake.watch(CLI)
+        self.assertEqual(self.calls(), [self.queued(did, "interrupted")])
+
+    def test_failure_leaves_the_result_untold(self):
+        did = self.dispatch(self.db)
+        for case in ("fails", "missing"):
+            with self.subTest(case):
+                if case == "fails":
+                    (self.home / "fail").touch()
+                else:
+                    (self.home / "bin/codex").unlink()
+                    os.environ["PATH"] = str(self.home / "bin")
+                wake.watch(CLI)                             # やり直した後、親がいないときと同じく終わる
+                self.assertEqual(self.state(did), ("succeeded", None))
+        self.assertGreater(len(self.calls()), 1)
+        self.assertEqual(wake.remaining(self.db, CLI), [store.project(self.db, "demo")["id"]])
+
+    def test_retry_delivers(self):
+        did = self.dispatch(self.db)
+        (self.home / "fail").touch()
+        thread = threading.Thread(target=wake.watch, args=(CLI,), daemon=True)
+        thread.start()
+        end = time.monotonic() + 5
+        while not self.calls() and time.monotonic() < end:
+            time.sleep(0.02)
+        (self.home / "fail").unlink()
+        thread.join(5)
+        self.assertEqual((self.calls()[-1], self.state(did)[1]), (self.queued(did), "sent"))
+
+    def test_read_by_the_parent_first(self):
+        did = self.dispatch(self.db)
+        row = self.db.execute(notice.SELECT, (CLI,)).fetchone()
+        wake.workers.received(self.db, wake.workers.attempt(self.db, did), CLI)
+        self.assertTrue(wake.enqueue(self.db, row, CLI))
+        self.assertEqual((self.calls(), self.state(did)[1]), ([], "read"))
+
+    def test_other_parents_are_not_queued(self):
+        self.dispatch(self.db, sid=APP)                     # Codex の会話でも、稼働中の Claude Code でもない
+        wake.watch(APP)
+        self.dispatch(self.db)
+        (self.home / "sessions/x.json").write_text(json.dumps(dict(sessionId=CLI, pid=os.getpid(), status="idle", tmux="")))
+        with patch.object(wake, "LIMIT", 0.4), patch.object(wake, "deliver") as deliver:    # Claude Code は入力欄に打ち込む
+            wake.watch(CLI)
+        deliver.assert_called()
+        self.assertEqual(self.calls(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

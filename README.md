@@ -188,7 +188,7 @@ AI が人間の発言を整理した記録には元発言への参照を付け�
 | `edit` | 読む、Bash、ファイルの変更 | 上に Edit / Write を足す、`auto` | sandbox `workspace-write` |
 
 mode を強制できない環境では起動を拒否する。`auto` は Claude Code がコマンドを1つずつ判定する mode で、権限の確認を無効にするものではない。inspect は Edit / Write を持たないが、Bash からの書き込みを OS で止めるものではない。
-担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、質問と報告の返し方を付ける。保存する依頼の本文は元のまま。
+担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、道具の使い分け(Claude のみ)、質問と報告の返し方を付ける。保存する依頼の本文は元のまま。
 `edit` は、git の本体の checkout では起動を拒否する。worktree を作って `--cwd` に渡す(エラーにコマンドの形が出る)。前に本体で動かした edit の担当への `worker send` も同じ。git 管理外のフォルダでは、そのまま動く。`read-only` と `inspect` は本体でも動く。
 同一 Git 作業ツリーでの並行編集はできない。表示先の変更はアクセス範囲を変えない。
 最終応答を構造化する場合の例は `{"result":"確認した内容","artifacts":[{"ref":"meme_workflow/workers.py","version":"v1"}]}`。質問は `{"question":"確認したい点"}`。

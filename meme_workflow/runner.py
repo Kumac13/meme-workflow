@@ -15,8 +15,8 @@ from .view import Screen, View, structured
 
 def preamble(row, title):
     """依頼の前に付ける、担当への説明。保存する依頼の本文には含めない。"""
-    can_report = (row["mode"] in providers.ADAPTERS[row["provider"]].REPORTS
-                  and shutil.which("meme-workflow") is not None)
+    adapter = providers.ADAPTERS[row["provider"]]
+    can_report = row["mode"] in adapter.REPORTS and shutil.which("meme-workflow") is not None
     lines = [
         "[meme-workflow] あなたは、親のセッションから作業を任された担当。下の「依頼」を行う。",
         "- dispatch_id: %s / 話題: %s" % (row["id"], notice.label(title, 80)),
@@ -24,6 +24,8 @@ def preamble(row, title):
     ]
     if row["mode"] != "edit":
         lines.append("- ファイルは変更しない。")
+    if row["mode"] in adapter.TOOL_HINTS:
+        lines.append("- " + adapter.TOOL_HINTS[row["mode"]])
     if can_report:
         lines += [
             "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",

@@ -17,6 +17,7 @@ from meme_workflow import codex_threads, data, journal, notice, sessions, store,
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 REFUSED = "Not a Claude Code session"
+DESKTOP = "/Applications/Some App.app/Contents/Resources/codex-cli/codex -c features.x=true app-server --analytics-default-enabled"
 TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
 
 
@@ -30,7 +31,7 @@ class Case(unittest.TestCase):
         self.codex = self.home / "codex"
         self.codex.mkdir()
         self.replace(codex_threads, "_links", new={})
-        self.replace(codex_threads, "_locks", new=(float("-inf"), ({}, set(), set())))
+        self.replace(codex_threads, "_locks", new=(float("-inf"), ({}, set(), set(), set())))
         self.output = self.replace(codex_threads, "output", side_effect=self.answer)
         self.clock = self.replace(codex_threads.time, "monotonic", return_value=1000)
         self.held = {}          # pid → (端末, 開いているロックの ID)。lsof と ps の偽の答え
@@ -393,6 +394,84 @@ class Codex(Case):
                     run.return_value.returncode = 1
                     if opened:
                         self.assertIn("Could not open the session", self.press("\n"))
+
+    def test_conversation_held_by_desktop_opens_in_the_app(self):
+        held = {"91": ("?? " + DESKTOP, [CLI])}
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for case, originator, pane in (("cli", "codex-tui", False), ("cli in a pane", "codex-tui", True),
+                                       ("desktop", "Codex Desktop", False)):
+            with self.subTest(case):
+                for name in ("state_5.sqlite", "thread_history_1.sqlite"):
+                    (self.codex / name).unlink(missing_ok=True)
+                self.thread(CLI, name="Fix", originator=originator)
+                self.lock(CLI)
+                self.held = held
+                if pane:
+                    self.pane(CLI + " | Ready")
+                else:
+                    self.panes[:] = [p for p in self.panes if p.pane_id != "%5"]
+                self.later()
+                self.select()
+                self.screen.slot.focus.reset_mock()
+                with patch.object(tui.subprocess, "run") as run:
+                    for key in ("\n", "i", "r"):
+                        run.reset_mock()
+                        run.return_value.returncode = 0
+                        self.assertNotIn("not in a tmux pane", self.press(key))
+                        self.assertEqual([c.args[0] for c in run.call_args_list], [["open", "codex://threads/" + CLI]])
+                        run.return_value.returncode = 1
+                        self.assertIn("Could not open the session", self.press(key))
+                self.screen.slot.focus.assert_not_called()
+                self.launch.assert_not_called()
+
+    def test_parent_held_by_desktop_opens_in_the_app(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.held = {"91": ("?? " + DESKTOP, [CLI])}
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.select()
+        with patch.object(self.screen, "management", return_value=dict(state="idle")), patch.object(self.screen, "parent") as parent, \
+                patch.object(tui, "open_desktop", return_value=True) as opening:
+            self.press("r")
+            opening.assert_called_once_with(CLI)
+            parent.assert_not_called()
+
+    def test_conversation_not_held_by_desktop_is_unchanged(self):
+        self.replace(wake, "ensure")
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for held in ({}, {"91": ("?? " + DESKTOP, [PAST])},             # アプリは別の会話を開いている
+                     {"50": ("ttys09 codex", [CLI])},                   # tmux の外の CLI
+                     {"50": ("?? /opt/bin/codex exec app-server", [CLI])},
+                     {"50": ("?? /x/ChatGPT.app/Contents/Resources/codex-cli/codex exec work", [CLI])}):
+            with self.subTest(held=held), patch.object(tui, "open_desktop") as opening:
+                self.held = held
+                self.later()
+                self.select()
+                self.assertIn("This session is not in a tmux pane", self.press("\n"))
+                self.press("r")
+                self.assertIn("codex resume %s -c " % CLI, self.launch.call_args.args[2])
+                opening.assert_not_called()
+
+    def test_desktop_is_looked_for_at_most_every_five_seconds(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.pane(CLI + " | Ready")
+        self.select()
+        self.output.assert_not_called()                         # ペインにあれば、キーを押すまで調べない
+        self.held = {"50": ("ttys05 codex", [CLI])}
+        with patch.object(tui, "open_desktop", return_value=True) as opening:
+            for _ in range(3):
+                self.press("\n")
+            self.assertEqual(self.output.call_count, 2)         # lsof と ps を1回ずつ
+            self.screen.slot.show.assert_called_with("%5")
+            opening.assert_not_called()
+            self.held = {"91": ("?? " + DESKTOP, [CLI])}
+            self.later()
+            self.press("\n")
+            opening.assert_called_once_with(CLI)
+            self.assertEqual(self.output.call_count, 4)
 
     def test_caller(self):
         names = ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID")

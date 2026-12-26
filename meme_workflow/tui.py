@@ -2177,6 +2177,12 @@ class Screen:
             return
         row = item.row
         pane = item.pane
+        if (row is not None and row.provider == "codex" and (ch in ("\n", "\r", "i", "r") or ch == curses.KEY_ENTER)
+                and codex_threads.in_desktop(row.session_id)):
+            # アプリが持っている間は、CLI で開いても読むだけになる
+            if not open_desktop(row.session_id):
+                self.message = "Could not open the session"
+            return
         if self.management(item) and ch == "r" and row and (row.state == "ended" or (row.provider == "codex" and pane is None)):
             self.parent(self.group()[0], item)
             return

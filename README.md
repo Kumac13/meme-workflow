@@ -327,7 +327,8 @@ codex -c 'tui.terminal_title=["thread-id","run-state","activity"]'
 - 状態は題から読む。`Ready` は `idle`、`Working` は `busy`、承認待ち(`Action Required`)は Claude Code と同じく `idle`。既定の題では、先頭のスピナーが `busy`。題に状態が無いときとペインの無い会話では、最新の発言が終わっているかで決める。ペインの無い CLI の会話を発言の途中で強制終了すると、`busy` のまま残る
 - 発言を終えていて、起動した Worker が動いていれば `waiting`
 - `Enter` / `i` は、ペインがあれば右に出して中に入る。ペインの無い Desktop の会話は、Codex のアプリでその会話を開く(`codex://threads/<ID>`)。ペインの無い CLI の会話(閉じたもの、tmux の外で動いているもの、ペインが1つに決まらないもの)は、`This session is not in a tmux pane` と出る。閉じたものは、`r` で再開してから開く
-- `x` は、ペインで動いている Codex CLI を終わらせる。ふつうに `codex` で起動した会話は共有のデーモンが持つので、作業中なら画面を閉じた後も続く。`r` は、ペインの無い CLI の会話を、元の作業ディレクトリの窓で `codex resume <ID>` に上の `-c` を付けて再開する。共有のデーモンがまだ持っている会話は、`-c` を付けると読むだけになるので、付けずに再開する。窓の置き場と、終わった窓の片付けは [Claude Code と同じ](#claude-code-が終わった窓)。Desktop の会話では、どちらも使えない
+- Codex のアプリが開いている会話(ロックをアプリが持っているもの)は、CLI で始めたものも、ペインがあるものも、`Enter` / `i` と `r` でアプリの側を開く。その間は、CLI で開いても読むだけになるため。アプリが持っているかは5秒に1回までしか調べないので、開いた直後と閉じた直後は、前の動きになることがある
+- `x` は、ペインで動いている Codex CLI を終わらせる。ふつうに `codex` で起動した会話は共有のデーモンが持つので、作業中なら画面を閉じた後も続く。`r` は、ペインの無い CLI の会話を、元の作業ディレクトリの窓で `codex resume <ID>` に上の `-c` を付けて再開する。共有のデーモンがまだ持っている会話は、`-c` を付けると読むだけになるので、付けずに再開する。窓の置き場と、終わった窓の片付けは [Claude Code と同じ](#claude-code-が終わった窓)。Desktop で始めた会話では、`x` は使えず、`r` はアプリが開いている間だけ使える
 - 担当を起動したことのない会話の行は、閉じると消える。`h` でも出ない
 - `e` / `f` / `R` / `m` は、Codex の会話では使えない
 - Codex が終わってもペインが残っていれば、会話の隣に開いたペインは閉じない
@@ -829,7 +830,7 @@ bind-key g run-shell "meme-workflow"
 | 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |
 | サブエージェントの題と状態 | `~/.claude/projects/*/<セッション ID>/subagents/agent-*.meta.json` と、同じ名前の `.jsonl` の末尾 |
 | Codex の会話の題、cwd、最新の発言の状態 | `~/.codex/state_5.sqlite` と `~/.codex/thread_history_1.sqlite`(`CODEX_HOME` があればその中)。読み取り専用で、更新1回につき1回ずつ |
-| Codex の会話が開いているか、どのペインにあるか | `~/.codex/thread-writer-locks/` を開いているプロセス(`lsof`)と、`~/.codex/app-server-daemon/daemon.pid`。ペインの決まらない会話か、ペインの無い親の会話があるときだけ、5秒に1回まで |
+| Codex の会話が開いているか、どのペインにあるか | `~/.codex/thread-writer-locks/` を開いているプロセス(`lsof`)と、`~/.codex/app-server-daemon/daemon.pid`。ペインの決まらない会話か、ペインの無い親の会話があるときと、Codex の会話で `Enter` / `i` / `r` を押したときだけ、5秒に1回まで |
 | 会話が動かした担当の作業フォルダ | 状態の保存先の `workflow.db` |
 | 稼働中のセッションの本体モデル、コンテキスト量、触っている worktree | `~/.claude/projects/*/<セッション ID>.jsonl` の末尾 |
 

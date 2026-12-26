@@ -86,8 +86,10 @@ def displayed(text: str, shown: str) -> bool:
 def lock_owners() -> tuple:
     """会話のロックを開いているもの。
 
-    (端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合, ロックはあるが誰も開いていない ID の集合)
+    (端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合, ロックはあるが誰も開いていない ID の集合,
+     Codex Desktop が開いている ID の集合)
     単独で動く Codex はペインのプロセスが、デーモンを使うものはデーモンだけが開いている。
+    Desktop では、アプリの中の codex が app-server として開いている。端末の無い codex exec などと区別する。
     """
     files = {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}
     held, pid = {}, ""
@@ -97,16 +99,19 @@ def lock_owners() -> tuple:
             pid = line[1:]
         elif line.startswith("n") and line.endswith(".lock"):
             held.setdefault(pid, set()).add(Path(line[1:]).stem)
-    terminals = {}
-    for line in output("ps", "-o", "pid=,tty=", "-p", ",".join(held)).splitlines() if held else ():
-        owner, tty = line.split()
+    terminals, apps = {}, set()
+    for line in output("ps", "-ww", "-o", "pid=,tty=,args=", "-p", ",".join(held)).splitlines() if held else ():
+        owner, tty, *command = line.split()
         if "?" not in tty:
             terminals.setdefault("/dev/" + tty, set()).update(held.get(owner, ()))
+        elif "app-server" in command and ".app/Contents/Resources/" in " ".join(command[:command.index("app-server")]):
+            apps.add(owner)
     try:
         daemon = str(json.loads((home() / "app-server-daemon/daemon.pid").read_text())["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         daemon = ""
-    return terminals, held.get(daemon, set()), files.difference(*held.values())
+    return (terminals, held.get(daemon, set()), files.difference(*held.values()),
+            set().union(*(held.get(owner, ()) for owner in apps - {daemon})))
 
 
 def output(*args) -> str:
@@ -118,7 +123,7 @@ def output(*args) -> str:
 
 LOOK_EVERY = 5          # ロックを調べる間隔の下限(秒)
 _links = {}             # ペイン ID → (名前と場所の合う会話の ID, そのうち、そのペインにある会話)
-_locks = (float("-inf"), ({}, set(), set()))        # 最後に調べた時刻と、その lock_owners()
+_locks = (float("-inf"), ({}, set(), set(), set()))     # 最後に調べた時刻と、その lock_owners()
 
 
 def look() -> bool:
@@ -137,6 +142,14 @@ def locked(sid: str) -> bool:
 def shared(sid: str) -> bool:
     """会話を、いま共有のデーモンが開いているか。"""
     return locked(sid) and sid in lock_owners()[1]
+
+
+def in_desktop(sid: str) -> bool:
+    """会話を Codex Desktop が開いているか。続けては調べないので、最大 LOOK_EVERY 秒前の答え。"""
+    if not locked(sid):
+        return False
+    look()
+    return sid in _locks[1][3]
 
 
 def opened(ids: set) -> set:
@@ -163,7 +176,7 @@ def link(guesses: dict, threads: list) -> dict:
     # 同じ名前の会話へ中で移っても題は変わらないので、2つ以上あれば決まった後も見直す
     unknown = [pane_id for pane_id, ids in fits.items() if len(ids) > 1 or _links.get(pane_id, ("",))[0] != ids]
     if unknown and look():
-        terminals, daemon, _ = _locks[1]
+        terminals, daemon, *_ = _locks[1]
         ttys = dict(line.split() for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{pane_tty}").splitlines()
                     if len(line.split()) == 2)
         for pane_id in unknown:

@@ -65,6 +65,10 @@ else:
 '''
 
 
+TESTING = ("\n- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。"
+           "報告には、実行したコマンドと結果の要約行(件数、OK / 失敗)を書く。\n")
+
+
 class Safety(unittest.TestCase):
     def test_links_and_unavailable(self):
         with tempfile.TemporaryDirectory() as home:
@@ -176,6 +180,7 @@ class WorkerCLI(unittest.TestCase):
             self.assertEqual("- ファイルを読むときは Read、探すときは Grep / Glob を使う。\n" in body, p == "claude")
             for tool in ("Bash", "Edit"):                       # 無い道具は勧めない
                 self.assertNotIn(tool, body)
+            self.assertNotIn("テスト", body)                    # コマンドを実行できない担当には、流し方を案内しない
             self.assertEqual(self.query("SELECT prompt FROM dispatches WHERE id=?", row["dispatch_id"]), prompt)
             self.assertEqual(cwd, str(self.root))
             self.assertNotIn(prompt, argv)
@@ -215,7 +220,11 @@ class WorkerCLI(unittest.TestCase):
             self.assertIn("ファイルを読むときは Read、探すときは Grep / Glob", body)
             self.assertIn("cat / sed / heredoc などでファイルを読み書きしない。\n", body)
             self.assertEqual("変えるときは Edit / Write を使う" in body, mode == "edit")
+            self.assertEqual(body.count(TESTING), 1)
         self.start("codex", "ok", "codex", mode="inspect", error="unsupported")
+        row = self.start("codex-edit", "ok", "codex", mode="edit", cwd=self.tree)
+        self.wait(row)
+        self.assertEqual(json.loads((self.home / row["dispatch_id"]).read_text())[1].count(TESTING), 1)
 
     def test_editor_needs_a_worktree(self):
         for cwd in (self.root, self.root / "nested"):

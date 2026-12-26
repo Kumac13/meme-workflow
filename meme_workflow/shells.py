@@ -38,9 +38,10 @@ def tmux(*args) -> str:
 
 
 def processes() -> dict:
-    """pid → (親の pid, 端末, コマンド)。終わりかけのもの(`(名前)` と出る)は含めない。読めなければ空。"""
+    """pid → (親の pid, 端末の番号, コマンド)。終わりかけのもの(`(名前)` と出る)は含めない。読めなければ空。"""
     try:
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,tty=,command="],
+        # 端末の名前(tty)で読むと、端末が次々に作られている間、数秒かかることがある
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,tdev=,command="],
                              capture_output=True, text=True, errors="replace", timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return {}

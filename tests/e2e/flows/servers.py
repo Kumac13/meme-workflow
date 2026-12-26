@@ -144,7 +144,7 @@ def run(w):
         said = str(w.cli("server", "restart", "alpha/deaf"))
     except Failure as error:
         said = str(error)
-    w.until("終わらなければ、起動し直さずに理由を出す", lambda: "did not end within 10 seconds" in said and "Not restarted" in said, said)
+    w.until("終わらなければ、起動し直さずに理由を出す", lambda: 'Not restarted: "alpha/deaf" did not end within 10 seconds' in said.replace("\\", ""), said)
     w.until("前のプロセスのまま、二つは動かない", lambda: state("alpha/deaf")["pid"] == deaf["pid"] and alive(deaf["pid"]))
 
     (w.a / "deaf.die").touch()

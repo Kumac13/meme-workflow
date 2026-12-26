@@ -31,8 +31,11 @@ def run(w):
     confirm("R", "deaf")
     w.until("deaf: 待っている", lambda: "stopping" in row("deaf"))
     w.run("reload")
-    w.expect("10秒で終わらなければ、入れ替えた一覧に理由が出て running に戻る", no_list="stopping",
-             screen='"alpha/deaf" did not end within 10 seconds')
+    w.resize(180, 60)
+    w.expect("10秒で終わらなければ、入れ替えた一覧に、45桁でも起動し直さなかったと分かり、running に戻る", no_list="stopping", width=45,
+             screen='Not restarted: "alpha/deaf" did not end')
+    if w.verbose:
+        print(w.capture(w.ui))
     w.until("前のプロセスのまま", lambda: "running" in row("deaf") and alive(starts("deaf")[0]) and len(starts("deaf")) == 1)
 
     # 待っている間に Project の名前とフォルダを変えても、起動し直しまで進む

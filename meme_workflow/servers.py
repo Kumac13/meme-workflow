@@ -80,9 +80,9 @@ def exit_code(pane) -> int:
 
 
 def own_exit(pane):
-    """自分から終わったときの終了コード。止めたもの(@mw_server_stopped がある)なら None。
+    """自分から終わったときの終了コード。止めたもの(@mw_server_stopped が 1)なら None。
 
-    止めるのに失敗した後(late)に終わったものは、送ったシグナルによる終わり方(143 か 0)でなければ、自分から落ちたとみなす。
+    止めようとして、終わるのを見届けられなかったもの(late)は、送ったシグナルによる終わり方(143 か 0)でなければ、自分から落ちたとみなす。
     """
     code = exit_code(pane)
     asked = pane["stopped"]
@@ -211,7 +211,7 @@ def hold(db, title, wait=True):
     try:
         while not take(fd):
             if not wait and os.pread(fd, 1, 0):
-                raise Error("busy", '"%s" is already stopping' % title, True)
+                raise Error("stopping", '"%s" is already stopping' % title, True)
             time.sleep(0.05)
         os.ftruncate(fd, 0)
         yield reread(db, server), fd
@@ -339,7 +339,8 @@ def terminate(server) -> None:
 
     包んでいるシェルには、子がいる間は送らない。先に終わると端末が閉じて、server の後始末の出力が残らない。
     """
-    tmux("set-option", "-p", "-t", server.pane, "@mw_server_stopped", "1")
+    # 「止めた」(1)と書くのは、終わるのを見届けた後。途中で失敗しても、居なくなっても、その後の終わり方を own_exit が見分けられる
+    tmux("set-option", "-p", "-t", server.pane, "@mw_server_stopped", "late")
     end = time.monotonic() + STOP_WAIT
     seen, sent = set(), set()
     while True:
@@ -361,17 +362,33 @@ def terminate(server) -> None:
         seen |= now
         left = sorted(p for p in seen if p in table)
         if not left and tmux("display-message", "-p", "-t", server.pane, "#{pane_dead}").strip() != "0":
+            tmux("set-option", "-p", "-t", server.pane, "@mw_server_stopped", "1")
             return
         if time.monotonic() >= end:
             # シェルだけが先に終わると、ペインは止まって見える。次に起動するときに確かめられるよう、残ったものを書いておく
             tmux("set-option", "-p", "-t", server.pane, "@mw_server_left", json.dumps({p: table[p][2] for p in left}))
-            tmux("set-option", "-p", "-t", server.pane, "@mw_server_stopped", "late")      # この後の終わり方は own_exit で見る
             raise Error("timeout", '"%s" did not end within %d seconds (pid %s)' % (
                 server.title, STOP_WAIT, ", ".join(map(str, left)) or server.pid), True)
         time.sleep(0.1)
 
 
-def end(db, action, server, fd):
+DONE = dict(stop="Stopped", restart="Restarted")
+FAILED = dict(stop="Not stopped", restart="Not restarted")
+
+
+@contextmanager
+def explained(action):
+    """失敗の文の先頭に、行えなかったことを付ける。一覧の幅で後ろが切れても伝わる。重ねて頼んだもの(stopping)には付けない。"""
+    try:
+        yield
+    except (Error, sqlite3.Error, OSError) as e:
+        code = getattr(e, "code", "unavailable")
+        if code == "stopping":
+            raise
+        raise Error(code, "%s: %s" % (FAILED[action], e), getattr(e, "retryable", False)) from e
+
+
+def end(db, action, server, fd) -> None:
     """server を止める(stop)か、起動し直す(restart)。hold の中で呼ぶ。"""
     again = action == "restart"
     alive = server.state != "stopped"
@@ -379,39 +396,35 @@ def end(db, action, server, fd):
         remember(db, server, again)      # 途中で居なくなっても、頼まれたことが残るよう、先に覚える
     if alive:
         os.pwrite(fd, STOPPING, 0)
-        try:
-            terminate(server)
-        except Error as e:
-            raise Error(e.code, "%s. Not restarted" % e, e.retryable) if again else e
+        terminate(server)
     if again:
         launch(db, reread(db, server))
     os.ftruncate(fd, 0)
-    return reread(db, server)
 
 
 def stop(db, title):
-    with hold(db, title) as (server, fd):
-        return end(db, "stop", server, fd)
+    with explained("stop"), hold(db, title) as (server, fd):
+        end(db, "stop", server, fd)
+    return reread(db, server)
 
 
 def restart(db, title):
-    with hold(db, title) as (server, fd):
-        return end(db, "restart", server, fd)
+    with explained("restart"), hold(db, title) as (server, fd):
+        end(db, "restart", server, fd)
+    return reread(db, server)
 
 
 # ---------- 一覧からの停止と再起動 ----------
-
-DONE = dict(stop="Stopped", restart="Restarted")
-
 
 def request(db, action, title) -> str:
     """止める・起動し直すのを始めて、すぐ戻る。終わるのを待つ必要が無ければ、行った後の知らせを返す。
 
     待つ必要があれば、ロックごと裏の処理に渡して "" を返す。結果は、裏の処理が SAID に書く。
     """
-    with hold(db, title, wait=False) as (server, fd):
+    with explained(action), hold(db, title, wait=False) as (server, fd):
         if server.state == "stopped":
-            return '%s "%s"' % (DONE[action], end(db, action, server, fd).title)
+            end(db, action, server, fd)
+            return '%s "%s"' % (DONE[action], server.title)
         os.pwrite(fd, STOPPING, 0)
         subprocess.Popen([sys.executable, "-m", "meme_workflow.servers", action, server.id, str(fd)],
                          cwd=str(data.Path(__file__).resolve().parent.parent), start_new_session=True, pass_fds=(fd,),
@@ -422,11 +435,15 @@ def request(db, action, title) -> str:
 def background(action, id, fd) -> None:
     """裏の処理。request が渡したロックを持ったまま、終わるのを待つ。"""
     try:
-        with closing(store.connect()) as db:
-            server = next((s for s in listing(db) if s.id == id), None)
-            if server is None:
-                raise Error("not_found", "The server is no longer registered")
-            said = [True, '%s "%s"' % (DONE[action], end(db, action, server, fd).title)]
+        with explained(action):
+            db = store.connect()
+        with closing(db):
+            with explained(action):
+                server = next((s for s in listing(db) if s.id == id), None)
+                if server is None:
+                    raise Error("not_found", "The server is no longer registered")
+                end(db, action, server, fd)
+            said = [True, '%s "%s"' % (DONE[action], reread(db, server).title)]      # 待っている間に、名前が変わることがある
     except (Error, sqlite3.Error, OSError, ValueError) as e:
         said = [False, str(e)]
     finally:

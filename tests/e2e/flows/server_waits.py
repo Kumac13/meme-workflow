@@ -45,6 +45,9 @@ def run(w):
     confirm("R", "other")
     w.until("待っている間に、ほかの server を起動し直せる", lambda: len(starts("other")) == 2 and not alive(starts("other")[0])
             and "running" in row("other") and "stopping" in row("deaf"))
-    w.expect("10秒で終わらなければ、理由が出て running に戻る", no_list="stopping",
-             screen='"alpha/deaf" did not end within 10 seconds')
+    w.resize(180, 60)
+    w.expect("10秒で終わらなければ、45桁でも止まらなかったと分かり、running に戻る", no_list="stopping", width=45,
+             screen='Not stopped: "alpha/deaf" did not end')
+    if w.verbose:
+        print(w.capture(w.ui))
     w.until("前のプロセスのまま", lambda: "running" in row("deaf") and alive(starts("deaf")[0]) and len(starts("deaf")) == 1)

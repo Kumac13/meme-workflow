@@ -1,8 +1,8 @@
-"""終わるのに時間のかかる server を使う流れ(server_waits と server_swap)の共通部分。"""
+"""終わるのに時間のかかる server を使う流れ(server_waits / server_swap / server_lost)の共通部分。"""
 import shutil
 import sys
 
-# slow は、SIGTERM を受けてから3秒かけて終わる。deaf は SIGTERM を無視し、other はすぐ終わる
+# slow は、SIGTERM を受けてから3秒かけて終わる。deaf は SIGTERM を無視し、other はすぐ終わる。<名前>.die を置くと、自分から 7 で終わる
 SERVE = r'''
 import os, signal, sys, time
 from pathlib import Path
@@ -14,8 +14,9 @@ def end(*_):
 signal.signal(signal.SIGTERM, signal.SIG_IGN if name == "deaf" else end)
 with open(Path.home() / (name + ".starts"), "a") as f:
     f.write("%d\n" % os.getpid())
-while True:
+while not (Path.home() / (name + ".die")).exists():
     time.sleep(.05)
+sys.exit(7)
 '''
 
 
@@ -33,8 +34,9 @@ class Servers:
             w.until(name + ": 動く", lambda: len(self.starts(name)) == 1)
         self.pane = {name: self.state(name)["pane"] for name in names}
         w.open("開く", list=("(servers)", "alpha/" + names[0]))
-        w.reach("最初の server の行へ", "j", level="SESSIONS  (servers)")
-        w.expect("右に出る", borrowed=self.pane[names[0]])
+        # reach は使わない。行に出る秒数だけでも画面が変わるので、着く前に次を押して行き過ぎることがある
+        w.keys("G", *"k" * (len(names) - 1))
+        w.expect("最初の server の行へ", level="SESSIONS  (servers)", borrowed=self.pane[names[0]])
 
     def state(self, name):
         return next(s for s in self.w.cli("server", "list")["servers"] if s["name"] == name)

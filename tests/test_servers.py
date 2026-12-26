@@ -262,7 +262,12 @@ class Operation(Base):
         self.end.side_effect = store.Error("timeout", "did not end", True)
         self.calls.clear()
         error = self.cli("restart", "one/api", status=1)
-        self.assertEqual((error["code"], error["message"], self.calls), ("timeout", "did not end. Not restarted", []))
+        self.assertEqual((error["code"], error["message"], self.calls), ("timeout", "Not restarted: did not end", []))
+        error = self.cli("stop", "one/api", status=1)
+        self.assertEqual((error["code"], error["message"]), ("timeout", "Not stopped: did not end"))
+        self.end.side_effect = None                                    # 止めた後に、起動できない
+        self.launch.side_effect = store.Error("launch_failed", "Could not start")
+        self.assertEqual(self.cli("restart", "one/api", status=1)["message"], "Not restarted: Could not start")
 
     def test_only_one_operation_at_a_time_while_stopping(self):
         self.cli("start", "one/api")
@@ -276,7 +281,7 @@ class Operation(Base):
                               lambda: servers.request(db, "restart", "one/api")):
                     with self.assertRaises(store.Error) as e:
                         again()
-                    self.assertEqual((e.exception.code, str(e.exception)), ("busy", '"one/api" is already stopping'))
+                    self.assertEqual((e.exception.code, str(e.exception)), ("stopping", '"one/api" is already stopping'))
                 servers.restart(db, "two/web") if server.title == "one/api" else None      # ほかの server は、待たずに操作できる
             self.pane(server.title, dead="1", stopped="1")
         self.end.side_effect = terminate
@@ -309,7 +314,10 @@ class Operation(Base):
             self.end.side_effect = store.Error("timeout", "did not end", True)
             servers.request(db, "restart", "renamed/api")
             servers.background("restart", id, held.pop())
-            self.assertEqual(json.loads(said.call_args.args[-1]), [False, "did not end. Not restarted"])
+            self.assertEqual(json.loads(said.call_args.args[-1]), [False, "Not restarted: did not end"])
+            with patch.object(servers, "server_panes", side_effect=store.Error("unavailable", "NO-TMUX")):
+                servers.background("stop", id, os.open(os.devnull, os.O_RDONLY))
+                self.assertEqual(json.loads(said.call_args.args[-1]), [False, "Not stopped: NO-TMUX"])
             self.assertEqual((servers.find(db, "renamed/api").state, self.keep("renamed/api")), ("running", True))
 
     def test_start_all_starts_only_what_should_be_running(self):
@@ -375,8 +383,16 @@ class Process(unittest.TestCase):
         with self.assertRaises(store.Error) as e:
             self.terminate([{10: (1, "t1", "/bin/sh -l -i -c x"), 12: (10, "t1", "node")}, left])
         self.assertEqual((e.exception.code, "pid 12" in str(e.exception)), ("timeout", True))
-        self.assertEqual([c.args[-1] for c in self.tmux.call_args_list if "@mw_server_stopped" in c.args], ["1", "late"])
+        def marks():
+            return [c.args[-1] for c in self.tmux.call_args_list if "@mw_server_stopped" in c.args]
+        self.assertEqual(marks(), ["late"])
         saved = next(c.args[-1] for c in self.tmux.call_args_list if "@mw_server_left" in c.args)
+        # 途中で失敗しても、居なくなっても、終わるのを見届けるまでは「止めた」とは書かない
+        self.terminate([{10: (1, "t1", "npm")}, {1: (0, "?", "launchd")}])
+        self.assertEqual(marks(), ["late", "1"])
+        with self.assertRaises(store.Error) as e:
+            self.terminate([{10: (1, "t1", "npm")}, {}])
+        self.assertEqual((str(e.exception), marks()), ("Could not read the process list", ["late"]))
         for table, alive in ((left, [12]), ({12: (1, "?", "another")}, []), ({1: (0, "?", "launchd")}, [])):
             with patch.object(servers, "tmux", return_value=saved), patch.object(shells, "processes", return_value=table):
                 self.assertEqual(servers.leftover("%1"), alive)

@@ -65,8 +65,12 @@ else:
 '''
 
 
-TESTING = ("\n- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。"
-           "報告には、実行したコマンドと結果の要約行(件数、OK / 失敗)を書く。\n")
+TESTING = ("\n- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。\n")
+# 親は報告だけで判断するので、担当の mode で出せる証拠を求める
+REPORT = "\n- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: 結論と根拠(ファイルと行、該当箇所の抜粋)、"
+CHANGES = "commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)、"
+COMMANDS = "実行したコマンドと結果の要約行(テストは件数と OK / 失敗)、"
+LEFT = "依頼のうちやらなかったこと・依頼から外れたこと、残っていること。\n"
 
 
 class Safety(unittest.TestCase):
@@ -181,6 +185,7 @@ class WorkerCLI(unittest.TestCase):
             for tool in ("Bash", "Edit"):                       # 無い道具は勧めない
                 self.assertNotIn(tool, body)
             self.assertNotIn("テスト", body)                    # コマンドを実行できない担当には、流し方を案内しない
+            self.assertIn(REPORT + LEFT, body)
             self.assertEqual(self.query("SELECT prompt FROM dispatches WHERE id=?", row["dispatch_id"]), prompt)
             self.assertEqual(cwd, str(self.root))
             self.assertNotIn(prompt, argv)
@@ -221,10 +226,13 @@ class WorkerCLI(unittest.TestCase):
             self.assertIn("cat / sed / heredoc などでファイルを読み書きしない。\n", body)
             self.assertEqual("変えるときは Edit / Write を使う" in body, mode == "edit")
             self.assertEqual(body.count(TESTING), 1)
+            self.assertIn(REPORT + (CHANGES if mode == "edit" else "") + COMMANDS + LEFT, body)
         self.start("codex", "ok", "codex", mode="inspect", error="unsupported")
         row = self.start("codex-edit", "ok", "codex", mode="edit", cwd=self.tree)
         self.wait(row)
-        self.assertEqual(json.loads((self.home / row["dispatch_id"]).read_text())[1].count(TESTING), 1)
+        body = json.loads((self.home / row["dispatch_id"]).read_text())[1]
+        self.assertEqual(body.count(TESTING), 1)
+        self.assertIn(REPORT + CHANGES + COMMANDS + LEFT, body)
 
     def test_editor_needs_a_worktree(self):
         for cwd in (self.root, self.root / "nested"):

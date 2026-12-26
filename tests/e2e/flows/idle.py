@@ -8,6 +8,9 @@ from harness import MANAGER, ctrl
 
 
 def run(w):
+    # 新しい HOME の fish は、最初の起動で補完を裏で作る。混んでいると10秒を超え、その間は本当にコマンドが動いている。
+    # 置き場があれば作らない
+    (w.home / ".cache/fish/generated_completions").mkdir(parents=True)
     w.start(shutil.which("fish") or "/bin/bash")
     w.fixture()
     name = os.path.basename(w.env["SHELL"])
@@ -16,7 +19,6 @@ def run(w):
     w.open("開く", level="PROJECTS", right="P-ONE")
     w.keys("a")
     w.expect("a: コマンドが動いているペインは出る", list="cat  ~/repo-a", screen="a: hide other panes")
-    # 新しい HOME の fish は、最初の起動で補完を裏で作る。その数秒は、本当にコマンドが動いている
     w.expect("何も動いていないシェルは出ない", no_list=(row, name + "  ~\n"))
     w.stays("見直しても出ない", lambda: row not in w.capture(w.ui), 2)
     w.tmux("send-keys", "-t", mine, "sleep 300", "Enter")

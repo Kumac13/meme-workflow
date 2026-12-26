@@ -2,14 +2,14 @@
 import shutil
 import sys
 
-# slow は、SIGTERM を受けてから3秒かけて終わる。deaf は SIGTERM を無視し、other はすぐ終わる。<名前>.die を置くと、自分から 7 で終わる
+# slow は、SIGTERM を受けてから6秒かけて終わる(混んでいても、その間に入れ替えた一覧が出る長さ)。deaf は SIGTERM を無視し、other はすぐ終わる。<名前>.die を置くと、自分から 7 で終わる
 SERVE = r'''
 import os, signal, sys, time
 from pathlib import Path
 name = sys.argv[1]
 def end(*_):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    time.sleep(3 if name == "slow" else 0)
+    time.sleep(6 if name == "slow" else 0)
     sys.exit(0)
 signal.signal(signal.SIGTERM, signal.SIG_IGN if name == "deaf" else end)
 with open(Path.home() / (name + ".starts"), "a") as f:

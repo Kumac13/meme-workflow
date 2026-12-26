@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS inbox ON events(context_id,id);
 
 
 def connect():
-    from . import handoffs, workers
+    from . import handoffs, servers, workers
     folder = state_dir()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = folder / "workflow.db"
@@ -67,6 +67,7 @@ def connect():
                          "\nPRAGMA user_version=1; COMMIT;")
     workers.migrate(db)
     db.execute(handoffs.SCHEMA)      # 前の版が作った DB にも、この表だけを足す
+    db.execute(servers.SCHEMA)
     return db
 
 
@@ -87,6 +88,7 @@ def project(db, name):
                    (str(uuid.uuid4()), name, p.root))
         row = db.execute("SELECT id FROM projects WHERE root=?", (p.root,)).fetchone()
     result = dict(asdict(p), id=row["id"])
+    del result["servers"]               # server list で見る
     for role in ("orchestrator", "worker"):
         result[role] = {k: v for k, v in result[role].items()
                         if (k in ("provider", "model", "max_parallel") and type(v) in (str, int))

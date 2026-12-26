@@ -32,6 +32,7 @@ def preamble(row, title):
         lines += [
             "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",
             "- 完了したら、報告を `meme-workflow report --file -` の標準入力に渡すか、最終応答に書く。",
+            "- server(裏で動かしておく開発サーバーなど)の起動・停止・再起動は `meme-workflow server …` で行い、tmux を直接操作しない。",
         ]
     else:
         lines += [

@@ -175,24 +175,30 @@ class Workflow(unittest.TestCase):
     def test_open_replaces_only_an_outdated_list(self):
         settings = {"@mw_ui": "%17", "@mw_placeholder": "%18", "@mw_layout": tui.LAYOUT}
         panes = [data.TmuxPane(tui.MANAGER, 0, n, "%%%d" % (17 + n), "python", "/", True, 80, 24) for n in (0, 1)]
+        shown = {"#{pane_dead}": "0\n", "#{pane_start_command}": '"%s"\n' % tui.self_command("placeholder")}
         with patch.object(tui, "option", side_effect=lambda name: settings.get(name, "")), \
                 patch.object(tui, "raw_panes", return_value=panes), \
-                patch.object(tui, "tmux", return_value="0\n") as tmux, \
+                patch.object(tui, "tmux", side_effect=lambda *args: shown[args[-1]]), \
                 patch.object(tui, "tmux_ok", return_value=True) as ok, \
                 patch.object(tui, "replace_ui") as replace:
             for source, dead, replaced in (("", "0", True), ("old", "0", True),
                                            (tui.source_version(), "0", False), (tui.source_version(), "1", True)):
                 with self.subTest(source=source, dead=dead):
-                    settings["@mw_source"], tmux.return_value = source, dead
+                    settings["@mw_source"], shown["#{pane_dead}"] = source, dead
                     replace.reset_mock()
                     self.assertTrue(tui.open_manager())
                     self.assertEqual(replace.called, replaced)
                     ok.assert_called_with("switch-client", "-t", "=" + tui.MANAGER)
-            settings["@mw_source"], tmux.return_value = tui.source_version(), "0"
-            settings["@mw_placeholder"] = "%2"                # 置き場のペインが無くなっている
-            replace.reset_mock()
-            self.assertTrue(tui.open_manager())
-            replace.assert_called_once_with("%17")
+            settings["@mw_source"], shown["#{pane_dead}"] = tui.source_version(), "0"
+            for placeholder, command in (
+                    ("%2", shown["#{pane_start_command}"]),   # 置き場のペインが無くなっている
+                    ("%18", '"env URL=x node index.js"'),     # 中身が別のプロセスに替わっている
+                    ("%18", '"echo it\'s"'), ("%18", "")):
+                with self.subTest(placeholder=placeholder, command=command):
+                    settings["@mw_placeholder"], shown["#{pane_start_command}"] = placeholder, command
+                    replace.reset_mock()
+                    self.assertTrue(tui.open_manager())
+                    replace.assert_called_once_with("%17")
             replace.side_effect = store.Error("conflict", "refused")
             with patch("sys.stderr") as stderr:
                 self.assertFalse(tui.open_manager())

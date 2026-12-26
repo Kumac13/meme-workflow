@@ -172,10 +172,10 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
               pane=excluded.pane, pid=excluded.pid, selected=excluded.selected,state=excluded.state,
               provider_id=excluded.provider_id""", dict(row, provider_id=row["provider_id"] or row["id"]))
     sid = row["provider_id"]
-    if old:
-        wake.ensure(sid)            # 閉じている間に動いていた担当の分
     if name_of == "codex":
         return row                  # Codex の会話では Note を使わない。話題は親の記録だけに残す
+    if old:
+        wake.ensure(sid)            # 閉じている間に動いていた担当の分
     note = data.ensure_note(sid, row["cwd"])
     if context_id:
         text = note.read_text(encoding="utf-8")

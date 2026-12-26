@@ -7,14 +7,13 @@ import os
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
 import unittest
 from unittest.mock import patch
 
 import test_original_tui
 import test_wake
-from meme_workflow import codex_threads, data, journal, notice, sessions, store, tui, wake
+from meme_workflow import codex_threads, data, journal, sessions, store, tui, wake
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 REFUSED = "Not a Claude Code session"
@@ -368,7 +367,7 @@ class Codex(Case):
             self.launch.assert_called_once_with("main", str(self.main / "src"),
                                                 "codex resume %s -c '%s' --add-dir '%s'" % (
                                                     CLI, TITLE, self.home / "shared repo"), "Codex")
-            ensure.assert_called_once_with(CLI)             # 閉じている間に終わった担当の分
+            ensure.assert_not_called()                      # 知らせは送らない。親が worker wait で待つ
             self.pane(CLI + " | Ready")
             self.assertIn("Only ended sessions can be resumed", self.press("r"))
         self.launch.assert_called_once()
@@ -838,7 +837,7 @@ class Parent(test_wake.Case):
         again = sessions.open_parent(self.db, "demo", provider="codex")
         self.assertIn("codex resume %s -c " % CLI, self.opened[-1][2])
         self.assertEqual((again["id"], again["provider_id"], self.state()[:2]), (parent["id"], CLI, ("starting", CLI)))
-        wake.ensure.assert_called_with(CLI)
+        wake.ensure.assert_not_called()                                 # 知らせは送らない。親が worker wait で待つ
         self.shown(APP)                                                 # 中で別の会話に移った
         self.assertEqual(self.state()[:2], ("idle", APP))
 
@@ -867,8 +866,8 @@ class Parent(test_wake.Case):
         self.assertEqual(sessions.open_parent(db, "demo")["id"], claude["id"])
 
 
-class Queue(test_wake.Case):
-    """Codex の親への知らせ。codex は、受け取った引数を記録する偽物にする。"""
+class Quiet(test_wake.Case):
+    """Codex の親には、担当が終わっても何も送らない。親が worker wait で受け取る。"""
 
     def setUp(self):
         super().setUp()
@@ -878,84 +877,31 @@ class Queue(test_wake.Case):
             db.execute("CREATE TABLE threads(id TEXT)")
             db.execute("INSERT INTO threads VALUES(?)", (CLI,))
         (self.home / "bin").mkdir()
-        fake = self.home / "bin/codex"
-        fake.write_text("#!%s\n" % sys.executable + "import json, sys\nfrom pathlib import Path\nhome = Path(%r)\n"
-                        "with open(home / 'calls', 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                        "sys.exit((home / 'fail').exists())\n" % str(self.home))
-        fake.chmod(0o700)
-        for name, value in (("POLL", 0.05), ("RECONCILE", 0.1), ("SETTLE", 0.05), ("GONE", 0.6), ("QUEUE_RETRY", 0.2)):
-            self.patch(patch.object(wake, name, value))
+        for name in ("codex", "tmux"):
+            fake = self.home / "bin" / name
+            fake.write_text('#!/bin/sh\necho "%s $@" >> "%s/calls"\n' % (name, self.home))
+            fake.chmod(0o700)
         self.db = self.connect()
 
-    def calls(self):
-        path = self.home / "calls"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-
-    def queued(self, did, state="succeeded"):
-        return ["queue", "--thread", CLI, "--message", notice.message("題", state, did)]
-
-    def state(self, did):
-        return tuple(self.db.execute("SELECT state,notified FROM dispatches WHERE id=?", (did,)).fetchone())
-
-    def test_each_end_is_queued_once(self):
-        done, asked, other = self.dispatch(self.db), self.dispatch(self.db, "waiting_input"), self.dispatch(self.db, sid=APP)
-        wake.watch(CLI)
-        self.assertEqual(self.calls(), [self.queued(done), self.queued(asked, "waiting_input")])
-        self.assertEqual([self.state(d)[1] for d in (done, asked, other)], ["sent", "sent", None])
-        wake.watch(CLI)
-        self.assertEqual(len(self.calls()), 2)
-
-    def test_waits_for_a_running_worker_longer_than_a_missing_parent(self):
-        gone = subprocess.Popen(["sleep", "1.2"])           # GONE より長く動く担当
-        self.addCleanup(gone.kill)
-        threading.Thread(target=gone.wait, daemon=True).start()
-        did = self.dispatch(self.db, "running", pid=gone.pid, pane="%999")
-        with patch.object(wake.workers.providers, "output", return_value="%%999 %d meme_workflow.runner %s" % (gone.pid, did)):
+    def test_nothing_is_sent(self):
+        did = self.dispatch(self.db)
+        with patch.object(wake.subprocess, "Popen") as start:
+            wake.ensure(CLI)
+            start.assert_not_called()
+            wake.ensure(self.dispatch(self.db, sid=APP) and APP)        # Codex の会話でなければ、待つ処理を始める
+            start.assert_called_once()
+        with patch.object(wake, "POLL", 0.05), patch.object(wake, "GONE", 0.3):
             wake.watch(CLI)
-        self.assertEqual(self.calls(), [self.queued(did, "interrupted")])
+        self.assertFalse((self.home / "calls").exists())
+        self.assertIsNone(self.notified(self.db, did))
 
-    def test_failure_leaves_the_result_untold(self):
-        did = self.dispatch(self.db)
-        for case in ("fails", "missing"):
-            with self.subTest(case):
-                if case == "fails":
-                    (self.home / "fail").touch()
-                else:
-                    (self.home / "bin/codex").unlink()
-                    os.environ["PATH"] = str(self.home / "bin")
-                wake.watch(CLI)                             # やり直した後、親がいないときと同じく終わる
-                self.assertEqual(self.state(did), ("succeeded", None))
-        self.assertGreater(len(self.calls()), 1)
-        self.assertEqual(wake.remaining(self.db, CLI), [store.project(self.db, "demo")["id"]])
-
-    def test_retry_delivers(self):
-        did = self.dispatch(self.db)
-        (self.home / "fail").touch()
-        thread = threading.Thread(target=wake.watch, args=(CLI,), daemon=True)
-        thread.start()
-        end = time.monotonic() + 5
-        while not self.calls() and time.monotonic() < end:
-            time.sleep(0.02)
-        (self.home / "fail").unlink()
-        thread.join(5)
-        self.assertEqual((self.calls()[-1], self.state(did)[1]), (self.queued(did), "sent"))
-
-    def test_read_by_the_parent_first(self):
-        did = self.dispatch(self.db)
-        row = self.db.execute(notice.SELECT, (CLI,)).fetchone()
-        wake.workers.received(self.db, wake.workers.attempt(self.db, did), CLI)
-        self.assertTrue(wake.enqueue(self.db, row, CLI))
-        self.assertEqual((self.calls(), self.state(did)[1]), ([], "read"))
-
-    def test_other_parents_are_not_queued(self):
-        self.dispatch(self.db, sid=APP)                     # Codex の会話でも、稼働中の Claude Code でもない
-        wake.watch(APP)
-        self.dispatch(self.db)
-        (self.home / "sessions/x.json").write_text(json.dumps(dict(sessionId=CLI, pid=os.getpid(), status="idle", tmux="")))
-        with patch.object(wake, "LIMIT", 0.4), patch.object(wake, "deliver") as deliver:    # Claude Code は入力欄に打ち込む
-            wake.watch(CLI)
-        deliver.assert_called()
-        self.assertEqual(self.calls(), [])
+    def test_wait_returns_every_end(self):
+        for state in ("succeeded", "waiting_input", "failed", "cancelled", "interrupted"):
+            did = self.dispatch(self.db, state)
+            out = subprocess.run([sys.executable, "-m", "meme_workflow", "worker", "wait", did, "--timeout", "86400", "--json"],
+                                 capture_output=True, text=True, cwd=test_wake.ROOT, env=dict(os.environ, CODEX_SESSION_ID=CLI))
+            row = json.loads(out.stdout)["data"]
+            self.assertEqual((row["state"], row["timed_out"], self.notified(self.db, did)), (state, False, "read"))
 
 
 if __name__ == "__main__":

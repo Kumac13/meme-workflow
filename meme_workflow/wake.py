@@ -1,13 +1,16 @@
-"""担当が終わったことを、親の入力欄に1行だけ打ち込んで知らせる。
+"""担当が終わったことを、親の会話に知らせる。
 
 `python -m meme_workflow.wake <親のセッション ID>` を、親ごとに1つだけ裏で動かす(窓は作らない)。
 モデルは呼ばない。伝えるものが無くなるか、親がいなくなるか、LIMIT を過ぎたら終わる。
-打ち込めなかった分は、次の発言のときに hooks/note-sync.py が渡す。
-親が Codex の会話なら、入力欄には打ち込まず、同じ1行を codex queue で会話の待ち行列に入れる。
+知らせは、Claude Code が会話ごとに開いている socket に、別の会話からのメッセージとして送る。親の入力欄には何も書かない。
+socket は受領を返さない。親が読むと UserPromptSubmit の hook(hooks/note-sync.py)が動き、伝えたことを記録する。
+送れなかった分は、次の発言のときに同じ hook が渡す。
+親が Codex の会話なら何もしない。Codex の親は `worker wait` で自分で待つ。
 """
 import fcntl
+import json
 import os
-import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -15,192 +18,97 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import codex_threads, data, notice, providers, store, workers
+from . import codex_threads, data, notice, store, workers
 
 POLL = 1.5              # 確認の間隔(秒)
 RECONCILE = 4           # runner が落ちていないかを確かめる間隔
-QUEUE_RETRY = 5         # codex queue が失敗したときに、やり直すまでの間
 GONE = 60               # 親がこの秒数見つからなければ終わる(再開の途中と、記録の書き換えの間は待つ)
 LIMIT = 12 * 3600
-SETTLE = 0.4            # 入力欄が空のままかを見直すまでの間
+SETTLE = 0.4            # 送る前に置く間。続けて終わった担当を1通にまとめ、worker wait で待つ親には先に読ませる
+ACCEPT = 20             # 送った後、会話記録に受付の印が出るのを待つ秒数。同じ文は約5秒以内に送り直すと消える
 WAITING = ("idle", "shell")     # 発言を待っている状態。shell は、裏の Bash だけが残っているとき
-SGR = re.compile(r"\x1b\[([0-9;:]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;:?]*[A-Za-z]|\x1b[()][A-Z0-9]")
 
 
-def tmux(*args):
-    try:
-        out = subprocess.run(["tmux", *args], capture_output=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+# ---------- 送る ----------
+
+def address(session_id):
+    """稼働中の親の socket。会話を開き直すと変わるので、送る直前に引く。会話が無ければ None、socket が無ければ ""。"""
+    session = data.load_live_sessions().get(session_id)
+    if not session:
         return None
-    return out.stdout.decode("utf-8", "replace") if out.returncode == 0 else None
+    path = session.get("messagingSocketPath")
+    return path if isinstance(path, str) and session.get("kind", "interactive") == "interactive" else ""
 
 
-# ---------- 親のペイン ----------
-
-def dimmed(params, dim):
-    """SGR の列を読んだ後、薄字かどうか。"""
-    codes = re.split("[;:]", params)
-    while codes:
-        code = codes.pop(0)
-        if code in ("38", "48", "58"):          # 色の指定。続く数字は薄字の指定ではない
-            kind = codes.pop(0) if codes else ""
-            del codes[:{"5": 1, "2": 3}.get(kind, 0)]
-        elif code == "2":
-            dim = True
-        elif code in ("", "0", "22"):
-            dim = False
-    return dim
-
-
-def parse_box(output):
-    """入力欄に書かれている文。空なら ""。いまの画面が入力欄だと言い切れなければ None。
-
-    入力欄は、罫線・`❯` で始まる行(続きは字下げ)・罫線。薄字は案内なので数えない。
-    """
-    head, _, body = output.partition("\n")
-    try:
-        mode, dead, off, sync, x, y, width, height = (int(v or 0) for v in head.split("|"))
-    except ValueError:
-        return None
-    if mode or dead or off or sync or width < 40 or height < 12:
-        return None
-    full, solid, dim = [], [], False
-    for raw in body.split("\n"):
-        shown, typed, at = "", "", 0
-        for m in SGR.finditer(raw):
-            part = raw[at:m.start()]
-            shown, typed, at = shown + part, typed + ("" if dim else part), m.end()
-            if m.group(1) is not None:
-                dim = dimmed(m.group(1), dim)
-        shown, typed = shown + raw[at:], typed + ("" if dim else raw[at:])
-        full.append(shown.replace("\xa0", " "))
-        solid.append(typed.replace("\xa0", " "))
-    top = y
-    while 0 < top < len(full) and full[top].startswith("  "):
-        top -= 1
-    if not 0 < top < len(full) or not (full[top] + " ").startswith("❯ ") or not full[top - 1].startswith("───"):
-        return None
-    end = top + 1
-    while end < len(full) and (full[end].startswith("  ") or not full[end].strip()):
-        end += 1
-    if end <= y or end >= len(full) or not full[end].startswith("───"):
-        return None
-    text = "\n".join([solid[top][1:]] + solid[top + 1:end]).strip()
-    if not text and (x, y) != (2, top):
-        return None                 # 空白や改行だけが入力されている
-    return text
-
-
-def box(pane):
-    output = tmux("display-message", "-p", "-t", pane,
-                  "#{pane_in_mode}|#{pane_dead}|#{pane_input_off}|#{synchronize-panes}|"
-                  "#{cursor_x}|#{cursor_y}|#{pane_width}|#{pane_height}",
-                  ";", "capture-pane", "-p", "-e", "-t", pane)
-    return None if output is None else parse_box(output)
-
-
-def alive(session_id):
-    """稼働中の親の記録。無ければ None。"""
-    return data.load_live_sessions().get(session_id)
-
-
-def locate(session_id):
-    """親が発言を待っているなら (ペイン, promptedAt)。それ以外と、確かめられないときは None。
-
-    記録にあるペインの端末で、そのプロセスが前面で動いていることまで確かめる(ペインの使い回しに打ち込まない)。
-    """
-    session = alive(session_id)
-    if not session or session.get("status") not in WAITING or session.get("kind", "interactive") != "interactive":
-        return None
-    since = session.get("statusUpdatedAt")
-    if isinstance(since, (int, float)) and 0 <= time.time() * 1000 - since < 1000:
-        return None                 # 発言が終わった直後。続けて動き出すことがある
-    pane = data._pane_id(session.get("tmux"))
-    tty = (tmux("display-message", "-p", "-t", pane, "#{pane_tty}") or "").strip() if pane else ""
-    process = providers.output("ps", "-o", "tty=,pgid=,tpgid=", "-p", str(session["pid"])).split()
-    if len(process) != 3 or not tty or tty != "/dev/" + process[0] or process[1] != process[2]:
-        return None
-    return pane, str(session.get("promptedAt") or 0)
-
-
-def number(text):
-    """promptedAt の値。数値でなければ、どの値とも前後を比べられない NaN。"""
-    try:
-        return float(text)
-    except ValueError:
-        return float("nan")
-
-
-def squeeze(text):
-    return "".join((text or "").split())     # 折り返しの位置で空白が変わる
-
-
-def mark(db, row, value, old):
-    """notified を old から value に変える。ほかで伝わっていたり、状態が変わっていたりすれば False。"""
+def mark(db, row, value):
+    """notified を、読んだときの値から value に変える。ほかで伝わっていたり、状態が変わっていたりすれば False。"""
     return db.execute("UPDATE dispatches SET notified=? WHERE id=? AND state=? AND notified IS ?",
-                      (value, row["id"], row["state"], old)).rowcount == 1
+                      (value, row["id"], row["state"], row["notified"])).rowcount == 1
 
 
-def deliver(db, row, session_id):
-    """知らせを1つ、打ち込んで送る。安全だと言い切れなければ何もせず戻り、次の回にやり直す。"""
-    at = locate(session_id)
-    if not at:
-        return
-    pane, prompted = at
-    text, typing = notice.message(row["title"], row["state"], row["id"]), row["notified"]
-    if typing is None:
-        if box(pane) != "":
-            return
-        time.sleep(SETTLE)
-        if locate(session_id) != at or box(pane) != "":
-            return
-        typing = "typing:" + prompted
-        if not mark(db, row, typing, None):
-            return
-        if tmux("send-keys", "-t", pane, "-l", "--", text) is None:
-            mark(db, row, None, typing)
-            return
-        for _ in range(20):
-            if squeeze(box(pane)) == squeeze(text):
-                break
-            time.sleep(0.1)
-        time.sleep(0.2)             # 続けて届くと、Enter が貼り付けの中の改行として扱われる
-    elif box(pane) == "":
-        # 前に打ち込んだ文が無い。発言が進んでいれば送られている。それ以外は、消されたか、親が開き直されて
-        # promptedAt が無くなった(0)ので、打ち込み直す
-        mark(db, row, "sent" if number(prompted) > number(typing.partition(":")[2]) else None, typing)
-        return
-    # Enter の前に、宛先・状態・入力欄をもう一度確かめる。ユーザの文が混ざっていれば押さず、入力欄にも触らない
-    if locate(session_id) != at or squeeze(box(pane)) != squeeze(text):
-        return
-    if not mark(db, row, typing, typing):
-        tmux("send-keys", "-t", pane, "C-u")        # 打ち込んでいる間にほかで伝わった。自分の文だけなので消す
-        return
-    tmux("send-keys", "-t", pane, "Enter")
-    for _ in range(50):
-        if squeeze(text) not in squeeze(box(pane)):
-            mark(db, row, "sent", typing)
-            return
-        time.sleep(0.1)
-
-
-def enqueue(db, row, session_id):
-    """知らせを1つ、Codex の会話の待ち行列に入れる。発言を待っていればすぐ始まり、作業中なら終わってから始まる。
-
-    codex が無い、会話がまだ無いなどで入れられなければ偽。
-    """
-    time.sleep(SETTLE)              # 親が worker wait で待っていれば、先にそちらが読む
-    if not mark(db, row, "sent", row["notified"]):
-        return True                 # ほかで伝わった
+def transcript_size(session_id):
     try:
-        done = subprocess.run(["codex", "queue", "--thread", session_id, "--message",
-                               notice.message(row["title"], row["state"], row["id"])],
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        done = False
-    if not done:
-        mark(db, row, row["notified"], "sent")
-    return done
+        return os.path.getsize(data.transcript_path(session_id))
+    except OSError:
+        return 0                    # 最初の発言の前は、会話記録が無い
+
+
+def accepted(session_id, dispatch, start):
+    """会話記録の start バイト目より後に、この知らせの受付(queue-operation の enqueue)があるか。"""
+    try:
+        with open(data.transcript_path(session_id), "rb") as f:
+            f.seek(start)
+            return any(b'"queue-operation"' in line and b'"enqueue"' in line and dispatch.encode() in line for line in f)
+    except OSError:
+        return False
+
+
+def send(db, session_id):
+    """伝えていない知らせを、1通にまとめて送る。つながらなければ何も変えずに戻り、次の回にやり直す。"""
+    path = address(session_id)
+    if not path:
+        return
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(5)
+        try:
+            peer.connect(path)
+        except OSError:
+            return                  # 会話が閉じている
+        start, lines = transcript_size(session_id), []
+        for row in db.execute(notice.SELECT, (session_id,)).fetchall():
+            told = notice.parse(row["notified"])
+            # 送る前に印を付ける。途中で落ちても、二重には送らない
+            if told.untold and told.sent < notice.SENDS and mark(db, row, notice.posted(told.sent + 1, start, path)):
+                lines.append(notice.message(row["title"], row["state"], row["id"]))
+        if not lines:
+            return
+        try:
+            peer.sendall(json.dumps({"type": "user", "message": {
+                "role": "user", "content": notice.envelope(lines)}}).encode() + b"\n")
+            peer.shutdown(socket.SHUT_WR)
+            peer.recv(1)            # 受け取った側が閉じるまで待つ
+        except OSError:
+            pass                    # 届いたかどうかは、受付の印で分かる
+
+
+def follow(db, session_id, path, since):
+    """送ったものの行方を確かめる。失われたものは、送り直せるように戻す。送るものがあれば真。
+
+    since は、受付の印を待ち始めた時刻(notified の値ごと)。
+    """
+    ready = False
+    for row in db.execute(notice.SELECT, (session_id,)).fetchall():
+        told = notice.parse(row["notified"])
+        if told.untold:
+            ready = ready or told.sent < notice.SENDS
+        elif told.path != path:
+            mark(db, row, notice.lost(told.sent))       # 読まれる前に会話が閉じると、受付の後でも失われる
+        elif not told.accepted:
+            if accepted(session_id, row["id"], told.start):
+                mark(db, row, notice.queued(told.sent, path))
+            elif time.monotonic() - since.setdefault((row["id"], row["notified"]), time.monotonic()) > ACCEPT:
+                mark(db, row, notice.lost(told.sent))
+    return ready
 
 
 # ---------- 待つ処理 ----------
@@ -209,7 +117,7 @@ def remaining(db, session_id):
     """まだ動いているか、伝えていない担当の Project。unknown は後で終わることがあるので、伝えた後も待つ。"""
     return [r[0] for r in db.execute("""SELECT DISTINCT w.project_id FROM dispatches d JOIN workers w ON w.id=d.worker_id
         WHERE d.parent_session=? AND (d.state IN ('starting','running','stopping','unknown')
-              OR d.notified IS NULL OR d.notified LIKE 'typing:%')""", (session_id,))]
+              OR (""" + notice.UNREAD + " AND d.notified IS NOT ?))", (session_id, notice.lost(notice.SENDS)))]
 
 
 def acquire(session_id, seconds=10):
@@ -235,38 +143,37 @@ def watch(session_id):
         return
     with lock, closing(store.connect()) as db:
         started = seen = time.monotonic()
-        checked = failed = float("-inf")
+        checked, since = float("-inf"), {}
         while True:
             now = time.monotonic()
             try:
                 projects = remaining(db, session_id)
                 if not projects or now - started > LIMIT:
                     return
-                claude = alive(session_id)
-                codex = not claude and codex_threads.exists(session_id)
-                if claude or (codex and failed < seen):      # 待ち行列に入れられない間は、親がいないのと同じに扱う
+                path = address(session_id)
+                if path is not None:
                     seen = now
                 elif now - seen > GONE:
+                    follow(db, session_id, None, since)     # 閉じた会話に残っていた分は、開き直した後に伝える
                     return
                 if now - checked >= RECONCILE:
                     for project in projects:
                         workers.reconcile(db, project)
                     checked = time.monotonic()
-                rows = db.execute(notice.SELECT, (session_id,)).fetchall()
-                if rows and codex:
-                    if now - failed >= QUEUE_RETRY:
-                        failed = float("-inf") if enqueue(db, rows[0], session_id) else now
-                elif rows:
-                    # 打ち込みかけのものを先に片付ける。1回に1つだけ送り、文を混ぜない
-                    deliver(db, next((r for r in rows if r["notified"]), rows[0]), session_id)
+                if path and follow(db, session_id, path, since):
+                    time.sleep(SETTLE)
+                    send(db, session_id)
             except sqlite3.OperationalError:
                 pass                # ほかの処理が書き込み中。次の回にやり直す
             time.sleep(POLL)
 
 
 def ensure(session_id):
-    """この親に伝えるものがあれば、待つ処理を裏で起動する。すでに動いていれば、起動した側がすぐ終わる。"""
-    if not session_id or not (store.state_dir() / "workflow.db").exists():
+    """この親に伝えるものがあれば、待つ処理を裏で起動する。すでに動いていれば、起動した側がすぐ終わる。
+
+    Codex の親は worker wait で自分で待つので、起動しない。
+    """
+    if not session_id or not (store.state_dir() / "workflow.db").exists() or codex_threads.exists(session_id):
         return
     try:
         with closing(store.connect()) as db:

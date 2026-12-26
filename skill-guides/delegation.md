@@ -42,13 +42,32 @@ push、PR の作成と merge、skills install は、親が実行せず担当に�
 
 ## 渡した後
 
+親はユーザと担当の間のハブ。結果を自分でつかみ、Note と照らし、差し戻し・質問への回答・ユーザへの報告まで進める。ユーザに「終わった?」と聞かせない。
 ユーザの一覧には、担当の題と状態だけが出る。担当の出力は見えないので、経過や結果を聞かれたら、親が `worker result` などで確かめて答える。
-発言を終える。担当が終わる・質問する・止まると、親の入力欄が空いているときに `[meme-workflow]` の1行が届く。届いたら `worker result DISPATCH_ID` を読む。
-親が閉じていた間の分は、管理画面から開き直すと、入力欄が空きしだい届く。入力欄が空かなかった分など、送れなかった分は、次の発言のときに hook がまとめて渡す。先に `worker wait` や `worker result` で読んだ分は届かない。
+
+### Claude Code の親
+
+発言を終えて、ユーザと話せる状態に戻る。担当が終わる・質問する・止まると、別の会話からのメッセージ(送り手 `meme-workflow`、本文は `[meme-workflow]` で始まる)が届く。待機中なら届いた時に動き出し、作業中なら区切りで読む。複数が重なれば1通に1行ずつ入る。
+届いたら、ユーザの発言を待たずに、書かれた `worker result DISPATCH_ID` を1つずつ実行して報告まで進める。
+親が閉じていた間の分は、管理画面から開き直すと届く。送れなかった分は、次の発言のときに hook がまとめて渡す。先に `worker wait` や `worker result` で読んだ分は届かない。
 今すぐ結果が要るときだけ `worker wait DISPATCH_ID --timeout 30` で待つ。timed_out なら続いている。モデルを使った定期的な確認はしない。
-親が Codex の会話なら、入力欄ではなく `codex queue` で同じ1行が届く。作業中なら、終わってから始まる。
 知らせの宛先は、起動した会話(CLAUDE_CODE_SESSION_ID。Codex では CODEX_SESSION_ID)。応答の parent_session が null なら `--parent-session セッションID` で指定する。
-この1行のほかに、親の入力欄や承認の画面へ自動で入力しない。
+meme-workflow は、親の入力欄や承認の画面に何も書き込まない。
+
+### Codex の親
+
+知らせは届かない。担当が動いている間はターンを終えず、skill の「Codex の親が待つとき」の手順で `worker wait` を背景の端末で動かして待つ。
+`worker wait` の `--timeout` に上限は無く、終わればすぐ返る。1回の `write_stdin` で待てるのは、空の入力で最大 300000 ミリ秒(Codex の既定)。`exec_command` の `yield_time_ms` は最大 30000 なので、長い待ちには使わない。
+複数の担当は、どれか1つが終わったら返る形で待つ。返ったものを処理したら、残りの ID で始め直す。
+
+```sh
+while :; do for d in ID1 ID2; do
+  r=$(meme-workflow worker wait "$d" --timeout 2 --json)
+  case $r in *'"timed_out": true'*) ;; *) printf '%s\n' "$r"; exit ;; esac
+done; done
+```
+
+### 止める・うまくいかないとき
 
 止めるときは `worker stop DISPATCH_ID`。unknown は成功扱いにせず、doctor で確かめ、実際のファイルは inspect の担当に確かめてもらう。失敗の hint が変更の確認を求めるときも同じ。
 authentication の失敗では、応答の hint に従い、認証の設定の修正を標準サブエージェントに渡す。

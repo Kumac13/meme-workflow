@@ -20,7 +20,7 @@ REFUSED = "Not a Claude Code session"
 TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
 
 
-class Codex(unittest.TestCase):
+class Case(unittest.TestCase):
     base = test_original_tui.OriginalScreen
     replace, press, delegate, set_state, listed = base.replace, base.press, base.delegate, base.set_state, base.listed
     del base            # 残すと、元のテストもここで集まる
@@ -39,8 +39,8 @@ class Codex(unittest.TestCase):
 
     def thread(self, sid, name=None, cwd="main", source="vscode", kind="user", originator="codex-tui", turns=()):
         self.db("state_5.sqlite", ("CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, "
-                                   "recency_at_ms INTEGER, source TEXT, thread_source TEXT, originator TEXT)", ()),
-                ("INSERT INTO threads VALUES(?,?,?,?,1000,?,?,?)",
+                                   "recency_at_ms INTEGER, source TEXT, thread_source TEXT, originator TEXT, archived INTEGER)", ()),
+                ("INSERT INTO threads VALUES(?,?,?,?,1000,?,?,?,0)",
                  (sid, name, "最初の発言\nの全文", str(self.home / cwd), source, kind, originator)))
         self.db("thread_history_1.sqlite", ("CREATE TABLE IF NOT EXISTS thread_turns(thread_id TEXT, rollout_ordinal INTEGER, "
                                             "status TEXT, started_at INTEGER, completed_at INTEGER)", ()),
@@ -58,6 +58,8 @@ class Codex(unittest.TestCase):
         item, = self.items()
         return item
 
+
+class Codex(Case):
     def test_pane_with_the_id_is_a_selectable_row(self):
         self.thread(CLI, name="Fix the build")
         self.pane(CLI[:29] + "... | Ready")
@@ -341,6 +343,136 @@ class Codex(unittest.TestCase):
             with patch.dict(os.environ, env):
                 self.assertEqual(wake.caller(), sid)
                 self.assertEqual(wake.caller(CHILD), CHILD)
+
+
+class DefaultTitle(Case):
+    """設定を変えずに起動した codex。lsof と ps の答えは偽物にする。"""
+
+    def setUp(self):
+        super().setUp()
+        self.replace(codex_threads, "_links", new={})
+        self.replace(codex_threads, "_checked", new=float("-inf"))
+        self.replace(codex_threads, "tmux", side_effect=lambda *args: "\n".join(
+            "%s /dev/ttys0%s" % (p.pane_id, p.pane_id[1:]) for p in self.panes))
+        self.output = self.replace(codex_threads, "output", side_effect=self.answer)
+        self.clock = self.replace(codex_threads.time, "monotonic", return_value=1000)
+        (self.codex / "app-server-daemon").mkdir()
+        (self.codex / "app-server-daemon/daemon.pid").write_text('{"pid": 90}')
+        self.held = {}          # pid → (端末, 開いているロックの ID)
+
+    def answer(self, command, *args):
+        if command == "ps":
+            return "".join("%5s %s\n" % (pid, tty) for pid, (tty, _) in self.held.items())
+        self.assertIn(str(self.codex / "thread-writer-locks"), args)
+        return "".join("p%s\n" % pid + "".join("f5\nn/x/%s.lock\n" % sid for sid in ids) for pid, (_, ids) in self.held.items())
+
+    def later(self):
+        self.clock.return_value += codex_threads.LINK_EVERY
+
+    def linked(self):
+        return {c.pane.pane_id: c.row.session_id for c in self.items() if c.pane is not None}
+
+    def test_alone_and_with_the_daemon(self):
+        self.thread(CLI, name="Fix the build")
+        self.thread(APP)                                        # 名前がまだ無い。最初の発言が題に出る
+        self.pane("⠧ Fix the build | main")
+        self.pane("[ ! ] Action Required | 最初の発言 の全文 | main", pane="%6")
+        self.held = {"50": ("ttys05", [CLI, PAST]), "90": ("??", [APP, "spare"])}     # 起動時から余分に1つ開いている
+        self.assertEqual(self.linked(), {"%5": CLI, "%6": APP})
+        for title, state in (("Fix the build | main", "idle"), ("⠧ Fix the build | main", "busy"),
+                             ("[ . ] Action Required | Fix the build | main", "idle")):
+            self.pane(title)
+            row = next(c.row for c in self.items() if c.pane.pane_id == "%5")
+            self.assertEqual((row.shown_state, row.title), (state, "Fix the build"))
+        self.pane("Fix the build | main")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.screen.reload()
+        self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, ("pane", "%5")
+        self.assertRegex(self.press(), r"(?m)^   Fix the build +Codex  waiting.*\n   └ Work +running$")
+        self.press("\n")
+        self.screen.slot.show.assert_called_with("%5")
+
+    def test_long_name_and_repository_root(self):
+        long = "とても長い名前で | 縦棒も入る。" * 4
+        self.thread(CLI, name=long, cwd="main/src")
+        self.panes.append(data.TmuxPane("work", 0, 0, "%5", "codex", str(self.main / "src"), False, 80, 24, long[:45] + "... | main"))
+        self.held = {"50": ("ttys05", [CLI])}
+        self.assertEqual(self.linked(), {"%5": CLI})
+
+    def test_undecided_panes_stay_plain(self):
+        self.thread(CLI, name="Same")
+        self.thread(APP, name="Same")
+        self.thread("01a2b0b7-0000-72c3-9e4f-da849947025a", name="Elsewhere", cwd="other")
+        for title, command, held in (
+                ("Same | main", "codex", {"90": ("??", [CLI, APP])}),               # 同じ場所に同じ名前が2つ
+                ("Same | main", "codex", {"50": ("ttys05", [CLI, APP])}),
+                ("Same | main", "codex", {"51": ("ttys09", [CLI])}),                # 別の端末の Codex
+                ("Same | main", "codex", {"91": ("??", [CLI])}),                    # Desktop が開いている
+                ("Same | main", "codex", {"50": ("ttys05", [PAST]), "90": ("??", [CLI])}),   # 単独なのに、デーモンの会話
+                ("Same | main", "codex", {}),
+                ("main", "codex", {"50": ("ttys05", [CLI])}),                       # 最初の発言の前、/new の後
+                ("Other | main", "codex", {"50": ("ttys05", [CLI])}),
+                ("Same | elsewhere", "codex", {"50": ("ttys05", [CLI])}),
+                ("Elsewhere | other", "codex", {"50": ("ttys05", ["01a2b0b7-0000-72c3-9e4f-da849947025a"])}),
+                ("Same | main", "zsh", {"50": ("ttys05", [CLI])})):                 # 終わった後に残った題
+            with self.subTest(title=title, held=held):
+                self.held = held
+                self.pane(title, command)
+                self.later()
+                self.assertEqual(self.items(), [])
+                self.screen.plain = True
+                self.screen.reload()
+                self.assertIn(("main", ("pane", "%5")), self.screen.lines())
+                self.screen.plain = False
+
+    def test_same_conversation_in_two_panes(self):
+        self.thread(CLI, name="Fix")
+        self.held = {"90": ("??", [CLI])}
+        self.pane("Fix | main")
+        self.assertEqual(self.linked(), {"%5": CLI})
+        self.pane("Fix | main", pane="%6")
+        self.later()
+        self.assertEqual(self.linked(), {})
+        self.pane(CLI + " | Ready", pane="%6")                  # 片方の題に ID が出ていれば、そちら
+        self.assertEqual(self.linked(), {"%6": CLI})
+
+    def test_commands_run_only_while_undecided(self):
+        self.thread(CLI, name="Fix")
+        self.pane("main")
+        self.items()
+        self.pane("Nothing like this | main")
+        self.items()
+        self.output.assert_not_called()                         # 合う会話が無ければ調べない
+        self.pane("Fix | main")
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.output.call_count, 1)
+        self.held = {"50": ("ttys05", [CLI])}
+        self.clock.return_value += 1
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.output.call_count, 1)             # 続けては調べない
+        self.later()
+        self.assertEqual(self.linked(), {"%5": CLI})
+        self.assertEqual(self.output.call_count, 3)
+        self.db("state_5.sqlite", ("UPDATE threads SET name='Renamed' WHERE id=?", (CLI,)))
+        self.pane("Renamed | main")
+        self.later()
+        self.assertEqual(self.linked(), {"%5": CLI})            # 名前が変わっても、同じ会話のまま
+        self.assertEqual(self.output.call_count, 3)
+
+    def test_moving_to_another_conversation_of_the_same_name(self):
+        self.thread(CLI, name="Same")
+        self.pane("Same | main")
+        self.held = {"50": ("ttys05", [CLI])}
+        self.assertEqual(self.linked(), {"%5": CLI})
+        self.thread(APP, name="Same")                           # /new の後、同じ名前になった
+        self.held = {"50": ("ttys05", [CLI, APP])}
+        self.assertEqual(self.linked(), {})
+        self.held = {"50": ("ttys05", [APP])}
+        self.later()
+        self.assertEqual(self.linked(), {"%5": APP})
+        self.held = {"50": ("ttys05", [CLI, APP])}
+        self.later()
+        self.assertEqual(self.linked(), {})
 
 
 class Parent(test_wake.Case):

@@ -303,21 +303,29 @@ Fix the build         Codex  waiting   8s
 
 | 出るもの | 条件 | 出る場所 |
 |---|---|---|
-| tmux のペインで動いている Codex CLI の会話 | ペインの題に会話の ID が出ている | 会話の cwd の Project |
+| tmux のペインで動いている Codex CLI の会話 | ペインの題に会話の ID が出ているか、題の `会話の名前 \| フォルダ` から1つに決まる | 会話の cwd の Project |
 | 担当を起動した会話(CLI と Desktop) | その担当が一覧に出ている | 担当のある Project ごとに1行。その下に担当が並ぶ |
 
 それ以外の過去の会話と、自動審査などの子の会話は出ない。
 
-ペインの題に ID を出すには、Codex CLI を次の設定で起動する。既定の題には ID が出ない。
+ふつうに `codex` と打って起動した会話は、題に ID が出ないので、次のすべてに合う会話が1つだけのときに出る。決まらなければ、`a` で出る「ただのペイン」のまま。
+
+- 題に出ている名前と、ペインの作業ディレクトリが合う
+- 会話のロック(`~/.codex/thread-writer-locks/<ID>.lock`)を、そのペインの Codex か、共有のデーモンが開いている
+- 同じ会話を、別のペインでも開いていない
+
+最初の発言をするまでと `/new` の直後は、題に名前が無いので出ない。
+
+次の設定で起動すると、題に ID が出て、最初の発言の前から必ず出る。`n`、`r`、`p` で起動する Codex には、これが付く。
 
 ```sh
 codex -c 'tui.terminal_title=["thread-id","run-state","activity"]'
 ```
 
-- 状態は題から読む。`Ready` は `idle`、`Working` は `busy`、承認待ち(`Action Required`)は Claude Code と同じく `idle`。題に状態が無いときとペインの無い会話では、最新の発言が終わっているかで決める。ペインの無い CLI の会話を発言の途中で強制終了すると、`busy` のまま残る
+- 状態は題から読む。`Ready` は `idle`、`Working` は `busy`、承認待ち(`Action Required`)は Claude Code と同じく `idle`。既定の題では、先頭のスピナーが `busy`。題に状態が無いときとペインの無い会話では、最新の発言が終わっているかで決める。ペインの無い CLI の会話を発言の途中で強制終了すると、`busy` のまま残る
 - 発言を終えていて、起動した Worker が動いていれば `waiting`
 - `Enter` / `i` は、ペインがあれば右に出して中に入る。ペインの無い Desktop の会話は、Codex のアプリでその会話を開く(`codex://threads/<ID>`)。ペインの無い CLI の会話は、`r` で再開してから開く
-- `x` は、ペインで動いている Codex CLI を終わらせる。`r` は、ペインの無い CLI の会話を、元の作業ディレクトリの窓で `codex resume <ID>` に上の `-c` を付けて再開する。窓の置き場と、終わった窓の片付けは [Claude Code と同じ](#claude-code-が終わった窓)。Desktop の会話では、どちらも使えない
+- `x` は、ペインで動いている Codex CLI を終わらせる。ふつうに `codex` で起動した会話は共有のデーモンが持つので、作業中なら画面を閉じた後も続く。`r` は、ペインの無い CLI の会話を、元の作業ディレクトリの窓で `codex resume <ID>` に上の `-c` を付けて再開する。窓の置き場と、終わった窓の片付けは [Claude Code と同じ](#claude-code-が終わった窓)。Desktop の会話では、どちらも使えない
 - 閉じた会話の行が残るのは、担当が一覧に出ている間だけ
 - `e` / `f` / `R` / `m` は、Codex の会話では使えない
 - Codex が終わってもペインが残っていれば、会話の隣に開いたペインは閉じない
@@ -819,6 +827,7 @@ bind-key g run-shell "meme-workflow"
 | 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |
 | サブエージェントの題と状態 | `~/.claude/projects/*/<セッション ID>/subagents/agent-*.meta.json` と、同じ名前の `.jsonl` の末尾 |
 | Codex の会話の題、cwd、最新の発言の状態 | `~/.codex/state_5.sqlite` と `~/.codex/thread_history_1.sqlite`(`CODEX_HOME` があればその中)。読み取り専用で、更新1回につき1回ずつ |
+| ふつうに起動した Codex がどの会話を開いているか | `~/.codex/thread-writer-locks/` を開いているプロセス(`lsof`)と、`~/.codex/app-server-daemon/daemon.pid`。まだ決まらないペインがあるときだけ、5秒に1回まで |
 | 会話が動かした担当の作業フォルダ | 状態の保存先の `workflow.db` |
 | 稼働中のセッションの本体モデル、コンテキスト量、触っている worktree | `~/.claude/projects/*/<セッション ID>.jsonl` の末尾 |
 

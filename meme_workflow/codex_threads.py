@@ -2,14 +2,19 @@
 
 DB は Codex の内部形式で、版によって変わりうる。無い、開けない、列が違うときは、Codex の行を出さない。
 """
+import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
+import time
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
 from .data import Row
-from .shells import SHELLS
+from .shells import SHELLS, tmux
 
 STATE_DB, HISTORY_DB = "state_5.sqlite", "thread_history_1.sqlite"
 # ペインの題に出る会話の ID。Codex は先頭の 29 文字に切り詰める
@@ -59,13 +64,105 @@ def full_id(prefix: str) -> str:
     return found[0] if len(found) == 1 else ""
 
 
-def read_threads(prefixes, ids) -> list:
-    """ID の先頭が prefixes のどれかか、ID が ids のどれかの会話。自動審査などの子も含む。"""
-    where = ["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids)
+def read_default_title(title: str):
+    """設定を変えずに起動した Codex の題にある (会話の名前, フォルダ, 状態)。最初の発言の前は名前が無く、None。
+
+    形は `名前 | フォルダ`。作業中は先頭にスピナー、承認待ちは `[ ! ] Action Required | ` が付く。
+    """
+    approval = re.match(r"\[ . \] Action Required \| ", title)
+    title = title[approval.end():] if approval else title
+    spinner = re.match(r"[\u2800-\u28ff] ", title)
+    name, _, folder = (title[spinner.end():] if spinner else title).rpartition(" | ")
+    if not name.strip() or not folder.strip():
+        return None
+    return name, folder, APPROVAL if approval else "busy" if spinner else "idle"
+
+
+def displayed(text: str, shown: str) -> bool:
+    """shown が、題に出た text か。長いものは切り詰めて ... が付く。"""
+    return shown == text or (shown.endswith("...") and len(text) > len(shown) - 3 and text.startswith(shown[:-3].rstrip()))
+
+
+def lock_owners() -> tuple:
+    """会話のロックを開いているもの。(端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合)
+
+    単独で動く Codex はペインのプロセスが、デーモンを使うものはデーモンだけが開いている。
+    """
+    held, pid = {}, ""
+    for line in output(shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-w", "-a", "-c", "codex", "-Fpn",
+                       "+d", str((home() / "thread-writer-locks").resolve())).splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n") and line.endswith(".lock"):
+            held.setdefault(pid, set()).add(Path(line[1:]).stem)
+    terminals = {}
+    for line in output("ps", "-o", "pid=,tty=", "-p", ",".join(held)).splitlines() if held else ():
+        owner, tty = line.split()
+        if "?" not in tty:
+            terminals.setdefault("/dev/" + tty, set()).update(held.get(owner, ()))
+    try:
+        daemon = str(json.loads((home() / "app-server-daemon/daemon.pid").read_text())["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        daemon = ""
+    return terminals, held.get(daemon, set())
+
+
+def output(*args) -> str:
+    try:        # lsof は、見られないプロセスがあるだけで 1 を返す
+        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+LINK_EVERY = 5          # ロックを調べる間隔の下限(秒)
+_links = {}             # ペイン ID → (名前と場所の合う会話の ID, そのうち、そのペインにある会話)
+_checked = float("-inf")
+
+
+def link(guesses: dict, threads: list) -> dict:
+    """題に ID の無いペインにある会話。ペイン ID → 会話の ID。1つに決まらないペインは入れない。
+
+    作業ディレクトリと、題に出ている名前の合う会話のうち、そのペインの Codex(かデーモン)がロックを開いているもの。
+    外部コマンドは、まだ決まっていないか、合う会話の顔ぶれが変わったか、合う会話が2つ以上あるペインがあるときだけ動かす。
+    """
+    global _checked
+    fits = {}
+    for pane_id, (pane, name, folder, _) in guesses.items():
+        ids = frozenset(t[0] for t in threads if t[3] == pane.path and displayed(title_of(t), name)
+                        and any(displayed(part, folder) for part in Path(pane.path).parts))
+        if ids:
+            fits[pane_id] = ids
+    for pane_id in set(_links) - set(guesses):
+        del _links[pane_id]
+    # 同じ名前の会話へ中で移っても題は変わらないので、2つ以上あれば決まった後も見直す
+    unknown = [pane_id for pane_id, ids in fits.items() if len(ids) > 1 or _links.get(pane_id, ("",))[0] != ids]
+    if unknown and time.monotonic() - _checked >= LINK_EVERY:
+        _checked = time.monotonic()
+        terminals, daemon = lock_owners()
+        ttys = dict(line.split() for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{pane_tty}").splitlines()
+                    if len(line.split()) == 2)
+        for pane_id in unknown:
+            _links.pop(pane_id, None)
+            found = fits[pane_id] & (terminals.get(ttys.get(pane_id)) or daemon)
+            if len(found) == 1:
+                _links[pane_id] = fits[pane_id], next(iter(found))
+    linked = {pane_id: _links[pane_id][1] for pane_id, ids in fits.items() if _links.get(pane_id, ("",))[0] == ids}
+    twice = Counter(linked.values())        # 同じ会話を2つのペインで開いていれば、どちらにも結び付けない
+    return {pane_id: sid for pane_id, sid in linked.items() if twice[sid] == 1}
+
+
+def title_of(thread) -> str:
+    """会話の名前。まだ無ければ、最初の発言。"""
+    return " ".join(str(thread[1] or thread[2] or "").split())
+
+
+def read_threads(prefixes, ids, places=()) -> list:
+    """ID の先頭が prefixes のどれか、ID が ids のどれか、cwd が places のどれかの会話。自動審査などの子も含む。"""
+    where = ["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids) + ["archived=0 AND cwd=?"] * len(places)
     # g は、ID に使われるどの文字よりも後ろ。title は最初の発言の全文なので、題に使う分だけ読む
     return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator "
                            "FROM threads WHERE " + " OR ".join(where),
-                 [v for prefix in prefixes for v in (prefix, prefix + "g")] + list(ids))
+                 [v for prefix in prefixes for v in (prefix, prefix + "g")] + list(ids) + list(places))
 
 
 def read_turns(ids) -> dict:
@@ -79,25 +176,29 @@ def read_turns(ids) -> dict:
 
 
 def load(panes: list, parents: dict) -> list:
-    """一覧に出す Codex の会話の行。題に ID の出ているペインの会話と、parents にある会話。
+    """一覧に出す Codex の会話の行。題に ID の出ているペインの会話、題から1つに決まるペインの会話と、parents にある会話。
 
     parents: 担当を起動した会話の ID → その担当が動いているか。Codex の会話でない ID は無視する。
     """
-    shown = {}
+    shown, guesses = {}, {}
     for pane in panes:
         # 強制終了した Codex の題は、シェルに戻った後もペインに残る
         found = read_title(pane.title) if pane.command.lstrip("-") not in SHELLS else None
         if found:
             shown.setdefault(found[0], (pane, found[1]))
-    if not shown and not parents:
+        elif pane.command == "codex" and read_default_title(pane.title):
+            guesses[pane.pane_id] = (pane, *read_default_title(pane.title))
+    if not shown and not parents and not guesses:
         return []
     try:
-        threads = read_threads(list(shown), list(parents))
+        threads = read_threads(list(shown), list(parents), sorted({pane.path for pane, *_ in guesses.values()}))
         people = [t for t in threads if (t[6] or "user") == "user" and not str(t[5]).startswith('{"subagent"')]
+        at = {t[0]: place for t in people for prefix, place in shown.items() if t[0].startswith(prefix)}
+        for pane_id, sid in link(guesses, [t for t in people if t[0] not in at]).items():
+            at[sid] = guesses[pane_id][0], guesses[pane_id][3]
+        people = [t for t in people if t[0] in at or t[0] in parents]
         turns = read_turns([t[0] for t in people])
-        rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False),
-                           *next((at for prefix, at in shown.items() if t[0].startswith(prefix)), (None, "")))
-                for t in people]
+        rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False), *at.get(t[0], (None, ""))) for t in people]
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return []
     # 最初の発言をするまで、会話は DB に無い
@@ -106,10 +207,10 @@ def load(panes: list, parents: dict) -> list:
 
 
 def thread_row(thread, turn, delegating: bool, pane, state: str) -> Row:
-    sid, name, title, cwd, recency, _, _, originator = thread
+    sid, _, _, cwd, recency, _, _, originator = thread
     status, started, completed = turn or ("", None, None)
     state = state or ("busy" if status == "inProgress" else "idle")
     since = started if state == "busy" else completed
-    return Row(sid, "busy" if state == "busy" else "idle", name=" ".join(str(name or title or "").split()), cwd=str(cwd),
+    return Row(sid, "busy" if state == "busy" else "idle", name=title_of(thread), cwd=str(cwd),
                pane=pane.pane_id if pane is not None else "", since_ms=int(since * 1000 if since else recency or 0),
                waiting=state == "idle" and delegating, provider="codex", desktop=originator == "Codex Desktop")

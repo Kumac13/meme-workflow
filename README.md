@@ -351,7 +351,7 @@ Project は `projects.json` に書く。
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
 | `orchestrator` | 親の provider（既定 claude）と任意の model |
 | `servers` | 登録した [server](#server) の並び。`server add` が書く。`id` は、動いているものとの対応に使うので変えない(手で足すときは書かなくてよい) |
-| `worker` | 担当の provider（既定は親と同じ）、model、max_parallel（既定 2）、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
+| `worker` | 担当の provider（既定は親と同じ）、model、max_parallel（同じ Project で同時に動かす担当の上限。無ければ上限なし）、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
 
 例えば Project 内に `"worker": {"provider":"codex","max_parallel":2}` を追加できる。担当の起動時は `--provider`、`--model` で指定できる。
 

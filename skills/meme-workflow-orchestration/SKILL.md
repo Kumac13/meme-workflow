@@ -29,7 +29,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
    mode は、読むだけなら read-only、git やテストを動かす調査・検証は inspect、ファイルを変える実装は edit。
    edit は git の本体の checkout では起動しない。下の「ファイルを変えるとき」に従い、worktree を `--cwd` に渡す。
-   応答の parent_session が null なら知らせは届かない。`worker wait DISPATCH_ID --timeout 30` を繰り返して結果を待つ。
+   Claude Code の親で、応答の parent_session が null なら知らせは届かない。`worker wait DISPATCH_ID --timeout 30` を繰り返して結果を待つ。
 3. 何を任せたかをユーザに短く伝え、結果をつかめる形で待つ。待っている間もユーザと話す。
    - Claude Code の親: 発言を終える。担当が終わるか質問で止まると、別の会話からのメッセージ `[meme-workflow] 担当「題」が…` が届き、そこから自動で動き出す。ユーザの発言ではない。定期的に見に行かない。
    - Codex の親: 知らせは届かない。発言を終えず、下の「Codex の親が待つとき」の手順で待つ。
@@ -45,13 +45,22 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
 担当が動いている間はターンを終えない。終えると、担当が終わっても次のユーザの発言まで気づけない。
 
-1. `exec_command` で `meme-workflow worker wait DISPATCH_ID --timeout 86400 --json` を `yield_time_ms` 1000 で始め、背景の端末に残す。
+1. 待っている担当すべての DISPATCH_ID を並べ、次の1本を `exec_command`(`yield_time_ms` 1000)で始めて、背景の端末に残す。どれか1つが終わるか質問で止まると、その状態を出して終わる。1件ずつ順に待つと、先に終わったほかの担当に気づけない。
+
+   ```sh
+   while :; do for d in DISPATCH_ID1 DISPATCH_ID2; do
+     r=$(meme-workflow worker wait "$d" --timeout 2 --json)
+     case $r in *'"timed_out": true'*) ;; *) printf '%s\n' "$r"; exit ;; esac
+   done; done
+   ```
+
+   `attempt to write a readonly database` で失敗したら、状態の保存先がサンドボックスの外にある。同じ1本を、サンドボックスの外で動かす承認(`sandbox_permissions` の `require_escalated`)を求めて始め直す。
+
 2. その端末を `write_stdin`(`chars` は空、`yield_time_ms` 300000)で待つ。`exec` の JavaScript から呼ぶときは、1行目に `// @exec: {"yield_time_ms": 300000}` を付ける。まだ動いていれば、同じ長さで待ち直す。間隔を短くしない。
-3. 待っている間にユーザが話しかけたら、すぐ答えてから待ちに戻る。
-4. 出力の `state` が succeeded(完了)、waiting_input(質問)、failed(失敗)、cancelled(停止)、interrupted(中断)のどれでも、上の 4 に進む。差し戻しや回答で担当がまた動いたら、1 から待つ。
+3. 待っている間にユーザが話しかけたら、途中経過としてすぐ短く答え、同じターンのまま続けて `write_stdin` を呼んで待ちに戻る。答えだけを書いて終えるとターンが終わり、待ちが切れる。
+4. 出力の `state` が succeeded(完了)、waiting_input(質問)、failed(失敗)、cancelled(停止)、interrupted(中断)のどれでも、上の 4 に進む。まだ動いている担当があれば(差し戻しや回答でまた動いた担当を含む)、対応した後に残りの ID で 1 から待つ。ターンを終えるのは、全部が片付いてから。
 
 ターンが途中で止まっていたら、次の発言のときに、任せた担当の `worker result` を先に読む。
-複数の担当を待つ書き方は delegation にある。
 
 ## ファイルを変えるとき
 

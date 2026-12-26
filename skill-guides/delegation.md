@@ -58,14 +58,6 @@ meme-workflow は、親の入力欄や承認の画面に何も書き込まない
 
 知らせは届かない。担当が動いている間はターンを終えず、skill の「Codex の親が待つとき」の手順で `worker wait` を背景の端末で動かして待つ。
 `worker wait` の `--timeout` に上限は無く、終わればすぐ返る。1回の `write_stdin` で待てるのは、空の入力で最大 300000 ミリ秒(Codex の既定)。`exec_command` の `yield_time_ms` は最大 30000 なので、長い待ちには使わない。
-複数の担当は、どれか1つが終わったら返る形で待つ。返ったものを処理したら、残りの ID で始め直す。
-
-```sh
-while :; do for d in ID1 ID2; do
-  r=$(meme-workflow worker wait "$d" --timeout 2 --json)
-  case $r in *'"timed_out": true'*) ;; *) printf '%s\n' "$r"; exit ;; esac
-done; done
-```
 
 ### 止める・うまくいかないとき
 

@@ -173,6 +173,9 @@ class WorkerCLI(unittest.TestCase):
             self.assertIn("dispatch_id: %s / 話題: CLI behavior" % row["dispatch_id"], body)
             self.assertIn('{"question":"問い"}', body)          # Bash の無い担当には、使えないコマンドを案内しない
             self.assertNotIn("meme-workflow report", body)
+            self.assertEqual("- ファイルを読むときは Read、探すときは Grep / Glob を使う。\n" in body, p == "claude")
+            for tool in ("Bash", "Edit"):                       # 無い道具は勧めない
+                self.assertNotIn(tool, body)
             self.assertEqual(self.query("SELECT prompt FROM dispatches WHERE id=?", row["dispatch_id"]), prompt)
             self.assertEqual(cwd, str(self.root))
             self.assertNotIn(prompt, argv)
@@ -209,6 +212,9 @@ class WorkerCLI(unittest.TestCase):
             self.assertIn("meme-workflow ask --file -", body)
             self.assertIn("meme-workflow report --file -", body)
             self.assertEqual("ファイルは変更しない" in body, mode == "inspect")
+            self.assertIn("ファイルを読むときは Read、探すときは Grep / Glob", body)
+            self.assertIn("cat / sed / heredoc などでファイルを読み書きしない。\n", body)
+            self.assertEqual("変えるときは Edit / Write を使う" in body, mode == "edit")
         self.start("codex", "ok", "codex", mode="inspect", error="unsupported")
 
     def test_editor_needs_a_worktree(self):

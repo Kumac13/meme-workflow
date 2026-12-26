@@ -9,6 +9,8 @@ REQUIRED = {
 # sandbox が作業ディレクトリの外(状態の DB)への書き込みを止めるので、結果は最終応答で返す。
 # inspect(コマンドは動かし、ファイルは変えない)に当たる sandbox は無いので対応しない
 REPORTS = ()
+# ファイルの読み書きもシェルで行う製品なので、道具の使い分けは案内しない
+TOOL_HINTS = {}
 
 
 def command(mode, model, resume):

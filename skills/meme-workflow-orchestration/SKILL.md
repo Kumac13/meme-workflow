@@ -9,6 +9,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
 1. 話題を決める。`meme-workflow project current --json` の name を使い、`meme-workflow context list --project NAME --json` から選ぶ。無ければ `meme-workflow context create --project NAME --title 題 --json`。
 2. 担当を起動する。依頼には、目的、対象の場所と版、許された変更、返してほしい証拠、止まって聞く条件を書く。
+   テストを動かす依頼には、流し方も書く。作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。報告には、実行したコマンドと結果の要約行(件数、OK / 失敗)を書く。
    `--title` には、この回の作業を表す短い題を書く。一覧と知らせに出て、ユーザはこれで、親がいま何を任せているかを知る。話題の題をそのまま使わない。
 
    ```sh
@@ -23,7 +24,8 @@ description: 「調べて」「実装して」「直して」「確認して」�
    応答の parent_session が null なら知らせは届かない。`worker wait DISPATCH_ID --timeout 30` で結果を待つ。
 3. 何を任せたかをユーザに短く伝えて、発言を終える。待ち続けず、定期的に見に行かない。
 4. 担当が終わるか質問で止まると、`[meme-workflow] 担当「題」が…` の1行が届く。ユーザの発言ではない。書かれた `meme-workflow worker result DISPATCH_ID` で読む。
-5. 結果を自分で確かめる。変更は差分と検証結果を照合する。succeeded は「応答が返った」という意味で、正しさは示さない。
+5. 結果を自分で確かめる。変更は、差分と報告にあるテスト結果を照合する。succeeded は「応答が返った」という意味で、正しさは示さない。
+   - テスト全体を親が流し直すのは、報告と差分が食い違うとき、報告の後に変更が加わったとき(rebase など)に限る。
 - 足りない、違っている: `meme-workflow worker send WORKER_ID --title 今回の題 --request-id 新しいキー --prompt-file - --json` で同じ担当に返し、3 に戻る。
   - 質問: 親が答えられるなら同じ `worker send` で答える。ユーザの判断が要るときだけユーザに聞く。
   - 失敗: 応答の error と hint に従う。
@@ -40,7 +42,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
    ```
 
 2. edit の担当を、その worktree を `--cwd` にして動かす。実装中の変更を調べる read-only / inspect も、同じ worktree で動かす。
-3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテストを通す → 親が差分と結果を確かめる → 本体で `git merge --ff-only 名前`。commit と取り込みは、ユーザの指示や Project の決まりに従う。
+3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が差分と報告の結果を照合する → 本体で `git merge --ff-only 名前`。commit と取り込みは、ユーザの指示や Project の決まりに従う。
 4. 取り込んだら `git worktree remove` と `git branch -d` で片付ける。未コミットの変更か、取り込んでいない commit があれば消さない。
 
 ## 引き継ぎ

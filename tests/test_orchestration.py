@@ -268,6 +268,7 @@ class Workflow(unittest.TestCase):
         unconfigured = data.Item("project", ("project", data.OTHER), group=data.OTHER)
         with patch.object(screen, "launch") as launch:
             screen.start(unconfigured)
+            screen.handle_starter("\n")
             launch.assert_called_once_with(data.OTHER, str(self.home), data.claude_command(None))
         self.assertFalse(store.state_dir().exists())
 

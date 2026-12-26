@@ -1,6 +1,7 @@
 """Codex の会話の行。DB は一時フォルダに作った sqlite、tmux と open は偽物を使う。"""
 import argparse
 from contextlib import closing
+import curses
 import json
 import os
 import sqlite3
@@ -312,29 +313,60 @@ class Codex(Case):
                     wait.assert_called_once_with([12])
         self.tmux.assert_any_call("if-shell", "-F", "-t", "%5", "#{m:started*,#{@mw_pane}}", "set-option -p -t %5 @mw_pane 'closing'")
 
-    def test_new_follows_the_provider_of_the_project(self):
-        self.assertIn("No sessions in other. Press n to start Claude Code", self.press("j", "j", "\n"))
-        self.assertIn("n: new claude", self.window.text)
+    def test_new_asks_what_to_start(self):
+        """設定が既定の Project で、Claude Code と Codex のどちらでも始められる。"""
+        which = self.replace(tui.shutil, "which", return_value="/bin/codex")
+        self.assertIn("No sessions in other. Press n to start Claude Code or Codex", self.press("j", "j", "\n"))
+        self.assertIn("n: new session", self.window.text)
+        self.assertIn("\n PROJECTS  other\n Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel", self.press("n"))
+        self.press("3", "x", "j", curses.KEY_DOWN)              # ほかのキーは受けない
+        self.assertEqual((self.screen.starter.group, self.screen.ws), ("other", "other"))
+        self.assertIn("Cancelled", self.press("\x1b"))
+        self.assertIsNone(self.screen.starter)
+        self.launch.assert_not_called()
+        self.press("n", "2")
+        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s'" % TITLE, "Codex")
+        for key in ("1", "\n", "\r", curses.KEY_ENTER):
+            with self.subTest(key):
+                self.press("n", key)
+                self.launch.assert_called_with("other", str(self.home / "other"), data.claude_command(None))
+        self.assertIn("Dir:", self.press("g", "n", "2"))        # 場所の選び方は Claude Code と同じ
+        self.press("2")
+        self.launch.assert_called_with("main", str(self.main / "src"), "codex -c '%s' --add-dir '%s'" % (
+            TITLE, self.home / "shared repo"), "Codex")         # default_model は Claude Code のものなので渡さない
+        self.launch.reset_mock()
+        which.return_value = None
+        self.assertIn("Codex CLI executable not found", self.press("n", "2"))
+        self.assertEqual((self.screen.starter, self.screen.picker), (None, None))
+        self.launch.assert_not_called()
+
+    def test_new_outside_projects(self):
+        self.replace(tui.shutil, "which", return_value="/bin/codex")
+        self.config.unlink()
+        self.press("n", "2")
+        self.launch.assert_called_once_with(data.OTHER, str(self.home), "codex -c '%s'" % TITLE, "Codex")
+
+    def test_default_of_new_follows_the_provider_of_the_project(self):
+        self.replace(tui.shutil, "which", return_value="/bin/codex")
+        self.press("G")
         settings = json.loads(self.config.read_text())
         settings["projects"][0]["orchestrator"] = dict(provider="codex", model="gpt")
         settings["projects"][1]["orchestrator"] = dict(provider="codex")
         self.config.write_text(json.dumps(settings))
         self.screen.reload()
-        self.assertIn("No sessions in other. Press n to start Codex", self.press("\n"))
-        self.assertIn("n: new codex", self.window.text)
-        self.press("n")
+        self.assertIn("Start:   [1] Claude Code   [2] Codex (default)   Esc: cancel", self.press("n"))
+        self.press("\n")
         self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s'" % TITLE, "Codex")
         self.launch.reset_mock()
-        self.assertIn("Dir:", self.press("g", "n"))             # 場所の選び方は Claude Code と同じ
-        self.press("2")
+        self.press("g", "n", "\n", "2")
         self.launch.assert_called_once_with("main", str(self.main / "src"), "codex -c '%s' --model gpt --add-dir '%s'" % (
             TITLE, self.home / "shared repo"), "Codex")
         self.launch.reset_mock()
         settings["projects"][0]["orchestrator"] = dict(provider="claude", model="gpt")
         self.config.write_text(json.dumps(settings))
         self.screen.reload()
-        self.press("n", "1")
-        project = self.screen.group("main")[0].project
+        self.press("n", "\n", "1")
+        project =self.screen.group("main")[0].project
         self.launch.assert_called_once_with("main", str(self.main), data.claude_command(project, str(self.main)))
 
     def test_parent_opened_in_codex(self):

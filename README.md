@@ -40,7 +40,7 @@ fish の別のターミナルでも使うには、PATH にある `~/.local/bin` 
 
 **メインフォルダを1つ選ぶだけで登録できる。** サブフォルダは任意で、後からいくつでも追加できる。
 
-1. tmux 内で `meme-workflow` を開き、**Shift + n** を押す。小文字の `n` は Claude Code の起動に使う。
+1. tmux 内で `meme-workflow` を開き、**Shift + n** を押す。小文字の `n` は Claude Code と Codex の起動に使う。
 2. カーソルのあるメインフォルダ欄(Primary folder)を `Ctrl-u` で空にして、作業するフォルダを入力する。例えば `~/work/demo` と入力すると、名前(Name)に `demo` が入る。
 3. `Enter` でサブフォルダ欄(Additional folders)へ進む。名前を変えるときは `↑`、説明(Description)とモデル(Model)を入れるときは `↓` で移る。
 4. サブフォルダの最後の空欄(Add folder)で **Enter** を押して保存する。登録時に Claude Code は起動しない。
@@ -271,7 +271,7 @@ NOTE に出るもの:
 | Note のある Claude Code セッション | Note の本文。`#` で始まる行は太字。収まらないときは区切り線の右端に行の位置(`1-25/48`) |
 | Note の無い Claude Code セッション | `No note yet. Press e to create and edit it.` |
 | Codex の会話と、Claude Code の無いペイン(シェルなど) | `No Claude Code session`。同じ Project の別のセッションの Note は出さない |
-| 行の無い Project | `No sessions here. Press n to start Claude Code.` |
+| 行の無い Project | `No sessions here. Press n to start Claude Code or Codex.` |
 
 ### 一覧に出るもの
 
@@ -399,7 +399,7 @@ Project は `projects.json` に書く。
 | `description` | Project の説明。PROJECTS の階層で、フォルダ一覧の下に出る。無くてもよい |
 | `subdirs` | サブフォルダの一覧（任意、複数可）。省略または `[]` ならメインのみ |
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
-| `orchestrator` | 親の provider（既定 claude）と任意の model。provider が codex なら、`p` と `n` は Codex CLI を起動し、この model を `--model` に渡す（`default_model` は使わない） |
+| `orchestrator` | 親の provider（既定 claude）と任意の model。provider が codex なら、`p` は Codex CLI を起動し、`n` の問いの既定は Codex になる。どちらもこの model を `--model` に渡す（`default_model` は使わない） |
 | `servers` | 登録した [server](#server) の並び。`server add` が書く。`id` は、動いているものとの対応に使うので変えない(手で足すときは書かなくてよい) |
 | `worker` | 担当の provider（既定は親と同じ）、model、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。同時に動かす数の `max_parallel` は、一番上の階層だけに書ける(下を参照)。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
 
@@ -517,7 +517,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 | `i` | 右のペインに入って入力する | 右のペインに入って入力する |
 | `q` | 管理用のセッションを離れ、直前の tmux セッションへ戻る | PROJECTS へ戻る |
 | `p` | 最後に選んだ親を開く。いなければ作る | 親の行ならその親に切り替える |
-| `n` | その Project で Claude Code(`orchestrator` の provider が codex なら Codex CLI)を新しく起動する | 同左 |
+| `n` | その Project で Claude Code か Codex CLI を新しく起動する。どちらにするかは、押した後に選ぶ | 同左 |
 | `x` | — | Claude Code セッションを、この画面で起動した窓ごと閉じる(それ以外の行ではペインを閉じる) |
 | `e` | Project の設定を直す | Note を `$EDITOR` で開く |
 | `r` | — | 終了したセッションを再開する |
@@ -542,11 +542,13 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 
 ### 新しく作る(`n`)
 
+- 押すと、左の一番下に `Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel` と出る。番号で決める。`Enter` は `(default)` の付いたほうで、`orchestrator` の provider が codex の Project では Codex、ほかでは Claude Code。`Esc` で取り消し。選んでいる間、ほかのキーは受けない
+- Codex を選んだときに `codex` が見つからなければ、`Codex CLI executable not found` と出て、何も起動しない
 - メインの中のサブフォルダを登録している場合、`Dir:  [1] . (root)  [2] client` のように起動場所が表示される。`1` はメインフォルダ。番号を押すと起動し、`Esc` で取り消す。
 - 選択肢がメインフォルダだけならそこで起動する。`(other)` ではホームディレクトリで起動する。
 - 窓は、`mw-<Project 名>` という tmux セッション(無ければ作る)に `new-window` で作る。`(other)` は `mw-other`。この名前を利用者が意識する必要はない
-- `n` は、その窓のシェルに `claude`(`default_model` があれば `--model <値>`)を打ち込む。前に `MEME_WORKFLOW_GUIDE=…`、後ろに `--append-system-prompt-file …` が付く([親への指示](#親への指示))。行の最後には、終わった窓を片付けるコマンド(`; python … shells.py …`)が付く
-- `orchestrator` の provider が codex の Project では、代わりに `codex -c 'tui.terminal_title=…'`(`orchestrator` の model があれば `--model <値>`)を打ち込む。場所の選び方、窓の置き場、`--add-dir`、片付けは同じ
+- Claude Code を選ぶと、その窓のシェルに `claude`(`default_model` があれば `--model <値>`)を打ち込む。前に `MEME_WORKFLOW_GUIDE=…`、後ろに `--append-system-prompt-file …` が付く([親への指示](#親への指示))。行の最後には、終わった窓を片付けるコマンド(`; python … shells.py …`)が付く
+- Codex を選ぶと、代わりに `codex -c 'tui.terminal_title=…'`(`orchestrator` の provider が codex で、model があれば `--model <値>`)を打ち込む。場所の選び方、窓の置き場、`--add-dir`、片付けは同じ
 - 作った窓は右に出て、そのまま中に入る。選んでいる行もその窓に移るので、NOTE にはその窓のもの(Claude Code が起動するまでは `No Claude Code session`)が出る。Claude Code が起動すると、同じ行がそのセッションになる
 - `r` も同じ仕組みで、元の作業ディレクトリの窓を作り、`claude --resume <セッション ID> …` を打ち込む。作業ディレクトリが分からない、または無くなっているセッションは再開しない
 - `mw-*` 以外の tmux セッションで動いている Claude Code も、ペインが分かれば同じように右に出せる

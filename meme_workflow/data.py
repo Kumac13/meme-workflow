@@ -913,6 +913,21 @@ def claude_command(project, cwd: str = "", model=None, prompt: str = "", session
             + (" --model " + shlex.quote(model) if model else "") + add_dir_args(project, cwd, skip))
 
 
+PRODUCTS = (("claude", "Claude Code"), ("codex", "Codex"))     # n で起動できるもの
+
+
+def product_parts(default: str) -> list:
+    """起動するものを選ぶ案内。例: ["[1] Claude Code (default)", "[2] Codex"]"""
+    return ["[%d] %s%s" % (i + 1, label, " (default)" if name == default else "") for i, (name, label) in enumerate(PRODUCTS)]
+
+
+def pick_product(default: str, ch) -> str:
+    """押されたキーに当たるもの。Enter は default。当たらなければ空。"""
+    if ch in ("\n", "\r"):
+        return default
+    return next((name for i, (name, _) in enumerate(PRODUCTS) if ch == str(i + 1)), "")
+
+
 MODEL_CHOICES = ("fable", "opus", "sonnet")     # f / R で選べるモデル。[1] は Project の既定
 
 

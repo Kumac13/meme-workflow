@@ -65,19 +65,19 @@ def inside_help(prefix: str = "prefix", server: bool = False) -> tuple:
             "%s then h/j/k/l: move, [: copy" % prefix, "C-j/C-k: next/prev project")
 
 
-def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", server: bool = False, new: str = "claude") -> tuple:
-    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、選んでいる行が server か。new は、n で起動するもの。"""
+def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", server: bool = False) -> tuple:
+    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、選んでいる行が server か。"""
     after = ("%s then t: tig, e: vim, s/v: shell" % prefix, "%s then h/j/k/l: move" % prefix)
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
     if level == PROJECTS:
-        return ("j/k: move", "Enter: sessions", "i: input", "n: new " + new,
+        return ("j/k: move", "Enter: sessions", "i: input", "n: new session",
                 "e: edit project", "N: new project") + after + toggles + (
             "q: leave", "J/K: scroll note", "C-j/C-k: next/prev project")
     if server:
         return ("j/k: move", "Enter/i: output", "x: stop", "r: start", "R: restart", "N: new project") + after + toggles + (
             "q: back to projects", "C-j/C-k: next/prev project")
-    return ("j/k: move", "Enter/i: input", "n: new " + new, "x: close", "e: edit note",
+    return ("j/k: move", "Enter/i: input", "n: new session", "x: close", "e: edit note",
             "r: resume", "f: fork", "R: rotate", "o: go there", "m: move project", "N: new project") + after + toggles + (
         "q: back to projects", "J/K: scroll note", "C-j/C-k: next/prev project")
 
@@ -711,8 +711,13 @@ def is_claude_process(pid: int) -> bool:
 
 
 def starts_codex(project) -> bool:
-    """n で起動するのが Codex CLI か。親の製品の設定(orchestrator の provider)に合わせる。"""
+    """Project の親の製品の設定(orchestrator の provider)が Codex か。"""
     return project is not None and project.orchestrator.get("provider") == "codex"
+
+
+def default_product(project) -> str:
+    """n の問いで、Enter で選ばれるもの。"""
+    return "codex" if starts_codex(project) else "claude"
 
 
 def codex_command(project, cwd: str = "", thread_id: str = "") -> str:
@@ -805,7 +810,7 @@ def field_order(values) -> list:
 
 
 NO_NOTE = "No note yet. Press e to create and edit it."
-NO_SESSIONS = "No sessions here. Press n to start Claude Code."
+NO_SESSIONS = "No sessions here. Press n to start Claude Code or Codex."
 
 
 JOB = "mw-job-"         # Worker を動かす tmux セッションの名前の先頭(workers.launch が付ける)
@@ -901,6 +906,7 @@ class Screen:
         self.homes = {}        # この画面で作ったペインの ID → Project の名前。Claude Code が無くても一覧に出す
         self.all_ended = False # 終了済みをすべて出す(偽なら Project ごとに直近の数件)
         self.plain = False     # Claude Code の無いペインも出す
+        self.starter = None    # n で起動するものを選んでいる間の Project の行
         self.picker = None     # ディレクトリを選んでいる間の (場所の名前, [(表示名, パス)], 選んだパスを受け取る関数)
         self.chooser = None    # vim で開くファイルを選んでいる間の [題, 名前の並び, 選んだ番号を受け取る関数, 選んでいる番号]
         self.side_of = ""      # 隣のペインを開こうとしている会話のペイン
@@ -1354,7 +1360,8 @@ class Screen:
         """OPEN_KEYS が押された。選んでいる会話の隣に、tig / vim / シェルを開く。"""
         requests = take_requests()
         asked = "Waiting for y or n" + (" to close" if self.confirm and self.confirm[0] != "server" else "")
-        for state, doing in ((self.confirm, asked), (self.picker, "Choosing a folder for a new session"),
+        for state, doing in ((self.confirm, asked), (self.starter, "Choosing what to start"),
+                             (self.picker, "Choosing a folder for a new session"),
                              (self.mover, "Choosing where to move a session"), (self.modeler, "Choosing a model"),
                              (self.adder, "Editing a project")):
             if state is not None:          # 画面の知らせの行は、その途中の問いに使っている
@@ -1508,7 +1515,9 @@ class Screen:
         width = w - 1
         current = self.current()
         on_server = current is not None and current.kind == "server"
-        if self.picker is not None:
+        if self.starter is not None:
+            help_lines = data.pack(["Start:"] + data.product_parts(default_product(self.starter.project)) + ["Esc: cancel"], width - 1)
+        elif self.picker is not None:
             help_lines = data.pack(["Dir:"] + data.picker_parts(self.picker[1]) + ["Esc: cancel"], width - 1)
         elif self.mover is not None:
             help_lines = data.pack(["Move to:"] + data.move_parts(self.mover[2]) + ["Esc: cancel"], width - 1)
@@ -1517,9 +1526,7 @@ class Screen:
         elif self.inside or self.level == PANE:
             help_lines = data.pack(inside_help(self.prefix, on_server), width - 1)
         else:
-            ws = self.group()[0]
-            new = "codex" if ws is not None and starts_codex(ws.project) else "claude"
-            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain, self.prefix, on_server, new), width - 1)
+            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain, self.prefix, on_server), width - 1)
         foot = len(help_lines) + 2
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
         list_h, note_h = data.split_heights(body_h)
@@ -1611,14 +1618,16 @@ class Screen:
             put(scr, y0, 1, self.message, curses.A_BOLD)
         put(scr, y0 + 1, 0, label, curses.A_REVERSE | curses.A_BOLD)
         where = ws.group if ws is not None and self.level != PROJECTS else ""
-        if self.picker is not None:
+        if self.starter is not None:
+            where = self.starter.group
+        elif self.picker is not None:
             where = self.picker[0]
         elif self.modeler is not None:
             where = "%s  >  %s" % (self.modeler[2], self.modeler[0])
         elif self.level == PANE and current is not None:
             where += "  >  " + data.item_parts(current)[0]
         put(scr, y0 + 1, len(label), " " + where)
-        choosing = self.picker is not None or self.mover is not None or self.modeler is not None
+        choosing = any(state is not None for state in (self.starter, self.picker, self.mover, self.modeler))
         for i, line in enumerate(help_lines):
             put(scr, y0 + 2 + i, 1, line, curses.A_BOLD if choosing else curses.A_DIM)
         scr.refresh()
@@ -1658,11 +1667,7 @@ class Screen:
         lines, plain = [], False
         if item is None:
             if self.ws is not None:
-                ws = self.group()[0]
-                text = NO_SESSIONS
-                if ws is not None and starts_codex(ws.project):
-                    text = text.replace("Claude Code", "Codex")
-                lines = data.wrap(text, text_w)
+                lines = data.wrap(NO_SESSIONS, text_w)
         elif row is None or row.provider == "codex":
             lines = ["No Claude Code session"]
         elif not row.has_note:
@@ -1741,22 +1746,42 @@ class Screen:
     # --- 新しく作る ---
 
     def start(self, ws) -> None:
-        """Project ws で新しい窓を作り、claude(親の製品が codex の Project では codex)を起動する。
+        """n: Project ws で新しく起動するもの(Claude Code か Codex)を選ばせる。"""
+        if ws is None:
+            self.message = "No project selected"
+        elif ws.group == data.SERVERS:
+            self.message = "Select a project to start Claude Code or Codex"
+        else:
+            self.starter = ws
+
+    def handle_starter(self, ch) -> None:
+        """起動するものを選んでいる間のキー。番号で決める。Enter で Project の既定。Esc で取り消す。ほかのキーは受けない。"""
+        ws = self.starter
+        if ch == "\x1b":
+            self.starter = None
+            self.message = "Cancelled"
+            return
+        name = data.pick_product(default_product(ws.project), "\n" if ch == curses.KEY_ENTER else ch)
+        if not name:
+            return
+        self.starter = None
+        if name == "codex" and not shutil.which("codex"):
+            self.message = "Codex CLI executable not found"
+            return
+        self.message = ""
+        self.start_product(ws, name)
+
+    def start_product(self, ws, name: str) -> None:
+        """Project ws で新しい窓を作り、claude か codex を起動する。
 
         root の下の subdirs があれば、先にディレクトリを選ばせる。
 
         コマンドは起動する場所が決まってから作る(Project の範囲のうち、その場所の外を --add-dir で渡すため)。
         """
-        if ws is None:
-            self.message = "No project selected"
-            return
-        if ws.group == data.SERVERS:
-            self.message = "Select a project to start Claude Code"
-            return
         dirs = data.project_dirs(ws.project)
 
         def launch(cwd):
-            if starts_codex(ws.project):
+            if name == "codex":
                 self.launch(ws.group, cwd, codex_command(ws.project, cwd), "Codex")
             else:
                 self.launch(ws.group, cwd, data.claude_command(ws.project, cwd))
@@ -2081,7 +2106,7 @@ class Screen:
 
     def asking(self) -> bool:
         """知らせの行を、問いや入力の案内に使っているか。"""
-        return any(state is not None for state in (self.confirm, self.picker, self.mover, self.modeler, self.adder, self.chooser))
+        return any(state is not None for state in (self.confirm, self.starter, self.picker, self.mover, self.modeler, self.adder, self.chooser))
 
     def hear(self) -> None:
         """裏で server を止め終わったか、止められなかった知らせを出す。問いの途中なら、済むまで待つ。"""
@@ -2140,8 +2165,7 @@ class Screen:
             if data.default_child(children) is not None:
                 self.level = SESSIONS
             else:
-                self.message = "No sessions in %s. Press n to start %s" % (
-                    ws.group, "Codex" if starts_codex(ws.project) else "Claude Code")
+                self.message = "No sessions in %s. Press n to start Claude Code or Codex" % ws.group
         elif ch == "e":
             self.start_edit(ws)
         elif ch in ("x", "o", "r", "m", "f", "R"):
@@ -2280,6 +2304,9 @@ class Screen:
                 self.handle_chooser(ch)
                 if ch not in (NEXT_KEY, PREV_KEY):       # 隣の Project へ移るキーは、選ぶのをやめて、下でいつもどおり動く
                     continue
+            if self.starter is not None:
+                self.handle_starter(ch)
+                continue
             if self.picker is not None:
                 self.handle_picker(ch)
                 continue

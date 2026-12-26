@@ -580,24 +580,24 @@ class OriginalScreen(unittest.TestCase):
         self.assertIn("project: renamed", data.note_path(self.sid).read_text())
 
     def test_picker_cancel_and_provider_arguments(self):
-        self.assertIn("Dir:", self.press("n"))
+        self.assertIn("Dir:", self.press("n", "1"))
         self.press("9", "s", "\x1b")
         self.launch.assert_not_called()
         self.press("s", "2")                                # 素の s は、何もしない
         self.launch.assert_not_called()
         self.assertIsNone(self.screen.picker)
-        self.press("n", "2")
+        self.press("n", "1", "2")
         self.assertEqual(self.launch.call_args.args[:2], ("main", str(self.main / "src")))
-        self.press("n", "1")
+        self.press("n", "\n", "1")
         self.assertEqual(shlex.split(self.launch.call_args.args[-1]),
                          ["MEME_WORKFLOW_GUIDE=" + data.guide_env()["MEME_WORKFLOW_GUIDE"], "claude", *data.guide_args(),
                           "--model", "demo", "--add-dir", str(self.home / "shared repo")])
-        self.press("G", "n")
+        self.press("G", "n", "\n")
         self.launch.assert_called_with("other", str(self.home / "other"), data.claude_command(None))
 
     def test_unregistered_home_and_new_from_other(self):
         self.config.unlink()
-        self.press("n")
+        self.press("n", "\n")
         self.launch.assert_called_once_with(data.OTHER, str(self.home), data.claude_command(None))
         self.assertIn("~/main_", self.press("\n", "N"))
 

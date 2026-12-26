@@ -838,7 +838,11 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False):
     for task in tasks.values():
         if task.parent and task.parent not in live:
             launchers[task.parent] = launchers.get(task.parent) or task.state in ("starting", "running", "stopping")
-    rows = data.add_codex(rows, codex_threads.load([p for p in panes if p.pane_id not in live], launchers))
+    found = codex_threads.load([p for p in panes if p.pane_id not in live], launchers)
+    for row in found:
+        if row.pane in managed:        # Codex の親は、cwd に関わらず、開いた Project に出す
+            row.project = managed[row.pane]["project"]
+    rows = data.add_codex(rows, found)
     items = data.build_items(panes, rows, projects, keep, all_ended, plain, tasks, served)
     return items, rows, (managed, parents, unread), jobs, error
 
@@ -2147,7 +2151,7 @@ class Screen:
             return
         row = item.row
         pane = item.pane
-        if self.management(item) and ch == "r" and row and row.state == "ended":
+        if self.management(item) and ch == "r" and row and (row.state == "ended" or (row.provider == "codex" and pane is None)):
             self.parent(self.group()[0], item)
             return
         if row is None:

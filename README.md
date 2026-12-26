@@ -75,9 +75,16 @@ run-shell "~/.local/bin/meme-workflow"
 別の親を開くときは `--new`、話題を結び付けるときは `--context ID` を付ける。
 親は、Project の窓のシェルに `MEME_WORKFLOW_PARENT_ID=… claude --session-id …`(再開時は `--resume …`)を打ち込んで起動する。シェルで `claude` を関数にしていれば、それを通る。Claude Code が終わると、[窓も閉じる](#claude-code-が終わった窓)。
 
+**Codex CLI** を親にするときは、Project の `orchestrator` に `"provider": "codex"` を書いて **p** を押すか、`meme-workflow parent open --project demo --provider codex` を実行する。置き場と記録は Claude Code の親と同じで、違うのは次の点。
+
+- 打ち込む行は `MEME_WORKFLOW_PARENT_ID=… codex -c 'tui.terminal_title=…'`(再開時は `codex resume <ID> -c …`)。`-c` を付けた Codex は共有のデーモンを使わず、窓を閉じると作業も止まる
+- 会話の ID は Codex が決めるので、題に出るまでの間、応答の `provider_id` は null になる
+- 話題は親の記録にだけ残し、Note は作らない
+- `p` は、`orchestrator` の provider の親だけから、最後に選んだものを開く
+
 ### 親への指示
 
-親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker には渡さない。
+親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker と Codex には渡さない(Codex の親は skill に従う)。
 再開(`r` と、前の親を開き直す `p`)では、Claude Code が会話の最初に記録したシステムプロンプトを使い続けるので、引数の指示は届かない。その分と、手で起動したセッションには、[hook](#任意の-hook) が1回だけ渡す。
 
 ### 担当が終わったとき

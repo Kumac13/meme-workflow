@@ -368,4 +368,4 @@ input()
 
     def test_codex_alternative(self):
         response = self.cli("parent", "open", "--project", "demo", "--provider", "codex", status=1)
-        self.assertIn("Codex Desktop", response["message"])
+        self.assertIn("Codex CLI executable not found", response["message"])

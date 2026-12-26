@@ -1,4 +1,5 @@
 """Codex の会話の行。DB は一時フォルダに作った sqlite、tmux と open は偽物を使う。"""
+import argparse
 from contextlib import closing
 import json
 import os
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 import test_original_tui
 import test_wake
-from meme_workflow import codex_threads, data, notice, store, tui, wake
+from meme_workflow import codex_threads, data, journal, notice, sessions, store, tui, wake
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 REFUSED = "Not a Claude Code session"
@@ -248,6 +249,23 @@ class Codex(unittest.TestCase):
                     wait.assert_called_once_with([12])
         self.tmux.assert_any_call("if-shell", "-F", "-t", "%5", "#{m:started*,#{@mw_pane}}", "set-option -p -t %5 @mw_pane 'closing'")
 
+    def test_parent_opened_in_codex(self):
+        self.thread(CLI, name="Fix", cwd="elsewhere")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO parents(id,project_id,provider_id,cwd,pane,selected,state,provider) "
+                       "VALUES('p','p',?,?,'%5',1,'idle','codex')", (CLI, str(self.main)))
+        self.pane(CLI + " | Ready")
+        with patch.object(sessions, "tmux", side_effect=lambda *a: "p|codex|%s | Ready\n" % CLI if "%5" in a else "%7 d7\n"):
+            self.assertEqual((self.only().group, self.only().key), ("main", ("pane", "%5")))    # 開いた Project に出す
+            self.assertRegex(self.press(), r"(?m)^   Parent Fix +Codex  waiting ")
+        self.panes[:] = [p for p in self.panes if p.pane_id != "%5"]
+        self.select()
+        with patch.object(sessions, "open_parent", return_value=dict(pane="%5")) as reopen:
+            self.press("r")                                     # 親の記録ごと開き直す
+            self.assertEqual(reopen.call_args.kwargs, dict(parent_id="p"))
+        self.launch.assert_not_called()
+
     def test_desktop_is_neither_closed_nor_resumed(self):
         self.thread(APP, name="Chat", originator="Codex Desktop")
         self.delegate(("%7", "running", APP, "Work", False))
@@ -298,6 +316,124 @@ class Codex(unittest.TestCase):
             with patch.dict(os.environ, env):
                 self.assertEqual(wake.caller(), sid)
                 self.assertEqual(wake.caller(CHILD), CHILD)
+
+
+class Parent(test_wake.Case):
+    """親を Codex で開く。tmux の答えは偽物で、ペインの題を差し替えて進める。"""
+
+    def setUp(self):
+        super().setUp()
+        (self.home / "bin").mkdir()
+        for name in ("codex", "claude"):
+            (self.home / "bin" / name).symlink_to("/usr/bin/true")
+        self.locks = self.home / "codex/thread-writer-locks"
+        self.locks.mkdir(parents=True)
+        self.configure()
+        self.opened, self.marks, self.pane = [], {}, ("zsh", "host")
+        self.patch(patch.object(tui, "open_window", self.open_window))
+        self.patch(patch.object(sessions, "tmux", self.tmux))
+        self.patch(patch.object(sessions, "tmux_ok", self.mark))
+        self.patch(patch.object(wake, "ensure"))
+        self.db = self.connect()
+
+    def configure(self, **orchestrator):
+        (self.home / "projects.json").write_text(json.dumps({"projects": [
+            dict(name="demo", root=str(self.root), subdirs=["sub", "/x y"], orchestrator=orchestrator)]}))
+
+    def open_window(self, group, cwd, command="", product=""):
+        self.opened.append((group, cwd, command, product))
+        self.pane = ("zsh", "host")
+        return "%%%d" % (10 + len(self.opened))
+
+    def mark(self, *args):
+        self.marks[args[3], args[4]] = args[5]
+        return True
+
+    def tmux(self, *args):
+        pane = args[args.index("-t") + 1] if "-t" in args else ""
+        if (pane, "@mw_parent") not in self.marks or pane != "%%%d" % (10 + len(self.opened)):
+            return ""
+        values = {"#{@mw_parent}": self.marks[pane, "@mw_parent"], "#{@mw_parent_at}": self.marks[pane, "@mw_parent_at"],
+                  "#{pane_pid}": "7", "#{pane_current_command}": self.pane[0], "#{pane_title}": self.pane[1]}
+        return "|".join(values[name] for name in args[-1].split("|")) + "\n"
+
+    def shown(self, sid, state="Ready"):
+        """codex が起動して、題に会話の ID を出した。"""
+        (self.locks / (sid + ".lock")).touch()
+        self.pane = ("codex", "%s... | %s" % (sid[:29], state))
+
+    def saved(self):
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS threads(id TEXT)")
+            db.execute("INSERT INTO threads VALUES(?)", (CLI,))
+
+    def state(self):
+        row, = self.db.execute("SELECT * FROM parents WHERE provider='codex'")
+        row = sessions.refresh(self.db, row, {})
+        return row["state"], row["provider_id"], row["pane"]
+
+    def test_open_and_record(self):
+        self.db.execute("INSERT INTO contexts(id,project_id,title) VALUES('c',?,'話題')", (store.project(self.db, "demo")["id"],))
+        parent = sessions.open_parent(self.db, "demo", "c", provider="codex", model="gpt")
+        self.assertEqual(self.opened, [("demo", str(self.root), "MEME_WORKFLOW_PARENT_ID=%s MEME_WORKFLOW_CLAUDE_HOME=%s "
+                                        "codex -c '%s' --model gpt --add-dir '/x y'" % (parent["id"], self.home, TITLE), "Codex")])
+        self.assertEqual((parent["provider"], parent["provider_id"], parent["state"], parent["context_id"], parent["pane"]),
+                         ("codex", None, "starting", "c", "%11"))
+        self.assertEqual(self.state(), ("starting", None, "%11"))       # まだシェルが前にいる
+        self.shown(CLI)
+        self.assertEqual(self.state(), ("idle", CLI, "%11"))            # 最初の発言の前でも ID が分かる
+        self.assertEqual(self.db.execute("SELECT provider_id FROM parents").fetchone()[0], CLI)
+        self.shown(CLI, "Working")
+        self.assertEqual(self.state()[0], "busy")
+        again = sessions.open_parent(self.db, "demo", provider="codex")
+        self.assertEqual((again["pane"], again["id"], again["context_id"], len(self.opened)), ("%11", parent["id"], "c", 1))
+        self.assertEqual(list((self.home / "session-notes").glob("*")) if (self.home / "session-notes").exists() else [], [])
+        with patch.dict(os.environ, MEME_WORKFLOW_PARENT_ID=parent["id"]):
+            current = journal.projects(self.db, argparse.Namespace(action="current"))
+        self.assertEqual((current["name"], current["context_id"]), ("demo", "c"))
+
+    def test_reopen(self):
+        parent = sessions.open_parent(self.db, "demo", provider="codex")
+        self.shown(CLI)
+        self.state()
+        self.pane = ("zsh", self.pane[1])                               # 終わった後も題は残る
+        self.assertEqual(self.state(), ("ended", CLI, None))
+        self.assertEqual(sessions.open_parent(self.db, "demo", provider="codex")["provider_id"], None)
+        self.assertNotIn(" resume ", self.opened[-1][2])                # 一度も発言していない会話は再開できない
+        self.shown(CLI)
+        self.state()
+        self.saved()
+        self.pane = ("zsh", self.pane[1])
+        again = sessions.open_parent(self.db, "demo", provider="codex")
+        self.assertIn("codex resume %s -c " % CLI, self.opened[-1][2])
+        self.assertEqual((again["id"], again["provider_id"], self.state()[:2]), (parent["id"], CLI, ("starting", CLI)))
+        wake.ensure.assert_called_with(CLI)
+        self.shown(APP)                                                 # 中で別の会話に移った
+        self.assertEqual(self.state()[:2], ("idle", APP))
+
+    def test_provider_of_the_project(self):
+        self.configure(provider="codex", model="gpt")
+        parent = sessions.open_parent(self.db, "demo")
+        self.assertEqual((parent["provider"], parent["model"]), ("codex", "gpt"))
+        claude = sessions.open_parent(self.db, "demo", provider="claude")
+        self.assertEqual((claude["provider"], claude["model"], self.opened[-1][3]), ("claude", "", ""))
+        self.assertIn(" claude --session-id %s " % claude["provider_id"], self.opened[-1][2])
+        # 後から Claude Code の親を選んでいても、設定の製品の親を開く。親を指定すれば、その親の製品で開く
+        self.assertEqual(sessions.open_parent(self.db, "demo")["id"], parent["id"])
+        self.assertEqual(sessions.open_parent(self.db, "demo", parent_id=claude["id"])["id"], claude["id"])
+        self.assertEqual(sessions.open_parent(self.db, "demo", provider="codex", parent_id=claude["id"])["id"], parent["id"])
+        self.configure(provider="other")
+        with self.assertRaises(store.Error):
+            sessions.open_parent(self.db, "demo", new=True)
+
+    def test_old_records_are_claude(self):
+        claude = sessions.open_parent(self.db, "demo")
+        self.db.execute("ALTER TABLE parents DROP COLUMN provider")
+        before = [tuple(r) for r in self.db.execute("SELECT * FROM parents")]
+        db = self.connect()
+        self.assertEqual([tuple(r)[:-1] for r in db.execute("SELECT * FROM parents")], before)
+        self.assertEqual(sessions.refresh(db, db.execute("SELECT * FROM parents").fetchone(), {})["provider"], "claude")
+        self.assertEqual(sessions.open_parent(db, "demo")["id"], claude["id"])
 
 
 class Queue(test_wake.Case):

@@ -47,6 +47,18 @@ def exists(thread_id: str) -> bool:
         return False
 
 
+def full_id(prefix: str) -> str:
+    """題に出る先頭だけの ID から、会話の ID。最初の発言の前は、Codex が会話ごとに作るロックの名前から取る。決まらなければ空。"""
+    if len(prefix) == 36:
+        return prefix
+    try:
+        found = [r[0] for r in query(STATE_DB, "SELECT id FROM threads WHERE id>=? AND id<?", (prefix, prefix + "g"))]
+    except (OSError, sqlite3.Error):
+        found = []
+    found = found or [path.stem for path in (home() / "thread-writer-locks").glob(prefix + "*.lock")]
+    return found[0] if len(found) == 1 else ""
+
+
 def read_threads(prefixes, ids) -> list:
     """ID の先頭が prefixes のどれかか、ID が ids のどれかの会話。自動審査などの子も含む。"""
     where = ["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids)

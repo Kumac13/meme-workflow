@@ -254,8 +254,12 @@ def ensure(session_id):
 
 
 def caller(explicit=None):
-    """このコマンドを呼んだ親のセッション ID。Claude Code は Bash に CLAUDE_CODE_SESSION_ID を渡す。"""
-    value = explicit or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+    """このコマンドを呼んだ親のセッション ID。Claude Code は Bash に CLAUDE_CODE_SESSION_ID を渡す。
+
+    Codex は、実行するコマンドに CODEX_SESSION_ID(根元の会話)と CODEX_THREAD_ID(いまの会話)を渡す。
+    """
+    names = ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID")
+    value = explicit or next(filter(None, map(os.environ.get, names)), None)
     if value and not data.SESSION_ID_RE.match(value):
         if explicit:
             raise store.Error("invalid", "Invalid parent session ID")

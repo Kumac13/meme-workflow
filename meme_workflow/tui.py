@@ -29,7 +29,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import checkouts, data, servers, sessions, shells, store, wake, workers
+from . import checkouts, codex_threads, data, servers, sessions, shells, store, wake, workers
 
 MANAGER = "meme-workflow"
 # 管理用のセッションの作り(ペインの並びと置き場)の版。違う版で作られていたら作り直す。
@@ -708,6 +708,14 @@ def is_claude_process(pid: int) -> bool:
     return os.path.basename(out.stdout.strip()) == "claude"
 
 
+def open_desktop(thread_id: str) -> bool:
+    """Codex Desktop で、その会話を開く。"""
+    try:
+        return subprocess.run(["open", "codex://threads/" + thread_id], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def close_session(row) -> bool:
     """セッションのプロセスに終了シグナルを送る。"""
     if not is_claude_process(row.pid):
@@ -798,8 +806,14 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False):
     jobs = {k for k, _ in launched} | {p.pane_id for p in panes if p.session.startswith(JOB)}
     rows = [r for r in rows if r.pane in tasks or not (r.pane in jobs or r.session_id in talks)]
     keep = dict(keep or {}, **{k: v["project"] for k, v in managed.items()})
-    items = data.build_items([p for p in panes if p.pane_id not in jobs], rows, projects, keep, all_ended, plain, tasks,
-                             served)
+    panes = [p for p in panes if p.pane_id not in jobs]
+    live = {key for r in rows if r.state != "ended" for key in (r.pane, r.session_id)}
+    launchers = {}                 # 担当を起動した会話のうち、稼働中の Claude Code ではないもの → 担当が動いているか
+    for task in tasks.values():
+        if task.parent and task.parent not in live:
+            launchers[task.parent] = launchers.get(task.parent) or task.state in ("starting", "running", "stopping")
+    rows = data.add_codex(rows, codex_threads.load([p for p in panes if p.pane_id not in live], launchers))
+    items = data.build_items(panes, rows, projects, keep, all_ended, plain, tasks, served)
     return items, rows, (managed, parents, unread), jobs, error
 
 
@@ -1594,7 +1608,7 @@ class Screen:
         if item is None:
             if self.ws is not None:
                 lines = data.wrap(NO_SESSIONS, text_w)
-        elif row is None:
+        elif row is None or row.provider == "codex":
             lines = ["No Claude Code session"]
         elif not row.has_note:
             lines = [NO_NOTE] if data.text_width(NO_NOTE) <= text_w else [
@@ -2116,9 +2130,14 @@ class Screen:
                 self.leave(pane.pane_id)
             elif ch in ("e", "r", "m", "f", "R"):
                 self.message = "Not a Claude Code session"
+        elif row.provider == "codex" and ch in ("x", "e", "r", "m", "f", "R"):
+            self.message = "Not a Claude Code session"
         elif ch in ("\n", "\r", "i") or ch == curses.KEY_ENTER:
             if row.state == "ended":
                 self.message = "Session has ended. Press r to resume"
+            elif pane is None and row.desktop:
+                if not open_desktop(row.session_id):
+                    self.message = "Could not open the session"
             elif pane is None:
                 self.message = "This session is not in a tmux pane"
             else:

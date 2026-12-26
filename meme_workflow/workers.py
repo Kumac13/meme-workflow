@@ -77,7 +77,7 @@ def register(subparsers):
             p.add_argument("--model")
             p.add_argument("--provider", choices=providers.ADAPTERS)
             p.add_argument("--mode", choices=["read-only", "inspect", "edit"], default="read-only")
-        p.add_argument("--parent-session", help="session to wake (default: CLAUDE_CODE_SESSION_ID)")
+        p.add_argument("--parent-session", help="session to wake (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
         p.add_argument("dispatch_id")

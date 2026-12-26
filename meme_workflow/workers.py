@@ -40,6 +40,8 @@ ACTIVE = ("starting", "running", "stopping", "unknown")
 PARENT_ONLY_MODELS = ("fable", "astra")
 # モデルの指定が無いときに Worker に使うモデル。無い製品は、その CLI の既定のモデルで動く
 DEFAULT_MODELS = {"claude": "opus"}
+# 1つの親が同時に動かせる担当の数。projects.json の一番上の階層の worker.max_parallel で変えられる
+MAX_PARALLEL = 5
 # 失敗したときに、親が次に何をすればよいか
 HINTS = {
     "authentication": "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、projects.json の "
@@ -325,9 +327,8 @@ def reserve(db, args, prompt, parent_session=None):
         model = model or (settings.get("model") if name == default else None) or DEFAULT_MODELS.get(name)
     if isinstance(model, str) and any(word in model.lower() for word in PARENT_ONLY_MODELS):
         raise Error("invalid", "Workers do not run on fable or astra. Choose another model")
-    limit = settings.get("max_parallel")        # 無ければ上限なし
-    if (not isinstance(name, str) or name not in providers.ADAPTERS
-            or (limit is not None and (type(limit) is not int or limit < 1))):
+    limit = settings.get("max_parallel", MAX_PARALLEL)
+    if not isinstance(name, str) or name not in providers.ADAPTERS or type(limit) is not int or limit < 1:
         raise Error("invalid", "Invalid provider or max_parallel")
     if model is not None and (not isinstance(model, str) or model.startswith("-")):
         raise Error("invalid", "Invalid model")
@@ -354,8 +355,9 @@ def reserve(db, args, prompt, parent_session=None):
                 raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
         if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
             raise Error("conflict", "Checkout already has an editor", True)
-        if limit is not None and sum(r["project_id"] == project["id"] for r in active) >= limit:
-            raise Error("busy", "Project parallel limit reached", True)
+        # 親が分からない起動は、どの親の数にも入れられないので止めない
+        if parent_session and sum(r["parent_session"] == parent_session for r in active) >= limit:
+            raise Error("busy", "Parent session parallel limit reached", True)
         if not worker_id:
             worker_id = str(uuid.uuid4())
             db.execute("""INSERT INTO workers(id,context_id,project_id,cwd,provider,mode,model)

@@ -706,6 +706,8 @@ def load_projects(path=None):
             warnings.append('projects.json: duplicate name "%s", skipped' % name)
             continue
         seen.add(name)
+        own = e["worker"] if isinstance(e.get("worker"), dict) else {}
+        own = {k: v for k, v in own.items() if k != "max_parallel"}     # 親ごとの上限なので、Project では変えられない
         subdirs = e.get("subdirs")
         subdirs = [s.strip() for s in subdirs if isinstance(s, str) and s.strip()] if isinstance(subdirs, list) else []
         if not os.path.isdir(root):
@@ -714,7 +716,7 @@ def load_projects(path=None):
         warnings += wrong
         projects.append(Project(name=name, root=root, subdirs=subdirs, servers=servers,
                                 orchestrator=e["orchestrator"] if isinstance(e.get("orchestrator"), dict) else {},
-                                worker=dict(shared, **(e["worker"] if isinstance(e.get("worker"), dict) else {})),
+                                worker=dict(shared, **own),
                                 default_model=str(e.get("default_model") or "").strip(),
                                 description=str(e.get("description") or "").strip()))
     return projects, warnings

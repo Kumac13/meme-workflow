@@ -26,6 +26,9 @@ def preamble(row, title):
         lines.append("- ファイルは変更しない。")
     if row["mode"] in adapter.TOOL_HINTS:
         lines.append("- " + adapter.TOOL_HINTS[row["mode"]])
+    if row["mode"] != "read-only":                             # コマンドを実行できる mode
+        lines.append("- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。"
+                     "報告には、実行したコマンドと結果の要約行(件数、OK / 失敗)を書く。")
     if can_report:
         lines += [
             "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",

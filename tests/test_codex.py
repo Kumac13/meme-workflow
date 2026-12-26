@@ -29,8 +29,26 @@ class Case(unittest.TestCase):
         test_original_tui.OriginalScreen.setUp(self)
         self.codex = self.home / "codex"
         self.codex.mkdir()
+        self.replace(codex_threads, "_links", new={})
+        self.replace(codex_threads, "_locks", new=(float("-inf"), ({}, set(), set())))
+        self.output = self.replace(codex_threads, "output", side_effect=self.answer)
+        self.clock = self.replace(codex_threads.time, "monotonic", return_value=1000)
+        self.held = {}          # pid → (端末, 開いているロックの ID)。lsof と ps の偽の答え
         self.thread(PAST, name="Past")
         self.thread(CHILD, name="Review by guardian", source='{"subagent":{"other":"guardian"}}', kind="guardian_review")
+
+    def answer(self, command, *args):
+        if command == "ps":
+            return "".join("%5s %s\n" % (pid, tty) for pid, (tty, _) in self.held.items())
+        self.assertIn(str(self.codex / "thread-writer-locks"), args)
+        return "".join("p%s\n" % pid + "".join("f5\nn/x/%s.lock\n" % sid for sid in ids) for pid, (_, ids) in self.held.items())
+
+    def later(self):
+        self.clock.return_value += codex_threads.LOOK_EVERY
+
+    def lock(self, sid):
+        (self.codex / "thread-writer-locks").mkdir(exist_ok=True)
+        (self.codex / "thread-writer-locks" / (sid + ".lock")).touch()
 
     def db(self, name, *statements):
         with closing(sqlite3.connect(self.codex / name)) as db, db:
@@ -57,6 +75,10 @@ class Case(unittest.TestCase):
     def only(self):
         item, = self.items()
         return item
+
+    def select(self):
+        self.screen.reload()
+        self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, self.only().key
 
 
 class Codex(Case):
@@ -102,6 +124,7 @@ class Codex(Case):
     def test_other_titles_are_not_conversations(self):
         self.thread(CLI)
         for title, command in ((CLI[:29] + "... | Ready", "zsh"),       # 強制終了した後に残った題
+                               (CLI[:29] + "... | Working ⠴", "vim"),   # そのペインで、ほかのプログラムを動かした
                                ("Fix the build | main", "codex"), (CLI[:20], "codex"), ("f" + CLI, "codex"),
                                (CHILD[:29] + "... | Working", "codex")):  # 自動審査の子
             with self.subTest(title):
@@ -122,6 +145,47 @@ class Codex(Case):
         self.assertEqual(self.items(), [])                      # 担当が一覧から消えれば、親も消える
         self.screen.all_ended = True
         self.assertEqual(self.only().row.shown_state, "idle")
+
+    def test_parent_stays_while_it_is_open(self):
+        self.thread(APP, name="Chat", cwd="Documents/Codex/x", originator="Codex Desktop", turns=["completed"])
+        self.delegate(("%7", "running", APP, "Work", False))
+        self.lock(APP)
+        self.held = {"91": ("??", [APP])}                       # Desktop が開いている
+        self.assertEqual(self.only().row.shown_state, "waiting")
+        self.set_state("%7", "succeeded")
+        item = self.only()
+        self.assertEqual((item.group, item.pane, item.row.shown_state), ("main", None, "idle"))
+        self.assertFalse(any("Work" in row for row in self.listed()))
+        self.select()
+        with patch.object(tui, "open_desktop", return_value=True) as opening:
+            self.press("\n")                                    # 担当が終わった後も、親へ行ける
+            opening.assert_called_once_with(APP)
+        self.panes[:] = [p for p in self.panes if p.pane_id != "%7"]
+        self.replace(tui.sessions, "tmux", return_value="")     # 担当のペインが片付いた後も
+        self.assertEqual(self.only().group, "main")
+
+        calls = self.output.call_count
+        self.held = {}                                          # 閉じた。ロックのファイルは残っている
+        self.assertEqual(self.only().row.session_id, APP)
+        self.assertEqual(self.output.call_count, calls)         # 続けては調べない
+        self.later()
+        self.assertEqual(self.items(), [])
+        self.screen.all_ended = True
+        self.assertEqual(self.only().row.title, "Chat")         # 閉じた会話は h のときだけ
+        self.screen.all_ended = False
+        (self.codex / "thread-writer-locks" / (APP + ".lock")).unlink()
+        calls = self.output.call_count
+        self.later()
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.output.call_count, calls)         # ロックのファイルが無ければ、調べるまでもない
+
+    def test_finished_parent_in_a_pane_stays_in_the_project_of_its_workers(self):
+        self.thread(CLI, name="Fix", cwd="other")
+        self.pane(CLI + " | Ready")
+        self.panes[-1].path = str(self.home / "other")
+        self.delegate(("%7", "succeeded", CLI, "Work", False))
+        self.assertEqual([(i.group, i.pane.pane_id) for i in self.items()], [("main", "%5"), ("other", "%5")])
+        self.output.assert_not_called()                         # ペインにあれば、ロックは調べない
 
     def test_parent_row_in_each_project(self):
         self.thread(CLI, cwd="other")
@@ -214,10 +278,6 @@ class Codex(Case):
             close.assert_not_called()
             edit.assert_not_called()
         self.launch.assert_not_called()
-
-    def select(self):
-        self.screen.reload()
-        self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, self.only().key
 
     def test_resume(self):
         self.thread(CLI, name="Fix", cwd="main/src")
@@ -350,24 +410,10 @@ class DefaultTitle(Case):
 
     def setUp(self):
         super().setUp()
-        self.replace(codex_threads, "_links", new={})
-        self.replace(codex_threads, "_checked", new=float("-inf"))
         self.replace(codex_threads, "tmux", side_effect=lambda *args: "\n".join(
             "%s /dev/ttys0%s" % (p.pane_id, p.pane_id[1:]) for p in self.panes))
-        self.output = self.replace(codex_threads, "output", side_effect=self.answer)
-        self.clock = self.replace(codex_threads.time, "monotonic", return_value=1000)
         (self.codex / "app-server-daemon").mkdir()
         (self.codex / "app-server-daemon/daemon.pid").write_text('{"pid": 90}')
-        self.held = {}          # pid → (端末, 開いているロックの ID)
-
-    def answer(self, command, *args):
-        if command == "ps":
-            return "".join("%5s %s\n" % (pid, tty) for pid, (tty, _) in self.held.items())
-        self.assertIn(str(self.codex / "thread-writer-locks"), args)
-        return "".join("p%s\n" % pid + "".join("f5\nn/x/%s.lock\n" % sid for sid in ids) for pid, (_, ids) in self.held.items())
-
-    def later(self):
-        self.clock.return_value += codex_threads.LINK_EVERY
 
     def linked(self):
         return {c.pane.pane_id: c.row.session_id for c in self.items() if c.pane is not None}
@@ -391,6 +437,36 @@ class DefaultTitle(Case):
         self.assertRegex(self.press(), r"(?m)^   Fix the build +Codex  waiting.*\n   └ Work +running$")
         self.press("\n")
         self.screen.slot.show.assert_called_with("%5")
+
+    def test_parent_with_the_default_title(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.held = {"90": ("??", [CLI])}
+        self.pane("Fix | main")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        for state, shown in (("running", "waiting"), ("succeeded", "idle")):
+            self.set_state("%7", state)
+            item = self.only()
+            self.assertEqual((item.key, item.row.shown_state), (("pane", "%5"), shown))
+            self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, item.key
+            self.assertNotIn("not in a tmux pane", self.press("\n"))
+            self.screen.slot.show.assert_called_with("%5")
+        self.pane("main")                                       # /new の後。前の会話は、デーモンが開いている間だけ残る
+        self.assertEqual((self.only().pane, self.only().row.session_id), (None, CLI))
+
+    def test_resume_through_the_daemon_that_still_holds_it(self):
+        self.thread(CLI, name="Fix")
+        self.lock(CLI)
+        self.held = {"90": ("??", [CLI])}
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.select()
+        self.replace(wake, "ensure")
+        self.press("r")
+        self.launch.assert_called_once_with("main", str(self.main), "codex resume " + CLI, "Codex")
+        self.launch.reset_mock()
+        self.held = {}
+        self.press("r")
+        self.assertIn("codex resume %s -c " % CLI, self.launch.call_args.args[2])
 
     def test_long_name_and_repository_root(self):
         long = "とても長い名前で | 縦棒も入る。" * 4

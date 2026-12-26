@@ -719,7 +719,10 @@ def codex_command(project, cwd: str = "", thread_id: str = "") -> str:
     """Project で Codex CLI を起動するコマンド。thread_id があれば、その会話を再開する。
 
     新しい会話のモデルは orchestrator の model。default_model は Claude Code のものなので使わない。
+    共有のデーモンがまだ持っている会話は、-c を付けると読むだけになるので、何も付けずにデーモンにつなぐ。
     """
+    if thread_id and codex_threads.shared(thread_id):
+        return shlex.join(["codex", "resume", thread_id])
     model = str(project.orchestrator.get("model") or "") if starts_codex(project) and not thread_id else ""
     return shlex.join(codex.parent_argv(thread_id, model, data.add_dirs(project, cwd)))
 
@@ -816,13 +819,14 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False):
     sides = side_panes()[1]        # 会話の隣に開いたペイン。行にしない
     panes = [p for p in panes if p.pane_id not in sides]
     rows = [r for r in rows if r.pane not in sides]
-    managed, parents, unread, talks, error = {}, {}, {}, set(), ""
+    managed, parents, unread, talks, past, error = {}, {}, {}, set(), {}, ""
     try:
         if (store.state_dir() / "workflow.db").is_file():
             with closing(store.connect()) as db:
                 talks = {r[0] for r in db.execute("SELECT provider_id FROM workers "
                                                   "WHERE provider='claude' AND provider_id IS NOT NULL")}
                 managed, parents, unread = sessions.dashboard(db, projects, rows)
+                past = sessions.launchers(db, projects)
     except (OSError, sqlite3.Error, store.Error) as exc:
         error = str(exc)
     try:
@@ -847,7 +851,8 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False):
     for task in tasks.values():
         if task.parent and task.parent not in live:
             launchers[task.parent] = launchers.get(task.parent) or task.state in ("starting", "running", "stopping")
-    found = codex_threads.load([p for p in panes if p.pane_id not in live], launchers)
+    found = codex_threads.load([p for p in panes if p.pane_id not in live], launchers,
+                               {sid: names for sid, names in past.items() if sid not in live}, all_ended)
     for row in found:
         if row.pane in managed:        # Codex の親は、cwd に関わらず、開いた Project に出す
             row.project = managed[row.pane]["project"]

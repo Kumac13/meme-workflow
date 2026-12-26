@@ -1334,6 +1334,7 @@ class Row:
     waiting: bool = False # 発言待ちで、自分が起動したサブエージェントか Worker(sessions.dashboard が入れる)が動いている
     provider: str = "claude"  # claude / codex。codex の行は codex_threads.load が作る
     desktop: bool = False # Codex Desktop の会話
+    projects: tuple = ()  # Codex の会話が担当を起動したことのある Project の名前。担当が一覧に無くても、そこに行を出す
 
     @property
     def shown_state(self) -> str:
@@ -1628,7 +1629,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     Project の中の並びは、稼働中のセッション → 親が並びに居ない担当 → Claude Code の無いペイン → 終了済み(新しい順)。
     親が居る担当は、親のすぐ下に枝を付けて、1階層で並べる。担当が使ったサブエージェントは出さない。
     同じペインに会話が2つ以上あれば、発言のないものは出さない(drop_silent)。
-    Codex の会話は、ペインに居れば cwd の Project に出す。ほかの Project で担当を動かしていれば、そこにも親の行として出す。
+    Codex の会話は、ペインに居れば cwd の Project に出す。ほかの Project で担当を起動していれば、そこにも親の行として出す。
 
     keep       : {ペイン ID: Project 名}。Claude Code が無くても、その Project の行として出すペイン
                  (管理画面で作ったばかりの窓。claude が起動するまでの間も選んだままにするため)
@@ -1673,7 +1674,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         """稼働中の会話の行を出す Project。"""
         if row.provider != "codex":
             return [row_group(row)]
-        names = {task_group(t) for t in tasks.values() if t.parent == row.session_id}
+        names = {task_group(t) for t in tasks.values() if t.parent == row.session_id} | set(row.projects) & set(children)
         return names | {row_group(row)} if pane is not None else names
 
     def block(item, subagents):

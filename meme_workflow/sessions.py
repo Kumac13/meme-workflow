@@ -229,6 +229,17 @@ def handle(db, args):
     raise Error("not_found", "Unknown session")
 
 
+def launchers(db, projects) -> dict:
+    """担当を起動したことのある会話の ID → その担当のある Project の名前。Claude Code の会話も含む。"""
+    names, found = {p.root: p.name for p in projects}, {}
+    for sid, root in db.execute("""SELECT DISTINCT d.parent_session,p.root FROM dispatches d
+            JOIN workers w ON d.worker_id=w.id JOIN projects p ON w.project_id=p.id
+            WHERE d.parent_session IS NOT NULL"""):
+        if root in names:
+            found[sid] = found.get(sid, ()) + (names[root],)
+    return found
+
+
 def dashboard(db, projects, rows):
     """Read pane ownership and unacknowledged counts without advancing a cursor."""
     from . import handoffs

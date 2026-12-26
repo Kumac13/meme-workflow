@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .data import Row
-from .shells import SHELLS, tmux
+from .shells import tmux
 
 STATE_DB, HISTORY_DB = "state_5.sqlite", "thread_history_1.sqlite"
 # ペインの題に出る会話の ID。Codex は先頭の 29 文字に切り詰める
@@ -84,10 +84,12 @@ def displayed(text: str, shown: str) -> bool:
 
 
 def lock_owners() -> tuple:
-    """会話のロックを開いているもの。(端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合)
+    """会話のロックを開いているもの。
 
+    (端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合, ロックはあるが誰も開いていない ID の集合)
     単独で動く Codex はペインのプロセスが、デーモンを使うものはデーモンだけが開いている。
     """
+    files = {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}
     held, pid = {}, ""
     for line in output(shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-w", "-a", "-c", "codex", "-Fpn",
                        "+d", str((home() / "thread-writer-locks").resolve())).splitlines():
@@ -104,7 +106,7 @@ def lock_owners() -> tuple:
         daemon = str(json.loads((home() / "app-server-daemon/daemon.pid").read_text())["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         daemon = ""
-    return terminals, held.get(daemon, set())
+    return terminals, held.get(daemon, set()), files.difference(*held.values())
 
 
 def output(*args) -> str:
@@ -114,9 +116,34 @@ def output(*args) -> str:
         return ""
 
 
-LINK_EVERY = 5          # ロックを調べる間隔の下限(秒)
+LOOK_EVERY = 5          # ロックを調べる間隔の下限(秒)
 _links = {}             # ペイン ID → (名前と場所の合う会話の ID, そのうち、そのペインにある会話)
-_checked = float("-inf")
+_locks = (float("-inf"), ({}, set(), set()))        # 最後に調べた時刻と、その lock_owners()
+
+
+def look() -> bool:
+    """会話のロックを調べ直したか。続けては調べない。"""
+    global _locks
+    if time.monotonic() - _locks[0] < LOOK_EVERY:
+        return False
+    _locks = time.monotonic(), lock_owners()
+    return True
+
+
+def locked(sid: str) -> bool:
+    return (home() / "thread-writer-locks" / (sid + ".lock")).exists()
+
+
+def shared(sid: str) -> bool:
+    """会話を、いま共有のデーモンが開いているか。"""
+    return locked(sid) and sid in lock_owners()[1]
+
+
+def opened(ids: set) -> set:
+    """ロックのある会話 ids のうち、CLI か Desktop かデーモンがいま開いているもの。最後に調べた後にできたロックは、開いているとみなす。"""
+    if ids:
+        look()
+    return ids - _locks[1][2]
 
 
 def link(guesses: dict, threads: list) -> dict:
@@ -125,7 +152,6 @@ def link(guesses: dict, threads: list) -> dict:
     作業ディレクトリと、題に出ている名前の合う会話のうち、そのペインの Codex(かデーモン)がロックを開いているもの。
     外部コマンドは、まだ決まっていないか、合う会話の顔ぶれが変わったか、合う会話が2つ以上あるペインがあるときだけ動かす。
     """
-    global _checked
     fits = {}
     for pane_id, (pane, name, folder, _) in guesses.items():
         ids = frozenset(t[0] for t in threads if t[3] == pane.path and displayed(title_of(t), name)
@@ -136,9 +162,8 @@ def link(guesses: dict, threads: list) -> dict:
         del _links[pane_id]
     # 同じ名前の会話へ中で移っても題は変わらないので、2つ以上あれば決まった後も見直す
     unknown = [pane_id for pane_id, ids in fits.items() if len(ids) > 1 or _links.get(pane_id, ("",))[0] != ids]
-    if unknown and time.monotonic() - _checked >= LINK_EVERY:
-        _checked = time.monotonic()
-        terminals, daemon = lock_owners()
+    if unknown and look():
+        terminals, daemon, _ = _locks[1]
         ttys = dict(line.split() for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{pane_tty}").splitlines()
                     if len(line.split()) == 2)
         for pane_id in unknown:
@@ -175,30 +200,40 @@ def read_turns(ids) -> dict:
         ON t.thread_id=m.thread_id AND t.rollout_ordinal=m.last""" % ",".join("?" * len(ids)), ids)}
 
 
-def load(panes: list, parents: dict) -> list:
-    """一覧に出す Codex の会話の行。題に ID の出ているペインの会話、題から1つに決まるペインの会話と、parents にある会話。
+def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list:
+    """一覧に出す Codex の会話の行。題に ID の出ているペインの会話、題から1つに決まるペインの会話と、担当を起動した会話。
 
-    parents: 担当を起動した会話の ID → その担当が動いているか。Codex の会話でない ID は無視する。
+    parents:   一覧に出ている担当を起動した会話の ID → その担当が動いているか。Codex の会話でない ID は無視する。
+    past:      担当を起動したことのある会話の ID → 担当のある Project の名前。担当がすべて終わっても、開いている間は出す。
+    all_ended: 真なら、past の閉じた会話も出す。
     """
+    past = past or {}
+    near = {sid for sid in past if locked(sid)}
     shown, guesses = {}, {}
     for pane in panes:
-        # 強制終了した Codex の題は、シェルに戻った後もペインに残る
-        found = read_title(pane.title) if pane.command.lstrip("-") not in SHELLS else None
+        # 強制終了した Codex の題は、シェルに戻っても、ほかのプログラムを動かしても、ペインに残る
+        if pane.command != "codex":
+            continue
+        found = read_title(pane.title)
         if found:
             shown.setdefault(found[0], (pane, found[1]))
-        elif pane.command == "codex" and read_default_title(pane.title):
+        elif read_default_title(pane.title):
             guesses[pane.pane_id] = (pane, *read_default_title(pane.title))
-    if not shown and not parents and not guesses:
+    ids = set(parents) | (set(past) if all_ended else near)
+    if not shown and not ids and not guesses:
         return []
     try:
-        threads = read_threads(list(shown), list(parents), sorted({pane.path for pane, *_ in guesses.values()}))
+        threads = read_threads(list(shown), sorted(ids), sorted({pane.path for pane, *_ in guesses.values()}))
         people = [t for t in threads if (t[6] or "user") == "user" and not str(t[5]).startswith('{"subagent"')]
         at = {t[0]: place for t in people for prefix, place in shown.items() if t[0].startswith(prefix)}
         for pane_id, sid in link(guesses, [t for t in people if t[0] not in at]).items():
             at[sid] = guesses[pane_id][0], guesses[pane_id][3]
-        people = [t for t in people if t[0] in at or t[0] in parents]
+        stay = set(past) if all_ended else set(at) | opened({t[0] for t in people if t[0] in near and t[0] not in at})
+        people = [t for t in people if t[0] in at or t[0] in parents or t[0] in stay]
         turns = read_turns([t[0] for t in people])
         rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False), *at.get(t[0], (None, ""))) for t in people]
+        for row in rows:
+            row.projects = past.get(row.session_id, ()) if row.session_id in stay else ()
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return []
     # 最初の発言をするまで、会話は DB に無い

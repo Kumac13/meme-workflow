@@ -73,7 +73,9 @@ def run(w):
     w.expect("担当は、起動した親の下に並ぶ。親は待っている表示になる",
              list=("└ Check the job", "running", "waiting", "unread"))
     w.keys("g", "j", "j")
-    w.expect("担当の行は選べず、右にも出ない", screen="No more rows", borrowed=call["pane"], homes={pane: name + job})
+    w.expect("担当の行は選べず、下の見出しへ進む。右にも出ない", level="PROJECTS", note="# (servers)", borrowed="", homes={pane: name + job})
+    w.keys("k")
+    w.expect("戻っても、担当の行は飛ばす", level="SESSIONS  demo", borrowed=call["pane"], homes={pane: name + job})
     w.python(FINISH, job)
     w.expect("終わった担当は、一覧から消える", no_list="Check the job", list="unread")
     w.keys("h")

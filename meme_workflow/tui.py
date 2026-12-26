@@ -65,16 +65,17 @@ def inside_help(prefix: str = "prefix", server: bool = False) -> tuple:
 
 
 def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", server: bool = False) -> tuple:
-    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、選んでいる行が server か。"""
+    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、(servers) を選んでいるか。"""
     after = ("%s then t: tig, e: vim, s/v: shell" % prefix, "%s then h/j/k/l: move" % prefix)
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
     if level == PROJECTS:
-        return ("j/k: move", "Enter: sessions", "i: input", "n: new claude",
+        return ("j/k: move", "Enter: sessions", "i: input", "n: new server" if server else "n: new claude",
                 "e: edit project", "N: new project") + after + toggles + (
             "q: leave", "J/K: scroll note", "C-j/C-k: next/prev project")
     if server:
-        return ("j/k: move", "Enter/i: output", "x: stop", "r: start", "R: restart", "N: new project") + after + toggles + (
+        return ("j/k: move", "Enter/i: output", "n: new server", "x: stop", "e: edit server", "r: start", "R: restart",
+                "N: new project") + after + toggles + (
             "q: back to projects", "C-j/C-k: next/prev project")
     return ("j/k: move", "Enter/i: input", "n: new claude", "x: close", "e: edit note",
             "r: resume", "f: fork", "R: rotate", "o: go there", "m: move project", "N: new project") + after + toggles + (
@@ -758,8 +759,17 @@ def field_order(values) -> list:
     return [F_NAME, F_PATH, *range(F_DIRS, len(values)), F_DESC, F_MODEL]
 
 
+# server の入力欄の項目。画面に並べる順。最後の項目で Enter を押すと保存する
+SERVER_FIELDS = (("Name", "Required"),
+                 ("Project", "Required"),
+                 ("Command", "Required"),
+                 ("Folder", "Defaults to the primary folder"))
+S_NAME, S_PROJECT, S_COMMAND, S_FOLDER = range(len(SERVER_FIELDS))
+
+
 NO_NOTE = "No note yet. Press e to create and edit it."
 NO_SESSIONS = "No sessions here. Press n to start Claude Code."
+NO_SERVERS = "No servers. Press n to add one"
 
 
 JOB = "mw-job-"         # Worker を動かす tmux セッションの名前の先頭(workers.launch が付ける)
@@ -854,7 +864,7 @@ class Screen:
         self.modeler = None    # f / R でモデルを選んでいる間の ("fork" / "rotate", Row, Project の名前, Project)
         self.started = set()   # Claude Code が動いているのを見たペイン
         self.pending = {}      # f / R で作ったペインの ID → Project の名前。cwd だけではその Project に入らないもの
-        self.adder = None      # 新しい Project を足している間の [段階("path" / "name"), 打ち込んだ文, 決まったパス]
+        self.adder = None      # Project か server の入力欄を開いている間の値(start_add / start_edit / start_server が作る)
         self.top = 0
         self.note_top = 0     # NOTE の何行目から出しているか
         self.note_h = 1        # NOTE の行数(直前に描いたとき)
@@ -1293,7 +1303,7 @@ class Screen:
         asked = "Waiting for y or n" + (" to close" if self.confirm and self.confirm[0] != "server" else "")
         for state, doing in ((self.confirm, asked), (self.picker, "Choosing a folder for a new session"),
                              (self.mover, "Choosing where to move a session"), (self.modeler, "Choosing a model"),
-                             (self.adder, "Editing a project")):
+                             (self.adder, "Editing a server" if self.adder and self.adder["server"] else "Editing a project")):
             if state is not None:          # 画面の知らせの行は、その途中の問いに使っている
                 notify("%s. Press %s first" % (doing, "n" if state is self.confirm else "Esc"))
                 return
@@ -1444,7 +1454,7 @@ class Screen:
             return
         width = w - 1
         current = self.current()
-        on_server = current is not None and current.kind == "server"
+        on_server = self.ws == data.SERVERS
         if self.picker is not None:
             help_lines = data.pack(["Dir:"] + data.picker_parts(self.picker[1]) + ["Esc: cancel"], width - 1)
         elif self.mover is not None:
@@ -1573,7 +1583,7 @@ class Screen:
             self.note_h = max(1, height)
             lines = []
             if ws is not None:
-                for line in data.project_lines(ws.project, children, width=width - 2):
+                for line in data.project_lines(ws.project, children, width=width - 2, group=ws.group):
                     lines.extend(data.wrap(line, max(4, width - 2)))
             self.note_top = max(0, min(self.note_top, len(lines) - height))
             position = data.scroll_position(self.note_top, height, len(lines))
@@ -1593,7 +1603,7 @@ class Screen:
         lines, plain = [], False
         if item is None:
             if self.ws is not None:
-                lines = data.wrap(NO_SESSIONS, text_w)
+                lines = data.wrap(NO_SERVERS if self.ws == data.SERVERS else NO_SESSIONS, text_w)
         elif row is None:
             lines = ["No Claude Code session"]
         elif not row.has_note:
@@ -1616,21 +1626,24 @@ class Screen:
 
     def draw_adder(self, height, width) -> None:
         """入力中は一覧や選択中の別プロジェクトの設定を隠す。"""
-        field, values = self.adder["field"], self.adder["values"]
-        title = "Edit project" if self.adder["edit"] is not None else "Create project"
+        field, values, server = self.adder["field"], self.adder["values"], self.adder["server"]
+        title = "%s %s" % ("Create" if self.adder["edit"] is None else "Edit", "server" if server else "project")
         put(self.scr, 0, 1, data.pad(title, width), curses.A_REVERSE | curses.A_BOLD)
 
         rows = []
         def entry(i, label, hint):
             active = i == field
             room = max(1, width - data.text_width(label) - 1)
-            text = data.tail(values[i], room) if values[i] else hint
+            value = "".join(c if c.isprintable() else "?" for c in values[i])      # コマンドの引数には、改行も入る
+            text = data.tail(value, room) if value else hint
             if active:
                 text = (text + "_") if values[i] else ("_ " + hint)
             attr = curses.A_REVERSE | curses.A_BOLD if active else (0 if values[i] else curses.A_DIM)
             rows.append((i, data.pad(label + text, width), attr))
 
-        for i in field_order(values):
+        for i, (name, hint) in enumerate(SERVER_FIELDS if server else ()):
+            entry(i, data.pad(name, 13), hint)
+        for i in () if server else field_order(values):
             if i == F_PATH:
                 rows.append((None, "", 0))
                 rows.append((None, "Primary folder (one required)", curses.A_BOLD))
@@ -1649,19 +1662,21 @@ class Screen:
 
         # 多数のサブフォルダや小さい端末でも入力中の行を表示する。
         start = 2 if height >= 18 else 1
-        hints = ["Enter on the blank folder row: save",
+        hints = ["Enter on the blank folder row: save"] * (not server) + [
                  "Up/Down: move  Tab: complete  C-u: clear",
                  "Enter: %s  Esc: cancel" % ("save" if field == len(values) - 1 else "next")]
         if height < 15:
             hints = [hints[-1]]
-        end = height - len(hints) - 1
+        said = data.wrap(self.message, width)[:3] if server else [self.message]      # server の名前は長く、理由が後ろに来る
+        end = height - len(hints) - len(said)
         focus = next(i for i, row in enumerate(rows) if row[0] == field)
         top = max(0, focus - (end - start) + 1)
         for y, (_, text, attr) in enumerate(rows[top:top + end - start], start):
             put(self.scr, y, 1, text, attr)
-        put(self.scr, end, 1, self.message, curses.A_BOLD)
-        for y, text in enumerate(hints, end + 1):
-            put(self.scr, y, 1, text, curses.A_BOLD if y == end + 1 else 0)
+        for y, text in enumerate(said, end):
+            put(self.scr, y, 1, text, curses.A_BOLD)
+        for i, text in enumerate(hints):
+            put(self.scr, end + len(said) + i, 1, text, curses.A_BOLD if i == 0 else 0)
 
     def scroll_note(self, ch) -> None:
         """J / K で1行、C-d / C-u で半分ずつ、NOTE だけを送る。下の端は描くときに止める。"""
@@ -1680,7 +1695,7 @@ class Screen:
             self.message = "No project selected"
             return
         if ws.group == data.SERVERS:
-            self.message = "Select a project to start Claude Code"
+            self.start_server()
             return
         dirs = data.project_dirs(ws.project)
 
@@ -1803,8 +1818,8 @@ class Screen:
             if cwd and data.normalize_dir(cwd) != data.normalize_dir("~"):
                 text = data.short_path(cwd)
         # field: 打っている項目(ADD_FIELDS の番号)。named: NAME を利用者が打ったか(打つまではディレクトリ名を入れる)
-        # edit: 設定を直している Project の名前(新しく足すときは None)
-        self.adder = {"field": F_PATH, "values": [text, "", "", "", ""], "named": False, "edit": None}   # 最後は空の DIR
+        # edit: 設定を直している Project の名前(新しく足すときは None)。server: server の入力欄か(項目は SERVER_FIELDS、edit は Server)
+        self.adder = {"field": F_PATH, "values": [text, "", "", "", ""], "named": False, "edit": None, "server": False}   # 最後は空の DIR
         self.fill_name()
 
     def start_edit(self, ws) -> None:
@@ -1815,7 +1830,15 @@ class Screen:
             return
         values = [data.short_path(project.root), project.name, project.description,
                   project.default_model] + list(project.subdirs) + [""]
-        self.adder = {"field": F_NAME, "values": values, "named": True, "edit": project.name}
+        self.adder = {"field": F_NAME, "values": values, "named": True, "edit": project.name, "server": False}
+
+    def start_server(self, server=None) -> None:
+        """(servers) の n と server の行の e: server を足すか、登録した内容を直す。"""
+        if not self.projects:
+            self.message = "No projects. Press N to add one"
+            return
+        values = [server.name, server.project, shlex.join(server.command), server.cwd] if server else [""] * len(SERVER_FIELDS)
+        self.adder = {"field": S_NAME, "values": values, "named": True, "edit": server, "server": True}
 
     def fill_name(self) -> None:
         """NAME を利用者が打っていない間は、PATH のディレクトリ名を NAME に入れておく。"""
@@ -1828,6 +1851,8 @@ class Screen:
     def set_add_value(self, text: str) -> None:
         adder = self.adder
         adder["values"][adder["field"]] = text
+        if adder["server"]:
+            return
         if adder["field"] == F_NAME:
             adder["named"] = True            # 打ち始めたら、ディレクトリ名で上書きしない(空のまま足せばディレクトリ名になる)
         if adder["values"][-1].strip():
@@ -1835,16 +1860,16 @@ class Screen:
         self.fill_name()
 
     def handle_adder(self, ch) -> None:
-        """Project を足している間のキー。文字は打っている項目に入る。
+        """入力欄を開いている間のキー。文字は打っている項目に入る。
 
-        Enter で次の項目へ(最後の空の DIR の行では保存)。上下で項目を移る。Esc で取り消す。
+        Enter で次の項目へ(最後の空の DIR の行と、server の Folder では保存)。上下で項目を移る。Esc で取り消す。
         空の DIR の行より下にある説明とモデルへは、下で移る。モデルの次は、保存できる空の DIR の行に戻る。
         """
         adder = self.adder
         field = adder["field"]
         text = adder["values"][field]
-        last = len(adder["values"]) - 1       # 最後の空の DIR の行
-        order = field_order(adder["values"])
+        last = len(adder["values"]) - 1       # 最後の空の DIR の行。server では Folder
+        order = list(range(len(SERVER_FIELDS))) if adder["server"] else field_order(adder["values"])
         at = order.index(field)
         self.message = ""
         if ch == "\x1b":
@@ -1852,7 +1877,7 @@ class Screen:
             self.message = "Cancelled"
         elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
             if field == last:
-                self.submit_add()
+                self.submit_server() if adder["server"] else self.submit_add()
             else:
                 adder["field"] = order[at + 1] if at + 1 < len(order) else last
         elif ch == curses.KEY_DOWN:
@@ -1864,7 +1889,20 @@ class Screen:
         elif ch == "\x15":
             self.set_add_value("")
         elif ch == "\t":
-            if field == F_PATH:
+            missing = "No matching directory"
+            if adder["server"]:
+                if field == S_PROJECT:
+                    done, names = data.complete_name(text, [p.name for p in self.projects])
+                    missing = "No matching project"
+                elif field == S_FOLDER:
+                    project = self.typed_project()
+                    if project is None:
+                        self.message = "Set the Project first"
+                        return
+                    done, names = data.complete_folder(text.lstrip(), project.root)
+                else:
+                    return
+            elif field == F_PATH:
                 done, names = data.complete_dir(text)
             elif field >= F_DIRS:
                 root = data.input_path(adder["values"][F_PATH])
@@ -1878,9 +1916,69 @@ class Screen:
             if len(names) > 1:
                 self.message = "  ".join(names[:8]) + ("  …" if len(names) > 8 else "")
             elif not names:
-                self.message = "No matching directory"
+                self.message = missing
         elif isinstance(ch, str) and ch.isprintable():
             self.set_add_value(text + ch)
+
+    def typed_project(self):
+        """server の入力欄の Project に打ってある名前の Project。無ければ None。"""
+        name = self.adder["values"][S_PROJECT].strip()
+        return next((p for p in self.projects if p.name == name), None)
+
+    def submit_server(self) -> None:
+        """Folder で Enter: 項目を確かめて登録する(直しているときは書き換える)。起動も停止もしない。
+
+        書けないときは、直す項目へ移る。
+        """
+        adder = self.adder
+        old, name = adder["edit"], adder["values"][S_NAME].strip()
+        verb = "add" if old is None else "save"
+
+        def refuse(field, reason):
+            adder["field"] = field
+            self.message = "Could not %s: %s" % (verb, reason)
+        try:
+            data.check_server_name(name)
+        except ValueError as e:
+            refuse(S_NAME, e)
+            return
+        project = self.typed_project()
+        if project is None:
+            refuse(S_PROJECT, 'no project named "%s"' % adder["values"][S_PROJECT].strip())
+            return
+        try:
+            command = data.parse_command(adder["values"][S_COMMAND])
+        except ValueError as e:
+            refuse(S_COMMAND, e)
+            return
+        cwd = adder["values"][S_FOLDER]
+        kept = old is not None and cwd == old.cwd            # 触っていなければ、登録に書いてあるとおりに残す
+        cwd = cwd if kept else cwd.strip()
+        folder = data.resolve_subdir(project.root, cwd) if cwd else project.root
+        if cwd and not os.path.isdir(folder):
+            refuse(S_FOLDER, "not a directory: %s" % cwd)
+            return
+        try:
+            with closing(store.connect()) as db:          # 状態の保存先が無ければ、ここで作る
+                if old is None:
+                    with servers.lock():
+                        data.add_server(project.name, name, command, folder if cwd else "")
+                else:
+                    now = servers.edit(db, old.title, project.name, name, command,
+                                       cwd if kept or not cwd else data.short_path(folder))
+        except (store.Error, sqlite3.Error, OSError, ValueError) as e:
+            refuse(S_NAME, e)
+            return
+        self.adder = None
+        title = "%s/%s" % (project.name, name)
+        self.ws, self.level, self.inner[data.SERVERS] = data.SERVERS, SESSIONS, ("server", title)
+        if old is None:
+            self.message = 'Added server "%s"' % title
+        elif now.state != "stopped" and (now.project, now.command, now.folder) != (old.project, old.command, old.folder):
+            self.message = 'Saved. Press R to apply to "%s"' % title
+        else:
+            self.message = 'Saved server "%s"' % title
+        self.reload()
 
     def submit_add(self) -> None:
         """最後の項目で Enter: 項目を確かめて projects.json に足す(直しているときは書き換える)。
@@ -2065,6 +2163,8 @@ class Screen:
         elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
             if data.default_child(children) is not None:
                 self.level = SESSIONS
+            elif ws.group == data.SERVERS:
+                self.message = NO_SERVERS
             else:
                 self.message = "No sessions in %s. Press n to start Claude Code" % ws.group
         elif ch == "e":
@@ -2082,7 +2182,7 @@ class Screen:
                 self.enter_pane(item.pane.pane_id)
         elif ch == "x" and server.state == "stopped" and not server.keep_running:     # 落ちたものは「自分で止めたもの」にできる
             self.message = "Server has already stopped"
-        elif ch in ("x", "r", "R") and server.state == "stopping":
+        elif ch in ("x", "e", "r", "R") and server.state == "stopping":
             self.message = '"%s" is already stopping' % data.clip(server.title, 40)
         elif ch in ("x", "R"):
             self.confirm, self.restarting = item.key, ch == "R"
@@ -2092,7 +2192,9 @@ class Screen:
                 self.message = "Only stopped servers can be started"
             else:
                 self.operate(lambda db, title: 'Started "%s"' % servers.start(db, title, wait=False).title, server)
-        elif ch in ("e", "f", "m", "o"):
+        elif ch == "e":
+            self.start_server(server)
+        elif ch in ("f", "m", "o"):
             self.message = "Not available on a server"
 
     def key_session(self, ch, item):

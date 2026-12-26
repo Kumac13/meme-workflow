@@ -626,12 +626,13 @@ RECENT_ENDED = 3           # Project ごとに、既定で出す終了済みセ�
 
 @dataclass
 class Server:
-    """Project に登録した server。id までが登録の内容で、state から後ろは servers.listing が入れる。"""
+    """Project に登録した server。cwd までが登録の内容で、state から後ろは servers.listing が入れる。"""
     project: str
     name: str
     command: list                               # プログラムと引数
     folder: str                                 # 動かすフォルダの絶対パス
-    id: str = ""                                # 動いているペイン(@mw_server)との対応に使う。手で書いた登録では、起動するまで空
+    id: str = ""                                # 動いているペイン(@mw_server)との対応に使う。手で書いた登録では、起動するか直すまで空
+    cwd: str = ""                               # 登録に書いてあるフォルダ。空ならメインフォルダ
     state: str = "stopped"                      # running / stopping(終わるのを待っている)/ stopped
     exit_code: object = None                    # 自分から終わったときの終了コード。ほかは None
     since_ms: int = 0
@@ -741,8 +742,25 @@ def read_servers(project: str, root: str, entries, ids: set):
         else:
             id = e["id"] if isinstance(e.get("id"), str) and e["id"] not in ids else ""
             ids.add(id)
-            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id))
+            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id, cwd or ""))
     return servers, warnings
+
+
+# 引用符で囲んだところと、\ を付けた文字
+QUOTED = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", re.DOTALL)
+
+
+def parse_command(text: str) -> list:
+    """入力欄に打ち込まれた起動コマンドを、プログラムと引数の並びにする。shlex.join の逆。できないときは ValueError。
+
+    シェルは通さないので、引用符の外に && や | などがあれば、そのまま引数にせずに断る。
+    """
+    command = shlex.split(text)
+    if not command or not command[0]:
+        raise ValueError("Enter a command")
+    if re.search(r"[&|;<>()]", QUOTED.sub("", text)):
+        raise ValueError("Use sh -c '...' for && and pipes")
+    return command
 
 
 def resolve_subdir(root: str, sub: str) -> str:
@@ -1081,26 +1099,35 @@ def complete_subdir(text: str, root: str):
     """, で区切った入力の最後の1つを、root の下のディレクトリ名で補う。(補った文, 候補の名前の並び) を返す。"""
     before, sep, token = text.rpartition(",")
     pad_left = token[:len(token) - len(token.lstrip())]
-    if token.lstrip().startswith(("/", "~")):       # root の外のディレクトリは、パスとしてそのまま補う
-        done, names = complete_dir(token.lstrip())
-        return (before + sep + pad_left + done, names) if names else (text, [])
+    done, names = complete_folder(token.lstrip(), root)
+    return (before + sep + pad_left + done, names) if names else (text, [])
+
+
+def complete_folder(text: str, root: str):
+    """complete_dir と同じ。/ か ~ で始まらないものは、root の下のディレクトリ名で補う。"""
+    if text.startswith(("/", "~")):                 # root の外のディレクトリは、パスとしてそのまま補う
+        return complete_dir(text)
     base = root.rstrip("/") + "/"
-    done, names = complete_dir(base + token.lstrip())
-    if not names or not done.startswith(base):
-        return text, []
-    return before + sep + pad_left + done[len(base):], names
+    done, names = complete_dir(base + text)
+    return (done[len(base):], names) if names and done.startswith(base) else (text, [])
 
 
-def project_lines(project, children=(), width=None) -> list:
-    """PROJECTS の階層で NOTE の場所に出す、Project の設定。project が None なら OTHER。"""
+def complete_name(text: str, names: list):
+    """打ち込み途中の名前を、names のどれかで補う。(補った文, 候補の並び) を返す。複数なら共通する先頭まで。"""
+    found = [n for n in names if n.startswith(text.lstrip())]
+    return (os.path.commonprefix(found), found) if found else (text, [])
+
+
+def project_lines(project, children=(), width=None, group: str = OTHER) -> list:
+    """PROJECTS の階層で NOTE の場所に出す、Project の設定。project が None なら OTHER か SERVERS(group)。"""
     rows = [c.row for c in children if c.kind != "sub" and c.row is not None]
     active = sum(1 for r in rows if r.state != "ended")
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
     if project is None:
-        if any(c.kind == "server" for c in children):
+        if group == SERVERS:
             running = sum(c.server.state != "stopped" for c in children)      # 終わるまでは、動いているほうに数える
             return ["# " + SERVERS, "Servers registered in projects.", "",
-                    "servers: %d running, %d stopped" % (running, len(children) - running)]
+                    "servers: %d running, %d stopped" % (running, len(children) - running), "", "n: new server"]
         return ["# " + OTHER, "Sessions that belong to no project.", "", count, "", "N: new project"]
     missing = "" if os.path.isdir(project.root) else " (missing)"
     # 一覧はフォルダごとに1行とし、長いパスはスクロール先で全文も読めるようにする。
@@ -1152,40 +1179,81 @@ def entry_name(e) -> str:
     return str(e.get("name") or (os.path.basename(normalize_dir(r.strip())) if isinstance(r, str) else "")).strip()
 
 
-def edit_servers(project: str, change) -> None:
-    """projects.json の Project の `servers` を change(並び) が返すものにする。ほかの項目は残す。"""
-    config = projects_path()
-    try:
-        raw = json.loads(config.read_text(encoding="utf-8"))
-        entry = next(e for e in raw["projects"] if isinstance(e, dict) and entry_name(e) == project)
-    except (OSError, ValueError, KeyError, TypeError, StopIteration):
-        raise ValueError('cannot read project "%s" in %s' % (project, config)) from None
-    servers = entry.get("servers", [])
-    if not isinstance(servers, list):
-        raise ValueError('"servers" of "%s" in %s is not a list; fix it first' % (project, config))
-    servers = change(servers)
-    if servers:
-        entry["servers"] = servers
-    else:
-        entry.pop("servers", None)
+def edit_servers(*edits) -> None:
+    """projects.json の `servers` を直す。edits は (Project の名前, 並びを受け取って新しい並びを返す関数)。ほかの項目は残す。
+
+    全部できてから1回で書く。途中で ValueError になれば、何も書かない。
+    """
+    config, raw = projects_path(), None
+    for project, change in edits:
+        try:
+            raw = raw or json.loads(config.read_text(encoding="utf-8"))
+            entry = next(e for e in raw["projects"] if isinstance(e, dict) and entry_name(e) == project)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+            raise ValueError('cannot read project "%s" in %s' % (project, config)) from None
+        servers = entry.get("servers", [])
+        if not isinstance(servers, list):
+            raise ValueError('"servers" of "%s" in %s is not a list; fix it first' % (project, config))
+        servers = change(servers)
+        if servers:
+            entry["servers"] = servers
+        else:
+            entry.pop("servers", None)
     config.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def named(servers: list, name: str):
+    """`servers` の並びのうち、名前が name のもの。無ければ None。"""
+    return next((s for s in servers if isinstance(s, dict) and s.get("name") == name), None)
+
+
+def check_server_name(name: str) -> None:
+    if not SERVER_NAME.fullmatch(name):
+        raise ValueError('"%s" cannot be used as a server name; use letters, digits, ".", "_" and "-"' % name)
 
 
 def add_server(project: str, name: str, command: list, cwd: str = "") -> None:
     """projects.json の Project に server を足す。cwd が空ならメインフォルダで動かす。足せないときは ValueError。"""
-    if not SERVER_NAME.fullmatch(name):
-        raise ValueError('"%s" cannot be used as a server name; use letters, digits, ".", "_" and "-"' % name)
+    check_server_name(name)
     if not command:
         raise ValueError("put the command after --")
     if cwd and not os.path.isdir(cwd):
         raise ValueError("not a directory: %s" % cwd)
 
     def change(servers):
-        if any(isinstance(s, dict) and s.get("name") == name for s in servers):
+        if named(servers, name):
             raise ValueError('a server named "%s/%s" already exists' % (project, name))
         return servers + [dict(id=str(uuid.uuid4()), name=name, command=list(command),
                                **({"cwd": short_path(cwd)} if cwd else {}))]
-    edit_servers(project, change)
+    edit_servers((project, change))
+
+
+def update_server(old_project: str, old_name: str, project: str, name: str, command: list, cwd: str = "") -> None:
+    """登録した server の名前・Project・起動コマンド・フォルダを書き換える。書き換えられないときは ValueError。
+
+    cwd は、そのまま書く。id と、利用者が足したほかの項目は残す。Project を変えなければ、並びの中の位置も変えない。
+    """
+    check_server_name(name)
+    same, taken = project == old_project, []
+
+    def take(servers):
+        entry = named(servers, old_name)
+        if entry is None:
+            raise ValueError('no server named "%s/%s"' % (old_project, old_name))
+        taken.append(entry)
+        return servers if same else [s for s in servers if s is not entry]
+
+    def place(servers):
+        entry, = taken
+        if named([s for s in servers if s is not entry], name):
+            raise ValueError('a server named "%s/%s" already exists' % (project, name))
+        entry.update(name=name, command=list(command))
+        if cwd:
+            entry["cwd"] = cwd
+        elif entry.get("cwd"):
+            del entry["cwd"]
+        return servers if same else servers + [entry]
+    edit_servers((old_project, take), (project, place))
 
 
 def identify_server(project: str, name: str) -> str:
@@ -1193,17 +1261,17 @@ def identify_server(project: str, name: str) -> str:
     id = str(uuid.uuid4())
 
     def change(servers):
-        entry = next((s for s in servers if isinstance(s, dict) and s.get("name") == name), None)
+        entry = named(servers, name)
         if entry is None:
             raise ValueError('no server named "%s/%s"' % (project, name))
         entry["id"] = id
         return servers
-    edit_servers(project, change)
+    edit_servers((project, change))
     return id
 
 
 def remove_server(project: str, name: str) -> None:
-    edit_servers(project, lambda servers: [s for s in servers if not (isinstance(s, dict) and s.get("name") == name)])
+    edit_servers((project, lambda servers: [s for s in servers if not (isinstance(s, dict) and s.get("name") == name)]))
 
 
 def update_project(old_name: str, path: str, name: str = "", subdirs=None, default_model: str = "",
@@ -1602,7 +1670,7 @@ def drop_silent(rows: list) -> list:
 
 
 def build_items(panes: list, rows: list, projects=(), keep=None,
-                all_ended: bool = False, plain: bool = False, tasks=None, servers=()) -> list:
+                all_ended: bool = False, plain: bool = False, tasks=None, servers=None) -> list:
     """Project ごとに、その中の Claude Code セッションをまとめた行の並び。
 
     セッションは cwd から Project に振り分ける(match_project)。どれにも入らなければ OTHER。
@@ -1616,7 +1684,8 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     all_ended  : 偽なら、終了済みは Project ごとに直近 RECENT_ENDED 件だけ出し、終わったサブエージェントは出さない
     plain      : 真なら、keep に無い Claude Code の無いペイン(シェルやサーバー)も出す
     tasks      : {Worker のペイン ID: Task}。このペインと、そこで動いている会話は、セッションとしては出さない
-    servers    : 登録した Server の並び。最後に SERVERS としてまとめる。そのペインは、plain が真でも別の行にしない
+    servers    : 登録した Server の並び。最後に SERVERS としてまとめる。空でも見出しは出す(n の行き先)。None なら出さない。
+                 そのペインは、plain が真でも別の行にしない
     """
     keep, tasks = keep or {}, tasks or {}
     rows = drop_silent(rows)
@@ -1665,7 +1734,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
             claude_panes.add(pane.pane_id)
         children[name].append(block(session_item(r, name, pane), r.subagents))
 
-    served = {s.pane for s in servers}
+    served = {s.pane for s in servers or ()}
     plain_blocks = []
     for p in sorted(panes, key=lambda p: (natural_key(p.session), p.window, p.index)):
         if p.pane_id in claude_panes or p.pane_id in tasks or p.pane_id in served:
@@ -1711,7 +1780,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
             for sub in subs:
                 sub.tree = "└ " if sub is subs[-1] else "├ "
             items += [head] + subs
-    if servers:
+    if servers is not None:
         items.append(Item("project", ("project", SERVERS), group=SERVERS))
         items += [Item("server", ("server", s.title), group=SERVERS, pane=by_id.get(s.pane), server=s) for s in servers]
     return items

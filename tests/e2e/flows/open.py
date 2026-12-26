@@ -64,9 +64,11 @@ def run(w):
     w.keys(ctrl("k"))
     w.expect("中で C-k: 戻る。中に居たまま", inside=True, right="P-ONE", borrowed=w.pane_a)
     w.keys(ctrl("k"))
-    w.expect("ペインの無い Project へは、一覧に戻って移る", inside=False, level="SESSIONS  (other)", borrowed="",
-             note="NOTE-BODY-O")
-    w.keys(ctrl("j"))
+    w.expect("ペインの無いまとまりへは、一覧に戻って移る", inside=False, level="SESSIONS  (servers)", borrowed="",
+             note="No servers. Press n to add one")
+    w.keys(ctrl("k"))
+    w.expect("一覧で C-k: 前の Project へ", inside=False, level="SESSIONS  (other)", borrowed="", note="NOTE-BODY-O")
+    w.keys(ctrl("j"), ctrl("j"))
     w.expect("一覧で C-j: 次の Project へ。SESSIONS のまま", inside=False, level="SESSIONS  alpha", right="P-ONE")
     w.keys(ENTER)
     w.expect("Enter: また右の中へ", inside=True)

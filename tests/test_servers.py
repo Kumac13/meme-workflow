@@ -500,16 +500,15 @@ class Keys(Base):
         self.answer = 'Stopped "two/web"'                              # 待つ必要が無ければ、すぐ知らせが返る
         self.assertIn('Stopped "two/web"', self.press("y"))
         self.assertEqual(self.called(), [("stop", "two/web")])
-        for key in "efmo":
+        for key in "fmo":
             self.assertIn("Not available on a server", self.press(key))
-        self.assertIn("Select a project", self.press("n"))
         self.assertIn("(servers) has no settings", self.press("q", "e"))
 
     def test_stopping(self):
         self.replace(servers, "stopping", side_effect=lambda server: server.title == "one/api")
         self.press("G", "k")
         self.assertRegex(self.window.text, r"one/api +stopping\n")
-        for key in ("x", "r", "R"):
+        for key in ("x", "e", "r", "R"):
             text = self.press("j", "k", key)
             self.assertIn('"one/api" is already stopping', text)
             self.assertNotIn("(y/n)", text)
@@ -530,6 +529,164 @@ class Keys(Base):
             self.screen.slot.focused.return_value = True
             self.screen.hear()
             notify.assert_called_once_with("NOT-ENDED")
+
+
+class Form(Keys):
+    """画面からの追加(n)と編集(e)。"""
+    test_rows = test_keys = test_stopping = test_results_from_behind = None
+
+    def saved(self):
+        """{Project の名前: 登録の並び}"""
+        return {p["name"]: p.get("servers", []) for p in json.loads(self.config.read_text())["projects"]}
+
+    def fill(self, *values):
+        """欄を順に、消してから打つ。None なら触らない。最後の Enter で保存する。"""
+        return self.press(*(key for v in values for key in (*(() if v is None else ("\x15", *v)), "\n")))
+
+    def test_heading_is_always_shown(self):
+        for title in ("one/api", "two/web"):
+            self.panes.clear()
+            self.cli("remove", title)
+        self.assertIn("\n (servers)\n", self.press("G"))
+        for part in ("n: new server", "servers: 0 running, 0 stopped", "# (servers)"):
+            self.assertIn(part, self.window.text)
+        self.assertNotIn("new claude", self.window.text)
+        self.assertIn(tui.NO_SERVERS, self.press("\n"))
+        self.press("g")
+        self.screen.level = tui.SESSIONS                               # C-j で、行の無い (servers) に来たとき
+        text = self.press(tui.PREV_KEY)
+        self.assertEqual(self.screen.ws, "(servers)")
+        self.assertIn(tui.NO_SERVERS, text)
+        self.assertIn("Create server", self.press("n"))
+        self.press("\x1b")
+        self.config.write_text('{"projects": []}')
+        self.assertIn("(servers)", self.press("G"))
+        self.assertIn("No projects. Press N to add one", self.press("n"))
+        self.assertIsNone(self.screen.adder)
+
+    def test_add(self):
+        before = self.saved()
+        text = self.press("G", "n")
+        for part in ("Create server", "Name         _ Required", "Project      Required", "Command      Required",
+                     "Folder       Defaults to the primary folder", "Up/Down: move  Tab: complete  C-u: clear", "Enter: next  Esc: cancel"):
+            self.assertIn(part, text)
+        self.assertNotIn("blank folder", text)
+        self.assertIn("Cancelled", self.press("m", "\x1b"))
+        self.assertEqual(self.saved(), before)
+        self.press("n", *"mcp", "\n", "\t")
+        self.assertIn("one  two", self.window.text)                    # 候補
+        self.assertIn("No matching project", self.press("x", "\t"))
+        self.assertIn("Project      one_", self.press("\x7f", "o", "\t"))
+        self.press("\n", *"env A=1 node 'a b.js'", "\n")
+        self.assertIn("Enter: save", self.window.text)
+        self.assertIn("Folder       sub/_", self.press("s", "\t"))
+        self.assertIn('Added server "one/mcp"', self.press("\n"))
+        added = self.saved()["one"][-1]
+        self.assertTrue(added.pop("id"))
+        self.assertEqual(added, dict(name="mcp", command=["env", "A=1", "node", "a b.js"], cwd="~/one/sub"))
+        self.assertEqual((self.screen.current().server.title, self.screen.level, self.called()), ("one/mcp", tui.SESSIONS, []))
+        self.assertFalse(self.keep("one/mcp"))
+        self.press("n")
+        self.fill("dir", "two", "true", "")                            # メインフォルダなら、cwd を書かない
+        self.assertEqual({**self.saved()["two"][-1], "id": ""}, dict(id="", name="dir", command=["true"]))
+
+    def test_rejected_input_keeps_the_form(self):
+        text = self.config.read_text()
+        good = ("new", "one", "true", "")
+        for at, value, reason in (
+                (0, "", "cannot be used as a server name"), (0, "a b", "cannot be used as a server name"),
+                (0, "api", 'a server named "one/api" already exists'), (1, "", 'no project named ""'), (1, "on", 'no project named "on"'),
+                (2, "", "Enter a command"), (2, "''", "Enter a command"), (2, "node 'x", "No closing quotation"),
+                (2, "a && b", "Use sh -c '...' for && and pipes"), (2, "a|b", "Use sh -c '...' for && and pipes"),
+                (2, "a > log", "Use sh -c"), (2, "a; b", "Use sh -c"), (2, "a $(b)", "Use sh -c"), (3, "none", "not a directory: none")):
+            with self.subTest(value=value, reason=reason):
+                values = list(good)
+                values[at] = value
+                self.press("G", "n")
+                shown = " ".join(self.fill(*values).split())
+                self.assertIn("Could not add: ", shown)
+                self.assertIn("".join(reason.split()), "".join(shown.split()))      # 幅で折り返す
+                self.assertEqual((self.screen.adder["field"], self.screen.adder["values"]), (at, values))
+                self.press("\x1b")
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_narrow_and_low_screens(self):
+        for size in ((58, 44), (24, 44), (10, 24)):
+            self.window.size = size
+            self.press("G", "n")
+            text = self.fill("api", "one", "node " + "長い" * 40 + " last", "")
+            with self.subTest(size=size):
+                self.assertTrue(all(data.text_width(line) < size[1] for line in text.splitlines()), text)
+                self.assertIn("api_", text)
+                self.assertIn("Enter: next", text)
+                self.assertIn("one/api", text)
+                if size[1] == 44:
+                    self.assertIn("alreadyexists", "".join(text.split()))
+                    self.assertIn("い last\n", text)
+            self.press("\x1b")
+
+    def test_edit_keeps_the_server_running(self):
+        self.press("G", "k", "e")
+        id = self.saved()["one"][0]["id"]
+        for part in ("Edit server", "Name         api_", "Project      one", "Command      node x.js", "Folder       Defaults"):
+            self.assertIn(part, self.window.text)
+        self.assertIn('Saved server "one/new"', self.fill("new", None, None, None))      # 名前だけなら、起動し直さなくてよい
+        for change, title in (((None, None, "node y.js", None), "one/new"), ((None, None, None, "sub"), "one/new"),
+                              ((None, "two", None, None), "two/new")):
+            self.press("e")
+            self.assertIn('Saved. Press R to apply to "%s"' % title, self.fill(*change))
+            now = self.screen.current().server
+            self.assertEqual((now.title, now.id, now.state, now.pane), (title, id, "running", "%7"))
+        self.assertEqual(self.called(), [])
+        self.assertEqual((self.saved()["one"], self.saved()["two"][1]),
+                         ([], dict(id=id, name="new", command=["node", "y.js"], cwd="~/one/sub")))
+        self.press("R", "y")
+        self.assertEqual(self.called(), [("restart", "two/new")])
+        self.press("e")
+        self.fill(None, None, None, "")
+        self.assertNotIn("cwd", self.saved()["two"][1])
+        text = self.config.read_text()
+        self.press("e")
+        self.assertIn("Could not save: ", self.fill("web", None, None, None))      # 移した先に、同じ名前がある
+        self.press("\x1b")
+        self.press("e")
+        with patch.object(servers, "stopping", return_value=True), patch.object(servers, "take", return_value=False), \
+                patch.object(servers.os, "pread", return_value=b"s"):              # 開いている間に、止め始めた
+            self.assertIn("already stopping", self.fill("other", None, None, None))
+        self.press("\x1b")
+        self.assertEqual(self.config.read_text(), text)
+        self.panes.clear()
+        self.press("e")
+        self.assertIn('Saved server "two/new"', self.fill(None, None, "true", None))      # 止まっていれば、R を案内しない
+
+    def test_saving_unchanged_keeps_the_registration(self):
+        raw = json.loads(self.config.read_text())
+        commands = [["env", "A=b c", "it's", '"q"', "日本語 の引数", "", "back\\slash", "$HOME", "*", "#x"],
+                    ["sh", "-c", "a && b | c > 'd e'; echo \"$X\""], ["sh", "-c", "one\ntwo\tthree"], ["&&"], ["a;b", "(c)"]]
+        for i, command in enumerate(commands):
+            self.cli("add", "s%d" % i, "--project", "two", "--", *command)
+        raw = json.loads(self.config.read_text())
+        raw["projects"][0]["servers"][0].update(cwd="sub", note="mine")
+        raw["projects"][1]["servers"][0]["cwd"] = str(self.home / "one/sub") + "/"
+        self.config.write_text(json.dumps(raw))
+        self.press("G")
+        for _ in range(len(commands) + 2):
+            title = self.screen.current().server.title
+            self.press("e")
+            self.assertIn('Saved server "%s"' % title, self.fill(None, None, None, None))
+            self.assertEqual(json.loads(self.config.read_text()), raw, title)
+            self.press("k")
+
+    def test_other_keys_while_editing(self):
+        self.press("G", "e", "n", "q", "\t")
+        self.assertEqual(self.screen.adder["values"][0], "webnq")
+        self.press(curses.KEY_DOWN, "\x15", curses.KEY_DOWN, curses.KEY_DOWN, "\t")
+        self.assertIn("Set the Project first", self.window.text)
+        self.press(curses.KEY_DOWN, curses.KEY_UP)
+        self.assertEqual(self.screen.adder["field"], tui.S_COMMAND)
+        with patch.object(tui, "take_requests", return_value=[]), patch.object(tui, "notify") as notify:
+            self.press(tui.OPEN_KEY)
+            notify.assert_called_once_with("Editing a server. Press Esc first")
 
 
 if __name__ == "__main__":

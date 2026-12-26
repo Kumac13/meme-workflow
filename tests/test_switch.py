@@ -55,9 +55,9 @@ class Follow(unittest.TestCase):
 
     def test_first_timeout_after_a_move_only_switches(self):
         self.screen.ticks = tui.RELOAD_TICKS - 1         # 次の tick なら reload する
-        self.press_only("G", WAIT)
+        self.press_only("G", "k", WAIT)
         self.assertEqual((self.shown(), self.screen.ticks), (["%3"], tui.RELOAD_TICKS - 1))
-        self.assertEqual(self.window.waits, [tui.TICK_MS, tui.MOVED_MS, tui.TICK_MS])
+        self.assertEqual(self.window.waits, [tui.TICK_MS, tui.MOVED_MS, tui.MOVED_MS, tui.TICK_MS])
         self.press(WAIT)
         self.assertEqual((self.screen.ticks, self.reload.call_count), (tui.RELOAD_TICKS, 3))   # 次からは、いつもの見直し
 
@@ -66,7 +66,7 @@ class Follow(unittest.TestCase):
         self.assertEqual(self.shown(), ["%3"])
         self.slot.show.reset_mock()
         self.reload.reset_mock()
-        self.press_only(tui.NEXT_KEY, WAIT)              # 一覧での C-j も同じ
+        self.press_only(tui.NEXT_KEY, tui.NEXT_KEY, WAIT)              # 一覧での C-j も同じ
         self.assertEqual(self.shown(), ["%1"])
 
     def test_the_wait_stays_long_when_nothing_moved(self):
@@ -89,7 +89,7 @@ class Follow(unittest.TestCase):
         events = []
         self.replace(self.screen, "adopt_strays", side_effect=lambda ui: events.append("adopt"))
         self.slot.show.side_effect = lambda pane: events.append(pane)
-        self.press_only("G", WAIT)
+        self.press_only("G", "k", WAIT)
         self.assertEqual(events, ["adopt", "%3"])
 
 

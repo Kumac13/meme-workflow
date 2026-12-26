@@ -473,6 +473,14 @@ def add(db, args):
     return find(db, "%s/%s" % (args.project, args.name))
 
 
+def edit(db, title, project, name, command, cwd):
+    """登録を書き換える。動いていても止めない。動いているものは、起動し直すまで前の内容のまま。"""
+    with hold(db, title, wait=False) as (server, _):
+        with lock():
+            data.update_server(server.project, server.name, project, name, command, cwd)
+        return reread(db, server)
+
+
 def remove(db, title):
     with hold(db, title) as (server, _):
         if server.state == "running":

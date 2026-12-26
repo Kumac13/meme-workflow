@@ -15,7 +15,7 @@ def run(w):
     w.fixture()
     w.repository(w.a)
     w.open("開く", level="PROJECTS", right="P-ONE", panes=2)
-    rows = ["alpha", "目的A", "[sub1] 終了した目的", "beta", "bb", "(other)", "場所不明の目的"]
+    rows = ["alpha", "目的A", "[sub1] 終了した目的", "beta", "bb", "(other)", "場所不明の目的", "(servers)"]
 
     def frame(pane):
         """上の枠に出る文字。"""

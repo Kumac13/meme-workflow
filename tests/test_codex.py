@@ -16,6 +16,7 @@ from meme_workflow import codex_threads, data, notice, store, tui, wake
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 REFUSED = "Not a Claude Code session"
+TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
 
 
 class Codex(unittest.TestCase):
@@ -203,13 +204,70 @@ class Codex(unittest.TestCase):
         self.press("g", "j")
         self.assertEqual(self.screen.current().row.session_id, CLI)
         with patch.object(tui, "close_session") as close, patch.object(tui, "edit_note") as edit:
-            for key in ("x", "e", "r", "m", "f", "R"):
+            for key in ("e", "m", "f", "R"):
                 with self.subTest(key):
                     self.assertIn(REFUSED, self.press(key))
                     self.assertEqual((self.screen.confirm, self.screen.mover, self.screen.modeler), (None, None, None))
             close.assert_not_called()
             edit.assert_not_called()
         self.launch.assert_not_called()
+
+    def select(self):
+        self.screen.reload()
+        self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, self.only().key
+
+    def test_resume(self):
+        self.thread(CLI, name="Fix", cwd="main/src")
+        self.delegate(("%7", "running", CLI, "Work", False))
+        self.select()
+        with patch.object(wake, "ensure") as ensure:
+            self.press("r")
+            self.launch.assert_called_once_with("main", str(self.main / "src"),
+                                                "codex resume %s -c '%s' --add-dir '%s'" % (
+                                                    CLI, TITLE, self.home / "shared repo"), "Codex")
+            ensure.assert_called_once_with(CLI)             # 閉じている間に終わった担当の分
+            self.pane(CLI + " | Ready")
+            self.assertIn("Only ended sessions can be resumed", self.press("r"))
+        self.launch.assert_called_once()
+
+    def test_close(self):
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Working")
+        self.select()
+        self.tmux.side_effect = lambda *args: "/dev/ttys005\n" if "#{pane_tty}" in args else ""
+        foreground = " 11 11 12 -zsh\n 12 12 12 /opt/bin/codex\n 13 13 12 node\n"
+        for table, closed in ((foreground, True), (" 11 11 11 -zsh\n 12 12 11 codex\n", False), ("", False)):
+            with self.subTest(table), patch.object(tui.subprocess, "run") as run, patch.object(os, "kill") as kill, \
+                    patch.object(tui, "wait_exit") as wait:
+                run.return_value.stdout = table
+                self.assertIn('Close Codex session "Fix" (busy)? (y/n)', self.press("x"))
+                kill.assert_not_called()
+                self.assertIn(('Closed "Fix"' if closed else 'Could not close "Fix"'), self.press("y"))
+                self.assertEqual([c.args for c in kill.call_args_list], [(12, tui.signal.SIGTERM)] if closed else [])
+                if closed:
+                    wait.assert_called_once_with([12])
+        self.tmux.assert_any_call("if-shell", "-F", "-t", "%5", "#{m:started*,#{@mw_pane}}", "set-option -p -t %5 @mw_pane 'closing'")
+
+    def test_desktop_is_neither_closed_nor_resumed(self):
+        self.thread(APP, name="Chat", originator="Codex Desktop")
+        self.delegate(("%7", "running", APP, "Work", False))
+        self.select()
+        with patch.object(tui, "close_session") as close:
+            for key in ("x", "r"):
+                self.assertIn("Not a Codex CLI session", self.press(key))
+                self.assertIsNone(self.screen.confirm)
+            close.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_start_is_confirmed_once(self):
+        """一覧が起動を見届けた窓は、終わったときに閉じる。"""
+        self.thread(CLI)
+        self.pane(CLI + " | Ready")
+        for _ in range(2):
+            self.screen.reload()
+        marks = [c.args[-1] for c in self.tmux.call_args_list if c.args[0] == "if-shell" and c.args[3] == "%5"]
+        self.assertEqual(len(marks), 1)
+        self.assertRegex(marks[0], r"@mw_pane 'started \d+'")
 
     def test_enter_without_a_pane(self):
         for originator, opened in (("Codex Desktop", True), ("codex-tui", False)):

@@ -309,8 +309,10 @@ codex -c 'tui.terminal_title=["thread-id","run-state","activity"]'
 
 - 状態は題から読む。`Ready` は `idle`、`Working` は `busy`、承認待ち(`Action Required`)は Claude Code と同じく `idle`。題に状態が無いときとペインの無い会話では、最新の発言が終わっているかで決める。ペインの無い CLI の会話を発言の途中で強制終了すると、`busy` のまま残る
 - 発言を終えていて、起動した Worker が動いていれば `waiting`
-- `Enter` / `i` は、ペインがあれば右に出して中に入る。ペインの無い Desktop の会話は、Codex のアプリでその会話を開く(`codex://threads/<ID>`)。ペインの無い CLI の会話は開けない
-- `x` / `e` / `r` / `f` / `R` / `m` は、Codex の会話では使えない
+- `Enter` / `i` は、ペインがあれば右に出して中に入る。ペインの無い Desktop の会話は、Codex のアプリでその会話を開く(`codex://threads/<ID>`)。ペインの無い CLI の会話は、`r` で再開してから開く
+- `x` は、ペインで動いている Codex CLI を終わらせる。`r` は、ペインの無い CLI の会話を、元の作業ディレクトリの窓で `codex resume <ID>` に上の `-c` を付けて再開する。窓の置き場と、終わった窓の片付けは [Claude Code と同じ](#claude-code-が終わった窓)。Desktop の会話では、どちらも使えない
+- 閉じた会話の行が残るのは、担当が一覧に出ている間だけ
+- `e` / `f` / `R` / `m` は、Codex の会話では使えない
 - Codex が終わってもペインが残っていれば、会話の隣に開いたペインは閉じない
 - 会話の名前と最新の発言は Codex の DB から読む。Codex の内部の形式なので、版が変わって読めなくなると Codex の会話だけが出なくなる
 

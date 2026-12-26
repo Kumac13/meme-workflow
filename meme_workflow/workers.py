@@ -43,12 +43,14 @@ DEFAULT_MODELS = {"claude": "opus"}
 # 失敗したときに、親が次に何をすればよいか
 HINTS = {
     "authentication": "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、projects.json の "
-                      "worker.command_prefix に同じものを書く(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
+                      "worker.command_prefix に同じものを書く作業を標準サブエージェントに渡す"
+                      "(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
                       "その CLI のログインが切れている。直した後、新しい request-id で worker start する。",
     "limit": "利用上限に達している。回復を待つか、許された別の model / provider で新しく worker start する。",
     "resume_failed": "前の会話を再開できない。worker result で前の結果を読み、要点を添えて新しく worker start する。",
-    "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor と projects.json の worker.command_prefix を確かめる。",
-    "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないか確かめてから、同じ依頼を出し直す。",
+    "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor を見て、projects.json の worker.command_prefix は"
+                     "標準サブエージェントに確かめさせる。",
+    "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
 }
 JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model
           FROM dispatches d JOIN workers w ON w.id=d.worker_id """

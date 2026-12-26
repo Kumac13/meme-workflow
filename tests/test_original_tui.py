@@ -32,6 +32,9 @@ class Terminal:
     def refresh(self):
         self.text = "\n".join(line.rstrip() for line in self.lines)
 
+    def timeout(self, ms):
+        self.wait = ms
+
     def get_wch(self):
         return next(self.keys)
 

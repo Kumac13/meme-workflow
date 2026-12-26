@@ -44,6 +44,7 @@ OPEN_SENT = "F10"      # 上のキーが押されたことを一覧へ届ける�
 NOTICE_MS = 4000       # notify の知らせを出しておく時間。キーを押すと、それより早く消える
 SIDES = shells.SIDES   # 出していない会話の、隣のペインを置いておく tmux セッション
 TICK_MS = 300          # キー入力が無いときに状態を見直す間隔
+MOVED_MS = 40          # 選んでいる行を移した後、右のペインを切り替えるまでの間隔。続けて移っている間は切り替えない
 RELOAD_TICKS = 3       # 何回に1回、一覧を読み直すか
 REPLACE_WAIT = 5.0     # 一覧を入れ替えるとき、前の一覧の終了を待つ秒数。過ぎても動いていれば、新しい一覧は起動しない
 ROTATE_WAIT = 5.0      # R で元のセッションを閉じた後、終了を待つ秒数。過ぎても動いていれば、新しいセッションは起動しない
@@ -445,11 +446,46 @@ class Slot:
         """pane_id のペインを右に出す。空文字なら何も借りない。"""
         if not self.ready() or pane_id == self.borrowed:
             return
+        if self.swap(pane_id):
+            return
         self.restore()
         if pane_id and tmux_ok("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder):
             self.borrowed = pane_id
             set_option("@mw_borrowed", pane_id)
             self.show_sides()
+
+    def swap(self, pane_id: str) -> bool:
+        """隣のペインが関わらない入れ替えを、1回の読み取りと1回の送信で行う。
+
+        行えなければ偽を返す。そのとき borrowed は実際の配置に合っていて、続きは show が1つずつ行う。
+        """
+        homes, ui = {}, ""
+        for line in tmux("list-panes", "-a", "-F", "#{pane_id}\t#{session_name}\t#{@mw_owner}\t#{@mw_ui}").splitlines():
+            pane, session, owner, manager_ui = (line.split("\t") + [""] * 3)[:4]
+            if owner and (session == MANAGER or owner == pane_id):
+                return False
+            homes[pane] = session
+            if session == MANAGER:
+                ui = manager_ui
+        if ui != self.ui or self.placeholder not in homes:
+            return False
+        away = homes[self.placeholder] != MANAGER
+        if away and homes.get(self.borrowed) != MANAGER:
+            self.take_over()        # 借りたペインが終わったか、前の送信の結果を読めなかった
+            return self.borrowed == pane_id
+        if pane_id and homes.get(pane_id, MANAGER) == MANAGER:
+            return False
+        steps = [("swap-pane", "-d", "-s", self.borrowed, "-t", self.placeholder)] if away else []
+        # 途中で失敗すると、tmux は残りを行わない。どこで止まっても記録が合うよう、入れ替えるたびに書く
+        steps.append(("set-option", "-t", "=" + MANAGER + ":", "@mw_borrowed", ""))
+        if pane_id:
+            steps += [("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder),
+                      ("set-option", "-t", "=" + MANAGER + ":", "@mw_borrowed", pane_id)]
+        if tmux_ok(*[arg for step in steps for arg in (";", *step)][1:]):
+            self.borrowed = pane_id
+            return True
+        self.take_over()            # どこまで進んだかは、ペインの居場所で決める
+        return self.borrowed == pane_id
 
     def hide_sides(self) -> None:
         """右に並んでいる隣のペインを裏へ移す。戻すときのために、並びと配置を会話のペインに書いておく。"""
@@ -818,6 +854,7 @@ class Screen:
         self.message = ""
         self.confirm = None    # 閉じる確認中の対象
         self.ticks = 0
+        self.moved = False     # 選んでいる行を移した後、まだ右を切り替えていない
         self.window_size = None
         self.inside = False    # 利用者が右のペインの中にいる
         self.back_level = SESSIONS
@@ -1092,6 +1129,8 @@ class Screen:
         else:
             self.level = SESSIONS
             self.inner[self.ws] = key
+        if lines[j] != here:
+            self.moved = True
         if j == i:
             self.message = "No more rows"
 
@@ -1122,11 +1161,15 @@ class Screen:
                 self.enter_pane(target)
             elif self.level == PANE:
                 self.slot.show(target)
+            else:
+                self.moved = True
         elif inside or self.level == PANE:
             self.slot.show("")
             self.slot.leave_placeholder()
             self.level, self.inside = SESSIONS, False
             self.message = "No pane to show in %s" % self.ws
+        else:
+            self.moved = True
         if self.level == SESSIONS and self.current() is None:
             self.message = "Nothing in %s" % self.ws
 
@@ -1157,16 +1200,12 @@ class Screen:
         ui = self.slot.ui if self.slot.ready() else ""
         if ui:
             self.label(ui)
-            if self.slot.moved:
-                self.slot.moved, self.window_size = False, None    # 置き場を置き直したので、幅を決め直す
-            self.window_size = apply_layout(ui, self.window_size)
+            self.fit(ui)
         self.adopt_strays(ui)
         if not manager_visible():
             self.slot.restore()       # 見ていない間は、借りたペインを元の場所に置いておく
         else:
-            if self.confirm is None:
-                self.slot.show(self.target_pane())
-            self.slot.leave_placeholder()
+            self.show_current()
         inside = self.slot.focused()
         if inside:
             if not self.inside and self.level != PANE:
@@ -1180,6 +1219,27 @@ class Screen:
             if ui:
                 self.bind(ui)                      # 利用者が ~/.tmux.conf を読み直すと変わる
             self.reload()
+
+    def follow(self) -> None:
+        """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。"""
+        if self.confirm is not None or not manager_visible():
+            return
+        ui = self.slot.ui if self.slot.ready() else ""
+        if ui and self.slot.moved:
+            self.fit(ui)                           # 隣のペインの配置を覚える前に、一覧の幅を戻しておく
+        self.adopt_strays(ui)                      # 入れ替えた後だと、分けたペインが移った先の会話のものになる
+        self.show_current()
+
+    def fit(self, ui: str) -> None:
+        if self.slot.moved:
+            self.slot.moved, self.window_size = False, None    # 置き場を置き直したので、幅を決め直す
+        self.window_size = apply_layout(ui, self.window_size)
+
+    def show_current(self) -> None:
+        """選んでいる行のペインを右に出す。閉じる確認の途中は変えない。"""
+        if self.confirm is None:
+            self.slot.show(self.target_pane())
+        self.slot.leave_placeholder()
 
     def adopt_strays(self, ui: str) -> None:
         """管理画面の中で、tmux のコマンドやメニューで分けたペインを、右に出している会話の隣のシェルにする。
@@ -2036,10 +2096,17 @@ class Screen:
         while True:
             self.draw()
             self.remember()
+            if self.moved:
+                self.scr.timeout(MOVED_MS)
             try:
                 ch = self.scr.get_wch()   # 文字は str、矢印などは int で返る
             except curses.error:
-                self.tick()
+                if self.moved:
+                    self.moved = False
+                    self.scr.timeout(TICK_MS)
+                    self.follow()
+                else:
+                    self.tick()
                 continue
             if ch == curses.KEY_RESIZE:
                 continue                  # 大きさが変わった知らせ。キー入力ではないので、描き直すだけにする

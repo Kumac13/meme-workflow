@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 
 from . import codex_threads, data, workers
@@ -130,7 +131,14 @@ def handle(args):
         if args.current_project:
             if args.name != "orchestration" or args.reference:
                 raise ValueError("--current-project requires the orchestration entry")
-            if workers.delegated() or not data.match_project(os.getcwd(), data.load_projects()[0]):
+            if workers.delegated():
+                return ""
+            projects, warnings = data.load_projects()
+            if warnings and not projects:
+                raise Error("invalid_config", " ".join(warnings))
+            for warning in warnings:
+                print("meme-workflow:", warning, file=sys.stderr)
+            if not data.match_project(os.getcwd(), projects):
                 return ""
         texts = [entry(SKILLS[args.name]).decode()]
         if args.reference:

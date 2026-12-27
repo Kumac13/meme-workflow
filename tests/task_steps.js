@@ -1,6 +1,6 @@
 // Run the actual child guide against a private, in-memory MCP fixture.
 const assert = require("node:assert/strict")
-const id = 7, url = "https://github.com/demo/project/pull/42"
+const contextId = "topic", id = 7, url = "https://github.com/demo/project/pull/42"
 const other = "https://github.com/demo/other/pull/42"
 const task = {id, type:"task", status:"open", isDeleted:false}
 const urlLinks = [{issueId:id, url:other}]
@@ -26,7 +26,7 @@ async function call(name, args) {
 async function run(phase, options = {}) {
   calls = []
   const snapshot = (await call("get_task", {id})).task
-  return taskStep(call, {id, phase, task:snapshot, url, ...options})
+  return taskStep(call, {contextId, id, phase, task:snapshot, url, ...options})
 }
 async function test() {
   await assert.rejects(run("start", {id:8}))
@@ -35,13 +35,17 @@ async function test() {
   assert.equal((await run("start")).confirmed, false)
   ignoreWrite = false
   assert.deepEqual(await run("start"), {
-    id, before:"open", after:"next", operation:"update_task", confirmed:true, failure:undefined
+    contextId, id, phase:"start", before:"open", after:"next", operation:"update_task", confirmed:true, failure:undefined
   })
   assert.deepEqual(calls, ["get_task", "update_task", "get_task"])
   assert.equal((await run("start")).confirmed, true)
   assert.deepEqual(calls, ["get_task", "get_task"])
-  const pr = {url, state:"MERGED", mergedAt:"2026-01-01T00:00:00Z"}
-  const finish = {pr, allComplete:true}
+  const targets = [
+    {url, headRefOid:"a".repeat(40), headRefName:"work", baseRefName:"main"},
+    {url:other, headRefOid:"b".repeat(40), headRefName:"fix", baseRefName:"release"}
+  ]
+  const prs = targets.map(t => ({...t, state:"MERGED", mergedAt:"2026-01-01T00:00:00Z"}))
+  const finish = {targets, prs, allComplete:true}
   await assert.rejects(run("finish", finish)) // missing link
   lost = true
   const result = await run("link")
@@ -52,14 +56,26 @@ async function test() {
   assert.equal((await run("link")).confirmed, true)
   assert.deepEqual(calls, ["get_task", "list_url_links", "list_url_links"])
   assert.equal(urlLinks.length, 2)
-  for (const evidence of [{}, {pr}, {allComplete:false, pr}, {pr:{...pr, state:"CLOSED"}, allComplete:true},
-                          {pr:{...pr, url:other}, allComplete:true}, {pr:{...pr, mergedAt:null}, allComplete:true}]) {
+  // Both URLs are linked. Even with allComplete, one unmerged or mismatched PR blocks closing.
+  const [first, second] = prs
+  for (const change of [{state:"OPEN", mergedAt:null}, {state:"CLOSED"}, {mergedAt:null},
+                        {mergedAt:"unknown"}, {url}, {headRefName:"else"}, {baseRefName:"main"},
+                        {headRefOid:first.headRefOid}]) {
+    await assert.rejects(run("finish", {...finish, prs:[first, {...second, ...change}]}))
+    assert.ok(!calls.includes("close_task"))
+  }
+  for (const evidence of [{}, {pr:first, allComplete:true}, {targets, prs}, {...finish, allComplete:false},
+                          {...finish, targets:[], prs:[]}, {...finish, prs:[first]},
+                          {...finish, targets:[targets[0]], prs:[first]},
+                          {...finish, targets:[targets[0], targets[0]]},
+                          {...finish, targets:[targets[0], {...targets[1], headRefOid:""}]},
+                          {...finish, task:{...task, commentsCount:1}}]) {
     await assert.rejects(run("finish", evidence))
     assert.ok(!calls.includes("close_task"))
   }
-  await assert.rejects(run("finish", {...finish, task:{...task, commentsCount:1}}))
-  assert.ok(!calls.includes("close_task"))
-  assert.equal((await run("finish", finish)).after, "done")
+  const closed = await run("finish", {...finish, prs:[second, first]})
+  assert.equal(closed.after, "done")
+  assert.equal(closed.prs.length, 2)
   assert.deepEqual(calls, ["get_task", "list_url_links", "get_task", "close_task", "get_task"])
   assert.equal((await run("finish", finish)).confirmed, true)
   assert.ok(!calls.includes("close_task"))

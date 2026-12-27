@@ -26,7 +26,7 @@ def preamble(row, title):
         lines.append("- meme-gtd Task #%d。依頼と番号や対象が違えば進めず親に返す。"
                      "Task の照合・更新・再読は親が別の標準の子に任せる。自分では操作・再委任しない。" % row["task"])
         if row["mode"] == "edit":
-            lines.append("- 親がこの Task の next 再読を確認済み。PR 作成・既存判明時は完全な URL と head/base を返し、"
+            lines.append("- Task 担当の next 再読報告を親が確認済み。PR 作成・既存判明時は各 URL と head SHA・head/base ブランチを返し、"
                          "外部リンク確認前に merge しない。許可された merge 後は対象 URL と MERGED の証拠、残件を返す。"
                          "Task 番号や内容を公開しない。担当の終了だけで done にしない。")
     if row["mode"] != "edit":

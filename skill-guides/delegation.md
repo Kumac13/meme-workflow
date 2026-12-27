@@ -10,7 +10,7 @@
 ## Task を伴うとき
 
 親は orchestration の「Task と着手・PR・完了の順序」を先に行う。親が管理する番号、目的、完了条件、PR と今回の段階を、`meme-workflow skills get orchestration --reference task` の手順とともに MCP が使える標準の子一人に渡す。Claude Worker は MCP 禁止、Codex read-only はユーザ設定を読まない。Worker の制限は変えない。
-Task 付き edit の `worker start` と `worker send` では、子の next 再読結果を確認した親が `--task-next NUMBER` を指定する。Worker には話題の番号と分担が自動で付く。PR の URL を受け取った時点で外部リンクを子に委任し、再照合後に許可された merge を頼む。全作業が完了したら対象 PR の merge 確認と done の再読まで子に渡す。
+Task 付き edit の `worker start` と `worker send` では、その都度子が再読した next の報告を親が話題に記録し、`--task-next NUMBER --task-report ENTRY_ID` を指定する。記録方法は orchestration の手順 4 に従う。Worker には話題の番号と分担が自動で付く。PR の URL を受け取った時点で外部リンクを子に委任し、再照合後に許可された merge を頼む。merge 後に必要な反映などの委任と検証も済ませてから、対象 PR 全件の一覧を Task 担当に渡し、全件の merge とリンクを確認して done を再読するよう頼む。完了後に edit を続けない。
 
 ## 起動
 

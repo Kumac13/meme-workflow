@@ -19,14 +19,17 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
 ## Task と着手・PR・完了の順序
 
-1. 実作業の前に、今回の依頼と訂正、該当する Note の task、`meme-workflow project current --json` の context_id や選んだ話題の `meme-workflow context show ID --json` の task を照合する。PR・Issue 番号や古い話題だけから推測しない。対象がなければ Task なしの話題で従来どおり進める。番号だけ、候補が複数、番号の食い違いなら、まず下の子に読み取りだけを頼み、本人の依頼と対象が決まるまで更新・実装しない。番号ごとに話題と完了条件を分ける。新規は `context create --project NAME --title 題 --task N --json`。番号が違う・未設定の話題を流用しない。
+1. 実作業の前に、今回の依頼と訂正、該当する Note の task、`meme-workflow project current --json` の context_id や選んだ話題の `meme-workflow context show ID --json` の task を照合する。PR・Issue 番号や古い話題だけから推測しない。対象がなければ Task なしの話題で従来どおり進める。番号だけ、候補が複数、番号の食い違いなら、まず下の子に読み取りだけを頼み、本人の依頼と対象が決まるまで更新・実装しない。番号ごとに話題と完了条件を分ける。新しい話題は `context create --project NAME --title 題 --task N --json`。番号が違う・未設定の話題を流用しない。話題の作成で Task は作らない。新しい Task を作るのは本人が明示的に依頼したときだけ。
 2. 親は Task ごとの目的・全完了条件・残件・PR・次の段階を管理し、照合・操作・再読は meme-gtd MCP を使える標準の子一人に直列で委任する。親は MCP を呼ばない。Worker の権限を広げない。親も `meme-workflow skills get orchestration --reference task` を読み、毎回次の文の各値を埋めて子へ渡す。CLI が使えない子には手順本文も渡す。
 
-   > あなたは Task 担当。再委任禁止。Task #N の【読み取りのみ / start / link / finish の一つ】だけを依頼する。本人の目的・訂正【…】対象リポジトリと版【…】全完了条件と残件【…】PR の完全な URL と head/base【…】許可範囲【…】。`meme-workflow skills get orchestration --reference task` を先に読み、指定段階だけを実行し、番号・前後の状態・再読結果・根拠と残件を返す。対象不一致や失敗なら止めて親に返す。
+   > あなたは Task 担当。再委任禁止。話題 ID【…】の Task #N の【読み取りのみ / start / link / finish の一つ】だけを依頼する。本人の目的・訂正【…】対象リポジトリと版【…】全完了条件と残件【…】対象 PR 全件の完全な URL・検証済み head SHA・head/base ブランチ【…】許可範囲【…】。`meme-workflow skills get orchestration --reference task` を先に読み、指定段階だけを実行し、番号・前後の状態・再読結果の JSON と根拠・残件を返す。対象不一致や失敗なら止めて親に返す。
 
-3. 読み取りだけ・リンクだけの依頼では状態を変えない。作業への着手・実装再開前は start を先行させる。子の `get_task({id})` → 必要時だけ `update_task({id,status:"next"})` → 同一番号の再読で next を確認した報告を待つ。それまで worktree 作成や実装の委任に進まない。以降の実装担当にも Task 番号と確認結果を渡し、対象 Task 付き edit の worker start / send には毎回 `--task-next N` を付ける。
-4. PR 作成または既存 PR 判明時に、子に link を頼む。`list_url_links({issueId})` の urlLinks に完全な URL がないときだけ `create_url_link({issueId,url,title})`、再照合まで待つ。PR 作成と merge は分ける。許可された merge 後に子の報告で対象 PR の MERGED、全作業と検証・指摘対応の完了を確認したら、Task の子に finish を頼み、merge の再確認 → `close_task({id})` → 再読で done まで受け取る。リンクだけの依頼、未マージ、失敗、残件あり、担当の終了だけでは閉じない。
-5. 報告の度に対象と再読の証拠を照合し、`context append` に結果と残件を記録。再開時は履歴と結果を読み、未確認の段階から子に再照合させる。拒否・MCP 不足・再読失敗なら未確認とし、その結果が必要な作業は保留する。指示を送っただけで成功にしない。Task 連携自体は push・PR・merge の許可を与えない。
+3. 読み取りだけ・リンクだけの依頼では状態を変えない。着手・再開前は start を先行させる。子の `get_task({id})` → 必要時だけ `update_task({id,status:"next"})` → 同じ番号を再読した報告を待つ。next の確認まで worktree 作成や実装に進まない。
+4. 子が返した JSON をそのまま `meme-workflow context append ID --kind verification --speaker task-child --source 子のID --stdin --json` の標準入力に渡す。話題 contextId、Task 番号 id、phase が start、before は更新前の状態、after が next、confirmed が true であることを確認する。実装担当にも番号と確認結果を伝え、Task 付き edit の worker start / send に `--task-next N --task-report ENTRY_ID` を付ける。ENTRY_ID は append の data.entry_id。新しい依頼や差し戻しでは毎回 3 からやり直し、前の報告を使い回さない。CLI は記録の照合だけを行う。
+5. 新規・既存の対象 PR ごとに link を頼む。`list_url_links({issueId})` の urlLinks に完全な URL がないときだけ `create_url_link({issueId,url,title})`、再照合まで待つ。PR 作成と merge は分ける。許可された全件の merge、必要な反映・同期・配布などの委任と検証、指摘対応を先に済ませる。
+6. 全作業の完了を確認したら、対象 PR 一覧を省略せずに渡して finish を一度頼む。子が全件の URL・対象版・head/base・MERGED・日時・外部リンクを再照合し、全件揃った場合だけ `close_task({id})` → 再読で done。4 と同じ方法で finish 報告を記録し、done 後に `--task-next` で続行しない。リンクだけの依頼、部分 merge、失敗、残件あり、担当の終了だけでは閉じない。
+
+報告ごとに対象と証拠を照合し、失敗や残件も話題に残す。再開時は履歴と結果を読み、未確認の段階から子に再照合させる。拒否・MCP 不足・再読失敗なら依存する作業を保留する。Task 連携自体は push・PR・merge の許可を与えない。
 
 ## Worker に渡す
 

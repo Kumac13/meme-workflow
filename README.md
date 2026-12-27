@@ -38,6 +38,8 @@ fish の別のターミナルでも使うには、PATH にある `~/.local/bin` 
 
 ### Codex の親に委任手順を読ませる
 
+既存の利用者は先に親と担当が使う meme-workflow CLI をこの版に更新する。上記の editable 導入なら参照先のチェックアウトを更新し、それ以外なら更新版を入れ直す。古い CLI に skill だけを追加しても、新しいオプションは使えない。
+
 CLI と Desktop の両方で、登録 Project での作業依頼を親から子に渡す場合は、上の導入コマンドに `--codex-parent` を付ける。確認だけなら1行目まで。
 
 ```sh
@@ -47,7 +49,7 @@ meme-workflow skills install --agent both --codex-parent
 
 [Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、シンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。同名の skill が複数見えても CLI の同梱手順を読む。
 
-導入後に始める新しいセッションで有効になる。管理画面の p・n、通常の CLI 起動、Desktop に共通。開いている会話には注入しない。そのまま続ける場合は親に「最初に `meme-workflow skills get orchestration --current-project` を読んで進めて」と伝える。登録外の場所や担当ではこのコマンドは空を返す。雑談や会話だけで答えられる質問では呼ばない。登録済みの場所で空なら projects.json と作業ディレクトリ、コマンドが見つからなければ親から見える PATH を確認する。
+導入後に始める新しいセッションで有効になる。管理画面の p・n、通常の CLI 起動、Desktop に共通。開いている会話には注入しない。そのまま続ける場合は親に「最初に `meme-workflow skills get orchestration --current-project` を読んで進めて」と伝える。登録外の場所や担当ではこのコマンドは空を返す。雑談や会話だけで答えられる質問では呼ばない。projects.json が壊れていればエラーで知らせる。登録済みの場所で空なら projects.json と作業ディレクトリ、コマンドが見つからなければ親から見える PATH を確認する。
 
 ### プロジェクトを作成する
 
@@ -106,9 +108,32 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら子が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
 
-1. 親は [Task 手順](skill-guides/task.md) と対象を MCP の使える標準の子一人に渡す。子が着手前に状態を読み、必要なときだけ next にして再読する。実装再開時も確認する。
-2. 親はその報告を確認してから実装を渡す。Task 付きの edit には `worker start` と `worker send` の両方で `--task-next 123` が必要。これは親による再読確認の申告で、CLI は話題の番号と照合し、Worker に番号と条件を渡す。CLI 自身は MCP に接続しない。Task なしの依頼や読み取り専用の Worker には指定しない。
-3. PR ができたら、既存 PR も含め、標準の子が Task の外部リンクを完全な URL で照合し、未登録分だけ追加して再読する。対象 PR の merge と全作業の完了が確認できたら、子が Task を閉じて done を再読する。依頼の公開範囲を広げず、担当の終了やローカルの取り込みで閉じない。失敗・中断後は再読してから残りを進める。
+新しい Task は本人の明示依頼があるときだけ作る。話題の作成で Task は作らない。
+
+1. 親は [Task 手順](skill-guides/task.md) と話題 ID・対象を MCP の使える標準の子一人に渡す。子が着手前に状態を読み、必要なときだけ next にして再読する。
+2. 親が子の報告を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した報告を照合する。MCP の照会や報告の真正性の検証は行わない。Task なしの依頼や読み取り専用の Worker にはどちらも不要。
+3. 新規・既存の各 PR の完全な URL を子が外部リンクと照合し、未登録分だけ追加して再読する。許可された merge、必要な反映などの委任と検証を済ませ、親が対象 PR の全件を子に渡す。子は全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読する。親は finish 報告も同じ手順で記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
+
+Task 123 の例。CTX は話題 ID、CHILD は標準の子の ID、REPORT はその子から受け取った JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際の報告を使う。
+
+```sh
+printf '%s\n' "$REPORT" | meme-workflow context append "$CTX" --kind verification \
+  --speaker task-child --source "$CHILD" --stdin --json
+# 応答の data.entry_id を ENTRY に、用意した worktree を TREE に設定
+meme-workflow worker start --context "$CTX" --cwd "$TREE" --mode edit --provider codex \
+  --task-next 123 --task-report "$ENTRY" --request-id edit-01 --prompt-file - --json <<'EOF'
+指定した修正を行い、検証結果を返して。
+EOF
+```
+
+追加依頼や差し戻しでも毎回、標準の子に start の再読を頼み、上と同じ append で新しい entry_id を取得する。最初の報告は再利用できない。WORKER は上の worker_id、NEW_ENTRY は新しい entry_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
+
+```sh
+meme-workflow worker send "$WORKER" --task-next 123 --task-report "$NEW_ENTRY" \
+  --request-id edit-02 --prompt-file - --json <<'EOF'
+先ほどの検証で残った指摘を修正して。
+EOF
+```
 
 ### 担当が終わったとき
 

@@ -163,6 +163,21 @@ class SkillsTests(unittest.TestCase):
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())
 
+    def test_current_project_warnings(self):
+        config = self.home / ".config/meme-workflow/projects.json"
+        config.parent.mkdir(parents=True)
+        args = ("get", "orchestration", "--current-project", "--json")
+        for broken in ("{broken", "{}", '{"projects":[{}]}'):
+            config.write_text(broken)
+            error = json.loads(self.cli(*args, code=1))["error"]
+            self.assertEqual(error["code"], "invalid_config")
+            self.assertIn("projects.json", error["message"])
+        self.assertEqual(json.loads(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"))["data"], "")
+        config.write_text('{"projects":[]}')
+        self.assertEqual(json.loads(self.cli(*args))["data"], "")
+        config.write_text(json.dumps({"projects": [{}, {"root": str(self.home)}]}))
+        self.assertIn("--task-report", json.loads(self.cli(*args))["data"])
+
     @unittest.skipUnless(shutil.which("node"), "requires node to exercise Codex functions.exec example")
     def test_child_task_operations(self):
         guide = self.cli("get", "orchestration", "--reference", "task")

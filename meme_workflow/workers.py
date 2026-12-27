@@ -68,7 +68,9 @@ def register(subparsers):
         p = commands.add_parser(action)
         p.add_argument("--request-id", required=True)
         p.add_argument("--task-next", type=int, metavar="NUMBER",
-                       help="confirm a child read back next for this task (required for linked edits)")
+                       help="Task number for a linked edit")
+        p.add_argument("--task-report", metavar="ENTRY_ID",
+                       help="fresh task-child verification entry for --task-next")
         p.add_argument("--prompt-file", required=True)
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
@@ -296,6 +298,41 @@ def delegated():
     return bool(os.getenv("MEME_WORKFLOW_DISPATCH") or (session and thread and session != thread))
 
 
+def check_task_report(db, context, task, entry_id):
+    """Check a recorded child readback, not live MCP state. Called under the reservation lock."""
+    reports = db.execute("""SELECT e.*, EXISTS(SELECT 1 FROM entries correction
+                            WHERE correction.supersedes=e.id) AS corrected
+                            FROM entries e WHERE context_id=? AND speaker='task-child'
+                            ORDER BY seq DESC""", (context,))
+    latest = next(reports, None)
+    if not latest or latest["id"] != entry_id or latest["corrected"]:
+        raise Error("conflict", "Expected the latest task-child report in this context")
+
+    def read(row):
+        try:
+            value = json.loads(row["body"])
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    report = read(latest)
+    if (latest["kind"] != "verification" or not (latest["source"] or "").strip()
+            or report.get("contextId") != context or type(report.get("id")) is not int or report["id"] != task
+            or report.get("phase") != "start" or report.get("confirmed") is not True
+            or report.get("before") not in ("inbox", "open", "next", "waiting", "scheduled", "someday")
+            or report.get("after") != "next"):
+        raise Error("invalid", "Expected a child verification of next for this Task and context")
+    for row in reports:
+        previous = read(row)
+        if (not row["corrected"] and previous.get("id") == task
+                and previous.get("after") in ("done", "canceled")):
+            raise Error("conflict", "Task already ended in this context")
+    if db.execute("""SELECT 1 FROM dispatches d JOIN workers w ON w.id=d.worker_id
+                     WHERE d.context_id=? AND w.mode='edit' AND d.history_seq>=? LIMIT 1""",
+                  (context, latest["seq"])).fetchone():
+        raise Error("conflict", "Have the child read next again before each edit")
+
+
 def reserve(db, args, prompt, parent_session=None):
     if delegated():
         raise Error("forbidden", "Nested workers are not supported")
@@ -314,6 +351,8 @@ def reserve(db, args, prompt, parent_session=None):
     key = [worker_id, prompt, name, model, mode, os.path.abspath(os.path.expanduser(path))]
     if args.task_next is not None:
         key.append(args.task_next)
+    if args.task_report is not None:
+        key.append(args.task_report)
     digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
     def existing():
@@ -330,8 +369,10 @@ def reserve(db, args, prompt, parent_session=None):
     task = db.execute("SELECT task FROM contexts WHERE id=?", (context,)).fetchone()[0]
     if args.task_next is not None and (mode != "edit" or args.task_next != task):
         raise Error("conflict", "--task-next must match the edit context's Task")
-    if mode == "edit" and task is not None and args.task_next is None:
-        raise Error("invalid", "Have the Task child verify next, then pass --task-next NUMBER for this edit")
+    if args.task_report is not None and args.task_next is None:
+        raise Error("invalid", "--task-report requires --task-next")
+    if mode == "edit" and task is not None and not args.task_report:
+        raise Error("invalid", "Have the Task child verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
     cwd, checkout = check_directory(project, path)
     if mode == "edit":
         check_editable(checkout)
@@ -363,6 +404,8 @@ def reserve(db, args, prompt, parent_session=None):
         previous = existing()
         if previous:
             return previous, False
+        if args.task_report:
+            check_task_report(db, context, task, args.task_report)
         active = db.execute(JOIN + "WHERE d.state IN (?,?,?,?)", ACTIVE).fetchall()
         if worker_id:
             if any(r["worker_id"] == worker_id for r in active):

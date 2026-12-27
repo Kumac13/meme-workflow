@@ -14,10 +14,12 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from contextlib import closing, contextmanager
@@ -31,7 +33,9 @@ from .store import Error
 SCHEMA = "CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, keep_running INTEGER NOT NULL)"
 STOP_WAIT = 10.0      # 終了シグナルを送ってから、終わるのを待つ秒数。過ぎても動いていれば、起動し直さない
 STOPPING = b"stopping"
-SAID = "@mw_server_said"      # 裏で待った結果の知らせ。管理用の tmux セッションに、1行に1つの JSON で足していく
+PORTS_EVERY = 5       # 一覧で、待ち受けているポートを調べる間隔(秒)
+PORTS_KEEP = 15       # 調べた結果を出しておく秒数。次の結果がこれより遅れたら、古い番号は出さない
+SAID = "@mw_server_said"    # 裏で待った結果の知らせ。管理用の tmux セッションに、1行に1つの JSON で足していく
 
 
 def register(groups):
@@ -136,6 +140,65 @@ def public(server) -> dict:
                 cwd=server.folder, state=server.state, exit_code=server.exit_code,
                 since=since and since.strftime("%Y-%m-%d %H:%M:%S"), keep_running=server.keep_running,
                 pane=server.pane or None, pid=server.pid or None if server.state != "stopped" else None)
+
+
+# ---------- 待ち受けているポート ----------
+
+def listening(servers) -> dict:
+    """{ペインの pid: 待ち受けている TCP のポート番号の並び}。その server のプロセスが開いているものだけ。調べられなければ空。
+
+    ps と lsof は、負荷が高いと数秒返らないことがある。一覧のキー操作や、起動・停止の途中で呼ばない。
+    """
+    table = shells.processes()
+    owners = {pid: s.pid for s in servers if s.pid and s.state != "stopped" for pid in family(table, s.pid)}
+    if not owners:
+        return {}
+    try:       # lsof は、待ち受けの無いプロセスがあるだけで 1 を返す
+        out = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-w", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn",
+                              "-p", ",".join(map(str, owners))], capture_output=True, text=True, errors="replace", timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found, owner = defaultdict(set), None
+    for line in out.splitlines():
+        port = line.rpartition(":")[2]
+        if line.startswith("p"):
+            owner = owners.get(int(line[1:]))
+        elif line.startswith("n") and owner and port.isdigit():      # n127.0.0.1:3000、n[::1]:3000、n*:3000
+            found[owner].add(int(port))
+    return {pid: sorted(ports) for pid, ports in found.items()}
+
+
+class PortWatch:
+    """一覧に出すポート番号を、別のスレッドで調べ続ける。一覧は、手元にある結果を読むだけで待たない。"""
+
+    def __init__(self):
+        self.servers = ()                    # 調べるもの。一覧を読み直すたびに入れ替わる
+        self.seen = float("-inf"), {}        # (調べ始めた時刻, listening の結果)
+
+    def start(self) -> None:
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self) -> None:
+        while True:
+            self.look()
+            time.sleep(PORTS_EVERY)
+
+    def look(self) -> None:
+        at = time.monotonic()
+        try:
+            found = listening(self.servers)
+        except Exception:      # ここで終わると、番号が出なくなるうえに、一覧の画面にエラーの文が重なる
+            found = {}
+        self.seen = at, found
+
+    def fill(self, servers) -> None:
+        """server に番号を入れる。起動し直すとペインの pid が変わるので、前のプロセスの番号は入らない。"""
+        self.servers = tuple(servers)
+        at, found = self.seen
+        if time.monotonic() - at < PORTS_KEEP:
+            for server in servers:
+                if server.state != "stopped":
+                    server.ports = found.get(server.pid, [])
 
 
 # ---------- 起動 ----------
@@ -502,7 +565,9 @@ def handle(args):
         if args.action == "add":
             return public(add(db, args))
         if args.action == "list":
-            return dict(servers=[public(s) for s in listing(db)])
+            found = listing(db)
+            ports = listening(found)
+            return dict(servers=[dict(public(s), ports=ports.get(s.pid, [])) for s in found])
         if args.action == "start" and args.all == bool(args.server):
             raise ValueError("Give PROJECT/NAME or --all")
         if args.action == "start" and args.all:

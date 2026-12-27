@@ -631,7 +631,7 @@ RECENT_ENDED = 3           # Project ごとに、既定で出す終了済みセ�
 
 @dataclass
 class Server:
-    """Project に登録した server。id までが登録の内容で、state から後ろは servers.listing が入れる。"""
+    """Project に登録した server。id までが登録の内容で、state から後ろは servers.listing(ports は servers.PortWatch)が入れる。"""
     project: str
     name: str
     command: list                               # プログラムと引数
@@ -643,6 +643,7 @@ class Server:
     pane: str = ""
     pid: int = 0
     keep_running: bool = False                  # 動かしておくもの。自分で止めたものと、まだ起動していないものは偽
+    ports: list = field(default_factory=list)   # 待ち受けている TCP のポート番号。一覧の画面でだけ入れる
 
     @property
     def title(self) -> str:
@@ -1838,7 +1839,10 @@ def item_parts(item: Item, now=None, room=None):
     if item.kind == "server":
         s = item.server
         state = s.state if s.exit_code is None else "%s (exit %d)" % (s.state, s.exit_code)
-        return s.title, state_text(state, elapsed(s.since_ms, now))
+        right = state_text(state, elapsed(s.since_ms, now))
+        with_ports = ":%s  %s" % (",".join(map(str, s.ports)), right)
+        # 収まらないときは、ポートのほうを省いて、状態と経過を残す
+        return s.title, with_ports if s.ports and (room is None or text_width(with_ports) <= room) else right
     row = item.row
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:

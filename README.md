@@ -462,11 +462,12 @@ meme-workflow server start demo/mcp
 
 ```
  (servers)                            1 stopped
-   demo/api                         running  1d
-   demo/mcp                         running 15h
+   demo/api                  :3000  running  1d
+   demo/mcp                  :3100  running 15h
    demo/tunnel              stopped (exit 1)  2m
 ```
 
+- 状態の左の `:3000` は、その server のプロセスが実際に待ち受けている TCP のポート。複数あれば `:3000,3001` と並べる。止まっているものと、待ち受けていないものには出ない。約5秒おきに別のスレッドで調べるので、起動してから出るまで少しかかる。幅が足りないときは省く
 - 状態は `running`、`stopping`(止めるか起動し直すために、終わるのを待っている間)、`stopped` のどれか。右は、`running` か `stopped` になってからの時間。止まっても行は残る。自分から終わったときは終了コードも出る(シグナルで終わったものは 128 + 番号)。落ちても、自動では起動し直さない
 - 行を選ぶと、右に出力が出る。止まった後も残る。右の中では prefix の後の `[` でさかのぼれる。打ったキーは server に届かない。残るのは tmux の画面の履歴だけで、ファイルには書かない
 
@@ -480,7 +481,7 @@ meme-workflow server start demo/mcp
 | コマンド(`meme-workflow server` に続ける) | 内容 |
 |---|---|
 | `add NAME --project PROJECT [--cwd DIR] -- COMMAND...` | 登録する |
-| `list` | 登録したものと、いまの状態 |
+| `list` | 登録したものと、いまの状態。`ports` は、待ち受けている TCP のポート番号の並び(無ければ空) |
 | `start PROJECT/NAME` / `stop PROJECT/NAME` / `restart PROJECT/NAME` | 起動する / 止める / 起動し直す |
 | `start --all` | 「動かしておくもの」で止まっているものを、登録順(`projects.json` に並んでいる順)に起動する |
 | `logs PROJECT/NAME` | 出力を出す |
@@ -833,6 +834,7 @@ bind-key g run-shell "meme-workflow"
 | tmux のペイン | `tmux list-panes -a` |
 | Claude Code セッションの稼働(`busy` / `idle`)、ペイン、名前、cwd、メッセージを受ける socket | `~/.claude/sessions/*.json` |
 | server を「動かしておくもの」か「自分で止めたもの」か | 状態の保存先の `workflow.db` |
+| server が待ち受けているポート | server のペインのプロセスとその子孫(`ps`)が開いているもの(`lsof`)。一覧では約5秒に1回、`server list` では実行するたび |
 | Note | `~/projects/meme-workflow/session-notes/*.md` |
 | 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |
 | サブエージェントの題と状態 | `~/.claude/projects/*/<セッション ID>/subagents/agent-*.meta.json` と、同じ名前の `.jsonl` の末尾 |

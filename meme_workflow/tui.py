@@ -934,6 +934,7 @@ class Screen:
         self.back_level = SESSIONS
         self.labelled = False
         self.saved = ""        # 直前に @mw_view へ書いた内容
+        self.ports = servers.PortWatch()       # server が待ち受けているポート。_main が別のスレッドで動かす
 
     # --- 一覧の入れ替え ---
 
@@ -1067,6 +1068,7 @@ class Screen:
         panes = [p for p in panes if p.pane_id not in hidden]
         items, self.rows, (self.managed, self.parents, self.unread), self.jobs, error = arrange(
             self.rows, panes, self.projects, self.homes, self.all_ended, self.plain)
+        self.ports.fill([i.server for i in items if i.kind == "server"])
         talking = {r.pane for r in self.rows if r.provider == "codex" and r.pane}
         for pane_id in talking - self.codex_started:
             mark_pane(pane_id, "starting", "started %d" % time.time())
@@ -2414,6 +2416,7 @@ def _main(stdscr):
     atexit.register(screen.slot.restore)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
+    screen.ports.start()
     screen.run()
 
 

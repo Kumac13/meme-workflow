@@ -7,9 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
-import threading
 import time
 import unittest
 from contextlib import closing
@@ -40,7 +38,6 @@ class Base(unittest.TestCase):
             dict(name="one", root="~/one", custom=[1]), dict(name="two", root="~/two")])))
         self.panes = {}
         self.replace(servers, "server_panes", side_effect=lambda: self.panes)
-        self.replace(shells, "processes", return_value={})          # ペインの pid は偽物なので、実際のプロセスを見ない
 
     def replace(self, obj, name, **kwargs):
         p = patch.object(obj, name, **kwargs)
@@ -120,6 +117,28 @@ class Registration(Base):
         with self.assertRaises(ValueError):
             data.add_project(str(self.home), "(servers)")
 
+    def test_port(self):
+        self.assertEqual(self.add("api", "one", "--port", "3000")["port"], 3000)
+        self.assertIsNone(self.add("web")["port"])
+        text = self.config.read_text()
+        entries = json.loads(text)["projects"][0]["servers"]
+        self.assertEqual([e.get("port", "none") for e in entries], [3000, "none"])
+        for port in ("0", "65536", "-1", "x"):
+            self.assertEqual(self.cli("add", "new", "--project", "one", "--port", port, "--", "true", status=2)["code"],
+                             "invalid_input", port)
+        self.assertEqual(self.config.read_text(), text)
+        data.update_project("one", str(self.home / "one"), "renamed")
+        self.assertEqual([s["port"] for s in self.cli("list")["servers"]], [3000, None])
+
+    def test_broken_port_is_warned_and_only_the_number_is_dropped(self):
+        raw = json.loads(self.config.read_text())
+        ports = [1, 65535, None, 0, 65536, "3000", 3000.0, True, [3000]]
+        raw["projects"][0]["servers"] = [dict(name="s%d" % i, command=["true"], port=p) for i, p in enumerate(ports)]
+        self.config.write_text(json.dumps(raw))
+        projects, warnings = data.load_projects()
+        self.assertEqual([s.port for s in projects[0].servers], [1, 65535] + [None] * 7)
+        self.assertEqual(warnings, ['projects.json: port of server "one/s%d" is not 1-65535, ignored' % i for i in range(3, 9)])
+
     def test_project_commands_do_not_show_servers(self):
         self.add()
         with closing(store.connect()) as db:
@@ -148,6 +167,10 @@ class State(Base):
                 self.assertEqual((server.state, server.exit_code, server.since_ms), (state, code, left * 1000))
                 item = data.Item("server", ("server", server.id), server=server)
                 self.assertEqual(data.item_parts(item, NOW), ("one/api", right))
+                server.port = 3000                # どの状態でも出る。収まらなければ、ポートのほうを省く
+                full = ":3000  " + right
+                self.assertEqual([data.item_parts(item, NOW, room)[1] for room in (None, len(full), len(full) - 1)],
+                                 [full, full, right])
         self.panes.clear()
         server, = servers.shown(data.load_projects()[0])
         self.assertEqual((server.state, server.exit_code, server.since_ms), ("stopped", None, 0))
@@ -424,88 +447,6 @@ class Process(unittest.TestCase):
                     self.assertEqual(e.exception.code, "busy")
 
 
-def server(pid, name="api", **values):
-    return data.Server("one", name, ["x"], "/", id=name, pid=pid, **dict(dict(state="running"), **values))
-
-
-class Ports(unittest.TestCase):
-    # 10 と 20 が server のペイン。30 は server ではないもの
-    TABLE = {10: (1, "t1", "/bin/fish -l -i -c 'npm'"), 11: (10, "t1", "npm"), 12: (11, "t1", "node"),
-             20: (1, "t2", "/bin/fish -l -i -c 'job'"), 21: (20, "t2", "job"), 30: (1, "t3", "node")}
-
-    def listening(self, servers_, out="", table=TABLE, **run):
-        with patch.object(shells, "processes", return_value=table), \
-                patch.object(servers.subprocess, "run", **(run or dict(return_value=Mock(stdout=out, returncode=1)))) as self.run_:
-            return servers.listening(servers_)
-
-    def test_ports_of_the_whole_family(self):
-        out = "p12\nf9\nn*:3001\nf10\nn[::1]:3000\nf11\nn127.0.0.1:3000\np30\nf5\nn*:3000\nf6\nn*:9999\n"
-        self.assertEqual(self.listening([server(10), server(20, "job")], out), {10: [3000, 3001]})
-        asked = self.run_.call_args.args[0]
-        self.assertEqual(sorted(asked[asked.index("-p") + 1].split(",")), ["10", "11", "12", "20", "21"])
-        self.assertIn("-a", asked)                                     # 無いと、-p のもの以外の待ち受けも出る
-
-    def test_nothing_to_look_for(self):
-        for found, table in (([], self.TABLE), ([server(10, state="stopped"), server(0)], self.TABLE), ([server(10)], {}),
-                             ([server(99)], self.TABLE)):
-            self.assertEqual(self.listening(found, "p10\nn*:3000\n", table), {})
-            self.run_.assert_not_called()
-
-    def test_lsof_missing_or_too_slow(self):
-        for error in (FileNotFoundError("lsof"), subprocess.TimeoutExpired("lsof", 5)):
-            self.assertEqual(self.listening([server(10)], side_effect=error), {})
-        self.assertEqual(self.listening([server(10)], ""), {})
-
-    @unittest.skipUnless(shutil.which("lsof") or os.path.exists("/usr/sbin/lsof"), "lsof がない")
-    def test_real_processes(self):
-        """子孫が IPv4 と IPv6 の同じ番号で待ち受ける。無関係なプロセスが待ち受けるものは出ない。"""
-        code = ("import socket, time\nfour = socket.create_server(('127.0.0.1', 0))\nport = four.getsockname()[1]\n"
-                "six = socket.create_server(('::1', port), family=socket.AF_INET6)\nmore = socket.create_server(('127.0.0.1', 0))\n"
-                "print(port, more.getsockname()[1], flush=True)\ntime.sleep(60)")
-
-        def begin(*command):
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, start_new_session=True)
-            self.addCleanup(process.stdout.close)
-            self.addCleanup(process.wait)
-            self.addCleanup(os.killpg, process.pid, 9)
-            return process
-        mine = begin("/bin/sh", "-c", '"$0" -c "$1"; true', sys.executable, code)
-        other = begin(sys.executable, "-c", code)
-        quiet = begin("/bin/sh", "-c", "sleep 60; true")
-        ports = sorted(map(int, mine.stdout.readline().split()))
-        other.stdout.readline()
-        self.assertEqual(servers.listening([server(mine.pid), server(quiet.pid, "job")]), {mine.pid: ports})
-
-    def test_old_ports_do_not_stay(self):
-        watch, found = servers.PortWatch(), []
-
-        def filled(*args, **values):
-            found[:] = [server(*args, **values)]
-            watch.fill(found)
-            return found[0].ports
-        self.assertEqual(filled(10), [])                               # まだ調べていない
-        with patch.object(servers, "listening", return_value={10: [3000]}) as look:
-            watch.look()
-            self.assertEqual(look.call_args.args[0], tuple(found))
-        self.assertEqual(filled(10), [3000])
-        self.assertEqual(filled(10, state="stopped"), [])
-        self.assertEqual(filled(11), [])                               # 起動し直した
-        with patch.object(servers.time, "monotonic", return_value=time.monotonic() + servers.PORTS_KEEP):
-            self.assertEqual(filled(10), [])                           # 次の結果がなかなか来ない
-        with patch.object(servers, "listening", side_effect=RuntimeError):
-            watch.look()
-        self.assertEqual(filled(10), [])
-
-    def test_ports_give_way_to_state_and_time(self):
-        def right(room, **values):
-            item = data.Item("server", ("server", "x"), server=server(10, since_ms=(NOW - 7200) * 1000, **values))
-            return data.item_parts(item, NOW, room)[1]
-        self.assertEqual(right(30), "running  2h")
-        self.assertEqual(right(30, ports=[3000]), ":3000  running  2h")
-        self.assertEqual(right(None, ports=[3000, 3001]), ":3000,3001  running  2h")
-        self.assertEqual((right(18, ports=[3000]), right(17, ports=[3000])), (":3000  running  2h", "running  2h"))
-
-
 class Keys(Base):
     def setUp(self):
         super().setUp()
@@ -554,39 +495,19 @@ class Keys(Base):
         for part in tui.help_parts(tui.SESSIONS, False, False, server=True):
             self.assertIn(part, self.press(*([] if self.screen.level == tui.SESSIONS else ["\n"])))
 
-    def test_ports(self):
-        def row(*keys):
-            with patch.object(time, "time", return_value=NOW):
-                self.screen.reload()
-                return next(line for line in self.press(*keys).splitlines() if "one/api" in line)
-        with patch.object(servers, "listening", return_value={70: [3000, 3001]}):
-            row()
-            self.screen.ports.look()
-            self.assertEqual(row(), "   one/api" + " " * 16 + ":3000,3001  running  2h")
-            self.window.size = (58, 28)                                # 収まらなければ、ポートだけを省く
-            self.assertEqual(row(), "   one/api      running  2h")
-            self.window.size = (58, 50)
-            self.pane("one/api", pid="71")                             # 起動し直した。次に調べるまでは出さない
-            self.assertEqual(row(), "   one/api" + " " * 28 + "running  2h")
-            self.assertEqual(self.cli("list")["servers"][0]["ports"], [])
-            self.pane("one/api")
-            self.assertEqual([s["ports"] for s in self.cli("list")["servers"]], [[3000, 3001], []])
-            items = tui.arrange([], [], data.load_projects()[0])[0]    # list と共用。ここでは調べない
-            self.assertNotIn(":3000", "".join(map(data.format_item, items)))
-
-    def test_slow_look_does_not_stop_keys(self):
-        """ポートを調べ終わらない間も、一覧の読み直しとキー操作は進む。"""
-        looking, done = threading.Event(), threading.Event()
-        self.addCleanup(done.set)
-        with patch.object(servers, "listening", side_effect=lambda _: looking.set() or done.wait(20) or {}):
-            self.screen.ports.start()
-            self.assertTrue(looking.wait(5))
-            begun = time.monotonic()
-            self.press("j", "k", "a", "a", "G", "k")
-            self.assertLess(time.monotonic() - begun, 2)
-            self.assertFalse(done.is_set())
-            self.assertRegex(self.window.text, r"one/api +running")
-            done.set()
+    def test_port(self):
+        """動いているものと止まっているものの、同じ位置に出る。狭ければ、状態と経過を残して省く。"""
+        raw = json.loads(self.config.read_text())
+        for project, port in zip(raw["projects"], (3000, 4000)):
+            project["servers"][0]["port"] = port
+        self.config.write_text(json.dumps(raw))
+        self.pane("two/web", "%8", dead="1", status="3", dead_at=str(NOW - 120))
+        for width, api, web in ((50, " " * 21 + ":3000  running  2h", " " * 12 + ":4000  stopped (exit 3)  2m"),
+                                (37, " " * 8 + ":3000  running  2h", " " * 6 + "stopped (exit 3)  2m")):
+            self.window.size = (58, width)
+            with patch.object(time, "time", return_value=NOW), self.subTest(width):
+                lines = self.press("j").splitlines()
+                self.assertEqual(lines[3:5], ["   one/api" + api, "   two/web" + web])
 
     def test_keys(self):
         self.press("G", "k")                                          # one/api(動いている)

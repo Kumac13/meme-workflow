@@ -405,7 +405,7 @@ Project は `projects.json` に書く。
 | `subdirs` | サブフォルダの一覧（任意、複数可）。省略または `[]` ならメインのみ |
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
 | `orchestrator` | 親の provider（既定 claude）と任意の model。provider が codex なら、`p` は Codex CLI を起動し、`n` の問いの既定は Codex になる。どちらもこの model を `--model` に渡す（`default_model` は使わない） |
-| `servers` | 登録した [server](#server) の並び。`server add` が書く。`id` は、動いているものとの対応に使うので変えない(手で足すときは書かなくてよい) |
+| `servers` | 登録した [server](#server) の並び。`server add` が書く。`id` は、動いているものとの対応に使うので変えない(手で足すときは書かなくてよい)。`port`(1〜65535 の整数、無くてもよい)は、一覧に出すポート番号 |
 | `worker` | 担当の provider（既定は親と同じ）、model、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。同時に動かす数の `max_parallel` は、一番上の階層だけに書ける(下を参照)。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
 
 例えば Project 内に `"worker": {"provider":"codex"}` を追加できる。担当の起動時は `--provider`、`--model` で指定できる。
@@ -449,12 +449,13 @@ Project は `projects.json` に書く。
 裏で動かしておくもの(開発サーバーなど)を「名前、Project、起動コマンド」の組で登録する。登録は `projects.json` に残り、止めても、マシンを再起動しても消えない。
 
 ```sh
-meme-workflow server add mcp --project demo -- env API_URL=http://127.0.0.1:3000 node packages/mcp/dist/index.js
+meme-workflow server add mcp --project demo --port 3100 -- env API_URL=http://127.0.0.1:3000 node packages/mcp/dist/index.js
 meme-workflow server start demo/mcp
 ```
 
 - `--` の後が起動コマンド。プログラムと引数として、そのまま渡す。パイプや `&&` を使うときは `-- sh -c '…'` にする
 - 動かすフォルダは Project のメインフォルダ。別の場所なら `--cwd DIR` を付ける
+- `--port N` は、一覧に出すポート番号(任意)。表示するだけで、コマンドには渡さず、実際に待ち受けているかも調べない。登録した後に足すか直すときは、`projects.json` のその server に `"port": 3100` のように書く
 - 普段の端末と同じく、利用者の既定のシェルが設定を読んでから、コマンドを動かす
 - 登録しただけでは起動しない
 
@@ -463,11 +464,11 @@ meme-workflow server start demo/mcp
 ```
  (servers)                            1 stopped
    demo/api                  :3000  running  1d
-   demo/mcp                  :3100  running 15h
-   demo/tunnel              stopped (exit 1)  2m
+   demo/mcp         :3100  stopped (exit 1)  2m
+   demo/job                         running 15h
 ```
 
-- 状態の左の `:3000` は、その server のプロセスが実際に待ち受けている TCP のポート。複数あれば `:3000,3001` と並べる。止まっているものと、待ち受けていないものには出ない。約5秒おきに別のスレッドで調べるので、起動してから出るまで少しかかる。幅が足りないときは省く
+- 状態の左の `:3000` は、登録した `port`。止まっていても出る。登録に無ければ出ない。幅が足りないときは省く
 - 状態は `running`、`stopping`(止めるか起動し直すために、終わるのを待っている間)、`stopped` のどれか。右は、`running` か `stopped` になってからの時間。止まっても行は残る。自分から終わったときは終了コードも出る(シグナルで終わったものは 128 + 番号)。落ちても、自動では起動し直さない
 - 行を選ぶと、右に出力が出る。止まった後も残る。右の中では prefix の後の `[` でさかのぼれる。打ったキーは server に届かない。残るのは tmux の画面の履歴だけで、ファイルには書かない
 
@@ -480,8 +481,8 @@ meme-workflow server start demo/mcp
 
 | コマンド(`meme-workflow server` に続ける) | 内容 |
 |---|---|
-| `add NAME --project PROJECT [--cwd DIR] -- COMMAND...` | 登録する |
-| `list` | 登録したものと、いまの状態。`ports` は、待ち受けている TCP のポート番号の並び(無ければ空) |
+| `add NAME --project PROJECT [--cwd DIR] [--port N] -- COMMAND...` | 登録する |
+| `list` | 登録したものと、いまの状態 |
 | `start PROJECT/NAME` / `stop PROJECT/NAME` / `restart PROJECT/NAME` | 起動する / 止める / 起動し直す |
 | `start --all` | 「動かしておくもの」で止まっているものを、登録順(`projects.json` に並んでいる順)に起動する |
 | `logs PROJECT/NAME` | 出力を出す |
@@ -834,7 +835,6 @@ bind-key g run-shell "meme-workflow"
 | tmux のペイン | `tmux list-panes -a` |
 | Claude Code セッションの稼働(`busy` / `idle`)、ペイン、名前、cwd、メッセージを受ける socket | `~/.claude/sessions/*.json` |
 | server を「動かしておくもの」か「自分で止めたもの」か | 状態の保存先の `workflow.db` |
-| server が待ち受けているポート | server のペインのプロセスとその子孫(`ps`)が開いているもの(`lsof`)。一覧では約5秒に1回、`server list` では実行するたび |
 | Note | `~/projects/meme-workflow/session-notes/*.md` |
 | 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |
 | サブエージェントの題と状態 | `~/.claude/projects/*/<セッション ID>/subagents/agent-*.meta.json` と、同じ名前の `.jsonl` の末尾 |

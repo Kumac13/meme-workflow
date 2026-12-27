@@ -220,6 +220,19 @@ class Handoff(unittest.TestCase):
         self.assertEqual((self.opened[-1][:2], result["source_session"]), (("demo", str(self.root)), None))
         self.assertIn("元のセッションは分からない", Path(result["prompt_file"]).read_text())
 
+    def test_called_from_codex(self):
+        """引き継ぎ元は Codex の会話の ID になる。Claude Code の会話としては残っていないので、場所は呼んだ所。"""
+        codex = "01a2b0b7-224a-72c3-9e4f-da849947025a"
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        with patch.dict(os.environ, CODEX_SESSION_ID=codex, CODEX_THREAD_ID=codex), \
+                patch.object(os, "getcwd", return_value=str(self.sub)):
+            result = self.handoff()
+        self.assertEqual({k: result[k] for k in ("state", "project", "cwd", "source_session")},
+                         dict(state="started", project="demo", cwd=str(self.sub), source_session=codex))
+        self.assertIn(codex, Path(result["prompt_file"]).read_text())
+        self.assertFalse(data.note_path(codex).exists())
+        self.assertEqual([sid for sid in self.listed()[0] if sid == codex], [])
+
     def listed(self):
         rows = data.build_rows()
         items, _, _, _, error = tui.arrange(rows, [], data.load_projects()[0])

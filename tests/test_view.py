@@ -98,7 +98,8 @@ class ViewCase(unittest.TestCase):
     def test_failures(self):
         self.assertIn("次にすること  利用上限に達している。", self.ended("failed", "limit", None, workers.HINTS["limit"]))
         shown = self.ended("failed", "invalid_output")
-        self.assertIn("理由  担当の CLI の出力を読み取れなかった。\n次にすること  変更が途中で", shown)
+        self.assertIn("理由  担当の CLI の出力を読み取れなかった。\n"
+                      "次にすること  親が、変更が途中で残っていないかを担当に確かめさせてから、依頼を出し直す。\n", shown)
         shown = self.ended("failed", "new_code")
         self.assertIn("理由  原因を特定できなかった。", shown)
         self.assertNotIn("new_code", shown)

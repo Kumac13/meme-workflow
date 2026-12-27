@@ -220,7 +220,7 @@ def parent_guide(payload: dict, told: Path) -> None:
 
 
 def pending_notices(payload: dict, sid: str) -> None:
-    """入力欄から伝えられなかった担当の知らせを渡す(親が tmux の外にいた、入力途中が続いた、閉じていた)。
+    """担当の知らせを扱う。この発言が送られてきた知らせなら、伝わったことを記録する。送れなかった分は、ここで渡す。
 
     発言を待たせないよう、DB が無い・壊れている・使用中のときは何も出さない。次の発言でまた試す。
     """
@@ -235,7 +235,8 @@ def pending_notices(payload: dict, sid: str) -> None:
     from meme_workflow import notice
     db = sqlite3.connect(str(path), isolation_level=None, timeout=0.3)
     try:
-        text = notice.take(db, sid, str(payload.get("prompt") or ""))
+        text = notice.take(db, sid, str(payload.get("prompt") or ""),
+                           os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") or "")
     finally:
         db.close()
     if text:

@@ -65,6 +65,14 @@ else:
 '''
 
 
+TESTING = ("\n- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。\n")
+# 親は報告だけで判断するので、担当の mode で出せる証拠を求める
+REPORT = "\n- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: 結論と根拠(ファイルと行、該当箇所の抜粋)、"
+CHANGES = "commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)、"
+COMMANDS = "実行したコマンドと結果の要約行(テストは件数と OK / 失敗)、"
+LEFT = "依頼のうちやらなかったこと・依頼から外れたこと、残っていること。\n"
+
+
 class Safety(unittest.TestCase):
     def test_links_and_unavailable(self):
         with tempfile.TemporaryDirectory() as home:
@@ -111,6 +119,21 @@ class WorkerCLI(unittest.TestCase):
             {"name": "sample", "root": str(self.root), "worker": {"provider":"claude","model":"opus"}}]}))
         self.cid = self.cli("context", "create", "--project", "sample", "--title", "CLI behavior")["context_id"]
 
+    def configure(self, shared=None, own=None):
+        """一番上の階層と Project の worker.max_parallel を書く。... は null。"""
+        def worker(value):
+            return {} if value is None else {"max_parallel": None if value is ... else value}
+        (self.home / "other").mkdir(exist_ok=True)
+        (self.home / "projects.json").write_text(json.dumps({"version": 1, "worker": worker(shared), "projects": [
+            {"name": name, "root": str(root), "worker": worker(own)}
+            for name, root in (("sample", self.root), ("other", self.home / "other"))]}))
+
+    def parent(self):
+        """担当を頼む親のセッション ID。知らせる処理は tmux の外で動くので、残さない。"""
+        sid = str(uuid.uuid4())
+        self.addCleanup(subprocess.run, ["pkill", "-f", "meme_workflow.wake " + sid], capture_output=True)
+        return sid
+
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True,
                        env=dict(HOME=str(self.home), PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1"))
@@ -145,14 +168,14 @@ class WorkerCLI(unittest.TestCase):
         (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [config]}))
         self.assertEqual(start("default")["model"], "opus")
 
-    def start(self, key, prompt, provider="claude", mode="read-only", cwd=None, error=None):
-        return self.cli("worker", "start", "--context", self.cid, "--cwd", str(cwd or self.root),
+    def start(self, key, prompt, provider="claude", mode="read-only", cwd=None, error=None, parent=None, context=None):
+        return self.cli("worker", "start", "--context", context or self.cid, "--cwd", str(cwd or self.root),
                         "--provider", provider, "--mode", mode, "--prompt-file", "-", "--request-id", key,
-                        prompt=prompt, error=error)
+                        prompt=prompt, error=error, extra={"CLAUDE_CODE_SESSION_ID": parent} if parent else None)
 
-    def send(self, row, key, prompt, error=None):
+    def send(self, row, key, prompt, error=None, parent=None):
         return self.cli("worker", "send", row["worker_id"], "--prompt-file", "-", "--request-id", key,
-                        prompt=prompt, error=error)
+                        prompt=prompt, error=error, extra={"CLAUDE_CODE_SESSION_ID": parent} if parent else None)
 
     def wait(self, row, state="succeeded"):
         did = row["dispatch_id"]
@@ -173,6 +196,11 @@ class WorkerCLI(unittest.TestCase):
             self.assertIn("dispatch_id: %s / 話題: CLI behavior" % row["dispatch_id"], body)
             self.assertIn('{"question":"問い"}', body)          # Bash の無い担当には、使えないコマンドを案内しない
             self.assertNotIn("meme-workflow report", body)
+            self.assertEqual("- ファイルを読むときは Read、探すときは Grep / Glob を使う。\n" in body, p == "claude")
+            for tool in ("Bash", "Edit"):                       # 無い道具は勧めない
+                self.assertNotIn(tool, body)
+            self.assertNotIn("テスト", body)                    # コマンドを実行できない担当には、流し方を案内しない
+            self.assertIn(REPORT + LEFT, body)
             self.assertEqual(self.query("SELECT prompt FROM dispatches WHERE id=?", row["dispatch_id"]), prompt)
             self.assertEqual(cwd, str(self.root))
             self.assertNotIn(prompt, argv)
@@ -209,7 +237,17 @@ class WorkerCLI(unittest.TestCase):
             self.assertIn("meme-workflow ask --file -", body)
             self.assertIn("meme-workflow report --file -", body)
             self.assertEqual("ファイルは変更しない" in body, mode == "inspect")
+            self.assertIn("ファイルを読むときは Read、探すときは Grep / Glob", body)
+            self.assertIn("cat / sed / heredoc などでファイルを読み書きしない。\n", body)
+            self.assertEqual("変えるときは Edit / Write を使う" in body, mode == "edit")
+            self.assertEqual(body.count(TESTING), 1)
+            self.assertIn(REPORT + (CHANGES if mode == "edit" else "") + COMMANDS + LEFT, body)
         self.start("codex", "ok", "codex", mode="inspect", error="unsupported")
+        row = self.start("codex-edit", "ok", "codex", mode="edit", cwd=self.tree)
+        self.wait(row)
+        body = json.loads((self.home / row["dispatch_id"]).read_text())[1]
+        self.assertEqual(body.count(TESTING), 1)
+        self.assertIn(REPORT + CHANGES + COMMANDS + LEFT, body)
 
     def test_editor_needs_a_worktree(self):
         for cwd in (self.root, self.root / "nested"):
@@ -350,16 +388,94 @@ class WorkerCLI(unittest.TestCase):
         (self.home / "release").touch()
         self.wait(row, "interrupted")
 
+    def stop_all(self):
+        with contextlib.closing(sqlite3.connect(self.home/"state"/"workflow.db")) as db:
+            rows = db.execute("SELECT id FROM dispatches WHERE state IN ('starting','running')").fetchall()
+        for (did,) in rows:
+            self.cli("worker", "stop", did)
+            self.wait({"dispatch_id": did}, "cancelled")
+
+    def test_limit_per_parent(self):
+        full = "Parent session parallel limit reached"
+        me, another = self.parent(), self.parent()
+        done = self.start("done", "ok", parent=me)
+        self.wait(done)
+        rows = [self.start(str(n), "slow", parent=me) for n in range(5)]
+        self.assertEqual(self.start("over", "slow", parent=me, error="busy"), full)
+        self.assertEqual(self.send(done, "over-send", "slow", parent=me, error="busy"), full)
+        # 別の親は、同じ Project でも、同じ担当への続きでも動かせる。その回は頼んだ親で数える
+        self.start("another", "slow", parent=another)
+        self.assertEqual(self.send(done, "another-send", "slow", parent=another)["parent_session"], another)
+        self.assertIsNone(self.start("no-parent", "slow")["parent_session"])
+        self.cli("worker", "stop", rows[0]["dispatch_id"])
+        self.wait(rows[0], "cancelled")
+        self.start("next", "slow", parent=me)
+        self.assertEqual(self.start("over-again", "slow", parent=me, error="busy"), full)
+        self.stop_all()
+
+    def test_limit_spans_projects(self):
+        self.configure()
+        me = self.parent()
+        there = dict(parent=me, cwd=self.home / "other", context=self.cli(
+            "context", "create", "--project", "other", "--title", "Elsewhere")["context_id"])
+        for n in range(3):
+            self.start(str(n), "slow", parent=me)
+        for n in range(2):
+            self.start(str(n), "slow", **there)
+        self.start("over", "slow", parent=me, error="busy")
+        self.start("over", "slow", error="busy", **there)
+        self.stop_all()
+
+    def test_limit_holds_when_started_together(self):
+        me = self.parent()
+
+        def start(key):
+            p = subprocess.run([sys.executable, "-m", "meme_workflow", "worker", "start", "--context", self.cid,
+                                "--cwd", str(self.root), "--prompt-file", "-", "--request-id", key, "--json"],
+                               env=dict(self.env, CLAUDE_CODE_SESSION_ID=me), cwd=self.root, input="slow",
+                               capture_output=True, text=True, timeout=20)
+            error = json.loads(p.stdout).get("error")
+            return (error["code"], error["retryable"]) if error else "started"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(start, "12345678"))
+        self.assertEqual((results.count("started"), results.count(("busy", True))), (5, 3), results)
+        self.stop_all()
+
+    def test_limit_setting(self):
+        me, another = self.parent(), self.parent()
+        self.configure(own=1)                   # Project に書いた値は使わず、既定の5つ
+        for n in range(5):
+            self.start(str(n), "slow", parent=me)
+        self.start("over-5", "slow", parent=me, error="busy")
+        self.configure(shared=6, own="3")       # 使わない値は検査もしない
+        self.start("6", "slow", parent=me)
+        self.start("over-6", "slow", parent=me, error="busy")
+        self.configure(shared=2, own=9)
+        for n in range(2):
+            self.start("another-%d" % n, "slow", parent=another)
+        self.start("another-over-2", "slow", parent=another, error="busy")
+        for dropped in (..., 2.5, True):        # 文字列でも整数でもない値は捨てるので、既定の5つ
+            self.configure(shared=dropped)
+            self.start("me-%s" % dropped, "slow", parent=me, error="busy")
+            self.start("another-%s" % dropped, "slow", parent=another)
+        for wrong in (0, "3"):
+            self.configure(shared=wrong)
+            self.assertEqual(self.start("wrong", "ok", error="invalid"), "Invalid provider or max_parallel")
+        self.configure()
+        self.stop_all()
+
     def test_races(self):
+        self.configure(shared=2)
+        me = self.parent()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            a, b = pool.map(lambda k:self.start(k,"slow",mode="edit",cwd=self.tree), ["same","same"])
+            a, b = pool.map(lambda k:self.start(k,"slow",mode="edit",cwd=self.tree,parent=me), ["same","same"])
         self.assertEqual(a["dispatch_id"], b["dispatch_id"])
-        self.start("same","other",error="conflict")
-        self.start("edit","slow",mode="edit",cwd=self.tree/"nested",error="conflict")
-        self.send(a,"more","details",error="busy")
+        self.start("same","other",parent=me,error="conflict")
+        self.start("edit","slow",mode="edit",cwd=self.tree/"nested",parent=me,error="conflict")
+        self.send(a,"more","details",parent=me,error="busy")
         self.assertTrue(self.cli("worker","wait",a["dispatch_id"],"--timeout","0")["timed_out"])
-        second = self.start("two","slow")
-        self.start("three","slow",error="busy")
+        second = self.start("two","slow",parent=me)
+        self.start("three","slow",parent=me,error="busy")
         with sqlite3.connect(self.home/"state"/"workflow.db", isolation_level=None) as db:
             db.execute("UPDATE dispatches SET pid=? WHERE id=?", (os.getpid(),a["dispatch_id"]))
             self.cli("worker","stop",a["dispatch_id"],error="unknown")

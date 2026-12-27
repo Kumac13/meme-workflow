@@ -40,15 +40,19 @@ ACTIVE = ("starting", "running", "stopping", "unknown")
 PARENT_ONLY_MODELS = ("fable", "astra")
 # モデルの指定が無いときに Worker に使うモデル。無い製品は、その CLI の既定のモデルで動く
 DEFAULT_MODELS = {"claude": "opus"}
+# 1つの親が同時に動かせる担当の数。projects.json の一番上の階層の worker.max_parallel で変えられる
+MAX_PARALLEL = 5
 # 失敗したときに、親が次に何をすればよいか
 HINTS = {
     "authentication": "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、projects.json の "
-                      "worker.command_prefix に同じものを書く(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
+                      "worker.command_prefix に同じものを書く作業を標準サブエージェントに渡す"
+                      "(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
                       "その CLI のログインが切れている。直した後、新しい request-id で worker start する。",
     "limit": "利用上限に達している。回復を待つか、許された別の model / provider で新しく worker start する。",
     "resume_failed": "前の会話を再開できない。worker result で前の結果を読み、要点を添えて新しく worker start する。",
-    "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor と projects.json の worker.command_prefix を確かめる。",
-    "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないか確かめてから、同じ依頼を出し直す。",
+    "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor を見て、projects.json の worker.command_prefix は"
+                     "標準サブエージェントに確かめさせる。",
+    "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
 }
 JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model
           FROM dispatches d JOIN workers w ON w.id=d.worker_id """
@@ -73,7 +77,7 @@ def register(subparsers):
             p.add_argument("--model")
             p.add_argument("--provider", choices=providers.ADAPTERS)
             p.add_argument("--mode", choices=["read-only", "inspect", "edit"], default="read-only")
-        p.add_argument("--parent-session", help="session to wake (default: CLAUDE_CODE_SESSION_ID)")
+        p.add_argument("--parent-session", help="session to tell about the result (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
         p.add_argument("dispatch_id")
@@ -86,21 +90,23 @@ def register(subparsers):
 def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
-        have = {r["name"] for r in db.execute("PRAGMA table_info(dispatches)")}
-        return [c for c in ("parent_session", "notified", "title") if c not in have]
+        # parents.provider が NULL の行は、前の版が書いた Claude Code の親
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title")),
+                                                  ("parents", ("provider",)))
+                for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
+                for c in columns if c not in have]
 
     if missing():
         with db:
             db.execute("BEGIN IMMEDIATE")
-            for column in missing():
-                db.execute("ALTER TABLE dispatches ADD COLUMN %s TEXT" % column)
+            for added in missing():
+                db.execute("ALTER TABLE %s ADD COLUMN %s TEXT" % added)
 
 
 def received(db, row, parent):
-    """親が自分で結果を読んだ。入力欄や hook では、もう伝えない。"""
+    """親が自分で結果を読んだ。もう知らせない。"""
     if parent and row["parent_session"] == parent and row["state"] in notice.WORDS:
-        db.execute("""UPDATE dispatches SET notified='read'
-                      WHERE id=? AND state=? AND (notified IS NULL OR notified LIKE 'typing:%')""",
+        db.execute("""UPDATE dispatches SET notified='read' WHERE id=? AND state=? AND """ + notice.UNREAD,
                    (row["id"], row["state"]))
 
 
@@ -323,7 +329,7 @@ def reserve(db, args, prompt, parent_session=None):
         model = model or (settings.get("model") if name == default else None) or DEFAULT_MODELS.get(name)
     if isinstance(model, str) and any(word in model.lower() for word in PARENT_ONLY_MODELS):
         raise Error("invalid", "Workers do not run on fable or astra. Choose another model")
-    limit = settings.get("max_parallel", 2)
+    limit = settings.get("max_parallel", MAX_PARALLEL)
     if not isinstance(name, str) or name not in providers.ADAPTERS or type(limit) is not int or limit < 1:
         raise Error("invalid", "Invalid provider or max_parallel")
     if model is not None and (not isinstance(model, str) or model.startswith("-")):
@@ -351,8 +357,9 @@ def reserve(db, args, prompt, parent_session=None):
                 raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
         if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
             raise Error("conflict", "Checkout already has an editor", True)
-        if sum(r["project_id"] == project["id"] for r in active) >= limit:
-            raise Error("busy", "Project parallel limit reached", True)
+        # 親が分からない起動は、どの親の数にも入れられないので止めない
+        if parent_session and sum(r["parent_session"] == parent_session for r in active) >= limit:
+            raise Error("busy", "Parent session parallel limit reached", True)
         if not worker_id:
             worker_id = str(uuid.uuid4())
             db.execute("""INSERT INTO workers(id,context_id,project_id,cwd,provider,mode,model)

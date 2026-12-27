@@ -223,8 +223,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
-        # 親セッションの中から試験を動かしても、その印や保存先を引き継がない
-        for key in ("MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_STATE_DIR", "CLAUDE_CODE_SESSION_ID"):
+        # 親セッションや担当の中から試験を動かしても、その印や保存先を引き継がない
+        for key in ("MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_STATE_DIR", "CLAUDE_CODE_SESSION_ID",
+                    "MEME_WORKFLOW_DISPATCH", "MEME_WORKFLOW_TOKEN"):
             os.environ.pop(key, None)
         os.environ["MEME_WORKFLOW_CLAUDE_HOME"] = str(self.home)
         (self.home / "sessions").mkdir()

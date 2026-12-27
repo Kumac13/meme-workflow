@@ -11,6 +11,14 @@ REQUIRED = {
 # meme-workflow report / ask を実行できる mode。ほかは最終応答で返す
 REPORTS = ("inspect", "edit")
 _TOOLS = {"inspect": "Read,Glob,Grep,Bash", "edit": "Read,Glob,Grep,Edit,Write,Bash"}
+# 担当への説明に入れる、道具の使い分け。その mode に無い道具は書かない
+TOOL_HINTS = {
+    "read-only": "ファイルを読むときは Read、探すときは Grep / Glob を使う。",
+    "inspect": "ファイルを読むときは Read、探すときは Grep / Glob を使う。"
+               "Bash は git・テスト・コマンドの実行に使い、cat / sed / heredoc などでファイルを読み書きしない。",
+    "edit": "ファイルを読むときは Read、探すときは Grep / Glob、変えるときは Edit / Write を使う。"
+            "Bash は git・テスト・コマンドの実行に使い、cat / sed / heredoc などでファイルを読み書きしない。",
+}
 
 
 def parent_argv(session_id, model, resume, extra_dirs):

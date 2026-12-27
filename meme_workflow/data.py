@@ -10,6 +10,7 @@ import re
 import shlex
 import time
 import unicodedata
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -589,7 +590,12 @@ def format_tokens(tokens: int) -> str:
 
 
 def context_tag(row, compact: bool = False) -> str:
-    """一覧の行に出す、モデルの頭文字とコンテキスト量(F:214k)。compact か、モデルが分からなければ量だけ。量が 0 なら空。"""
+    """一覧の行に出す、モデルの頭文字とコンテキスト量(F:214k)。compact か、モデルが分からなければ量だけ。量が 0 なら空。
+
+    Codex の会話では、代わりに Codex と出す。
+    """
+    if row.provider == "codex":
+        return "Codex"
     tokens = format_tokens(row.context_tokens)
     if not tokens:
         return ""
@@ -619,7 +625,28 @@ def context_warning(row, now=None) -> bool:
 # ---------- Project ----------
 
 OTHER = "(other)"          # どの Project にも入らないセッションのまとまり
+SERVERS = "(servers)"      # 登録した server のまとまり。一覧の最後に出す
 RECENT_ENDED = 3           # Project ごとに、既定で出す終了済みセッションの数
+
+
+@dataclass
+class Server:
+    """Project に登録した server。id までが登録の内容で、state から後ろは servers.listing が入れる。"""
+    project: str
+    name: str
+    command: list                               # プログラムと引数
+    folder: str                                 # 動かすフォルダの絶対パス
+    id: str = ""                                # 動いているペイン(@mw_server)との対応に使う。手で書いた登録では、起動するまで空
+    state: str = "stopped"                      # running / stopping(終わるのを待っている)/ stopped
+    exit_code: object = None                    # 自分から終わったときの終了コード。ほかは None
+    since_ms: int = 0
+    pane: str = ""
+    pid: int = 0
+    keep_running: bool = False                  # 動かしておくもの。自分で止めたものと、まだ起動していないものは偽
+
+    @property
+    def title(self) -> str:
+        return "%s/%s" % (self.project, self.name)
 
 
 @dataclass
@@ -631,6 +658,7 @@ class Project:
     description: str = ""
     orchestrator: dict = field(default_factory=dict)
     worker: dict = field(default_factory=dict)
+    servers: list = field(default_factory=list)  # Server の並び
 
 
 def projects_path() -> Path:
@@ -671,7 +699,7 @@ def load_projects(path=None):
     entries = raw.get("projects") if isinstance(raw, dict) else None
     if not isinstance(entries, list):
         return [], ['projects.json: no "projects" list, ignored']
-    projects, warnings, seen = [], [], set()
+    projects, warnings, seen, ids = [], [], set(), set()
     shared = raw["worker"] if isinstance(raw.get("worker"), dict) else {}      # すべての Project の担当の既定
     for i, e in enumerate(entries):
         if not isinstance(e, dict) or not isinstance(e.get("root"), str) or not e["root"].strip():
@@ -679,20 +707,47 @@ def load_projects(path=None):
             continue
         root = normalize_dir(e["root"].strip())
         name = str(e.get("name") or os.path.basename(root) or root).strip()
-        if name in seen or name == OTHER:
+        if name in seen or name in (OTHER, SERVERS):
             warnings.append('projects.json: duplicate name "%s", skipped' % name)
             continue
         seen.add(name)
+        own = e["worker"] if isinstance(e.get("worker"), dict) else {}
+        own = {k: v for k, v in own.items() if k != "max_parallel"}     # 親ごとの上限なので、Project では変えられない
         subdirs = e.get("subdirs")
         subdirs = [s.strip() for s in subdirs if isinstance(s, str) and s.strip()] if isinstance(subdirs, list) else []
         if not os.path.isdir(root):
             warnings.append('projects.json: root of "%s" not found: %s' % (name, short_path(root)))
-        projects.append(Project(name=name, root=root, subdirs=subdirs,
+        servers, wrong = read_servers(name, root, e.get("servers"), ids)
+        warnings += wrong
+        projects.append(Project(name=name, root=root, subdirs=subdirs, servers=servers,
                                 orchestrator=e["orchestrator"] if isinstance(e.get("orchestrator"), dict) else {},
-                                worker=dict(shared, **(e["worker"] if isinstance(e.get("worker"), dict) else {})),
+                                worker=dict(shared, **own),
                                 default_model=str(e.get("default_model") or "").strip(),
                                 description=str(e.get("description") or "").strip()))
     return projects, warnings
+
+
+SERVER_NAME = re.compile(r"(?!-)[\w.-]+")
+
+
+def read_servers(project: str, root: str, entries, ids: set):
+    """Project の `servers` を (Server の並び, 警告の並び) にする。
+
+    ids は、ここまでに読んだ server の id。書き写して重なったものは、id が無いものとして扱う。
+    """
+    servers, warnings = [], []
+    for i, e in enumerate(entries if isinstance(entries, list) else [] if entries is None else [None]):
+        name, command, cwd = (e.get(k) for k in ("name", "command", "cwd")) if isinstance(e, dict) else (None,) * 3
+        if (not isinstance(name, str) or not SERVER_NAME.fullmatch(name) or not isinstance(command, list) or not command
+                or not all(isinstance(a, str) for a in command) or not isinstance(cwd, (str, type(None)))):
+            warnings.append('projects.json: server %d of "%s" is invalid, skipped' % (i + 1, project))
+        elif any(s.name == name for s in servers):
+            warnings.append('projects.json: duplicate server "%s/%s", skipped' % (project, name))
+        else:
+            id = e["id"] if isinstance(e.get("id"), str) and e["id"] not in ids else ""
+            ids.add(id)
+            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id))
+    return servers, warnings
 
 
 def resolve_subdir(root: str, sub: str) -> str:
@@ -856,6 +911,21 @@ def claude_command(project, cwd: str = "", model=None, prompt: str = "", session
             + (" --session-id " + shlex.quote(session_id) if session_id else "")
             + "".join(" " + shlex.quote(a) for a in guide_args())
             + (" --model " + shlex.quote(model) if model else "") + add_dir_args(project, cwd, skip))
+
+
+PRODUCTS = (("claude", "Claude Code"), ("codex", "Codex"))     # n で起動できるもの
+
+
+def product_parts(default: str) -> list:
+    """起動するものを選ぶ案内。例: ["[1] Claude Code (default)", "[2] Codex"]"""
+    return ["[%d] %s%s" % (i + 1, label, " (default)" if name == default else "") for i, (name, label) in enumerate(PRODUCTS)]
+
+
+def pick_product(default: str, ch) -> str:
+    """押されたキーに当たるもの。Enter は default。当たらなければ空。"""
+    if ch in ("\n", "\r"):
+        return default
+    return next((name for i, (name, _) in enumerate(PRODUCTS) if ch == str(i + 1)), "")
 
 
 MODEL_CHOICES = ("fable", "opus", "sonnet")     # f / R で選べるモデル。[1] は Project の既定
@@ -1047,6 +1117,10 @@ def project_lines(project, children=(), width=None) -> list:
     active = sum(1 for r in rows if r.state != "ended")
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
     if project is None:
+        if any(c.kind == "server" for c in children):
+            running = sum(c.server.state != "stopped" for c in children)      # 終わるまでは、動いているほうに数える
+            return ["# " + SERVERS, "Servers registered in projects.", "",
+                    "servers: %d running, %d stopped" % (running, len(children) - running)]
         return ["# " + OTHER, "Sessions that belong to no project.", "", count, "", "N: new project"]
     missing = "" if os.path.isdir(project.root) else " (missing)"
     # 一覧はフォルダごとに1行とし、長いパスはスクロール先で全文も読めるようにする。
@@ -1092,6 +1166,66 @@ def rename_note_project(old: str, new: str) -> int:
     return done
 
 
+def entry_name(e) -> str:
+    """projects.json の Project 1つの名前。無ければ root のディレクトリ名。"""
+    r = e.get("root")
+    return str(e.get("name") or (os.path.basename(normalize_dir(r.strip())) if isinstance(r, str) else "")).strip()
+
+
+def edit_servers(project: str, change) -> None:
+    """projects.json の Project の `servers` を change(並び) が返すものにする。ほかの項目は残す。"""
+    config = projects_path()
+    try:
+        raw = json.loads(config.read_text(encoding="utf-8"))
+        entry = next(e for e in raw["projects"] if isinstance(e, dict) and entry_name(e) == project)
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        raise ValueError('cannot read project "%s" in %s' % (project, config)) from None
+    servers = entry.get("servers", [])
+    if not isinstance(servers, list):
+        raise ValueError('"servers" of "%s" in %s is not a list; fix it first' % (project, config))
+    servers = change(servers)
+    if servers:
+        entry["servers"] = servers
+    else:
+        entry.pop("servers", None)
+    config.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def add_server(project: str, name: str, command: list, cwd: str = "") -> None:
+    """projects.json の Project に server を足す。cwd が空ならメインフォルダで動かす。足せないときは ValueError。"""
+    if not SERVER_NAME.fullmatch(name):
+        raise ValueError('"%s" cannot be used as a server name; use letters, digits, ".", "_" and "-"' % name)
+    if not command:
+        raise ValueError("put the command after --")
+    if cwd and not os.path.isdir(cwd):
+        raise ValueError("not a directory: %s" % cwd)
+
+    def change(servers):
+        if any(isinstance(s, dict) and s.get("name") == name for s in servers):
+            raise ValueError('a server named "%s/%s" already exists' % (project, name))
+        return servers + [dict(id=str(uuid.uuid4()), name=name, command=list(command),
+                               **({"cwd": short_path(cwd)} if cwd else {}))]
+    edit_servers(project, change)
+
+
+def identify_server(project: str, name: str) -> str:
+    """手で書いた登録に id を付けて、その id を返す。"""
+    id = str(uuid.uuid4())
+
+    def change(servers):
+        entry = next((s for s in servers if isinstance(s, dict) and s.get("name") == name), None)
+        if entry is None:
+            raise ValueError('no server named "%s/%s"' % (project, name))
+        entry["id"] = id
+        return servers
+    edit_servers(project, change)
+    return id
+
+
+def remove_server(project: str, name: str) -> None:
+    edit_servers(project, lambda servers: [s for s in servers if not (isinstance(s, dict) and s.get("name") == name)])
+
+
 def update_project(old_name: str, path: str, name: str = "", subdirs=None, default_model: str = "",
                    config=None, description: str = "") -> Project:
     """projects.json の Project old_name の設定を書き換える。書き換えられないときは ValueError。
@@ -1110,16 +1244,12 @@ def update_project(old_name: str, path: str, name: str = "", subdirs=None, defau
     if not isinstance(raw, dict) or not isinstance(raw.get("projects"), list):
         raise ValueError('%s has no "projects" list; fix it first' % config)
 
-    def entry_name(e):
-        r = e.get("root")
-        return str(e.get("name") or (os.path.basename(normalize_dir(r.strip())) if isinstance(r, str) else "")).strip()
-
     entries = [e for e in raw["projects"] if isinstance(e, dict)]
     target = next((e for e in entries if entry_name(e) == old_name), None)
     if target is None:
         raise ValueError('no project named "%s" in %s' % (old_name, config))
     name = name.strip() or os.path.basename(root) or root
-    if name == OTHER:
+    if name in (OTHER, SERVERS):
         raise ValueError('"%s" cannot be used as a project name' % name)
     for e in entries:
         if e is target:
@@ -1165,7 +1295,7 @@ def add_project(path: str, name: str = "", config=None, subdirs=None, default_mo
     if not isinstance(raw, dict) or not isinstance(raw.setdefault("projects", []), list):
         raise ValueError('%s has no "projects" list; fix it first' % config)
     name = name.strip() or os.path.basename(root) or root
-    if name == OTHER:
+    if name in (OTHER, SERVERS):
         raise ValueError('"%s" cannot be used as a project name' % name)
     for e in raw["projects"]:
         if not isinstance(e, dict):
@@ -1217,6 +1347,9 @@ class Row:
     worktree: str = ""    # 触っている worktree の短い表示。Note の `worktree:`、無ければ会話記録から
     talked: bool = True   # 利用者の発言がある。claude rc が用意しただけの会話では偽
     waiting: bool = False # 発言待ちで、自分が起動したサブエージェントか Worker(sessions.dashboard が入れる)が動いている
+    provider: str = "claude"  # claude / codex。codex の行は codex_threads.load が作る
+    desktop: bool = False # Codex Desktop の会話
+    projects: tuple = ()  # Codex の会話が担当を起動したことのある Project の名前。担当が一覧に無くても、そこに行を出す
 
     @property
     def shown_state(self) -> str:
@@ -1288,13 +1421,23 @@ def build_rows(ended_subagents: bool = False) -> list:
             if meta.get("worktree"):                     # Note に書かれていれば、会話記録より優先する
                 row.worktree = worktree_label(meta["worktree"], row.cwd)
 
-    # 返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)
-    order = {"idle": 0, "busy": 1, "ended": 2}
-    rows.sort(key=lambda r: (
-        order[r.state],
-        -r.since_ms if r.state == "ended" else r.since_ms,
-        r.session_id,
-    ))
+    rows.sort(key=row_order)
+    return rows
+
+
+def row_order(row):
+    """返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)"""
+    return ({"idle": 0, "busy": 1, "ended": 2}[row.state],
+            -row.since_ms if row.state == "ended" else row.since_ms, row.session_id)
+
+
+def add_codex(rows: list, found: list) -> list:
+    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。"""
+    ids = {r.session_id for r in found}
+    # Codex の会話の ID で Note があると、終了した Claude Code のセッションとして rows に入っている
+    rows = [r for r in rows if r.state != "ended" or r.session_id not in ids]
+    for row in found:
+        rows.insert(next((i for i, r in enumerate(rows) if row_order(r) > row_order(row)), len(rows)), row)
     return rows
 
 
@@ -1419,13 +1562,14 @@ def parse_panes(text: str) -> list:
 
 @dataclass
 class Item:
-    """一覧の1行。kind は project / session(Claude Code)/ pane(Claude Code の無いペイン)/ sub(担当)。
+    """一覧の1行。kind は project / session(Claude Code か Codex)/ pane(Claude Code の無いペイン)/ sub(担当)/ server。
 
     sub は、親が何を任せているかを見せるだけの行。選べず、ペインも持たない。
 
     key は、tmux のペインに1つだけ居る行なら ("pane", ペイン ID)、居ない行(終了済みなど)なら ("session", セッション ID)。
     ペインで後から Claude Code が起動しても、同じ key のまま session の行になる。
     同じペインに稼働中の会話が2つ以上あるとき(claude rc の下の会話)は、その全行を ("session", セッション ID) にする。
+    Codex の会話を2つ以上の Project に出すときと、ペインに居ないときは ("session", セッション ID, Project 名)。
     その行にも pane は入れるので、ペインから行を探すときは key ではなく pane を見る。
     """
     kind: str
@@ -1433,8 +1577,9 @@ class Item:
     group: str = ""          # 入っている Project の名前。どれにも入らなければ OTHER
     project: object = None   # Project。OTHER では None
     pane: object = None      # TmuxPane。右に借りられるのは、これがある行だけ
-    row: object = None       # Row(Claude Code のセッション)
+    row: object = None       # Row(Claude Code か Codex のセッション)
     sub: object = None       # Task(Worker)か Subagent
+    server: object = None    # Server
     tree: str = ""           # 起動したセッションの下に並べるときの枝(「├ 」か「└ 」)
     label: str = ""          # Project の root から見た相対パス(サブディレクトリで動いているとき)
 
@@ -1491,7 +1636,7 @@ def drop_silent(rows: list) -> list:
 
 
 def build_items(panes: list, rows: list, projects=(), keep=None,
-                all_ended: bool = False, plain: bool = False, tasks=None) -> list:
+                all_ended: bool = False, plain: bool = False, tasks=None, servers=()) -> list:
     """Project ごとに、その中の Claude Code セッションをまとめた行の並び。
 
     セッションは cwd から Project に振り分ける(match_project)。どれにも入らなければ OTHER。
@@ -1499,12 +1644,14 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     Project の中の並びは、稼働中のセッション → 親が並びに居ない担当 → Claude Code の無いペイン → 終了済み(新しい順)。
     親が居る担当は、親のすぐ下に枝を付けて、1階層で並べる。担当が使ったサブエージェントは出さない。
     同じペインに会話が2つ以上あれば、発言のないものは出さない(drop_silent)。
+    Codex の会話は、ペインに居れば cwd の Project に出す。ほかの Project で担当を起動していれば、そこにも親の行として出す。
 
     keep       : {ペイン ID: Project 名}。Claude Code が無くても、その Project の行として出すペイン
                  (管理画面で作ったばかりの窓。claude が起動するまでの間も選んだままにするため)
     all_ended  : 偽なら、終了済みは Project ごとに直近 RECENT_ENDED 件だけ出し、終わったサブエージェントは出さない
     plain      : 真なら、keep に無い Claude Code の無いペイン(シェルやサーバー)も出す
     tasks      : {Worker のペイン ID: Task}。このペインと、そこで動いている会話は、セッションとしては出さない
+    servers    : 登録した Server の並び。最後に SERVERS としてまとめる。そのペインは、plain が真でも別の行にしない
     """
     keep, tasks = keep or {}, tasks or {}
     rows = drop_silent(rows)
@@ -1530,8 +1677,20 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     def session_item(row, name, pane=None):
         alone = pane is not None and sharing[pane.pane_id] == 1
         key = ("pane", pane.pane_id) if alone else ("session", row.session_id)
+        if row.provider == "codex" and (pane is None or name != row_group(row)):
+            key = ("session", row.session_id, name)
         return Item("session", key, group=name, project=by_name.get(name), pane=pane, row=row,
                     label=subdir_label(row.cwd, by_name.get(name)))
+
+    def task_group(task):
+        return task.project if task.project in children else OTHER
+
+    def places(row, pane):
+        """稼働中の会話の行を出す Project。"""
+        if row.provider != "codex":
+            return [row_group(row)]
+        names = {task_group(t) for t in tasks.values() if t.parent == row.session_id} | set(row.projects) & set(children)
+        return names | {row_group(row)} if pane is not None else names
 
     def block(item, subagents):
         """[行, そのサブエージェントの行, …]"""
@@ -1539,7 +1698,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         shown = [s for s in subagents if all_ended or not s.finished]
         return [item] + [Item("sub", ("sub", owner, j), group=item.group, sub=s) for j, s in enumerate(shown)]
 
-    claude_panes = set()
+    session_panes = set()
     working = {}                                 # Worker のペイン ID → そこで動いている会話
     for r in rows:
         if r.state == "ended":
@@ -1547,15 +1706,16 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         if r.pane in tasks:
             working[r.pane] = r
             continue
-        name = row_group(r)
         pane = by_id.get(r.pane)
         if pane is not None:
-            claude_panes.add(pane.pane_id)
-        children[name].append(block(session_item(r, name, pane), r.subagents))
+            session_panes.add(pane.pane_id)
+        for name in places(r, pane):
+            children[name].append(block(session_item(r, name, pane), r.subagents))
 
+    served = {s.pane for s in servers}
     plain_blocks = []
     for p in sorted(panes, key=lambda p: (natural_key(p.session), p.window, p.index)):
-        if p.pane_id in claude_panes or p.pane_id in tasks:
+        if p.pane_id in session_panes or p.pane_id in tasks or p.pane_id in served:
             continue
         name = keep.get(p.pane_id)
         if name is None:
@@ -1580,7 +1740,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     for name in children:
         under.update({(name, b[0].row.session_id): [] for b in children[name] + ended.get(name, [])})
     for pane_id, task in tasks.items():
-        name = task.project if task.project in children else OTHER
+        name = task_group(task)
         under.get((name, task.parent), children[name]).append(
             [Item("sub", ("sub", pane_id), group=name, sub=task, row=working.get(pane_id))])
     for made in plain_blocks:
@@ -1598,6 +1758,9 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
             for sub in subs:
                 sub.tree = "└ " if sub is subs[-1] else "├ "
             items += [head] + subs
+    if servers:
+        items.append(Item("project", ("project", SERVERS), group=SERVERS))
+        items += [Item("server", ("server", s.title), group=SERVERS, pane=by_id.get(s.pane), server=s) for s in servers]
     return items
 
 
@@ -1610,7 +1773,7 @@ def workspace_dir(members: list, rows: list) -> str:
     return members[0].path if members else ""
 
 
-INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 3}
+INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 3, "server": 3}
 
 
 def indent_of(item: Item) -> int:
@@ -1672,6 +1835,10 @@ def item_parts(item: Item, now=None, room=None):
         return item.group, ""
     if item.kind == "sub":
         return item.sub.title, item.sub.state
+    if item.kind == "server":
+        s = item.server
+        state = s.state if s.exit_code is None else "%s (exit %d)" % (s.state, s.exit_code)
+        return s.title, state_text(state, elapsed(s.since_ms, now))
     row = item.row
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:
@@ -1733,7 +1900,11 @@ def project_summary(children: list, now=None):
     返事待ち(idle)が一番長いものを優先し、無ければ作業中、それも無ければ Worker かサブエージェントを待っているもの(waiting)。
     稼働中のセッションが複数あれば、残りの数を +N で付ける。
     Worker の会話は、稼働中のセッションが無いときだけ数える。
+    server のまとまりでは、止まっている数。
     """
+    stopped = sum(c.kind == "server" and c.server.state == "stopped" for c in children)
+    if stopped:
+        return "%d stopped" % stopped, None
     live = [c for c in children if c.row is not None and c.row.state != "ended"]
     rows = [c.row for c in live if c.kind != "sub"] or [c.row for c in live]
     if not rows:
@@ -1796,9 +1967,11 @@ def note_body(text: str) -> str:
 
 
 def context_label(row) -> str:
-    """NOTE の区切り線に出す、本体モデルとコンテキスト量(fable 214k)。どちらも無ければ空。"""
+    """NOTE の区切り線に出す、本体モデルとコンテキスト量(fable 214k)。Codex の会話では Codex。どちらも無ければ空。"""
     if row is None or row.state == "ended":
         return ""
+    if row.provider == "codex":
+        return "Codex"
     return " ".join(t for t in (row.model, format_tokens(row.context_tokens)) if t)
 
 

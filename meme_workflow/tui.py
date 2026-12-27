@@ -256,27 +256,98 @@ def stop_ui(pane_pid: int) -> None:
     wait_until(lambda: not group_alive(group), 1.0)
 
 
+def own_command(start_command: str, name: str) -> bool:
+    """ペインの起動コマンド(#{pane_start_command})が、`python -m meme_workflow <name>` か。"""
+    try:
+        # tmux may quote a single shell-command; the interpreter may belong to an older venv.
+        argv = shlex.split(start_command)
+        if len(argv) == 1:
+            argv = shlex.split(argv[0])
+    except ValueError:
+        return False
+    return (len(argv) == 4 and argv[1:] == ["-m", "meme_workflow", name]
+            and os.path.isabs(argv[0]) and bool(re.fullmatch(r"python(?:3(?:[.]\d+)?)?", os.path.basename(argv[0]))))
+
+
+def placeholder_pane() -> str:
+    """置き場のペインの ID。無くなっているか、中身が別のプロセスに替わっていれば空。"""
+    pane_id = option("@mw_placeholder")
+    if pane_id not in {p.pane_id for p in raw_panes()}:
+        return ""
+    start = tmux("display-message", "-p", "-t", pane_id, "#{pane_start_command}").strip()
+    return pane_id if own_command(start, "placeholder") else ""
+
+
+def right_panes() -> list:
+    """管理用のセッションに居る、一覧でも置き場でも隣のペインでもないペイン(右に出している会話)の ID。"""
+    known = {option("@mw_ui"), placeholder_pane(), *side_panes()[1]}
+    return [p.pane_id for p in raw_panes() if p.session == MANAGER and p.pane_id not in known]
+
+
+def placeholder_session() -> str:
+    """置き場のペインだけの tmux セッションを裏に作る。元の場所が無くなった会話の、戻り先になる。"""
+    size = tmux("display-message", "-p", "-t", "=%s:" % MANAGER, "#{window_width} #{window_height}").split() or ["200", "50"]
+    return tmux("new-session", "-d", "-x", size[0], "-y", size[1], "-c", os.path.expanduser("~"),
+                "-P", "-F", "#{pane_id}", self_command("placeholder")).strip()
+
+
+def split_placeholder(ui: str) -> str:
+    """一覧の右に、置き場のペインを作る。"""
+    return tmux("split-window", "-h", "-d", "-l", "75%", "-t", ui,
+                "-P", "-F", "#{pane_id}", self_command("placeholder")).strip()
+
+
+def release_pane(pane_id: str) -> str:
+    """ペインを裏の新しい tmux セッションへ移し、居た所に置き場を作る。プロセスは動いたまま。置き場の ID を返す。"""
+    slot = placeholder_session()
+    return slot if slot and tmux_ok("swap-pane", "-d", "-s", pane_id, "-t", slot) else ""
+
+
+def restore_placeholder(ui: str) -> bool:
+    """置き場のペインが無くなっているか、中身が替わっていたら作り直す。作れなければ False。
+
+    中身が替わったペインは裏へ移し、その居た所に置き場を作る。
+    右に会話が出ていれば動かさず、置き場をその会話の戻り先に作る。借りている間の、いつもの並びと同じになる。
+    """
+    alive = {p.pane_id for p in raw_panes()}
+    if ui not in alive or placeholder_pane():
+        return True
+    if option("@mw_placeholder") in alive:
+        slot = release_pane(option("@mw_placeholder"))
+    else:
+        slot = placeholder_session() if right_panes() else split_placeholder(ui)
+    if slot:
+        set_option("@mw_placeholder", slot)
+    return bool(slot)
+
+
+def release_panes() -> bool:
+    """置き場が無いか替わっているときに、右に出ているペインを裏の tmux セッションへ移す。移せないものがあれば False。"""
+    return all(release_pane(pane_id) for pane_id in right_panes())
+
+
 def replace_ui(ui: str) -> None:
-    """左の一覧だけを、いまのソースで起動し直す。端末・右のペイン・フォーカスは動かさない。"""
+    """左の一覧だけを、いまのソースで起動し直す。端末・右のペイン・フォーカスは動かさない。
+
+    置き場のペインが無くなっているか、中身が替わっていれば作り直す。一覧は起動したときの置き場を覚えているので、止めている間に行う。
+    """
     details = tmux("display-message", "-p", "-t", ui,
                    "#{session_name} #{pane_id} #{pane_dead} #{pane_pid} #{pane_start_command}").strip().split(" ", 4)
     if len(details) != 5 or details[:2] != [MANAGER, ui]:
         raise store.Error("conflict", "Could not find the list pane in the manager")
-    # tmux may quote a single shell-command; the interpreter may belong to an older venv.
-    argv = shlex.split(details[4])
-    if len(argv) == 1:
-        argv = shlex.split(argv[0])
-    if (len(argv) != 4 or argv[1:] != ["-m", "meme_workflow", "ui"]
-            or not os.path.isabs(argv[0]) or not re.fullmatch(r"python(?:3(?:[.]\d+)?)?", os.path.basename(argv[0]))):
+    if not own_command(details[4], "ui"):
         raise store.Error("conflict", "Refusing to replace an unrecognized pane")
     source = source_version()      # 起動より先に求める。間にソースが変わったら、次の実行でもう一度入れ替わる
     if not tmux_ok("set-option", "-p", "-t", ui, "remain-on-exit", "on"):     # 止めてもペインを残す
         raise store.Error("unavailable", "Could not reload the manager")
     if details[2] != "1":
         stop_ui(int(details[3]))
+    restored = restore_placeholder(ui)
     if not tmux_ok("respawn-pane", "-k", "-t", ui, "-c", os.path.expanduser("~"), self_command("ui")):
         raise store.Error("unavailable", "Could not reload the manager")
     set_option("@mw_source", source)
+    if not restored:
+        raise store.Error("unavailable", "Could not restore the right pane")
 
 
 def reload_manager():
@@ -298,7 +369,7 @@ def ui_outdated(ui: str) -> bool:
 
 
 def open_manager() -> bool:
-    """管理用のセッションへ移る。動いている一覧がいまのソースと違えば、先に一覧だけをその場で入れ替える。"""
+    """管理用のセッションへ移る。動いている一覧がいまのソースと違うか、置き場が無いか替わっていれば、先に一覧だけをその場で入れ替える。"""
     with manager_lock():
         ready = prepare_manager()
     return switch_to("=" + MANAGER) and ready
@@ -314,6 +385,9 @@ def prepare_manager() -> bool:
         # 映している端末があるセッションを消すと、その端末が tmux から切り離される。
         # 先に端末を別のセッションへ移してから消す
         Slot().restore()
+        if option("@mw_placeholder") and not placeholder_pane() and not release_panes():
+            sys.stderr.write("meme-workflow: Could not move the session on the right out of the manager\n")
+            return False
         park = "=" + MANAGER + "-old"
         tmux("rename-session", "-t", "=" + MANAGER, MANAGER + "-old")
         others = [n for n in tmux("list-sessions", "-F", "#{session_name}").split("\n")
@@ -325,7 +399,8 @@ def prepare_manager() -> bool:
         for client in clients:
             tmux("switch-client", "-c", client, "-t", "=" + others[0])
         tmux("kill-session", "-t", park)
-    elif tmux_ok("has-session", "-t", "=" + MANAGER) and ui_outdated(option("@mw_ui")):
+    elif tmux_ok("has-session", "-t", "=" + MANAGER) and (
+            not placeholder_pane() or ui_outdated(option("@mw_ui"))):
         try:
             replace_ui(option("@mw_ui"))
         except store.Error as e:
@@ -337,8 +412,7 @@ def prepare_manager() -> bool:
                   "-P", "-F", "#{pane_id}", self_command("ui")).strip()
         if not ui:
             return False
-        slot = tmux("split-window", "-h", "-d", "-l", "75%", "-t", ui,
-                    "-P", "-F", "#{pane_id}", self_command("placeholder")).strip()
+        slot = split_placeholder(ui)
         set_option("@mw_ui", ui)
         set_option("@mw_placeholder", slot)
         set_option("@mw_borrowed", "")

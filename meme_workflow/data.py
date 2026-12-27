@@ -631,12 +631,13 @@ RECENT_ENDED = 3           # Project ごとに、既定で出す終了済みセ�
 
 @dataclass
 class Server:
-    """Project に登録した server。id までが登録の内容で、state から後ろは servers.listing が入れる。"""
+    """Project に登録した server。port までが登録の内容で、state から後ろは servers.listing が入れる。"""
     project: str
     name: str
     command: list                               # プログラムと引数
     folder: str                                 # 動かすフォルダの絶対パス
     id: str = ""                                # 動いているペイン(@mw_server)との対応に使う。手で書いた登録では、起動するまで空
+    port: object = None                         # 一覧に出すポート番号。登録に無ければ None。実際の待ち受けは調べない
     state: str = "stopped"                      # running / stopping(終わるのを待っている)/ stopped
     exit_code: object = None                    # 自分から終わったときの終了コード。ほかは None
     since_ms: int = 0
@@ -730,6 +731,10 @@ def load_projects(path=None):
 SERVER_NAME = re.compile(r"(?!-)[\w.-]+")
 
 
+def valid_port(port) -> bool:
+    return type(port) is int and 1 <= port <= 65535
+
+
 def read_servers(project: str, root: str, entries, ids: set):
     """Project の `servers` を (Server の並び, 警告の並び) にする。
 
@@ -746,7 +751,11 @@ def read_servers(project: str, root: str, entries, ids: set):
         else:
             id = e["id"] if isinstance(e.get("id"), str) and e["id"] not in ids else ""
             ids.add(id)
-            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id))
+            port = e.get("port")
+            if port is not None and not valid_port(port):      # 表示だけのものなので、server は飛ばさない
+                warnings.append('projects.json: port of server "%s/%s" is not 1-65535, ignored' % (project, name))
+                port = None
+            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id, port))
     return servers, warnings
 
 
@@ -1191,7 +1200,7 @@ def edit_servers(project: str, change) -> None:
     config.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def add_server(project: str, name: str, command: list, cwd: str = "") -> None:
+def add_server(project: str, name: str, command: list, cwd: str = "", port=None) -> None:
     """projects.json の Project に server を足す。cwd が空ならメインフォルダで動かす。足せないときは ValueError。"""
     if not SERVER_NAME.fullmatch(name):
         raise ValueError('"%s" cannot be used as a server name; use letters, digits, ".", "_" and "-"' % name)
@@ -1199,12 +1208,14 @@ def add_server(project: str, name: str, command: list, cwd: str = "") -> None:
         raise ValueError("put the command after --")
     if cwd and not os.path.isdir(cwd):
         raise ValueError("not a directory: %s" % cwd)
+    if port is not None and not valid_port(port):
+        raise ValueError("port must be 1-65535")
 
     def change(servers):
         if any(isinstance(s, dict) and s.get("name") == name for s in servers):
             raise ValueError('a server named "%s/%s" already exists' % (project, name))
         return servers + [dict(id=str(uuid.uuid4()), name=name, command=list(command),
-                               **({"cwd": short_path(cwd)} if cwd else {}))]
+                               **({"cwd": short_path(cwd)} if cwd else {}), **({"port": port} if port else {}))]
     edit_servers(project, change)
 
 
@@ -1838,7 +1849,10 @@ def item_parts(item: Item, now=None, room=None):
     if item.kind == "server":
         s = item.server
         state = s.state if s.exit_code is None else "%s (exit %d)" % (s.state, s.exit_code)
-        return s.title, state_text(state, elapsed(s.since_ms, now))
+        right = state_text(state, elapsed(s.since_ms, now))
+        with_port = ":%s  %s" % (s.port, right)
+        # 収まらないときは、ポートのほうを省いて、状態と経過を残す
+        return s.title, with_port if s.port and (room is None or text_width(with_port) <= room) else right
     row = item.row
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:

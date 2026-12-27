@@ -117,6 +117,28 @@ class Registration(Base):
         with self.assertRaises(ValueError):
             data.add_project(str(self.home), "(servers)")
 
+    def test_port(self):
+        self.assertEqual(self.add("api", "one", "--port", "3000")["port"], 3000)
+        self.assertIsNone(self.add("web")["port"])
+        text = self.config.read_text()
+        entries = json.loads(text)["projects"][0]["servers"]
+        self.assertEqual([e.get("port", "none") for e in entries], [3000, "none"])
+        for port in ("0", "65536", "-1", "x"):
+            self.assertEqual(self.cli("add", "new", "--project", "one", "--port", port, "--", "true", status=2)["code"],
+                             "invalid_input", port)
+        self.assertEqual(self.config.read_text(), text)
+        data.update_project("one", str(self.home / "one"), "renamed")
+        self.assertEqual([s["port"] for s in self.cli("list")["servers"]], [3000, None])
+
+    def test_broken_port_is_warned_and_only_the_number_is_dropped(self):
+        raw = json.loads(self.config.read_text())
+        ports = [1, 65535, None, 0, 65536, "3000", 3000.0, True, [3000]]
+        raw["projects"][0]["servers"] = [dict(name="s%d" % i, command=["true"], port=p) for i, p in enumerate(ports)]
+        self.config.write_text(json.dumps(raw))
+        projects, warnings = data.load_projects()
+        self.assertEqual([s.port for s in projects[0].servers], [1, 65535] + [None] * 7)
+        self.assertEqual(warnings, ['projects.json: port of server "one/s%d" is not 1-65535, ignored' % i for i in range(3, 9)])
+
     def test_project_commands_do_not_show_servers(self):
         self.add()
         with closing(store.connect()) as db:
@@ -145,6 +167,10 @@ class State(Base):
                 self.assertEqual((server.state, server.exit_code, server.since_ms), (state, code, left * 1000))
                 item = data.Item("server", ("server", server.id), server=server)
                 self.assertEqual(data.item_parts(item, NOW), ("one/api", right))
+                server.port = 3000                # どの状態でも出る。収まらなければ、ポートのほうを省く
+                full = ":3000  " + right
+                self.assertEqual([data.item_parts(item, NOW, room)[1] for room in (None, len(full), len(full) - 1)],
+                                 [full, full, right])
         self.panes.clear()
         server, = servers.shown(data.load_projects()[0])
         self.assertEqual((server.state, server.exit_code, server.since_ms), ("stopped", None, 0))
@@ -469,8 +495,22 @@ class Keys(Base):
         for part in tui.help_parts(tui.SESSIONS, False, False, server=True):
             self.assertIn(part, self.press(*([] if self.screen.level == tui.SESSIONS else ["\n"])))
 
+    def test_port(self):
+        """動いているものと止まっているものの、同じ位置に出る。狭ければ、状態と経過を残して省く。"""
+        raw = json.loads(self.config.read_text())
+        for project, port in zip(raw["projects"], (3000, 4000)):
+            project["servers"][0]["port"] = port
+        self.config.write_text(json.dumps(raw))
+        self.pane("two/web", "%8", dead="1", status="3", dead_at=str(NOW - 120))
+        for width, api, web in ((50, " " * 21 + ":3000  running  2h", " " * 12 + ":4000  stopped (exit 3)  2m"),
+                                (37, " " * 8 + ":3000  running  2h", " " * 6 + "stopped (exit 3)  2m")):
+            self.window.size = (58, width)
+            with patch.object(time, "time", return_value=NOW), self.subTest(width):
+                lines = self.press("j").splitlines()
+                self.assertEqual(lines[3:5], ["   one/api" + api, "   two/web" + web])
+
     def test_keys(self):
-        self.press("G", "k")                                           # one/api(動いている)
+        self.press("G", "k")                                          # one/api(動いている)
         self.assertEqual(self.screen.target_pane(), "%7")
         self.assertIn('Stop server "one/api"? (y/n)', self.press("x"))
         self.assertIn("Cancelled", self.press("n"))

@@ -40,6 +40,7 @@ def register(groups):
     add.add_argument("name")
     add.add_argument("--project", required=True)
     add.add_argument("--cwd", help="default: the main folder of the project")
+    add.add_argument("--port", type=int, help="port number to show in the list")
     commands.add_parser("list")
     for action in ("stop", "restart", "logs", "remove"):
         commands.add_parser(action).add_argument("server", metavar="PROJECT/NAME")
@@ -133,7 +134,7 @@ def find(db, title):
 def public(server) -> dict:
     since = datetime.fromtimestamp(server.since_ms / 1000, timezone.utc) if server.since_ms else None
     return dict(server=server.title, project=server.project, name=server.name, command=server.command,
-                cwd=server.folder, state=server.state, exit_code=server.exit_code,
+                cwd=server.folder, port=server.port, state=server.state, exit_code=server.exit_code,
                 since=since and since.strftime("%Y-%m-%d %H:%M:%S"), keep_running=server.keep_running,
                 pane=server.pane or None, pid=server.pid or None if server.state != "stopped" else None)
 
@@ -469,7 +470,7 @@ def take_said() -> list:
 def add(db, args):
     folder = str(data.Path(args.cwd).expanduser().resolve()) if args.cwd else ""
     store.project(db, args.project)          # 無い名前なら、ここで not_found
-    data.add_server(args.project, args.name, args.run, folder)
+    data.add_server(args.project, args.name, args.run, folder, args.port)
     return find(db, "%s/%s" % (args.project, args.name))
 
 

@@ -54,8 +54,8 @@ HINTS = {
                      "標準サブエージェントに確かめさせる。",
     "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
 }
-JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model
-          FROM dispatches d JOIN workers w ON w.id=d.worker_id """
+JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model,c.task
+          FROM dispatches d JOIN workers w ON w.id=d.worker_id JOIN contexts c ON c.id=d.context_id """
 
 
 def register(subparsers):
@@ -67,6 +67,8 @@ def register(subparsers):
     for action in ("start", "send"):
         p = commands.add_parser(action)
         p.add_argument("--request-id", required=True)
+        p.add_argument("--task-next", type=int, metavar="NUMBER",
+                       help="confirm a child read back next for this task (required for linked edits)")
         p.add_argument("--prompt-file", required=True)
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
@@ -289,8 +291,13 @@ def command_prefix(project, name):
     return [os.path.expanduser(value[0])] + value[1:] if value else []
 
 
+def delegated():
+    session, thread = os.getenv("CODEX_SESSION_ID"), os.getenv("CODEX_THREAD_ID")
+    return bool(os.getenv("MEME_WORKFLOW_DISPATCH") or (session and thread and session != thread))
+
+
 def reserve(db, args, prompt, parent_session=None):
-    if os.getenv("MEME_WORKFLOW_DISPATCH"):
+    if delegated():
         raise Error("forbidden", "Nested workers are not supported")
     if not args.request_id.strip():
         raise Error("invalid", "Empty request ID")
@@ -305,6 +312,8 @@ def reserve(db, args, prompt, parent_session=None):
         context = args.context
         name, model, mode, path = args.provider, args.model, args.mode, args.cwd
     key = [worker_id, prompt, name, model, mode, os.path.abspath(os.path.expanduser(path))]
+    if args.task_next is not None:
+        key.append(args.task_next)
     digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
     def existing():
@@ -318,6 +327,11 @@ def reserve(db, args, prompt, parent_session=None):
     if previous:
         return previous, False
     project = context_project(db, context)
+    task = db.execute("SELECT task FROM contexts WHERE id=?", (context,)).fetchone()[0]
+    if args.task_next is not None and (mode != "edit" or args.task_next != task):
+        raise Error("conflict", "--task-next must match the edit context's Task")
+    if mode == "edit" and task is not None and args.task_next is None:
+        raise Error("invalid", "Have the Task child verify next, then pass --task-next NUMBER for this edit")
     cwd, checkout = check_directory(project, path)
     if mode == "edit":
         check_editable(checkout)

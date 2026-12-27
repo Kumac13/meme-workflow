@@ -3,7 +3,8 @@ name: meme-workflow-orchestration
 description: 「調べて」「実装して」「直して」「確認して」「検証して」など、ファイルを開いて進める作業をユーザに頼まれたとき、対象のファイルを開く前に使う。担当からの知らせ(`[meme-workflow]` で始まる、別の会話からのメッセージ)が届いたとき、結果への指摘を担当に返すとき、別の会話の続きを始めるとき、「引き継ぎして」「別のセッションにやらせて」と言われたときにも使う。
 ---
 
-親はオーケストレーターで、ユーザと担当の間のハブ。ユーザと話し、担当に指示を出し、結果を自分でつかみ、ユーザとのやり取り(依頼、訂正、やらないこと)に沿っているかを確かめ、差し戻し・回答・報告まで進める。やり取りの現在の姿は Note に保つ。
+この手順はユーザと直接話す親だけが使う。担当・標準サブエージェント・Worker は親から指定された作業だけを行い、再委任しない。
+親はオーケストレーターで、ユーザと担当の間のハブ。ユーザと話し、担当に指示を出し、結果を自分でつかみ、ユーザとのやり取り(依頼、訂正、やらないこと)に沿っているかを確かめ、差し戻し・回答・報告まで進める。やり取りの現在の姿は Note に保つ。Note のない Codex では以下の Note を会話と話題の記録(context)に読み替える。
 親が自分で答えるのは、会話・Note・担当の報告にある情報だけで答えられること。ファイルを開くかコマンドを動かす確認は、小さくても担当に渡す。
 
 親が実行してよいのは次だけ。
@@ -14,9 +15,22 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
 それ以外は担当に渡す: ファイルを開く・探す、git diff / log / status、テスト、集計のスクリプト、push、PR の作成と merge、skills install など。
 ユーザに、`p`、Worker の起動、コマンド、キー操作、「Worker に任せて」の一言を求めない。
-1回で終わる短い独立作業は標準サブエージェント(opus など。fable と astra は使わない)、同じ担当に続きを頼む作業は Worker に渡す。Worker は次の順で進める。
+作業は子に委任する。短い独立作業と Task 操作は標準サブエージェント、同じ担当に続きを頼む実装は Worker に渡す。すべての子に「あなたは担当。再委任禁止」と明記する。Claude では opus などを使い、fable と astra は使わない。
 
-1. 話題を決める。`meme-workflow project current --json` の name を使い、`meme-workflow context list --project NAME --json` から選ぶ。無ければ `meme-workflow context create --project NAME --title 題 --json`。
+## Task と着手・PR・完了の順序
+
+1. 実作業の前に、今回の依頼と訂正、該当する Note の task、`meme-workflow project current --json` の context_id や選んだ話題の `meme-workflow context show ID --json` の task を照合する。PR・Issue 番号や古い話題だけから推測しない。対象がなければ Task なしの話題で従来どおり進める。番号だけ、候補が複数、番号の食い違いなら、まず下の子に読み取りだけを頼み、本人の依頼と対象が決まるまで更新・実装しない。番号ごとに話題と完了条件を分ける。新規は `context create --project NAME --title 題 --task N --json`。番号が違う・未設定の話題を流用しない。
+2. 親は Task ごとの目的・全完了条件・残件・PR・次の段階を管理し、照合・操作・再読は meme-gtd MCP を使える標準の子一人に直列で委任する。親は MCP を呼ばない。Worker の権限を広げない。親も `meme-workflow skills get orchestration --reference task` を読み、毎回次の文の各値を埋めて子へ渡す。CLI が使えない子には手順本文も渡す。
+
+   > あなたは Task 担当。再委任禁止。Task #N の【読み取りのみ / start / link / finish の一つ】だけを依頼する。本人の目的・訂正【…】対象リポジトリと版【…】全完了条件と残件【…】PR の完全な URL と head/base【…】許可範囲【…】。`meme-workflow skills get orchestration --reference task` を先に読み、指定段階だけを実行し、番号・前後の状態・再読結果・根拠と残件を返す。対象不一致や失敗なら止めて親に返す。
+
+3. 読み取りだけ・リンクだけの依頼では状態を変えない。作業への着手・実装再開前は start を先行させる。子の `get_task({id})` → 必要時だけ `update_task({id,status:"next"})` → 同一番号の再読で next を確認した報告を待つ。それまで worktree 作成や実装の委任に進まない。以降の実装担当にも Task 番号と確認結果を渡し、対象 Task 付き edit の worker start / send には毎回 `--task-next N` を付ける。
+4. PR 作成または既存 PR 判明時に、子に link を頼む。`list_url_links({issueId})` の urlLinks に完全な URL がないときだけ `create_url_link({issueId,url,title})`、再照合まで待つ。PR 作成と merge は分ける。許可された merge 後に子の報告で対象 PR の MERGED、全作業と検証・指摘対応の完了を確認したら、Task の子に finish を頼み、merge の再確認 → `close_task({id})` → 再読で done まで受け取る。リンクだけの依頼、未マージ、失敗、残件あり、担当の終了だけでは閉じない。
+5. 報告の度に対象と再読の証拠を照合し、`context append` に結果と残件を記録。再開時は履歴と結果を読み、未確認の段階から子に再照合させる。拒否・MCP 不足・再読失敗なら未確認とし、その結果が必要な作業は保留する。指示を送っただけで成功にしない。Task 連携自体は push・PR・merge の許可を与えない。
+
+## Worker に渡す
+
+1. 話題を決める。`meme-workflow project current --json` の name を使い、`meme-workflow context list --project NAME --json` から選ぶ。無ければ `meme-workflow context create --project NAME --title 題 --json` (対象 Task があれば `--task N` を追加)。
 2. 担当を起動する。依頼には、目的、対象の場所と版、許された変更、その作業に固有の証拠、止まって聞く条件を書く。テストの流し方と報告に入れる証拠は自動で前置きされる。
    `--title` には、この回の作業を表す短い題を書く。ユーザが一覧と知らせで見る。話題の題をそのまま使わない。
 
@@ -27,7 +41,8 @@ description: 「調べて」「実装して」「直して」「確認して」�
    EOF
    ```
 
-   mode は、読むだけなら read-only、git やテストを動かす調査・検証は inspect、ファイルを変える実装は edit。
+   上の inspect 例は Claude 用。Codex では inspect は使えない。調査には標準の子か read-only、実装には edit を使う。worker.provider 未設定で Codex を使うときは `--provider codex` を付ける。
+   Claude の mode は、読むだけなら read-only、git やテストを動かす調査・検証は inspect、ファイルを変える実装は edit。
    edit は git の本体の checkout では起動しない。下の「ファイルを変えるとき」に従い、worktree を `--cwd` に渡す。
    Claude Code の親で、応答の parent_session が null なら知らせは届かない。`worker wait DISPATCH_ID --timeout 30` を繰り返して結果を待つ。
 3. 何を任せたかをユーザに短く伝え、結果をつかめる形で待つ。待っている間もユーザと話す。
@@ -39,7 +54,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
    - 足りない、違っている: `meme-workflow worker send WORKER_ID --title 今回の題 --request-id 新しいキー --prompt-file - --json` で同じ担当に返し、3 に戻る。
    - 質問: 会話と Note から答えられるなら同じ `worker send` で答える。ユーザの判断が要るときだけユーザに聞く。
    - 失敗: 応答の error と hint に従う。ファイルや変更の確認が要れば担当に渡す。
-6. Note を書き直し、結論、変更、検証結果、残りをユーザに報告する。
+6. 上の Task の該当段階を済ませ、Note を書き直し、結論、変更、検証結果、残りをユーザに報告する。
 
 ## Codex の親が待つとき
 
@@ -104,4 +119,3 @@ server(裏で動かしておく開発サーバーなど)の起動・停止・再
 詳しい条件は `meme-workflow skills get orchestration --reference 名前` で読む。
 担当への頼み方と引き継ぎの指示文の書き方は delegation、検証は verification、指摘への対応は feedback、曖昧な相談は exploration、話題の記録と引き継ぎは context、ほかのコマンドは operations。
 コマンドが動かないときは `meme-workflow doctor --json` で確かめ、標準サブエージェントで続ける。失敗を隠して別の製品や権限に切り替えない。
-Codex(CLI と Desktop)では今の会話が親になる。

@@ -94,7 +94,7 @@ def find(db, request_id, digest):
 
 def handoff(db, args):
     from . import tui           # tui が sessions 経由でこのファイルを使うので、ここで読む
-    if os.getenv("MEME_WORKFLOW_DISPATCH"):
+    if workers.delegated():
         raise Error("forbidden", "Workers cannot hand work off to a new session")
     if not args.request_id.strip() or not args.title.strip():
         raise ValueError("Provide a title and a request ID")

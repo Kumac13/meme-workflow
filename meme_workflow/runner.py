@@ -22,6 +22,13 @@ def preamble(row, title):
         "- dispatch_id: %s / 話題: %s" % (row["id"], notice.label(title, 80)),
         "- この依頼の作業だけを、自分で最後まで行う。別の担当や孫 Worker は作らない。",
     ]
+    if row["task"] is not None:
+        lines.append("- meme-gtd Task #%d。依頼と番号や対象が違えば進めず親に返す。"
+                     "Task の照合・更新・再読は親が別の標準の子に任せる。自分では操作・再委任しない。" % row["task"])
+        if row["mode"] == "edit":
+            lines.append("- 親がこの Task の next 再読を確認済み。PR 作成・既存判明時は完全な URL と head/base を返し、"
+                         "外部リンク確認前に merge しない。許可された merge 後は対象 URL と MERGED の証拠、残件を返す。"
+                         "Task 番号や内容を公開しない。担当の終了だけで done にしない。")
     if row["mode"] != "edit":
         lines.append("- ファイルは変更しない。")
     if row["mode"] in adapter.TOOL_HINTS:
@@ -135,6 +142,7 @@ def execute(db, row, title, response, token, interrupted, screen):
             reason = providers.failure(line)
             if reason != "provider_error":
                 diagnostics[:] = [reason]
+        process.stderr.close()
 
     def write():
         try:
@@ -152,6 +160,7 @@ def execute(db, row, title, response, token, interrupted, screen):
                 response.error = "invalid_output"
                 continue
             screen.show("event", row["provider"], event)
+        process.stdout.close()
 
     threads = [threading.Thread(target=f, daemon=True) for f in (read, write, stderr)]
     try:

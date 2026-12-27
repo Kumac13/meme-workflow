@@ -70,7 +70,7 @@ run-shell "~/.local/bin/meme-workflow"
 ## 親を開いて一度差し戻す
 
 **Claude Code** では tmux 内で `meme-workflow` を実行し、Project 行で **p** を押す。
-親に `Worker の再開方法を調べて。変更はまだしないで` と伝える。親は担当を起動して発言を終え、担当が終わると起きて結果を読み、報告する。
+親に `Worker の再開方法を調べて。変更はまだしないで` と伝える。親は担当を起動して発言を終え、担当が終わると自分で動き出して結果を確かめ、差し戻しや質問への回答をして、報告する。その間もユーザと話せる。
 親を選び直すときも p を使う。CLI では `meme-workflow parent open --project demo`。
 別の親を開くときは `--new`、話題を結び付けるときは `--context ID` を付ける。
 親は、Project の窓のシェルに `MEME_WORKFLOW_PARENT_ID=… claude --session-id …`(再開時は `--resume …`)を打ち込んで起動する。シェルで `claude` を関数にしていれば、それを通る。Claude Code が終わると、[窓も閉じる](#claude-code-が終わった窓)。
@@ -89,18 +89,22 @@ run-shell "~/.local/bin/meme-workflow"
 
 ### 担当が終わったとき
 
-担当が完了・質問・失敗・停止・中断したとき、または状態を確認できないとき、親の入力欄に次の1行を打ち込んで送る。
+親は、ユーザの発言を待たずに担当の結果をつかみ、差し戻し・回答・報告まで進める。meme-workflow は、どの場合も親の入力欄に文字やキーを送らない。
+
+**Claude Code の親**には、担当が完了・質問・失敗・停止・中断したとき、または状態を確認できないとき、別の会話からのメッセージ(送り手は `meme-workflow`)を送る。ユーザの発言としては出ない。
 
 ```
-[meme-workflow] 担当「再開に使う ID を調べる」が完了しました。meme-workflow worker result <ID> で確認してください
+[meme-workflow] 担当「再開に使う ID を調べる」が完了しました。次のコマンドを実行して結果を確かめ、ユーザに報告してください: meme-workflow worker result <ID>
 ```
 
 - 宛先は `worker start` / `worker send` を呼んだ会話。`--parent-session セッションID`、Claude Code が Bash に渡す `CLAUDE_CODE_SESSION_ID`、Codex がコマンドに渡す `CODEX_SESSION_ID`、`CODEX_THREAD_ID` の順に、最初にあったもので決まる。どれも無ければ知らせない(応答の `parent_session` が null になる)
-- 親が Codex の会話のときは、入力欄に打ち込まず、同じ1行を `codex queue --thread <会話の ID> --message <文>` で会話の待ち行列に入れる。発言を待っていればすぐ始まり、作業中と承認待ちなら終わってから始まる。`codex -c …` か `--no-daemon` で起動して閉じた会話では、再開したときに始まる。入れられないとき(`codex` が無いなど)は約60秒やり直してやめる。届かなかった分は、次に担当を起動したときか、一覧から会話を再開したときに入れ直す
-- 以下は親が Claude Code のとき。打ち込むのは、親が発言を待っていて、入力欄が空のときだけ。作業中、入力の途中、承認や質問の画面、コピーモード、画面を読み取れないときは待つ。承認の画面には入力しない
-- 打ち込んだ後、Enter の前にもう一度、宛先と入力欄を確かめる。その間にユーザが文字を入れていれば、Enter を押さずに残す。知らせの1行は、ユーザが送るか消すまで入力欄に残る
+- 送り先は、Claude Code が会話ごとに開いている socket(`~/.claude/sessions/*.json` の `messagingSocketPath`)。会話を開き直すと変わるので、送る直前に引く。この項目の無い版の Claude Code には送れず、次の発言のときに hook が渡す
+- 待機中ならすぐ動き出す。作業中や、承認・質問の画面の間も送り、親は区切りで読む。入力途中の文はそのまま残る。続けて終わった分は1通にまとめる
+- 送れただけでは伝わったことにしない。親が読むと [hook](#任意の-hook) が動き、伝わったことを記録する。会話記録に受付(`queue-operation` の `enqueue`)があれば、読まれるまで送り直さない。受付が20秒無いときと、読まれる前に会話が閉じたときは送り直す。送るのは、1つの知らせにつき3回まで
 - 送れなかった分は、ユーザの次の発言のときに hook が渡す。親が `worker wait` / `worker result` で先に読んだ分は知らせない
 - 待つのは、親ごとに1つの裏のプロセス(`python -m meme_workflow.wake`)。モデルを呼ばず、窓も出さない。伝えるものが無くなるか、親がいなくなって60秒たつか、12時間たつと終わる
+
+**Codex の親**には何も送らない。親が、担当の動いている間はターンを終えずに `meme-workflow worker wait` で待ち、完了・質問・失敗を受け取る(手順は skill の「Codex の親が待つとき」)。待っている間も、ユーザの発言に答える。ターンを中断すると、次の発言まで気づかない。
 
 ### 別のセッションに引き継ぐ
 
@@ -167,7 +171,7 @@ meme-workflow events --context "$CTX" --json
 
 前の試行は引き続き `worker result "$D"` で読める。結果と対象版を照合し、判断の根拠を context append で記録する。
 議論に反映したイベントの最後の番号を N として `meme-workflow events ack --context "$CTX" --through N` で既読にする。
-親が閉じている間に終わった分は、管理画面から開き直すと、入力欄が空きしだい届く。入力欄から送れなかった分は、次の発言のときに hook が渡す。承認の画面への自動入力、定期的なモデル呼び出し、Task の完了操作は行わない。
+Claude Code の親が閉じている間に終わった分は、管理画面から開き直すと届く。送れなかった分は、次の発言のときに hook が渡す。入力欄や承認の画面への自動入力、定期的なモデル呼び出し、Task の完了操作は行わない。
 
 ## 話題と実行の管理
 
@@ -766,7 +770,7 @@ cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
 同じ `UserPromptSubmit` で、次の2つも渡す。どちらも失敗したときは何も出さず、ユーザの発言を止めない。
 
 - 親として動く指示。起動時に届いていないセッション(手で起動したものと、再開したもの)に1回だけ。`parent_guide.md` をそのまま読む。書き換えると、次の発言で新しいものをもう1回渡す。対象は、登録済みの Project の中(メインフォルダと、その外にあるサブフォルダ)で動いているセッションと、親として開かれたセッション
-- 入力欄から伝えられなかった担当の知らせ。1つにつき1回。DB が無い・壊れている・使用中(0.3 秒待つ)なら次の発言に回す
+- 送れなかった担当の知らせ。1つにつき1回、一度に10件まで。発言が、送られてきた知らせそのものなら、伝わったことを記録する。まだ読まれていないだけの分は渡さない。DB が無い・壊れている・使用中(0.3 秒待つ)なら次の発言に回す
 
 `PostToolUse`(`Write` / `Edit` / `MultiEdit` の後):
 
@@ -827,7 +831,7 @@ bind-key g run-shell "meme-workflow"
 |---|---|
 | Project | `~/.config/meme-workflow/projects.json` |
 | tmux のペイン | `tmux list-panes -a` |
-| Claude Code セッションの稼働(`busy` / `idle`)、ペイン、名前、cwd | `~/.claude/sessions/*.json` |
+| Claude Code セッションの稼働(`busy` / `idle`)、ペイン、名前、cwd、メッセージを受ける socket | `~/.claude/sessions/*.json` |
 | server を「動かしておくもの」か「自分で止めたもの」か | 状態の保存先の `workflow.db` |
 | Note | `~/projects/meme-workflow/session-notes/*.md` |
 | 終了したセッションの作業ディレクトリ(Note に `cwd:` が無いとき) | `~/.claude/projects/*/<セッション ID>.jsonl` |

@@ -2270,7 +2270,6 @@ class Screen:
                 self.message = "Could not find the directory of this session"
             elif row.provider == "codex":
                 self.launch(item.group, row.cwd, codex_command(item.project, row.cwd, row.session_id), "Codex")
-                wake.ensure(row.session_id)
             else:
                 # 元の作業ディレクトリで、同じ Project の窓として再開する
                 self.launch(item.group, row.cwd, resume_command(row.session_id, item.project, row.cwd))

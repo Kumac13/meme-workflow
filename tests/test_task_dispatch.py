@@ -31,10 +31,8 @@ class TaskDispatch(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
         (self.home / "projects.json").write_text(json.dumps({"projects": [{"root": str(self.home), "name": "demo"}]}))
-        for name in ("tmux", "meme-workflow"):
-            stub = self.home / name
-            stub.write_text("#!/bin/sh\nexit 1\n")
-            stub.chmod(0o700)
+        for name in ("tmux", "meme-workflow"):          # PATH にあることだけを見せる。実行はしない
+            (self.home / name).touch(mode=0o700)
         self.db = store.connect()
         self.addCleanup(self.db.close)
         self.parser = argparse.ArgumentParser()

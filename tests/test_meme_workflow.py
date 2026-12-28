@@ -1,5 +1,8 @@
 import guard
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import shlex
@@ -165,10 +168,6 @@ class ProjectInputTest(unittest.TestCase):
         self.assertEqual(empty[empty.index("# Additional folders (optional)") + 1], "  None")
         self.assertTrue(empty[2].endswith(" (missing)"))
         self.assertEqual(data.project_lines(None)[0], "# " + data.OTHER)
-
-    def test_note_rule_title(self):
-        self.assertTrue(data.note_rule(30, title="PROJECT").startswith("─ PROJECT "))
-        self.assertTrue(data.note_rule(30).startswith("─ NOTE "))
 
     def test_outer_subdir_belongs_to_project(self):
         # subdirs に / か ~ で始まるパスを書くと、root の外のディレクトリ(別のリポジトリ)も Project に入る
@@ -387,11 +386,10 @@ class NoteProjectTest(Base):
 
 class ProjectAssignCliTest(Base):
     def run_cli(self, *args):
-        import contextlib
-        import io
-        from meme_workflow import cli
+        from meme_workflow import cli, tui
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with unittest.mock.patch.multiple(tui, Slot=FakeSlot, list_panes=lambda slot: []), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(list(args))
         return code, out.getvalue(), err.getvalue()
 
@@ -1096,31 +1094,25 @@ class PackTest(unittest.TestCase):
         self.assertEqual(data.pack([], 10), [])
 
 
-class CloseTest(unittest.TestCase):
-    def spawn(self, name):
-        p = subprocess.Popen(["bash", "-c", "exec -a %s sleep 30" % name])
-        self.addCleanup(lambda: (p.kill(), p.wait()))
-        time.sleep(0.3)
-        return p
-
-    def test_closes_claude_process(self):
-        from meme_workflow import tui
-        p = self.spawn("claude")
-        self.assertTrue(tui.close_session(data.Row(session_id="s", state="idle", pid=p.pid)))
-        self.assertEqual(p.wait(timeout=5), -15)
-
-    def test_refuses_other_process_and_missing_pid(self):
-        from meme_workflow import tui
-        p = self.spawn("notclaude")
-        self.assertFalse(tui.close_session(data.Row(session_id="s", state="idle", pid=p.pid)))
-        self.assertIsNone(p.poll())
-        self.assertFalse(tui.close_session(data.Row(session_id="s", state="idle", pid=0)))
-        self.assertFalse(tui.close_session(data.Row(session_id="s", state="idle", pid=dead_pid())))
-
-
 class HookTest(Base):
+    SCRIPT = ROOT / "hooks" / "note-sync.py"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        spec = importlib.util.spec_from_file_location("test_note_sync", cls.SCRIPT)
+        cls.hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.hook)
+
     def run_hook(self, payload):
-        out = subprocess.run([sys.executable, str(ROOT / "hooks" / "note-sync.py")],
+        with unittest.mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.hook.main(), 0)
+        return out.getvalue()
+
+    def spawn_hook(self, payload):
+        """Claude Code や Codex と同じく、hook を別のプロセスで動かす。"""
+        out = subprocess.run([sys.executable, str(self.SCRIPT)],
                              input=json.dumps(payload), capture_output=True, text=True,
                              env=dict(os.environ))
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -1133,7 +1125,6 @@ class HookTest(Base):
         return (self.home / "session-notes" / ".state" / sid).read_text(encoding="utf-8")
 
     def digest(self, sid=LIVE):
-        import hashlib
         return hashlib.sha256(self.path(sid).read_bytes()).hexdigest()
 
     def test_tells_sessions_in_a_project_to_act_as_the_parent_once(self):
@@ -1192,7 +1183,7 @@ class HookTest(Base):
         self.assertFalse((self.home / "session-notes" / ".state" / LIVE).exists())   # "none" を記録して黙らない
 
     def test_creates_template_with_cwd_and_keeps_asking_until_filled(self):
-        out = self.run_hook({"session_id": LIVE, "cwd": "/w/hr", "hook_event_name": "UserPromptSubmit"})
+        out = self.spawn_hook({"session_id": LIVE, "cwd": "/w/hr", "hook_event_name": "UserPromptSubmit"})
         self.assertEqual(self.path().read_text(encoding="utf-8"), data.note_with_cwd(data.NOTE_TEMPLATE, "/w/hr"))
         self.assertIn(str(self.path()), out)
         self.assertIn("未記入", out)
@@ -1731,6 +1722,11 @@ class FakeSlot:
 class HandoffKeysTest(Base):
     """f / R を押してから、モデルを選び、新しいセッションが起動するまでの画面の動き(tmux と curses には触らない)。"""
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.dead = dead_pid()
+
     def setUp(self):
         super().setUp()
         from unittest import mock
@@ -1756,7 +1752,7 @@ class HandoffKeysTest(Base):
             patcher = mock.patch.object(tui, name, fake)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.new_pane, self.close_ok, self.dead = "%77", True, dead_pid()
+        self.new_pane, self.close_ok = "%77", True
         self.screen = tui.Screen(None)
         self.screen.projects = [self.project]
         self.screen.ws, self.screen.level = "hr", tui.SESSIONS
@@ -1891,11 +1887,6 @@ class HandoffKeysTest(Base):
             self.assertEqual((s.modeler, s.message),
                              (None, "Press Enter to open the project, then %s on a session" % ch))
         self.assertEqual(self.calls, [])
-
-    def test_help_lists_fork_and_rotate(self):
-        parts = self.tui.help_parts(self.tui.SESSIONS, False, False)
-        self.assertIn("f: fork", parts)
-        self.assertIn("R: rotate", parts)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import io
 import json
 import threading
 import unittest
+from unittest.mock import patch
 
 from meme_workflow import view, workers
 
@@ -175,9 +176,10 @@ class ScreenCase(unittest.TestCase):
             def flush(self):
                 shown.set()
         screen = view.Screen(view.View(Out()))
-        screen.start()
-        screen.show("event", "claude", text("考え中"))
-        self.assertTrue(shown.wait(view.HOLD + 3))
+        with patch.object(view, "HOLD", 0.05):
+            screen.start()
+            screen.show("event", "claude", text("考え中"))
+            self.assertTrue(shown.wait(3))
         screen.close()
 
 

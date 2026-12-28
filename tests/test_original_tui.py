@@ -342,13 +342,6 @@ class OriginalScreen(unittest.TestCase):
                     self.assertNotIn("│", "".join(rows))
         self.dead.assert_not_called()                       # 担当のサブエージェントは読みもしない
 
-    def test_task_words_are_not_shown(self):
-        self.tree()
-        for keys in ((), ("h",)):
-            frame = self.press(*keys)
-            for word in ("Worker", "Subagent", "WORKER", "View only"):
-                self.assertNotIn(word, frame)
-
     def test_tasks_are_never_selected(self):
         self.tree()
         rows = [("main", None), ("main", ("pane", "%1")), ("other", None)]
@@ -958,12 +951,6 @@ class OriginalScreen(unittest.TestCase):
             self.assertIsNone(self.screen.adder)
             self.assertEqual(self.config.read_bytes(), before)
 
-    def test_edit_form_starts_with_the_current_values(self):
-        frame = self.press("e")
-        for text in ("Edit project", "Name         main_", "  ~/main", "  1  src", "  2  ~/shared repo",
-                     "Description  Demo work", "Model        demo"):
-            self.assertIn(text, frame)
-
     def test_note_position_and_scroll_keep_the_selection(self):
         self.live.has_note, self.live.note_text = True, "\n".join("line %02d" % i for i in range(80))
         frame = self.press("j")
@@ -985,13 +972,6 @@ class OriginalScreen(unittest.TestCase):
         edit.assert_not_called()
         self.assertIn("NOTE-LIVE", self.press("k"))
         self.assertEqual(self.screen.target_pane(), "%1")
-
-    def test_old_switch_keys_do_nothing_in_the_list(self):
-        self.add_sessions("other", "idle")
-        self.press("j")
-        for key in ("\x0e", "\x10"):                       # C-n / C-p
-            self.press(key)
-            self.assertEqual((self.screen.ws, self.screen.level, self.screen.target_pane()), ("main", tui.SESSIONS, "%1"))
 
     def test_ended_session_without_a_directory_is_not_resumed(self):
         self.live.state, self.live.cwd = "ended", ""

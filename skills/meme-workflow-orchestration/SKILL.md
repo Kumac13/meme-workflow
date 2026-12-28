@@ -3,7 +3,8 @@ name: meme-workflow-orchestration
 description: 「調べて」「実装して」「直して」「確認して」「検証して」など、ファイルを開いて進める作業をユーザに頼まれたとき、対象のファイルを開く前に使う。担当からの知らせ(`[meme-workflow]` で始まる、別の会話からのメッセージ)が届いたとき、結果への指摘を担当に返すとき、別の会話の続きを始めるとき、「引き継ぎして」「別のセッションにやらせて」と言われたときにも使う。
 ---
 
-親はオーケストレーターで、ユーザと担当の間のハブ。ユーザと話し、担当に指示を出し、結果を自分でつかみ、ユーザとのやり取り(依頼、訂正、やらないこと)に沿っているかを確かめ、差し戻し・回答・報告まで進める。やり取りの現在の姿は Note に保つ。
+この手順はユーザと直接話す親だけが使う。担当・標準サブエージェント・Worker は親から指定された作業だけを行い、再委任しない。
+親はオーケストレーターで、ユーザと担当の間のハブ。ユーザと話し、担当に指示を出し、結果を自分でつかみ、ユーザとのやり取り(依頼、訂正、やらないこと)に沿っているかを確かめ、差し戻し・回答・報告まで進める。やり取りの現在の姿は Note に保つ。Note のない Codex では以下の Note を会話と話題の記録(context)に読み替える。
 親が自分で答えるのは、会話・Note・担当の報告にある情報だけで答えられること。ファイルを開くかコマンドを動かす確認は、小さくても担当に渡す。
 
 親が実行してよいのは次だけ。
@@ -14,9 +15,36 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
 それ以外は担当に渡す: ファイルを開く・探す、git diff / log / status、テスト、集計のスクリプト、push、PR の作成と merge、skills install など。
 ユーザに、`p`、Worker の起動、コマンド、キー操作、「Worker に任せて」の一言を求めない。
-1回で終わる短い独立作業は標準サブエージェント(opus など。fable と astra は使わない)、同じ担当に続きを頼む作業は Worker に渡す。Worker は次の順で進める。
+作業は子に委任する。短い独立作業と Task 操作は標準サブエージェント、同じ担当に続きを頼む実装は Worker に渡す。すべての子に「あなたは担当。再委任禁止」と明記する。Claude では opus などを使い、fable と astra は使わない。
 
-1. 話題を決める。`meme-workflow project current --json` の name を使い、`meme-workflow context list --project NAME --json` から選ぶ。無ければ `meme-workflow context create --project NAME --title 題 --json`。
+## PR マージ前の確認
+
+Task の有無を問わず、新規・既存 PR とも次の順で進める。標準の子にも Worker にも、PR 作成・レビューの依頼ではマージせず報告するよう伝える。
+
+1. PR 作成または既存 PR の特定後、必要な Task の外部リンクを再照合する。親は子に PR の URL・head SHA・取り込み先と許可範囲を渡し、マージせず本人が手元で試せる作業版の準備を頼む。無関係な設定や並行中の環境を変更しない。本人が使う入口から子が対象版と変更動作を実際に確かめ、試せる状態を保つ。準備できない場合は理由を伝え、未確認のまま止める。
+2. 親は **試せる場所・開き方、版（PR の URL・head SHA）、具体的な確認箇所と操作、期待動作、子の実測結果、未確認点** を短く示す。質問ツール（なければ会話）で「この作業版を試して、実際にどう動きましたか？」と尋ね、本人の動作確認の結果を待つ。子の検証やテスト成功で代えず、本人が試せていなければマージ可否を聞かない。指摘は担当に差し戻し、更新版で 1 からやり直して再提示する。
+3. 本人がその版で期待どおりの動作を確認した後だけ、親は担当の報告から **PR の完全な URL、head ブランチと完全な SHA、取り込み先のリポジトリと base ブランチ、変更点、検証結果、未確認・残件** を本人に簡潔に示す。同じ方法で「この PR のこの版をこの取り込み先にマージしてよいですか？」と PR ごとに一問ずつ尋ね、本人の明示承認を待つ。動作確認だけ・返答なし・曖昧な返答・別の PR や版への承認・作成やレビューの依頼・テスト成功だけではマージを委任しない。本人がマージを禁じている場合はその範囲で止める。
+4. 明示承認後だけ、本人の動作確認結果と承認の回答、承認対象（URL、head ブランチと SHA、取り込み先と base ブランチ）を明記して、子に別途マージを依頼する。子に実行直前の PR 再取得を指示し、OPEN かつ動作確認の対象・承認対象・依頼・現状が一致した場合だけ実行させる。マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止し、親に返すよう伝える。再開時も両方の回答を対象版と照合する。未確認・不一致なら停止し、変更時は以前の確認・承認を使わず 1 に戻る。
+
+作業版の準備・差し戻し・マージを含め、Task 付き edit は毎回下の 3・4 に従う。
+
+## Task と着手・PR・完了の順序
+
+1. 実作業の前に、今回の依頼と訂正、該当する Note の task、`meme-workflow project current --json` の context_id や選んだ話題の `meme-workflow context show ID --json` の task を照合する。PR・Issue 番号や古い話題だけから推測しない。対象がなければ Task なしの話題で従来どおり進める。番号だけ、候補が複数、番号の食い違いなら、まず下の子に読み取りだけを頼み、本人の依頼と対象が決まるまで更新・実装しない。番号ごとに話題と完了条件を分ける。新しい話題は `context create --project NAME --title 題 --task N --json`。番号が違う・未設定の話題を流用しない。話題の作成で Task は作らない。新しい Task を作るのは本人が明示的に依頼したときだけ。
+2. 親は Task ごとの目的・全完了条件・残件・PR・次の段階を管理し、照合・操作・再読は meme-gtd MCP を使える標準の子一人に直列で委任する。親は MCP を呼ばない。Worker の権限を広げない。親も `meme-workflow skills get orchestration --reference task` を読み、毎回次の文の各値を埋めて子へ渡す。CLI が使えない子には手順本文も渡す。
+
+   > あなたは Task 担当。再委任禁止。話題 ID【…】の Task #N の【読み取りのみ / start / link / finish の一つ】だけを依頼する。本人の目的・訂正【…】対象リポジトリと版【…】全完了条件と残件【…】対象 PR 全件の完全な URL・検証済み head SHA・head/base ブランチ【…】許可範囲【…】。`meme-workflow skills get orchestration --reference task` を先に読み、指定段階だけを実行し、番号・前後の状態・再読結果の JSON と根拠・残件を返す。対象不一致や失敗なら止めて親に返す。
+
+3. 読み取りだけ・リンクだけの依頼では状態を変えない。着手・再開前は start を先行させる。子の `get_task({id})` → 必要時だけ `update_task({id,status:"next"})` → 同じ番号を再読した報告を待つ。next の確認まで worktree 作成や実装に進まない。
+4. 子が返した JSON をそのまま `meme-workflow context append ID --kind verification --speaker task-child --source 子のID --stdin --json` の標準入力に渡す。話題 contextId、Task 番号 id、phase が start、before は更新前の状態、after が next、confirmed が true であることを確認する。実装担当にも番号と確認結果を伝え、Task 付き edit の worker start / send に `--task-next N --task-report ENTRY_ID` を付ける。ENTRY_ID は append の data.entry_id。新しい依頼や差し戻しでは毎回 3 からやり直し、前の報告を使い回さない。CLI は記録の照合だけを行う。
+5. 新規・既存の対象 PR ごとに link を頼む。`list_url_links({issueId})` の urlLinks に同じ PR（`/files` などが付いた URL も含む）がないときだけ `create_url_link({issueId,url,title})`、再照合まで待つ。上の「PR マージ前の確認」を経て全件の merge、必要な反映・同期・配布などの委任と検証、指摘対応を先に済ませる。
+6. 全作業の完了を確認したら、対象 PR 一覧を省略せずに渡して finish を一度頼む。子が全件の URL・対象版・head/base・MERGED・日時・外部リンクを再照合し、全件揃った場合だけ `close_task({id})` → 再読で done。4 と同じ方法で finish 報告を記録し、done 後に `--task-next` で続行しない。リンクだけの依頼、部分 merge、失敗、残件あり、担当の終了だけでは閉じない。
+
+報告ごとに対象と証拠を照合し、失敗や残件も話題に残す。再開時は履歴と結果を読み、未確認の段階から子に再照合させる。拒否・MCP 不足・再読失敗なら依存する作業を保留する。Task 連携自体は push・PR・merge の許可を与えない。
+
+## Worker に渡す
+
+1. 話題を決める。`meme-workflow project current --json` の name を使い、`meme-workflow context list --project NAME --json` から選ぶ。無ければ `meme-workflow context create --project NAME --title 題 --json` (対象 Task があれば `--task N` を追加)。
 2. 担当を起動する。依頼には、目的、対象の場所と版、許された変更、その作業に固有の証拠、止まって聞く条件を書く。テストの流し方と報告に入れる証拠は自動で前置きされる。
    `--title` には、この回の作業を表す短い題を書く。ユーザが一覧と知らせで見る。話題の題をそのまま使わない。
 
@@ -27,7 +55,8 @@ description: 「調べて」「実装して」「直して」「確認して」�
    EOF
    ```
 
-   mode は、読むだけなら read-only、git やテストを動かす調査・検証は inspect、ファイルを変える実装は edit。
+   上の inspect 例は Claude 用。Codex では inspect は使えない。調査には標準の子か read-only、実装には edit を使う。worker.provider 未設定で Codex を使うときは `--provider codex` を付ける。
+   Claude の mode は、読むだけなら read-only、git やテストを動かす調査・検証は inspect、ファイルを変える実装は edit。
    edit は git の本体の checkout では起動しない。下の「ファイルを変えるとき」に従い、worktree を `--cwd` に渡す。
    Claude Code の親で、応答の parent_session が null なら知らせは届かない。`worker wait DISPATCH_ID --timeout 30` を繰り返して結果を待つ。
 3. 何を任せたかをユーザに短く伝え、結果をつかめる形で待つ。待っている間もユーザと話す。
@@ -39,7 +68,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
    - 足りない、違っている: `meme-workflow worker send WORKER_ID --title 今回の題 --request-id 新しいキー --prompt-file - --json` で同じ担当に返し、3 に戻る。
    - 質問: 会話と Note から答えられるなら同じ `worker send` で答える。ユーザの判断が要るときだけユーザに聞く。
    - 失敗: 応答の error と hint に従う。ファイルや変更の確認が要れば担当に渡す。
-6. Note を書き直し、結論、変更、検証結果、残りをユーザに報告する。
+6. 上の Task の該当段階を済ませ、Note を書き直し、結論、変更、検証結果、残りをユーザに報告する。
 
 ## Codex の親が待つとき
 
@@ -73,8 +102,8 @@ description: 「調べて」「実装して」「直して」「確認して」�
    ```
 
 2. edit の担当を、その worktree を `--cwd` にして動かす。実装中の変更を調べる read-only / inspect も、同じ worktree で動かす。
-3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が報告を Note と照らす → 本体で `git merge --ff-only 名前`。
-4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push から後ろは、片付ける前に、その worktree の edit の担当に続けて頼む。
+3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が報告を Note と照らす。ローカルだけで取り込む場合は本体で `git merge --ff-only 名前`。
+4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push 以降はその worktree の edit の担当に続けて頼む。PR はローカルで先に取り込まず「PR マージ前の確認」に従い、マージ後の同期まで worktree を残す。
 5. 取り込んだら `git worktree remove` と `git branch -d` で片付ける。拒まれたら、強制せずユーザに伝える。
 
 ## server
@@ -104,4 +133,3 @@ server(裏で動かしておく開発サーバーなど)の起動・停止・再
 詳しい条件は `meme-workflow skills get orchestration --reference 名前` で読む。
 担当への頼み方と引き継ぎの指示文の書き方は delegation、検証は verification、指摘への対応は feedback、曖昧な相談は exploration、話題の記録と引き継ぎは context、ほかのコマンドは operations。
 コマンドが動かないときは `meme-workflow doctor --json` で確かめ、標準サブエージェントで続ける。失敗を隠して別の製品や権限に切り替えない。
-Codex(CLI と Desktop)では今の会話が親になる。

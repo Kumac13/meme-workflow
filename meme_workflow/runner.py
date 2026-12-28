@@ -22,8 +22,26 @@ def preamble(row, title):
         "- dispatch_id: %s / 話題: %s" % (row["id"], notice.label(title, 80)),
         "- この依頼の作業だけを、自分で最後まで行う。別の担当や孫 Worker は作らない。",
     ]
-    if row["mode"] != "edit":
-        lines.append("- ファイルは変更しない。")
+    if row["task"] is not None:
+        lines.append("- meme-gtd Task #%d。依頼と番号や対象が違えば進めず親に返す。"
+                     "Task の照合・更新・再読は親が別の標準の子に任せる。自分では操作・再委任しない。" % row["task"])
+        if row["mode"] == "edit":
+            lines.append("- Task 担当の next 再読報告を親が確認済み。外部リンク確認前に作業版の準備やマージに進まない。"
+                         "Task 番号や内容を公開しない。担当の終了だけで done にしない。")
+    if row["mode"] == "edit":
+        lines += [
+            "- PR 作成・レビューの依頼ではマージしない。新規・既存 PR の完全な URL、head SHA、head/base ブランチ、"
+            "変更点、検証結果、未確認・残件を親に返す。",
+            "- 作業版の準備を頼まれたら、マージせず許可範囲だけで本人が手元で試せるようにする。無関係な設定や並行中の環境を変更しない。"
+            "本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・head SHA・確認箇所と操作・期待動作・実測結果・未確認点を返す。"
+            "準備できない場合は理由を返し、本人の動作確認を代行しない。",
+            "- 親が同じ版での本人の動作確認結果、その後の本人の明示承認の回答と承認対象を示し、別途マージを依頼した場合だけマージする。"
+            "実行直前に PR を再取得し、OPEN であること、URL・head SHA・head/base・取り込み先が動作確認の対象・承認内容・依頼に一致することを確認。"
+            "マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止する。"
+            "本人の確認か承認がない場合や、不明・変更時はマージせず停止し、親に再確認を求める。実行後は URL と MERGED の証拠を返す。",
+        ]
+    else:
+        lines.append("- ファイルは変更しない。PR はマージしない。")
     if row["mode"] in adapter.TOOL_HINTS:
         lines.append("- " + adapter.TOOL_HINTS[row["mode"]])
     if row["mode"] != "read-only":                             # コマンドを実行できる mode
@@ -135,6 +153,7 @@ def execute(db, row, title, response, token, interrupted, screen):
             reason = providers.failure(line)
             if reason != "provider_error":
                 diagnostics[:] = [reason]
+        process.stderr.close()
 
     def write():
         try:
@@ -152,6 +171,7 @@ def execute(db, row, title, response, token, interrupted, screen):
                 response.error = "invalid_output"
                 continue
             screen.show("event", row["provider"], event)
+        process.stdout.close()
 
     threads = [threading.Thread(target=f, daemon=True) for f in (read, write, stderr)]
     try:

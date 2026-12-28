@@ -168,15 +168,22 @@ class SkillsTests(unittest.TestCase):
         for name in ("parent_guide.md", "codex_parent.md"):
             entry = (package / name).read_text()
             self.assertIn("PR マージ前の確認", entry)
+            self.assertLess(entry.index("作業版"), entry.index("本人の動作確認を待つ"))
+            self.assertLess(entry.index("本人の動作確認を待つ"), entry.index("マージ可否"))
             self.assertIn("承認前にマージを委任しない", entry)
         for options in ((), ("--reference", "delegation")):
             guide = self.cli("get", "orchestration", *options)
             section = guide.split("## PR マージ前の確認")[1].split("\n## ")[0]
             for phrase in ("Task の有無", "URL", "SHA", "取り込み先", "変更点", "検証結果", "未確認・残件",
+                           "本人が使う入口", "無関係な設定や並行中の環境を変更しない", "準備できない",
+                           "試せる場所", "開き方", "確認箇所と操作", "期待動作", "実測結果", "未確認点",
+                           "差し戻し", "更新版", "再提示", "動作確認だけ",
                            "質問ツール", "なければ会話", "一問ずつ", "返答なし", "曖昧", "レビュー", "テスト成功"):
                 self.assertIn(phrase, section)
-            self.assertLess(section.index("質問ツール"), section.index("明示承認後"))
-            self.assertLess(section.index("明示承認後"), section.index("直前"))
+            steps = ("外部リンク", "作業版", "試せる場所", "質問ツール", "本人の動作確認の結果を待つ",
+                     "マージしてよいですか", "明示承認後", "直前")
+            for first, second in zip(steps, steps[1:]):
+                self.assertLess(section.index(first), section.index(second))
 
     def test_merge_target_example(self):
         guide = self.cli("get", "orchestration", "--reference", "delegation")
@@ -187,17 +194,21 @@ class SkillsTests(unittest.TestCase):
         target = dict(url="https://github.com/a/b/pull/2", headRefOid="a" * 40,
                       headRefName="fix", baseRefName="main")
         current = dict(target, state="OPEN")
-        self.assertFalse(matches(None, target, current))
-        self.assertFalse(matches(target, target, None))
-        self.assertFalse(matches(target, target, dict(current, state="CLOSED")))
+        self.assertFalse(matches(None, target, target, current))  # 本人が試せていない、または指摘が残る
+        self.assertFalse(matches(target, None, target, current))  # 動作確認だけ
+        self.assertFalse(matches(target, target, target, None))
+        self.assertFalse(matches(target, target, target, dict(current, state="CLOSED")))
         for key, value in (("url", "https://github.com/a/c/pull/2"), ("headRefOid", "b" * 40),
                            ("headRefName", "other"), ("baseRefName", "release")):
             changed = dict(target, **{key: value})
-            self.assertFalse(matches(target, changed, current))
-            self.assertFalse(matches(target, target, dict(changed, state="OPEN")))
-            self.assertFalse(matches(target, changed, dict(changed, state="OPEN")))
-            self.assertTrue(matches(changed, changed, dict(changed, state="OPEN")))
-        self.assertTrue(matches(target, target, current))
+            updated = dict(changed, state="OPEN")
+            self.assertFalse(matches(target, target, changed, current))
+            self.assertFalse(matches(target, target, target, updated))
+            self.assertFalse(matches(target, target, changed, updated))
+            self.assertFalse(matches(target, changed, changed, updated))  # 動作確認が旧版
+            self.assertFalse(matches(changed, target, changed, updated))  # 承認が旧版
+            self.assertTrue(matches(changed, changed, changed, updated))
+        self.assertTrue(matches(target, target, target, current))
 
     def test_current_project_warnings(self):
         config = self.home / ".config/meme-workflow/projects.json"

@@ -126,16 +126,21 @@ class TaskDispatch(unittest.TestCase):
                 with self.subTest(provider=provider, linked=linked):
                     context = self.topic(7 if linked else None)
                     worker = None
+                    target = "https://github.com/a/b/pull/2 " + "a" * 40 + " fix → a/b main"
                     for key, prompt in (("create", "PR を作成して報告"),
-                                        ("merge", "本人の回答「マージしてよい」。承認対象 https://github.com/a/b/pull/2 "
-                                                  + "a" * 40 + " fix → a/b main のマージを依頼")):
+                                        ("preview", target + " の作業版を専用環境で試せるよう準備・確認して報告"),
+                                        ("merge", target + " で本人が動作確認済み。本人の回答「マージしてよい」。"
+                                                  "承認対象 " + target + " のマージを依頼")):
                         options = ["--task-next", "7", "--task-report", self.report(context)] if linked else []
                         row = self.reserve(key, *options, worker=worker, context=context, provider=provider, prompt=prompt)
                         worker = row["worker_id"]
                         instructions, request = self.capture(row).split("\n# 依頼\n\n")
                         self.assertEqual(request, prompt)
-                        self.assertEqual("外部リンク確認前" in instructions, linked)
-                        for phrase in ("PR 作成・レビューの依頼ではマージしない", "本人の明示承認", "別途マージ",
+                        self.assertEqual("外部リンク確認前に作業版の準備やマージに進まない" in instructions, linked)
+                        for phrase in ("PR 作成・レビューの依頼ではマージしない", "作業版の準備", "マージせず",
+                                       "無関係な設定や並行中の環境を変更しない", "本人が使う入口", "試せる状態を保ち",
+                                       "場所・開き方・head SHA・確認箇所と操作・期待動作・実測結果・未確認点",
+                                       "準備できない場合は理由", "本人の動作確認結果", "本人の明示承認", "別途マージ",
                                        "実行直前に PR を再取得", "URL・head SHA・head/base・取り込み先",
                                        "マージせず停止", "親に再確認"):
                             self.assertIn(phrase, instructions)

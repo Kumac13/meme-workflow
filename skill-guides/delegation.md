@@ -14,19 +14,25 @@ Task 付き edit の `worker start` と `worker send` では、その都度子�
 
 ## PR マージ前の確認
 
-Task の有無を問わず、PR 作成の担当にはマージせず報告させる。新規・既存 PR の特定と必要な外部リンク確認後、親は PR の完全な URL、head ブランチと完全な SHA、取り込み先のリポジトリと base ブランチ、変更点、検証結果、未確認・残件を短く示す。質問ツール（なければ会話）で本人に「この PR のこの版をこの取り込み先にマージしてよいですか？」と一問ずつ尋ねる。返答なし、曖昧、別 PR・別版、作成やレビューの依頼、テスト成功だけでは委任しない。
+Task の有無を問わず、PR 作成の担当にはマージせず報告させる。新規・既存 PR の特定と必要な外部リンク確認後、標準の子または Worker に次のように準備を頼む。
 
-本人の明示承認後だけ、親は別の依頼として「本人の回答【…】。承認された PR【URL】の【head ブランチ・SHA】を【取り込み先リポジトリ・base ブランチ】にマージしてください。直前に現状と照合し、不明・変更時は停止して親に返してください」と渡す。再開時も対象と回答を照合し、変更があれば親が改めて本人に確認する。
+> PR【URL・head ブランチと完全な SHA・取り込み先】の作業版を、マージせず本人が手元で試せるようにしてください。許可範囲【…】だけで準備し、無関係な設定や並行中の環境を変更しないこと。本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・版・具体的な確認箇所と操作・期待動作・実測結果・未確認点を返してください。準備できない場合は理由を返してください。
 
-子が直前に照合する例。approved は本人が明示承認した対象（未承認なら None）、requested は今回の依頼対象、current は子が `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state` 等で取得した現状。完全な URL に取り込み先リポジトリも含む。取得失敗や False ならマージしない。
+親は試せる場所と上記の内容を簡潔に示し、質問ツール（なければ会話）で一問ずつ尋ねる。まず本人の動作確認の結果を待つ。準備できない、本人が試せない、結果が不明ならマージ可否に進まない。指摘は差し戻し、更新版を準備・確認して再提示する。
+
+本人がその版で期待どおりの動作を確認した後だけ、PR の完全な URL、head ブランチと完全な SHA、取り込み先のリポジトリと base ブランチ、変更点、検証結果、未確認・残件を短く示し、本人に「この PR のこの版をこの取り込み先にマージしてよいですか？」と尋ねる。動作確認だけ、返答なし、曖昧、別 PR・別版、作成やレビューの依頼、テスト成功だけでは委任しない。
+
+本人の明示承認後だけ、親は別の依頼として「本人の動作確認結果【版・回答】。マージ承認の回答【…】。承認された PR【URL】の【head ブランチ・SHA】を【取り込み先リポジトリ・base ブランチ】にマージしてください。直前に現状と照合し、不明・変更時は停止して親に返してください」と渡す。再開時も両方の回答を対象と照合し、変更時は作業版の準備からやり直す。
+
+子が直前に照合する例。checked は本人が動作を確認し指摘が残っていない対象、approved はその後に本人が明示承認した対象（各段階が済むまで None）、requested は今回の依頼対象、current は子が `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state` 等で取得した現状。完全な URL に取り込み先リポジトリも含む。取得失敗や False ならマージしない。
 
 ```python
-def matches_approval(approved, requested, current):
-    if not approved or not requested or not current or current.get("state") != "OPEN":
+def matches_approval(checked, approved, requested, current):
+    if not checked or not approved or not requested or not current or current.get("state") != "OPEN":
         return False
     for key in ("url", "headRefOid", "headRefName", "baseRefName"):
         value = approved.get(key)
-        if not value or value != requested.get(key) or value != current.get(key):
+        if not value or value != checked.get(key) or value != requested.get(key) or value != current.get(key):
             return False
     return True
 ```

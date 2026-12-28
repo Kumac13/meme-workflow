@@ -12,7 +12,7 @@ Project と、その中の Claude Code と Codex のセッションを1つの画
 同じ Project で複数の話題を扱い、親との対話から調査や修正を担当に任せるためのローカル CLI と tmux 管理画面。
 ユーザは親セッションとだけ話す。調査・実装・検証は裏の担当が行い、終わると親を起こす。親は作業せず、指示を出し、結果がユーザとのやり取りに沿っているかを確かめる。
 話題ごとに発言、仮説、根拠、訂正と試行結果を残す。親が交代しても、必要な記録だけを読み直せる。
-meme-gtd の番号は任意の参照。MCP 接続、専用の API キーは不要。meme-workflow 自身の常駐サービスも要らない(登録した [server](#server) は、tmux の中で動かす)。
+Task 指定なしで利用できる。meme-gtd の Task を連携する場合だけ、標準の子が使える meme-gtd MCP が必要。meme-workflow 自身の常駐サービスも要らない(登録した [server](#server) は、tmux の中で動かす)。
 
 ## 最初の設定
 
@@ -35,6 +35,21 @@ fish の別のターミナルでも使うには、PATH にある `~/.local/bin` 
 親のシェルからも同じ meme-workflow が PATH 上に見えるようにする。
 一方だけなら both を claude または codex に替える。導入先は Claude の `~/.claude/skills/` と Codex の `~/.agents/skills/`。
 手編集や同名の別 skill があれば競合箇所を確認する。全体設定や hook は自動変更しない。
+
+### Codex の親に委任手順を読ませる
+
+既存の利用者は先に親と担当が使う meme-workflow CLI をこの版に更新する。上記の editable 導入なら参照先のチェックアウトを更新し、それ以外なら更新版を入れ直す。古い CLI に skill だけを追加しても、新しいオプションは使えない。
+
+CLI と Desktop の両方で、登録 Project での作業依頼を親から子に渡す場合は、上の導入コマンドに `--codex-parent` を付ける。確認だけなら1行目まで。
+
+```sh
+meme-workflow skills install --agent both --codex-parent --dry-run
+meme-workflow skills install --agent both --codex-parent
+```
+
+[Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、Codex フォルダか両ファイルのシンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。同名の skill が複数見えても CLI の同梱手順を読む。
+
+導入後に始める新しいセッションで有効になる。管理画面の p・n、通常の CLI 起動、Desktop に共通。開いている会話には注入しない。そのまま続ける場合は親に「最初に `meme-workflow skills get orchestration --current-project` を読んで進めて」と伝える。登録外の場所や担当ではこのコマンドは空を返す。雑談や会話だけで答えられる質問では呼ばない。projects.json が壊れていればエラーで知らせる。登録済みの場所で空なら projects.json と作業ディレクトリ、コマンドが見つからなければ親から見える PATH を確認する。
 
 ### プロジェクトを作成する
 
@@ -86,8 +101,51 @@ run-shell "~/.local/bin/meme-workflow"
 
 ### 親への指示
 
-親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker と Codex には渡さない(Codex の親は skill に従う)。
+Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker と Codex には渡さない(Codex の親には上記の AGENTS.md を使う)。
 再開(`r` と、前の親を開き直す `p`)では、Claude Code が会話の最初に記録したシステムプロンプトを使い続けるので、引数の指示は届かない。その分と、手で起動したセッションには、[hook](#任意の-hook) が1回だけ渡す。
+
+### PR マージ前の確認
+
+Task の有無を問わず、PR 作成とマージは別の依頼にする。新規・既存 PR の特定と必要な Task の外部リンク確認後、親は子にマージせず手元で試せる作業版の準備を頼む。子は無関係な設定や並行中の環境を変更せず、本人が使う入口から対象版と変更動作を確認し、試せる状態を保つ。
+
+親は試せる場所・開き方、版、具体的な確認箇所と操作、期待動作、実測結果、未確認点を短く示し、本人の動作確認の結果を待つ。準備できない、本人が試せない、結果が不明ならマージ可否に進まない。指摘は差し戻し、更新版を準備・確認して再提示する。
+
+本人がその版で期待どおりの動作を確認した後だけ、親は PR の URL、head ブランチと完全な SHA、取り込み先のリポジトリとブランチ、変更点、検証結果、未確認・残件を簡潔に示し、マージしてよいかを尋ねる。動作確認とマージ可否は質問ツール（なければ会話）で PR ごとに一問ずつ尋ねる。
+
+親は本人の明示承認を待つ。動作確認だけ、返答なし、曖昧な返答、別の PR や版への承認、作成やレビューの依頼、テスト成功だけではマージを委任しない。承認後、親が両方の回答と承認対象を明記して子に別途マージを依頼する。子は直前に PR を再取得し、動作確認・承認・依頼の URL・head・取り込み先と一致するか確認する。マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止する。変更や不明点があれば停止し、更新版では動作確認からやり直す。
+
+この確認は親と子の手順で、CLI は本人の回答を判定しない。両製品の edit Worker には確認手順を自動で前置きする。
+
+### Task を指定した作業
+
+親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら子が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
+
+新しい Task は本人の明示依頼があるときだけ作る。話題の作成で Task は作らない。
+
+1. 親は [Task 手順](skill-guides/task.md) と話題 ID・対象を MCP の使える標準の子一人に渡す。子が着手前に状態を読み、必要なときだけ next にして再読する。
+2. 親が子の報告を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した報告を照合する。MCP の照会や報告の真正性の検証は行わない。Task なしの依頼や読み取り専用の Worker にはどちらも不要。
+3. 新規・既存の各 PR の完全な URL を子が外部リンクと照合し、未登録分だけ追加して再読する。上記の確認を経た merge、必要な反映などの委任と検証を済ませ、親が対象 PR の全件を子に渡す。子は全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読する。親は finish 報告も同じ手順で記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
+
+Task 123 の例。CTX は話題 ID、CHILD は標準の子の ID、REPORT はその子から受け取った JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際の報告を使う。
+
+```sh
+printf '%s\n' "$REPORT" | meme-workflow context append "$CTX" --kind verification \
+  --speaker task-child --source "$CHILD" --stdin --json
+# 応答の data.entry_id を ENTRY に、用意した worktree を TREE に設定
+meme-workflow worker start --context "$CTX" --cwd "$TREE" --mode edit --provider codex \
+  --task-next 123 --task-report "$ENTRY" --request-id edit-01 --prompt-file - --json <<'EOF'
+指定した修正を行い、検証結果を返して。
+EOF
+```
+
+追加依頼や差し戻しでも毎回、標準の子に start の再読を頼み、上と同じ append で新しい entry_id を取得する。最初の報告は再利用できない。WORKER は上の worker_id、NEW_ENTRY は新しい entry_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
+
+```sh
+meme-workflow worker send "$WORKER" --task-next 123 --task-report "$NEW_ENTRY" \
+  --request-id edit-02 --prompt-file - --json <<'EOF'
+先ほどの検証で残った指摘を修正して。
+EOF
+```
 
 ### 担当が終わったとき
 
@@ -133,8 +191,8 @@ EOF
 - 同じ `--request-id` では二つ起動しない。`launch_failed` の後にやり直すときは新しい値にする
 - 一覧の題は、Note の `# 目的` ができるまで `--title` の文になる
 
-**Codex Desktop** では既存のチャットで
-`$meme-workflow-orchestration demo で Worker の再開方法を独立 Worker に調べてもらって。変更はまだしないで`
+**Codex Desktop** では入口を導入後、demo の新しいチャットで
+`Worker の再開方法を調べて。変更はまだしないで`
 と伝える。親は project current、context list、context show で対象を確かめ、会話ごとに話題 ID を保持する。
 担当を起動すると、そのチャットが一覧に親として出て、`Enter` で Desktop のそのチャットを開ける。担当が終わっても、Desktop がそのチャットを開いている間は残る([Codex の会話](#codex-の会話))。一覧から Desktop のチャットに文を送る機能はない。tmux が使えないときも照会・記録と、環境で許可された標準サブエージェントを使える。
 
@@ -173,7 +231,7 @@ meme-workflow events --context "$CTX" --json
 
 前の試行は引き続き `worker result "$D"` で読める。結果と対象版を照合し、判断の根拠を context append で記録する。
 議論に反映したイベントの最後の番号を N として `meme-workflow events ack --context "$CTX" --through N` で既読にする。
-Claude Code の親が閉じている間に終わった分は、管理画面から開き直すと届く。送れなかった分は、次の発言のときに hook が渡す。入力欄や承認の画面への自動入力、定期的なモデル呼び出し、Task の完了操作は行わない。
+Claude Code の親が閉じている間に終わった分は、管理画面から開き直すと届く。送れなかった分は、次の発言のときに hook が渡す。入力欄や承認の画面への自動入力、定期的なモデル呼び出し、通知を契機にした Task の自動完了は行わない。
 
 ## 話題と実行の管理
 
@@ -869,7 +927,7 @@ Claude Code セッションが動いているかは、`~/.claude/sessions/` に�
 
 ## テスト
 
-原本の挙動を検証する `test_compatibility.py`、`test_original_data.py`、`test_original_tui.py` と、追加機能の試験をまとめて実行する。テストには一時ディレクトリ、偽の CLI、隔離した tmux サーバーを使う。
+原本の挙動を検証する `test_compatibility.py`、`test_original_data.py`、`test_original_tui.py` と、追加機能の試験をまとめて実行する。テストには一時ディレクトリ、偽の CLI、隔離した tmux サーバーを使う。Node.js があれば Task 手順の実行例も偽の MCP で試す。
 
 リポジトリのルートから実行する場合
 

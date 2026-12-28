@@ -7,6 +7,38 @@
 
 テストの流し方(inspect と edit のみ)と、報告に入れる証拠は、自動で前置きされる。依頼には、その作業に固有の証拠だけを書き足す。内容は verification にある。
 
+## Task を伴うとき
+
+親は orchestration の「Task と着手・PR・完了の順序」を先に行う。親が管理する番号、目的、完了条件、PR と今回の段階を、`meme-workflow skills get orchestration --reference task` の手順とともに MCP が使える標準の子一人に渡す。Claude Worker は MCP 禁止、Codex read-only はユーザ設定を読まない。Worker の制限は変えない。
+Task 付き edit の `worker start` と `worker send` では、その都度子が再読した next の報告を親が話題に記録し、`--task-next NUMBER --task-report ENTRY_ID` を指定する。記録方法は orchestration の手順 4 に従う。Worker には話題の番号と分担が自動で付く。PR の URL を受け取った時点で外部リンクを子に委任し、再照合後に下の「PR マージ前の確認」に進む。merge 後に必要な反映などの委任と検証も済ませてから、対象 PR 全件の一覧を Task 担当に渡し、全件の merge とリンクを確認して done を再読するよう頼む。完了後に edit を続けない。
+
+## PR マージ前の確認
+
+Task の有無を問わず、PR 作成の担当にはマージせず報告させる。新規・既存 PR の特定と必要な外部リンク確認後、標準の子または Worker に次のように準備を頼む。
+
+> PR【URL・head ブランチと完全な SHA・取り込み先】の作業版を、マージせず本人が手元で試せるようにしてください。許可範囲【…】だけで準備し、無関係な設定や並行中の環境を変更しないこと。本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・版・具体的な確認箇所と操作・期待動作・実測結果・未確認点を返してください。準備できない場合は理由を返してください。
+
+親は試せる場所と上記の内容を簡潔に示し、質問ツール（なければ会話）で一問ずつ尋ねる。まず本人の動作確認の結果を待つ。準備できない、本人が試せない、結果が不明ならマージ可否に進まない。指摘は差し戻し、更新版を準備・確認して再提示する。
+
+本人がその版で期待どおりの動作を確認した後だけ、PR の完全な URL、head ブランチと完全な SHA、取り込み先のリポジトリと base ブランチ、変更点、検証結果、未確認・残件を短く示し、本人に「この PR のこの版をこの取り込み先にマージしてよいですか？」と尋ねる。動作確認だけ、返答なし、曖昧、別 PR・別版、作成やレビューの依頼、テスト成功だけでは委任しない。
+
+本人の明示承認後だけ、親は別の依頼として「本人の動作確認結果【版・回答】。マージ承認の回答【…】。承認された PR【URL】の【head ブランチ・SHA】を【取り込み先リポジトリ・base ブランチ】にマージしてください。直前に現状と照合し、マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず、不明・変更時と同じく停止して親に返してください」と渡す。再開時も両方の回答を対象と照合し、変更時は作業版の準備からやり直す。
+
+子が直前に照合する例。checked は本人が動作を確認し指摘が残っていない対象、approved はその後に本人が明示承認した対象（各段階が済むまで None）、requested は今回の依頼対象、current は子が `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state` 等で取得した現状。完全な URL に取り込み先リポジトリも含む。取得失敗や False ならマージしない。
+
+```python
+def matches_approval(checked, approved, requested, current):
+    if not checked or not approved or not requested or not current or current.get("state") != "OPEN":
+        return False
+    for key in ("url", "headRefOid", "headRefName", "baseRefName"):
+        value = approved.get(key)
+        if not value or value != checked.get(key) or value != requested.get(key) or value != current.get(key):
+            return False
+    return True
+```
+
+True のときだけ、`gh pr merge URL --match-head-commit 承認済みSHA` を実行する。承認済みSHA は approved の headRefOid。照合の後に push されていれば GitHub が拒否する。方式(`--merge` など)は依頼や Project の決まりに従って付ける。
+
 ## 起動
 
 `worker start --context ID --cwd PATH --mode MODE --title 題 --prompt-file - --request-id KEY` の標準入力に依頼を渡す。PATH は Project 内の実パス。
@@ -34,11 +66,11 @@ Codex Desktop では親の製品が CLI に伝わらない。worker.provider の
 
 1. 担当が worktree で本体のブランチに rebase し、衝突を直して、テスト全体を1回通し、結果を報告する。
 2. 親が報告を Note と照らす。確かめ方は verification に従う。
-3. 親が本体で `git merge --ff-only 名前`。できなければ本体が進んでいるので、1 に戻る。
+3. ローカルだけで取り込む場合は親が本体で `git merge --ff-only 名前`。できなければ本体が進んでいるので、1 に戻る。PR の場合は下記の手順で取り込む。
 4. 親が `git worktree remove` と `git branch -d` で片付ける。未コミットの変更や取り込んでいない commit があって拒まれたら、強制せず、ユーザに伝える。
 
 commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。
-push、PR の作成と merge、skills install は、親が実行せず担当に渡す。その worktree の edit の担当に、worktree を片付ける前に続けて頼む(edit は本体の checkout では起動できない)。PR で取り込むときは、担当が merge と `git fetch` まで行い、親が本体で `git merge --ff-only origin/本体のブランチ` を実行してから片付ける。
+push、PR の作成と merge、skills install は、片付ける前にその worktree の edit の担当に渡す。PR で取り込むときは上の「PR マージ前の確認」を経て、worktree の edit の担当が merge と `git fetch` まで行い、親が本体で `git merge --ff-only origin/本体のブランチ` を実行してから片付ける。
 
 ## 渡した後
 

@@ -215,6 +215,8 @@ def list_sessions(db, name=None):
 
 def handle(db, args):
     if args.command == "parent":
+        if workers.delegated():
+            raise Error("forbidden", "Workers cannot open a parent")
         caller = os.getenv("MEME_WORKFLOW_PARENT_ID") if args.context and not args.new else None
         return open_parent(db, args.project, args.context, args.new, args.provider, args.model, caller)
     if args.action == "handoff":

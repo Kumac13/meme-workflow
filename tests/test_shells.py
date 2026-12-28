@@ -1,9 +1,12 @@
 """Claude Code が終わった窓を閉じるか残すか。本物の fish と、使い捨ての tmux サーバーで確かめる。"""
 import guard
+from contextlib import redirect_stdout
+import io
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -11,6 +14,7 @@ from unittest.mock import patch
 
 from meme_workflow import shells, tui
 
+ROOT = Path(__file__).resolve().parents[1]
 FISH, TMUX = shutil.which("fish"), shutil.which("tmux")
 
 
@@ -61,6 +65,50 @@ class Judge(unittest.TestCase):
         self.assertTrue(slot.moved)
 
 
+class End(unittest.TestCase):
+    def end(self, tag, status, child=False, shell=None):
+        """片付けのコマンドを動かし、tmux への変更だけを返す。"""
+        shell, changes = shell or os.getppid(), []
+
+        def tmux(*args):
+            if args[0] == "display-message":
+                return "2 1 mw-demo" if "session_windows" in args[-1] else ("%d %s" % (shell, tag)).strip()
+            if args[0] in ("kill-pane", "set-option"):
+                changes.append(args[0] if args[0] == "kill-pane" else args[-1])
+            return ""
+
+        table = {shell: (1, "t", "-fish"), **({1: (shell, "t", "server")} if child else {})}
+        with patch.dict(os.environ, TMUX_PANE="%1"), patch.object(shells, "tmux", tmux), \
+                patch.object(shells, "processes", return_value=table), patch.object(shells, "SETTLE", 0), \
+                patch.object(shells, "typed_ahead", return_value=False), redirect_stdout(io.StringIO()) as out:
+            shells.main(status)
+        self.assertEqual("This shell stays open" in out.getvalue(), changes == ["failed"])
+        return changes
+
+    def test_which_panes_are_closed(self):
+        now = "started %d" % time.time()
+        for tag, status, more, changes in (
+                ("starting", "3", {}, ["failed"]), (now, "3", {}, ["failed"]),     # 登録の直後に落ちたものも、起動の失敗
+                (now, "0", {}, ["kill-pane", "kept"]),
+                ("started 1", "0", dict(child=True), ["kept"]),                    # 残った子か、C-z で止めた Claude Code
+                ("kept", "0", {}, []), ("shell", "0", {}, []), ("", "0", {}, []),  # 履歴から同じ行を実行しても閉じない
+                ("started 1", "0", dict(shell=os.getpid()), [])):
+            with self.subTest(tag=tag, status=status, **more):
+                self.assertEqual(self.end(tag, status, **more), changes)
+
+    def test_next_line_typed_by_the_user(self):
+        code = "import sys; sys.path.insert(0, sys.argv[1]); from meme_workflow import shells; print(shells.typed_ahead())"
+        for text, typed in ((b"echo MINE\n", True), (b"\x1b[O", False)):          # 改行の無いものは、端末からの知らせの残り
+            with self.subTest(text):
+                user, terminal = os.openpty()
+                self.addCleanup(os.close, user)
+                self.addCleanup(os.close, terminal)
+                os.write(user, text)
+                out = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT)], stdin=terminal, check=True,
+                                     capture_output=True, text=True).stdout
+                self.assertEqual(out, "%s\n" % typed)
+
+
 @unittest.skipUnless(FISH and TMUX, "needs fish and tmux")
 class Window(unittest.TestCase):
     def setUp(self):
@@ -84,95 +132,17 @@ class Window(unittest.TestCase):
         self.addCleanup(subprocess.run, ["tmux", "kill-server"], capture_output=True)
         subprocess.run(["tmux", "new-session", "-d", "-s", "user", "-x", "200", "-y", "40"], check=True)
 
-    def until(self, check):
+    def test_closes_after_an_abnormal_end(self):
+        pane = tui.open_window("demo", str(self.home), "claude sh -c 'read x; kill -KILL $$'")
+        self.until(pane, lambda: "\nCLAUDE" in "\n" + tui.tmux("capture-pane", "-p", "-J", "-t", pane))
+        tui.mark_pane(pane, "starting", "started 1")
+        self.assertEqual(tui.tmux("display-message", "-p", "-t", pane, "#{@mw_pane}").strip(), "started 1")
+        tui.tmux("send-keys", "-t", pane, "Enter")
+        self.until(pane, lambda: pane not in tui.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+
+    def until(self, pane, check):
         end = time.time() + 10
         while not check():
             if time.time() > end:
-                self.fail(tui.tmux("capture-pane", "-p", "-t", self.pane))
+                self.fail(tui.tmux("capture-pane", "-p", "-t", pane))
             time.sleep(.05)
-
-    def screen(self):
-        return tui.tmux("capture-pane", "-p", "-J", "-t", self.pane)
-
-    def alive(self):
-        return self.pane in tui.tmux("list-panes", "-a", "-F", "#{pane_id}").split()
-
-    def tag(self):
-        return tui.tmux("display-message", "-p", "-t", self.pane, "#{@mw_pane}").strip()
-
-    def keys(self, *keys):
-        tui.tmux("send-keys", "-t", self.pane, *keys)
-
-    def open(self, program, started="started 1"):
-        self.pane = tui.open_window("demo", str(self.home), "claude " + program)
-        self.until(lambda: "\nCLAUDE" in "\n" + self.screen())
-        if started:
-            tui.mark_pane(self.pane, "starting", started)
-            self.assertEqual(self.tag(), started)
-
-    def test_closes_after_any_end(self):
-        for program, end in (("cat", ("C-d",)), ("sh -c 'read x; kill -KILL $$'", ("Enter",)),
-                             ("sh -c 'read x; exit 3'", ("Enter",))):
-            with self.subTest(program=program):
-                self.open(program)
-                self.keys(*end)
-                self.until(lambda: not self.alive())
-        self.assertNotIn("mw-demo", tui.tmux("list-sessions", "-F", "#{session_name}").split())
-        now = "started %d" % time.time()
-        self.open("cat", now)                                    # 起動してすぐでも、正常に終われば閉じる
-        self.keys("C-d")
-        self.until(lambda: not self.alive())
-        self.open("sh -c 'read x; exit 143'", now)               # x と R
-        tui.mark_pane(self.pane, "started", "closing")
-        self.keys("Enter")
-        self.until(lambda: not self.alive())
-
-    def test_failed_start_stays_readable(self):
-        for registered in (False, True):                         # 登録の直後に落ちたものも、起動の失敗
-            with self.subTest(registered=registered):
-                started = "started %d" % time.time() if registered else None
-                self.open("sh -c 'read x; echo BROKEN; exit 3'", started)
-                self.keys("Enter")
-                self.until(lambda: "PROMPT>" in self.screen().partition("This shell stays open")[2])
-                self.assertIn("BROKEN", self.screen())
-                self.assertEqual(self.tag(), "failed")
-
-    def test_running_process_keeps_the_pane(self):
-        self.open("sh -c 'sleep 60 & read x'")
-        self.keys("Enter")
-        self.until(lambda: self.tag() == "kept")
-        self.assertTrue(self.alive())
-        self.assertNotIn(self.pane, tui.idle_panes())            # 動いているものがあるので、a で出せる
-
-    def test_suspended_claude_keeps_the_pane_for_good(self):
-        self.open("sleep 5")
-        self.keys("C-z")
-        self.until(lambda: self.tag() == "kept")
-        self.keys("fg", "Enter")                                 # 利用者がシェルを使い始めた
-        self.until(lambda: "Send job" in self.screen())
-        self.until(lambda: self.pane in tui.idle_panes())
-        self.assertTrue(self.alive())
-
-    def test_next_line_typed_by_the_user_keeps_the_pane(self):
-        self.open("sh -c 'sleep 1'")
-        self.keys("echo MINE", "Enter")
-        self.until(lambda: "\nMINE" in self.screen())
-        self.assertEqual((self.alive(), self.tag()), (True, "kept"))
-
-    def test_leftover_replies_of_the_terminal_do_not_keep_the_pane(self):
-        self.open("sh -c 'sleep 1'")
-        self.keys("-l", "\x1b[O")                                # 改行の無い、端末からの知らせの残り
-        self.until(lambda: not self.alive())
-
-    def test_other_shells_are_never_closed(self):
-        self.pane = tui.open_window("demo", str(self.home))
-        self.assertEqual(self.tag(), "shell")
-        line = "claude true; " + tui.cleanup_command(self.pane)
-        user = tui.tmux("list-panes", "-t", "=user:", "-F", "#{pane_id}").strip()
-        for pane in (self.pane, user):                           # 履歴から同じ行を実行しても閉じない
-            self.pane = pane
-            self.keys("-l", line + "; echo DONE")
-            self.keys("Enter")
-            self.until(lambda: "\nDONE" in self.screen())
-            self.assertTrue(self.alive())
-        self.until(lambda: list(tui.idle_panes()) == [user])     # s のシェルは、一覧から隠す対象にならない

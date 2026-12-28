@@ -322,7 +322,3 @@ class Workflow(unittest.TestCase):
                     patch.object(data, "pid_alive", return_value=alive), \
                     patch.object(sessions.time, "time", return_value=now):
                 self.assertEqual(sessions.is_starting(dict(id="p", pane="%1", pid=pid)), starting)
-
-    def test_codex_alternative(self):
-        response = self.cli("parent", "open", "--project", "demo", "--provider", "codex", status=1)
-        self.assertIn("Codex CLI executable not found", response["message"])

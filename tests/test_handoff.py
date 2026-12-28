@@ -1,4 +1,4 @@
-"""session handoff: 指示文の保存、起動の行、二重起動の防止、起動しなかったとき。tmux は偽物を使う。"""
+"""session handoff: 指示文の保存、起動の行、二重起動の防止、起動しなかったとき。何も起動せず、打ち込む行と記録を見る。"""
 import guard
 import argparse
 from contextlib import closing
@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -25,16 +24,16 @@ class Handoff(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.root, self.other, self.outside = self.home / "demo", self.home / "other", self.home / "out"
-        self.sub, self.bin = self.root / "it's sub", self.home / "bin"
-        for folder in (self.sub, self.other, self.outside, self.bin, self.home / "sessions"):
+        self.sub = self.root / "it's sub"
+        for folder in (self.sub, self.other, self.outside, self.home / "sessions"):
             folder.mkdir(parents=True)
-        for name in ("claude", "tmux"):
-            (self.bin / name).symlink_to("/usr/bin/true")
-        env = patch.dict(os.environ, {
-            "HOME": str(self.home), "MEME_WORKFLOW_CLAUDE_HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin,
-            "CLAUDE_CODE_SESSION_ID": CALLER}, clear=True)
-        env.start()
-        self.addCleanup(env.stop)
+        self.installed = {"claude", "tmux"}         # 有ることにするコマンド。実物も代役も置かない
+        for patcher in (patch.dict(os.environ, {
+                "HOME": str(self.home), "MEME_WORKFLOW_CLAUDE_HOME": str(self.home), "PATH": str(self.home),
+                "CLAUDE_CODE_SESSION_ID": CALLER}, clear=True),
+                patch.object(handoffs.shutil, "which", side_effect=lambda name: name if name in self.installed else None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         data.projects_path().write_text(json.dumps({"projects": [
             dict(name="demo", root=str(self.root), default_model="fable"), dict(name="other", root=str(self.other))]}))
         self.live(CALLER, self.sub)
@@ -87,11 +86,11 @@ class Handoff(unittest.TestCase):
         self.assertEqual((group, cwd), ("demo", str(self.sub)))
         self.assertNotIn("\n", line)
         self.assertLess(len(line.encode()), 1024)           # 端末が1行として受け取れる長さ
-        shown = subprocess.run(["/bin/sh", "-c", "claude() { printf '%s\\n' \"$@\"; }; " + line],
-                               capture_output=True, text=True, cwd=self.home).stdout.splitlines()
-        self.assertEqual(shown, ["引き継ぎ: %s を読んで、そこに書かれた依頼を始めてください" % path,
-                                 "--session-id", result["session_id"], *data.guide_args(), "--model", "fable"])
-        self.assertFalse((self.home / "marker").exists())
+        words = shlex.split(line)
+        self.assertEqual(words[words.index("claude") + 1:], [
+            "引き継ぎ: %s を読んで、そこに書かれた依頼を始めてください" % path,
+            "--session-id", result["session_id"], *data.guide_args(), "--model", "fable"])
+        self.assertNotIn("marker", line)                    # 依頼文は打ち込まない
 
     def test_command_line(self):
         with patch.object(tui, "open_window", self.open_window), patch("builtins.print") as out:
@@ -163,8 +162,9 @@ class Handoff(unittest.TestCase):
                 self.handoff(**options)
         with patch.dict(os.environ, MEME_WORKFLOW_DISPATCH="d"):
             self.fails("forbidden")
-        with patch.dict(os.environ, PATH="/nonexistent"):
-            self.fails("unavailable", "tmux")
+        for name in ("claude", "tmux"):
+            self.installed.remove(name)
+            self.fails("unavailable", name)
         self.assertEqual((self.opened, self.rows()), ([], []))
 
     def test_untrusted_folder_is_not_passed(self):
@@ -225,7 +225,7 @@ class Handoff(unittest.TestCase):
         codex, new = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b"))
         del os.environ["CLAUDE_CODE_SESSION_ID"]
         self.fails("unavailable", "Executable not found: codex", **self.calling(codex))
-        (self.bin / "codex").symlink_to("/usr/bin/true")
+        self.installed.add("codex")
         (self.home / "codex/thread-writer-locks").mkdir(parents=True)
         (self.home / "codex/thread-writer-locks" / (new + ".lock")).touch()
         shown = iter(["zsh|", "codex|~", "codex|%s... | Working" % new[:29]])

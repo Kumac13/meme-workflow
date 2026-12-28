@@ -1258,9 +1258,8 @@ class Parent(test_wake.Case):
 
     def setUp(self):
         super().setUp()
-        (self.home / "bin").mkdir()
-        for name in ("codex", "claude"):
-            (self.home / "bin" / name).symlink_to("/usr/bin/true")
+        self.installed = {"codex", "claude"}        # 有ることにするコマンド。実物も代役も置かない
+        self.patch(patch.object(sessions.shutil, "which", side_effect=lambda name: name if name in self.installed else None))
         self.locks = self.home / "codex/thread-writer-locks"
         self.locks.mkdir(parents=True)
         self.configure()
@@ -1362,6 +1361,13 @@ class Parent(test_wake.Case):
         with self.assertRaises(store.Error):
             sessions.open_parent(self.db, "demo", new=True)
 
+    def test_not_installed(self):
+        self.installed.clear()
+        for name, product in (("codex", "Codex CLI"), ("claude", "Claude Code")):
+            with self.assertRaisesRegex(store.Error, product + " executable not found"):
+                sessions.open_parent(self.db, "demo", provider=name)
+        self.assertEqual(self.opened, [])
+
     def test_old_records_are_claude(self):
         claude = sessions.open_parent(self.db, "demo")
         self.db.execute("ALTER TABLE parents DROP COLUMN provider")
@@ -1382,11 +1388,6 @@ class Notice(test_wake.Case):
         with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
             db.execute("CREATE TABLE threads(id TEXT)")
             db.execute("INSERT INTO threads VALUES(?)", (CLI,))
-        (self.home / "bin").mkdir()
-        for name in ("codex", "tmux"):
-            fake = self.home / "bin" / name
-            fake.write_text('#!/bin/sh\necho "%s $@" >> "%s/calls"\n' % (name, self.home))
-            fake.chmod(0o700)
         self.db = self.connect()
 
     def prompt(self, text="つづき"):
@@ -1405,19 +1406,20 @@ class Notice(test_wake.Case):
         """終わっても、質問で止まっても、Codex は何も起動しない。保存した分を、次の発言で1回だけ渡す。"""
         states = ("succeeded", "waiting_input", "failed", "cancelled", "interrupted")
         dids = {state: self.dispatch(self.db, state) for state in states}
-        with patch.object(wake.subprocess, "Popen") as start:
+        with patch.object(wake.subprocess, "Popen") as start:               # run もここを通る。何も起動しない
             wake.ensure(CLI)
             start.assert_not_called()
             wake.ensure(self.dispatch(self.db, sid=CLAUDE) and CLAUDE)      # Claude Code の親には、これまでどおり知らせる
             start.assert_called_once()
-        with patch.object(wake, "POLL", 0.005), patch.object(wake, "GONE", 0.02):
-            wake.watch(CLI)                                                 # 前の版が起動したものが残っていても送らない
-        self.assertFalse((self.home / "calls").exists())
-        self.assertEqual([self.notified(self.db, did) for did in dids.values()], [None] * len(states))
-        self.assertEqual(self.prompt(), [notice.message("題", state, did) for state, did in dids.items()])
-        self.assertEqual({self.notified(self.db, did) for did in dids.values()}, {"hook"})
-        self.assertEqual(self.prompt(), [])
-        self.assertFalse((self.home / "calls").exists())
+            start.reset_mock()
+            with patch.object(wake, "POLL", 0.005), patch.object(wake, "GONE", 0.02), patch.object(wake, "send") as send:
+                wake.watch(CLI)                                             # 前の版が起動したものが残っていても送らない
+            send.assert_not_called()
+            self.assertEqual([self.notified(self.db, did) for did in dids.values()], [None] * len(states))
+            self.assertEqual(self.prompt(), [notice.message("題", state, did) for state, did in dids.items()])
+            self.assertEqual({self.notified(self.db, did) for did in dids.values()}, {"hook"})
+            self.assertEqual(self.prompt(), [])
+            start.assert_not_called()                                       # tmux も使わないので、入力欄に書き込まない
 
     def test_what_the_parent_read_is_not_repeated(self):
         for action, options in (("wait", ("--timeout", "5")), ("result", ())):

@@ -179,7 +179,7 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
     sid = row["provider_id"]
     if not sid:
         return row                  # Codex の会話の ID はまだ決まっていない。分かったときに refresh_codex が Note を作る
-    if old:
+    if old and name_of != "codex":
         wake.ensure(sid)            # 閉じている間に動いていた担当の分
     data.note_context(sid, context_id, row["cwd"])
     return row

@@ -259,17 +259,9 @@ def check_directory(project, path):
 
 
 def check_editable(checkout):
-    """ファイルを変える担当は、git の本体の checkout では動かさない。git 管理外のフォルダは対象にしない。
-
-    リンク worktree の .git は、本体の側の置き場を指すファイルで、その置き場に commondir がある。
-    """
-    mark = Path(checkout) / ".git"
-    if not mark.exists():
+    """ファイルを変える担当は、git の本体の checkout では動かさない。git 管理外のフォルダは対象にしない。"""
+    if not (Path(checkout) / ".git").exists() or data.main_checkout(checkout):
         return
-    if mark.is_file():
-        folder = mark.read_text(encoding="utf-8", errors="replace").partition("gitdir:")[2].strip()
-        if folder and (Path(checkout) / folder / "commondir").is_file():
-            return
     here = shlex.quote(str(checkout))
     raise Error("invalid", "Edit workers do not run in the main checkout (%s). Create a worktree and pass it to --cwd: "
                 "git -C %s worktree add -b NAME .claude/worktrees/NAME" % (checkout, here))

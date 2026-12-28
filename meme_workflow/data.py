@@ -741,6 +741,27 @@ def load_projects(path=None):
     return projects, warnings
 
 
+def main_checkout(checkout) -> str:
+    """checkout がリンク worktree なら、本体の checkout のパス。違えば空。
+
+    リンク worktree の .git は、本体の側の置き場を指すファイルで、その置き場に commondir がある。
+    """
+    try:
+        text = (Path(checkout) / ".git").read_text(encoding="utf-8", errors="replace")
+        folder = Path(checkout) / text.partition("gitdir:")[2].strip()
+        common = Path(os.path.realpath(folder / (folder / "commondir").read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        return ""
+    return str(common.parent if common.name == ".git" else common)
+
+
+def server_refusal(folder: str) -> str:
+    """folder で server を動かせない理由。リンク worktree の中でなければ空。"""
+    path = Path(os.path.realpath(folder))
+    main = next(filter(None, map(main_checkout, (path, *path.parents))), "")
+    return main and "Servers do not run in a worktree (%s). Use the main checkout: %s" % (folder, main)
+
+
 SERVER_NAME = re.compile(r"(?!-)[\w.-]+")
 
 
@@ -768,7 +789,11 @@ def read_servers(project: str, root: str, entries, ids: set):
             if port is not None and not valid_port(port):      # 表示だけのものなので、server は飛ばさない
                 warnings.append('projects.json: port of server "%s/%s" is not 1-65535, ignored' % (project, name))
                 port = None
-            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id, port))
+            server = Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id, port)
+            refusal = server_refusal(server.folder)
+            if refusal:      # 起動は servers が断る。動いているものを止めたり、登録を消したりできるよう、行は残す
+                warnings.append('projects.json: server "%s": %s' % (server.title, refusal))
+            servers.append(server)
     return servers, warnings
 
 

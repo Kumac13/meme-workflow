@@ -208,7 +208,7 @@ class State(Base):
             self.assertRaises(store.Error, REAL_PANES)
 
 
-REAL_PANES, REAL_TERMINATE = servers.server_panes, servers.terminate
+REAL_PANES, REAL_TERMINATE, REAL_LAUNCH = servers.server_panes, servers.terminate, servers.launch
 
 
 class Operation(Base):
@@ -371,6 +371,45 @@ class Operation(Base):
         self.panes.clear()
         self.launch.side_effect = lambda db, s: self.calls.append(s.title) or (_ for _ in ()).throw(store.Error("invalid", s.title))
         self.assertEqual(self.cli("start", "--all", status=1)["message"], "one/api; two/job")
+
+    def test_not_in_a_worktree(self):
+        """リンク worktree では、登録も起動もしない。手で書いた登録は警告して残し、止める・消すはできる。"""
+        tree, mark = self.home / "one/.claude/worktrees/fix", self.home / "one/.git/worktrees/fix"
+        for folder in (tree / "sub", mark):
+            folder.mkdir(parents=True)
+        (mark / "commondir").write_text("../..\n")
+        (tree / ".git").write_text("gitdir: %s\n" % mark)
+        def refusal(folder):
+            return "Servers do not run in a worktree (%s). Use the main checkout: %s" % (folder, self.home / "one")
+        text = self.config.read_text()
+        for folder in (tree, tree / "sub"):
+            error = self.cli("add", "new", "--project", "one", "--cwd", str(folder), "--", "true", status=2)
+            self.assertEqual((error["code"], error["message"]), ("invalid", refusal(folder)))
+        self.assertEqual(self.config.read_text(), text)
+        self.cli("start", "one/api")
+        self.cli("start", "two/web")
+        raw = json.loads(text)                                         # 起動した後で、手で書き換えた
+        raw["projects"][0]["servers"][0]["cwd"] = str(tree)
+        raw["projects"].append(dict(name="tree", root=str(tree)))      # Project のフォルダが worktree
+        self.config.write_text(json.dumps(raw))
+        self.assertEqual(data.load_projects()[1], ['projects.json: server "one/api": ' + refusal(tree)])
+        self.assertEqual(self.cli("add", "new", "--project", "tree", "--", "true", status=2)["message"], refusal(tree))
+        self.calls.clear()
+        self.assertEqual(self.cli("restart", "one/api", status=2)["message"], "Not restarted: " + refusal(tree))
+        self.assertEqual(self.calls, [])                               # 断るときは、止めもしない
+        self.panes.clear()                                             # マシンを再起動した
+        self.launch.side_effect = REAL_LAUNCH
+        with patch.object(servers, "tmux", return_value="%9"), patch.object(servers, "tmux_ok") as ok:
+            self.assertEqual(self.cli("start", "--all", status=1)["message"], refusal(tree))
+            self.assertEqual([c.args[c.args.index("-c") + 1] for c in ok.call_args_list if c.args[0] == "respawn-pane"],
+                             [str(self.home / "two")])                 # 残りは起動する
+            ok.reset_mock()
+            self.assertEqual(self.cli("start", "one/api", status=2)["message"], refusal(tree))
+            ok.assert_not_called()
+        self.pane("one/api")                                           # 前から動いているもの
+        self.assertEqual(self.cli("stop", "one/api")["state"], "stopped")
+        with patch.object(servers, "tmux"):
+            self.cli("remove", "one/api")
 
     def test_registering_again_forgets_the_old_one(self):
         self.cli("start", "one/api")

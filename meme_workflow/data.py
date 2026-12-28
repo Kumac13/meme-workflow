@@ -1339,7 +1339,7 @@ def add_project(path: str, name: str = "", config=None, subdirs=None, default_mo
 @dataclass
 class Row:
     session_id: str
-    state: str            # busy / idle / ended
+    state: str            # busy / idle / ended。開いたばかりの Claude Code の親は starting(sessions.dashboard が入れる)
     task: str = ""
     status: str = ""
     purpose: str = ""
@@ -1437,17 +1437,22 @@ def build_rows(ended_subagents: bool = False) -> list:
 
 
 def row_order(row):
-    """返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)"""
-    return ({"idle": 0, "busy": 1, "ended": 2}[row.state],
+    """返事待ち(idle が長い順)→ 作業中と起動中 → 終了(新しい順)"""
+    return ({"idle": 0, "busy": 1, "starting": 1, "ended": 2}[row.state],
             -row.since_ms if row.state == "ended" else row.since_ms, row.session_id)
 
 
 def add_codex(rows: list, found: list) -> list:
-    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。"""
+    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。
+
+    起動中の親だけは、Note だけの行として並べた後に state が変わっている(sessions.dashboard)ので、差し込み直す。
+    """
     ids = {r.session_id for r in found}
     # Codex の会話の ID で Note があると、終了した Claude Code のセッションとして rows に入っている
     rows = [r for r in rows if r.state != "ended" or r.session_id not in ids]
-    for row in found:
+    starting = [r for r in rows if r.state == "starting"]
+    rows = [r for r in rows if r.state != "starting"]
+    for row in found + starting:
         rows.insert(next((i for i, r in enumerate(rows) if row_order(r) > row_order(row)), len(rows)), row)
     return rows
 

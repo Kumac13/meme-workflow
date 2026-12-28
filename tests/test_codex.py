@@ -446,6 +446,31 @@ class Codex(Case):
         project =self.screen.group("main")[0].project
         self.launch.assert_called_once_with("main", str(self.main), data.claude_command(project, str(self.main)))
 
+    def test_claude_parent_that_is_starting(self):
+        """p の直後は、Note だけの行の state が起動中に変わる。並べ替えで落ちず、作業中のものと並べる。"""
+        def note(sid, since):
+            return data.Row(sid, "ended", name=sid, cwd=str(self.main), since_ms=since)
+        self.thread(CLI, name="Fix")
+        self.delegate()
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO parents(id,project_id,provider_id,cwd,pane,selected,state) "
+                       "VALUES('p','p','opened',?,'%9',1,'starting')", (str(self.main),))
+        self.panes.append(data.TmuxPane("mw-main", 0, 0, "%9", "sh", str(self.main), False, 80, 24))
+        self.replace(sessions, "tmux", side_effect=lambda *a: "p|%d|1\n" % time.time() if "%9" in a else "")
+        for title, first in (("Ready", [CLI, "opened"]), ("Working", ["opened", CLI])):
+            self.pane(CLI + " | " + title)
+            for at in (1, 2, 3):                                # ほかの Note の前、間、後ろ
+                with self.subTest(title=title, at=at):
+                    self.rows[:] = sorted([note("opened", 4 - at), note("a", 2), note("b", 1)], key=data.row_order)
+                    if title == "Working":
+                        self.db("thread_history_1.sqlite", ("DELETE FROM thread_turns", ()))
+                    self.screen.reload()
+                    self.assertEqual([(r.session_id, r.state) for r in self.screen.rows if r.state != "ended"],
+                                     [(sid, "starting" if sid == "opened" else dict(Ready="idle", Working="busy")[title])
+                                      for sid in first])
+                    self.assertEqual([r.session_id for r in self.screen.rows][2:], ["a", "b"])
+                    self.assertRegex(self.press(), r"(?m)^   Parent opened +starting$")
+
     def test_parent_opened_in_codex(self):
         self.thread(CLI, name="Fix", cwd="elsewhere")
         self.delegate(("%7", "running", CLI, "Work", False))

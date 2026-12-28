@@ -38,8 +38,8 @@ CREATE TABLE IF NOT EXISTS artifacts(
 ACTIVE = ("starting", "running", "stopping", "unknown")
 # 作業は fable や astra にさせない(親のためのモデル)。名前にこれを含むモデルの Worker は起動しない
 PARENT_ONLY_MODELS = ("fable", "astra")
-# モデルの指定が無いときに Worker に使うモデル。無い製品は、その CLI の既定のモデルで動く
-DEFAULT_MODELS = {"claude": "opus"}
+# モデルの指定が無いときに Worker に使うモデル。CLI の既定に任せると、fable や astra で動くことがある
+DEFAULT_MODELS = {"claude": "opus", "codex": "gpt-6.2-sol"}
 # 1つの親が同時に動かせる担当の数。projects.json の一番上の階層の worker.max_parallel で変えられる
 MAX_PARALLEL = 5
 # 失敗したときに、親が次に何をすればよいか
@@ -348,17 +348,22 @@ def reserve(db, args, prompt, parent_session=None):
     else:
         context = args.context
         name, model, mode, path = args.provider, args.model, args.mode, args.cwd
-    key = [worker_id, prompt, name, model, mode, os.path.abspath(os.path.expanduser(path))]
-    if args.task_next is not None:
-        key.append(args.task_next)
-    if args.task_report is not None:
-        key.append(args.task_report)
-    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+    def digest_of(model):
+        key = [worker_id, prompt, name, model, mode, os.path.abspath(os.path.expanduser(path))]
+        if args.task_next is not None:
+            key.append(args.task_next)
+        if args.task_report is not None:
+            key.append(args.task_report)
+        return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    digest = digest_of(model)
+    # モデルの無かった担当には、続きを頼んだときにモデルが決まる。その前の依頼の出し直しも、同じ入力とみなす
+    same = {digest, digest_of(None)} if worker_id is not None else {digest}
 
     def existing():
         row = db.execute(JOIN + "WHERE d.context_id=? AND d.request_id=?",
                          (context, args.request_id)).fetchone()
-        if row and row["digest"] != digest:
+        if row and row["digest"] not in same:
             raise Error("conflict", "Request ID already used with different input")
         return row
 
@@ -381,7 +386,8 @@ def reserve(db, args, prompt, parent_session=None):
     default = settings.get("provider", parent)
     if not worker_id:
         name = name or default
-        model = model or (settings.get("model") if name == default else None) or DEFAULT_MODELS.get(name)
+    # 続きは、担当のモデルのまま。モデルを決めずに始めた前の版の担当には、ここで決める
+    model = model or (settings.get("model") if name == default else None) or DEFAULT_MODELS.get(name)
     if isinstance(model, str) and any(word in model.lower() for word in PARENT_ONLY_MODELS):
         raise Error("invalid", "Workers do not run on fable or astra. Choose another model")
     limit = settings.get("max_parallel", MAX_PARALLEL)
@@ -421,6 +427,8 @@ def reserve(db, args, prompt, parent_session=None):
             worker_id = str(uuid.uuid4())
             db.execute("""INSERT INTO workers(id,context_id,project_id,cwd,provider,mode,model)
                           VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
+        else:
+            db.execute("UPDATE workers SET model=? WHERE id=? AND model IS NULL", (model, worker_id))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
                       checkout,parent_session,title,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,'starting',

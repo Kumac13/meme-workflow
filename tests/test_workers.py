@@ -168,6 +168,39 @@ class WorkerCLI(unittest.TestCase):
         (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [config]}))
         self.assertEqual(start("default")["model"], "opus")
 
+    def test_codex_names_its_model(self):
+        """指定が無い Codex の担当を、利用者の Codex の既定(astra)で動かさない。"""
+        def model(row):
+            self.wait(row)
+            argv = json.loads((self.home / row["dispatch_id"]).read_text())[0]
+            self.assertEqual(argv.count("--model"), 1, argv)
+            return argv[argv.index("--model") + 1]
+
+        def setting(**worker):
+            (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [
+                {"name": "sample", "root": str(self.root), "worker": worker}]}))
+        default = workers.DEFAULT_MODELS["codex"]
+        self.assertFalse(any(word in default for word in workers.PARENT_ONLY_MODELS))
+        for mode, cwd in (("read-only", self.root), ("edit", self.tree)):
+            row = self.start(mode, "ok", "codex", mode, cwd)
+            self.assertEqual((row["model"], model(row)), (default, default))
+        self.assertEqual(model(self.send(row, "next", "ok")), default)
+        # モデルを決めずに始めた前の版の担当の続き。Project の設定があれば、そちらを使う
+        for key, worker, expected in (("old", {}, default), ("old-set", dict(provider="codex", model="gpt-set"), "gpt-set")):
+            setting(**worker)
+            with contextlib.closing(sqlite3.connect(self.home / "state/workflow.db")) as db, db:
+                db.execute("UPDATE workers SET model=NULL WHERE id=?", (row["worker_id"],))
+            follow = self.send(row, key, "ok")
+            self.assertEqual((follow["model"], model(follow)), (expected, expected))
+            self.assertEqual(self.send(row, key, "ok")["dispatch_id"], follow["dispatch_id"])     # 出し直しは同じ試行
+        self.assertEqual(model(self.start("set", "ok", "codex")), "gpt-set")
+        started = self.cli("worker", "start", "--context", self.cid, "--cwd", str(self.root), "--provider", "codex",
+                           "--model", "gpt-own", "--prompt-file", "-", "--request-id", "own", prompt="ok")
+        self.assertEqual(model(started), "gpt-own")
+        self.assertEqual(model(self.send(started, "own-next", "ok")), "gpt-own")       # 担当のモデルを保つ
+        setting(provider="codex", model="gpt-6.3-astra")
+        self.start("banned", "ok", "codex", error="invalid")
+
     def start(self, key, prompt, provider="claude", mode="read-only", cwd=None, error=None, parent=None, context=None):
         return self.cli("worker", "start", "--context", context or self.cid, "--cwd", str(cwd or self.root),
                         "--provider", provider, "--mode", mode, "--prompt-file", "-", "--request-id", key,

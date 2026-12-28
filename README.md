@@ -12,12 +12,12 @@ Project と、その中の Claude Code と Codex のセッションを1つの画
 同じ Project で複数の話題を扱い、親との対話から調査や修正を担当に任せるためのローカル CLI と tmux 管理画面。
 ユーザは親セッションとだけ話す。調査・実装・検証は裏の担当が行い、終わると親を起こす。親は作業せず、指示を出し、結果がユーザとのやり取りに沿っているかを確かめる。
 話題ごとに発言、仮説、根拠、訂正と試行結果を残す。親が交代しても、必要な記録だけを読み直せる。
-Task 指定なしで利用できる。meme-gtd の Task を連携する場合だけ、標準の子が使える meme-gtd MCP が必要。meme-workflow 自身の常駐サービスも要らない(登録した [server](#server) は、tmux の中で動かす)。
+Task 指定なしで利用できる。meme-gtd の Task を連携する場合だけ、担当に使う製品(Claude Code か Codex)に meme-gtd の MCP を登録しておく。meme-workflow 自身の常駐サービスも要らない(登録した [server](#server) は、tmux の中で動かす)。
 
 ## 最初の設定
 
 Python 3.9 以上で、チェックアウトしたディレクトリから実行する。動作時の依存は Python 標準ライブラリだけ。
-TUI と独立 Worker には tmux と利用する製品の CLI が必要。各製品の認証と利用権限はその環境のものを使う。
+TUI と担当には tmux と利用する製品の CLI が必要。各製品の認証と利用権限はその環境のものを使う。
 
 ```sh
 python3 -m venv .venv
@@ -40,7 +40,7 @@ fish の別のターミナルでも使うには、PATH にある `~/.local/bin` 
 
 既存の利用者は先に親と担当が使う meme-workflow CLI をこの版に更新する。上記の editable 導入なら参照先のチェックアウトを更新し、それ以外なら更新版を入れ直す。古い CLI に skill だけを追加しても、新しいオプションは使えない。
 
-CLI と Desktop の両方で、登録 Project での作業依頼を親から子に渡す場合は、上の導入コマンドに `--codex-parent` を付ける。確認だけなら1行目まで。
+CLI と Desktop の両方で、登録 Project での作業依頼を親から担当に渡す場合は、上の導入コマンドに `--codex-parent` を付ける。確認だけなら1行目まで。
 
 ```sh
 meme-workflow skills install --agent both --codex-parent --dry-run
@@ -87,7 +87,7 @@ run-shell "~/.local/bin/meme-workflow"
 ## 親を開いて一度差し戻す
 
 **Claude Code** では tmux 内で `meme-workflow` を実行し、Project 行で **p** を押す。
-親に `Worker の再開方法を調べて。変更はまだしないで` と伝える。親は担当を起動して発言を終え、担当が終わると自分で動き出して結果を確かめ、差し戻しや質問への回答をして、報告する。その間もユーザと話せる。
+親に `担当の再開方法を調べて。変更はまだしないで` と伝える。親は担当を起動して発言を終え、担当が終わると自分で動き出して結果を確かめ、差し戻しや質問への回答をして、報告する。その間もユーザと話せる。
 親を選び直すときも p を使う。CLI では `meme-workflow parent open --project demo`。
 別の親を開くときは `--new`、話題を結び付けるときは `--context ID` を付ける。
 親は、Project の窓のシェルに `MEME_WORKFLOW_PARENT_ID=… claude --session-id …`(再開時は `--resume …`)を打ち込んで起動する。シェルで `claude` を関数にしていれば、それを通る。Claude Code が終わると、[窓も閉じる](#claude-code-が終わった窓)。
@@ -101,36 +101,50 @@ run-shell "~/.local/bin/meme-workflow"
 
 ### 親への指示
 
-Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker と Codex には渡さない(Codex の親には上記の AGENTS.md を使う)。
+Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。担当と Codex には渡さない(Codex の親には上記の AGENTS.md を使う)。
 再開(`r` と、前の親を開き直す `p`)では、Claude Code が会話の最初に記録したシステムプロンプトを使い続けるので、引数の指示は届かない。その分と、手で起動したセッションには、[hook](#任意の-hook) が1回だけ渡す。
 
 ### PR マージ前の確認
 
-Task の有無を問わず、PR 作成とマージは別の依頼にする。新規・既存 PR の特定と必要な Task の外部リンク確認後、親は子にマージせず手元で試せる作業版の準備を頼む。子は無関係な設定や並行中の環境を変更せず、本人が使う入口から対象版と変更動作を確認し、試せる状態を保つ。
+Task の有無を問わず、PR 作成とマージは別の依頼にする。新規・既存 PR の特定と必要な Task の外部リンク確認後、親は担当にマージせず手元で試せる作業版の準備を頼む。担当は無関係な設定や並行中の環境を変更せず、本人が使う入口から対象版と変更動作を確認し、試せる状態を保つ。
 
 親は試せる場所・開き方、版、具体的な確認箇所と操作、期待動作、実測結果、未確認点を短く示し、本人の動作確認の結果を待つ。準備できない、本人が試せない、結果が不明ならマージ可否に進まない。指摘は差し戻し、更新版を準備・確認して再提示する。
 
 本人がその版で期待どおりの動作を確認した後だけ、親は PR の URL、head ブランチと完全な SHA、取り込み先のリポジトリとブランチ、変更点、検証結果、未確認・残件を簡潔に示し、マージしてよいかを尋ねる。動作確認とマージ可否は質問ツール（なければ会話）で PR ごとに一問ずつ尋ねる。
 
-親は本人の明示承認を待つ。動作確認だけ、返答なし、曖昧な返答、別の PR や版への承認、作成やレビューの依頼、テスト成功だけではマージを委任しない。承認後、親が両方の回答と承認対象を明記して子に別途マージを依頼する。子は直前に PR を再取得し、動作確認・承認・依頼の URL・head・取り込み先と一致するか確認する。マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止する。変更や不明点があれば停止し、更新版では動作確認からやり直す。
+親は本人の明示承認を待つ。動作確認だけ、返答なし、曖昧な返答、別の PR や版への承認、作成やレビューの依頼、テスト成功だけではマージを委任しない。承認後、親が両方の回答と承認対象を明記して担当に別途マージを依頼する。担当は直前に PR を再取得し、動作確認・承認・依頼の URL・head・取り込み先と一致するか確認する。マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止する。変更や不明点があれば停止し、更新版では動作確認からやり直す。
 
-この確認は親と子の手順で、CLI は本人の回答を判定しない。両製品の edit Worker には確認手順を自動で前置きする。
+この確認は親と担当の手順で、CLI は本人の回答を判定しない。実装の担当には確認手順を自動で前置きする。
 
 ### Task を指定した作業
 
-親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら子が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
+親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら Task の担当が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
 
-新しい Task は本人の明示依頼があるときだけ作る。話題の作成で Task は作らない。
+Task を読み書きするのは、`--mode task` で起動した担当だけ。meme-gtd のほかの MCP は使えず、Task の削除もできない。ほかの担当は、meme-gtd も含めて MCP を使えない。
 
-1. 親は [Task 手順](skill-guides/task.md) と話題 ID・対象を MCP の使える標準の子一人に渡す。子が着手前に状態を読み、必要なときだけ next にして再読する。
-2. 親が子の報告を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した報告を照合する。MCP の照会や報告の真正性の検証は行わない。Task なしの依頼や読み取り専用の Worker にはどちらも不要。
-3. 新規・既存の各 PR の完全な URL を子が外部リンクと照合し、未登録分だけ追加して再読する。上記の確認を経た merge、必要な反映などの委任と検証を済ませ、親が対象 PR の全件を子に渡す。子は全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読する。親は finish 報告も同じ手順で記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
+新しい Task は本人の明示依頼があるときだけ、親が Task の担当に頼んで作る。話題の作成で Task は作らない。
 
-Task 123 の例。CTX は話題 ID、CHILD は標準の子の ID、REPORT はその子から受け取った JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際の報告を使う。
+1. 親は [Task 手順](skill-guides/task.md) と話題 ID・対象を Task の担当一人に渡す。担当が着手前に状態を読み、必要なときだけ next にして再読する。
+2. 親が担当の報告を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した報告を照合する。MCP の照会や報告の真正性の検証は行わない。Task なしの依頼や、ファイルを変えない担当にはどちらも不要。
+3. 新規・既存の各 PR の完全な URL を Task の担当が外部リンクと照合し、未登録分だけ追加して再読する。上記の確認を経た merge、必要な反映などの委任と検証を済ませ、親が対象 PR の全件を Task の担当に渡す。担当は全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読する。親は finish 報告も同じ手順で記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
+
+Task 123 の例。CTX は話題 ID。まず Task の担当を起動し、結果を待つ。
+
+```sh
+meme-workflow worker start --context "$CTX" --cwd "$PWD" --mode task --title 'Task を next にする' \
+  --request-id task-01 --prompt-file - --json <<EOF
+話題 ID $CTX の Task #123 の start だけを依頼する。確認結果の JSON を返して。
+EOF
+# 応答の data.dispatch_id を CHECK に設定
+meme-workflow worker wait "$CHECK" --timeout 300 --json
+meme-workflow worker result "$CHECK" --json
+```
+
+REPORT は、その結果にある確認結果の JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際の報告を使う。
 
 ```sh
 printf '%s\n' "$REPORT" | meme-workflow context append "$CTX" --kind verification \
-  --speaker task-child --source "$CHILD" --stdin --json
+  --speaker task-worker --source "$CHECK" --stdin --json
 # 応答の data.entry_id を ENTRY に、用意した worktree を TREE に設定
 meme-workflow worker start --context "$CTX" --cwd "$TREE" --mode edit --provider codex \
   --task-next 123 --task-report "$ENTRY" --request-id edit-01 --prompt-file - --json <<'EOF'
@@ -138,7 +152,7 @@ meme-workflow worker start --context "$CTX" --cwd "$TREE" --mode edit --provider
 EOF
 ```
 
-追加依頼や差し戻しでも毎回、標準の子に start の再読を頼み、上と同じ append で新しい entry_id を取得する。最初の報告は再利用できない。WORKER は上の worker_id、NEW_ENTRY は新しい entry_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
+追加依頼や差し戻しでも毎回、Task の担当に `worker send` で start の再読を頼み、上と同じ append で新しい entry_id を取得する。最初の報告は再利用できない。WORKER は上の worker_id、NEW_ENTRY は新しい entry_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
 
 ```sh
 meme-workflow worker send "$WORKER" --task-next 123 --task-report "$NEW_ENTRY" \
@@ -192,18 +206,17 @@ EOF
 - 一覧の題は、Note の `# 目的` ができるまで `--title` の文になる
 
 **Codex Desktop** では入口を導入後、demo の新しいチャットで
-`Worker の再開方法を調べて。変更はまだしないで`
+`担当の再開方法を調べて。変更はまだしないで`
 と伝える。親は project current、context list、context show で対象を確かめ、会話ごとに話題 ID を保持する。
-担当を起動すると、そのチャットが一覧に親として出て、`Enter` で Desktop のそのチャットを開ける。担当が終わっても、Desktop がそのチャットを開いている間は残る([Codex の会話](#codex-の会話))。一覧から Desktop のチャットに文を送る機能はない。tmux が使えないときも照会・記録と、環境で許可された標準サブエージェントを使える。
+担当を起動すると、そのチャットが一覧に親として出て、`Enter` で Desktop のそのチャットを開ける。担当が終わっても、Desktop がそのチャットを開いている間は残る([Codex の会話](#codex-の会話))。一覧から Desktop のチャットに文を送る機能はない。tmux が使えないときも照会・記録と、環境で許可された製品のサブエージェントを使える。
 
 **どちらも**、結果を読んでから「実行中の追加依頼も同じ担当に確認してもらって」と伝える。
-長く参照する調査には独立 Worker を使うよう初回に伝えると、次の手順を試せる。
 以下は親が行う操作を手動で追う例。対象リポジトリで実行し、実際に CLI を使用できる製品を指定する。
 各 ID は直前の JSON の data から取り出す。Codex CLI で試す場合は `--provider claude` を `--provider codex` に替える。
 
 ```sh
 field() { python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][sys.argv[1]])' "$1"; }
-CTX=$(meme-workflow context create --project demo --title 'Worker の再開' --json | field context_id)
+CTX=$(meme-workflow context create --project demo --title '担当の再開' --json | field context_id)
 printf '%s\n' '追加依頼で以前の会話をどう再開するか。' |
   meme-workflow context append "$CTX" --kind question --source 'chat:1' --stdin
 first=$(printf '%s\n' 'worker send が再開に使う ID を調べ、コードの場所と対象版を添えて説明して。' |
@@ -260,7 +273,9 @@ AI が人間の発言を整理した記録には元発言への参照を付け�
 | `read-only`(既定) | ファイルを読む | `--restricted`、Read / Glob / Grep、`dontAsk` | sandbox `read-only` |
 | `inspect` | 読む、Bash(git、テスト) | Read / Glob / Grep / Bash、`auto` | 対応しない(`unsupported`) |
 | `edit` | 読む、Bash、ファイルの変更 | 上に Edit / Write を足す、`auto` | sandbox `workspace-write` |
+| `task` | meme-gtd の Task の確認・更新・作成、ファイルを読む、PR の確認 | `--restricted`、Read / Glob / Grep / Bash(`gh pr view` と報告だけ)、`dontAsk` | 読むだけ。通信は `api.github.com` だけ |
 
+MCP は、`task` の担当が meme-gtd の決まったツールを使えるだけで、ほかはどの担当も使えない。接続の設定は、製品に登録した `meme-gtd` を使う(Claude Code は `~/.claude.json`、Codex は `codex mcp get meme-gtd`)。登録が無ければ起動しない。使えるツールは [gtd.py](meme_workflow/providers/gtd.py) にある。Codex の担当では、ChatGPT の連携と plugins も使えない。
 mode を強制できない環境では起動を拒否する。`auto` は Claude Code がコマンドを1つずつ判定する mode で、権限の確認を無効にするものではない。inspect は Edit / Write を持たないが、Bash からの書き込みを OS で止めるものではない。
 担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、道具の使い分け(Claude のみ)、テストの流し方(`inspect` と `edit` のみ)、質問と報告の返し方、報告に入れる証拠を付ける。保存する依頼の本文は元のまま。
 `edit` は、git の本体の checkout では起動を拒否する。worktree を作って `--cwd` に渡す(エラーにコマンドの形が出る)。前に本体で動かした edit の担当への `worker send` も同じ。git 管理外のフォルダでは、そのまま動く。`read-only` と `inspect` は本体でも動く。
@@ -275,7 +290,7 @@ tmux と親から同じ環境を使うこと。依頼や結果には機微な情
 ## 画面
 
 左の一覧には、Project ごとにセッションと未処理イベント数が出る。親として開いたセッションには `Parent` が付く。
-セッションの下には、そのセッションがいま任せている担当が、枝・題・状態だけで並ぶ。独立 Worker も標準サブエージェントも同じ形で出る。
+セッションの下には、そのセッションがいま任せている担当が、枝・題・状態だけで並ぶ。製品のサブエージェントも同じ形で出る。
 
 ```
 オーケストレーションを直す    実装  F:309k  waiting   8s
@@ -286,10 +301,10 @@ tmux と親から同じ環境を使うこと。依頼や結果には機微な情
 
 - 担当の行は、親が何を任せているかを見せるだけで、選べない。右のペインにも出ない。担当の出力を見たいときは、親に聞くか `meme-workflow worker result DISPATCH_ID` を使う。追加の依頼も親に伝える
 - 担当は、起動方法に関係なく、セッションの下に同じ字下げの1階層で並ぶ。担当がさらに使ったサブエージェントは出ない(`h` や `meme-workflow list` でも同じ)
-- 起動した親がその Project の一覧に居ない Worker は、枝を付けずに出る
-- Worker の題は `worker start` / `worker send` の `--title`。無ければ、依頼の最初の意味のある行(先頭の「目的:」は除く)から作る。send で続きを頼むと新しい題に変わる。題を保存していない古い試行は、話題の題で出る
-- 終わった担当(Worker は succeeded / failed / cancelled / interrupted、サブエージェントは done)は、既定では出ない。`h` ですべて出す
-- Worker の会話は、普通のセッションとしては一覧に出ない
+- 起動した親がその Project の一覧に居ない担当は、枝を付けずに出る
+- 担当の題は `worker start` / `worker send` の `--title`。無ければ、依頼の最初の意味のある行(先頭の「目的:」は除く)から作る。send で続きを頼むと新しい題に変わる。題を保存していない古い試行は、話題の題で出る
+- 終わった担当(succeeded / failed / cancelled / interrupted、サブエージェントは done)は、既定では出ない。`h` ですべて出す
+- 担当の会話は、普通のセッションとしては一覧に出ない
 
 一覧を見るだけでは既読にならない。右ペインから一覧に戻るには Ctrl-q を使う。
 
@@ -339,9 +354,9 @@ NOTE に出るもの:
 
 ### 一覧に出るもの
 
-- 第1階層は Project(`projects.json` に書いたもの)。行の右端に、稼働中のセッションの要約(返事待ちが一番長いものの `idle`、無ければ `busy`、それも無ければ `waiting` と経過。ほかにもあれば `+N`)が出る。Worker の会話は、稼働中のセッションが無いときだけ数える
+- 第1階層は Project(`projects.json` に書いたもの)。行の右端に、稼働中のセッションの要約(返事待ちが一番長いものの `idle`、無ければ `busy`、それも無ければ `waiting` と経過。ほかにもあれば `+N`)が出る。担当の会話は、稼働中のセッションが無いときだけ数える
 - 第2階層は、その Project に入る Claude Code セッション。行には、目的(Note の `# 目的` の最初の行。無ければ Claude Code が付けた名前)、`status`、稼働(`busy` / `idle` / `waiting` / `ended`)、その状態になってからの時間が出る
-- `waiting`(水色)は、発言を終えたセッションが起動した Worker(starting / running / stopping)かサブエージェント(`running`)が動いていること。どちらも終わると `idle`(黄色)に戻る。承認や質問の画面で止まっているときは `idle` のまま
+- `waiting`(水色)は、発言を終えたセッションが起動した担当(starting / running / stopping)かサブエージェント(`running`)が動いていること。どちらも終わると `idle`(黄色)に戻る。承認や質問の画面で止まっているときは `idle` のまま
 - メインフォルダの下の階層で動いているセッションは、行の先頭に `[client]` のように相対パスが付く
 - 稼働中のセッションは、行の右端(稼働の左)に、本体モデルの頭文字とコンテキスト量が `F:214k` / `O:136k` のように出る。幅が足りなければ量だけ(`214k`)。量が分からないときは出ない
 - コンテキスト量は、次のどちらかのときに赤で出る
@@ -389,7 +404,7 @@ codex -c 'tui.terminal_title=["thread-id","run-state","activity"]'
 ```
 
 - 状態は題から読む。`Ready` は `idle`、`Working` は `busy`、承認待ち(`Action Required`)は Claude Code と同じく `idle`。Codex が作業を止めずに質問を出したときも同じ題になるが、その発言が続いている間は、返事をするまで `busy`(この間に承認待ちで止まっても、記録から区別できないので `busy` のまま)。既定の題では、先頭のスピナーが `busy`。題に状態が無いときとペインの無い会話では、最新の発言が終わっているかで決める。ペインの無い CLI の会話を発言の途中で強制終了すると、`busy` のまま残る
-- 発言を終えていて、起動した Worker かサブエージェントが動いていれば `waiting`
+- 発言を終えていて、起動した担当かサブエージェントが動いていれば `waiting`
 - Codex のサブエージェント(`spawn_agent`)も、Claude Code のものと同じく、会話の行の下に枝・題・状態で出る。動いている間は `running`。終わったもの(`done`)は `h` のときだけ出る。サブエージェントがさらに起動したものは出ない。題は Codex が付けた名前(`/root/preflight` なら `preflight`)
 - `Enter` / `i` は、ペインがあれば右に出して中に入る。ペインの無い Desktop の会話は、Codex のアプリでその会話を開く(`codex://threads/<ID>`)。ペインの無い CLI の会話(閉じたもの、tmux の外で動いているもの、ペインが1つに決まらないもの)は、`This session is not in a tmux pane` と出る。閉じたものは、`r` で再開してから開く
 - Codex のアプリが開いている会話(ロックをアプリが持っているもの)は、CLI で始めたものも、ペインがあるものも、`Enter` / `i` と `r` でアプリの側を開く。その間は、CLI で開いても読むだけになるため。アプリが持っているかは5秒に1回までしか調べないので、開いた直後と閉じた直後は、前の動きになることがある
@@ -754,7 +769,7 @@ prefix の後に次のキーを押すと、選んでいる会話の隣にペイ�
 - 右のペインは、選んでいる間だけ元の場所から借りている(`tmux swap-pane`)。プロセスも履歴もそのまま
 - 借りている間、元の場所には meme-workflow の置き場のペインが入っている
 - 選択を変えると、前のペインは元の場所へ戻り、新しく選んだペインが右に入る
-- Worker のペインは借りない
+- 担当のペインは借りない
 - 管理用のセッションを離れると(`q`、`o`)、借りていたペインは元の場所へ戻る。一覧のプログラムが終了したときも戻す
 - 会話の隣のペインには、どの会話のものかの印を付ける。出していない間は `meme-workflow-side` という tmux セッションに置く。置くものが無くなると、このセッションも消える
 
@@ -818,7 +833,7 @@ cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
 
 既に登録されていれば、その設定を維持し、二重登録しない。
 
-`hooks/note-sync.py` は、Note を Claude と同期する hook。`UserPromptSubmit` と `PostToolUse` の両方に登録する(同じスクリプトが、標準入力の `hook_event_name` で動きを分ける)。Worker の中では何もしない(Note を作らず、指示も渡さない)。
+`hooks/note-sync.py` は、Note を Claude と同期する hook。`UserPromptSubmit` と `PostToolUse` の両方に登録する(同じスクリプトが、標準入力の `hook_event_name` で動きを分ける)。担当の中では何もしない(Note を作らず、指示も渡さない)。
 
 `UserPromptSubmit`(ユーザの発言のたび):
 

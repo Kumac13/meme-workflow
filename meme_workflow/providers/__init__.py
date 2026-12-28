@@ -7,10 +7,10 @@ from . import claude, codex
 ADAPTERS = {"claude": claude, "codex": codex}
 
 
-def output(*args):
+def output(*args, cwd=None):
     try:
         proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL,
-                              timeout=8, text=True, errors="replace")
+                              timeout=8, text=True, errors="replace", cwd=cwd)
         if proc.returncode == 0:
             return proc.stdout.strip()
     except (OSError, subprocess.TimeoutExpired):

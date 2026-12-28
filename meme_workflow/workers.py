@@ -45,13 +45,13 @@ MAX_PARALLEL = 5
 # 失敗したときに、親が次に何をすればよいか
 HINTS = {
     "authentication": "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、projects.json の "
-                      "worker.command_prefix に同じものを書く作業を標準サブエージェントに渡す"
+                      "worker.command_prefix に同じものを書く作業を、製品のサブエージェントに渡す"
                       "(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
                       "その CLI のログインが切れている。直した後、新しい request-id で worker start する。",
     "limit": "利用上限に達している。回復を待つか、許された別の model / provider で新しく worker start する。",
     "resume_failed": "前の会話を再開できない。worker result で前の結果を読み、要点を添えて新しく worker start する。",
     "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor を見て、projects.json の worker.command_prefix は"
-                     "標準サブエージェントに確かめさせる。",
+                     "製品のサブエージェントに確かめさせる。Task の担当なら、meme-gtd の MCP の登録も確かめる。",
     "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
 }
 JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model,c.task
@@ -70,7 +70,7 @@ def register(subparsers):
         p.add_argument("--task-next", type=int, metavar="NUMBER",
                        help="Task number for a linked edit")
         p.add_argument("--task-report", metavar="ENTRY_ID",
-                       help="fresh task-child verification entry for --task-next")
+                       help="fresh task-worker verification entry for --task-next")
         p.add_argument("--prompt-file", required=True)
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
@@ -80,7 +80,8 @@ def register(subparsers):
             p.add_argument("--cwd", required=True)
             p.add_argument("--model")
             p.add_argument("--provider", choices=providers.ADAPTERS)
-            p.add_argument("--mode", choices=["read-only", "inspect", "edit"], default="read-only")
+            p.add_argument("--mode", choices=["read-only", "inspect", "edit", "task"], default="read-only",
+                           help="task: read and update meme-gtd Tasks, with no other MCP server")
         p.add_argument("--parent-session", help="session to tell about the result (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
@@ -299,14 +300,14 @@ def delegated():
 
 
 def check_task_report(db, context, task, entry_id):
-    """Check a recorded child readback, not live MCP state. Called under the reservation lock."""
+    """Check a recorded Task worker readback, not live MCP state. Called under the reservation lock."""
     reports = db.execute("""SELECT e.*, EXISTS(SELECT 1 FROM entries correction
                             WHERE correction.supersedes=e.id) AS corrected
-                            FROM entries e WHERE context_id=? AND speaker='task-child'
+                            FROM entries e WHERE context_id=? AND speaker IN ('task-worker','task-child')
                             ORDER BY seq DESC""", (context,))
     latest = next(reports, None)
     if not latest or latest["id"] != entry_id or latest["corrected"]:
-        raise Error("conflict", "Expected the latest task-child report in this context")
+        raise Error("conflict", "Expected the latest task-worker report in this context")
 
     def read(row):
         try:
@@ -321,7 +322,7 @@ def check_task_report(db, context, task, entry_id):
             or report.get("phase") != "start" or report.get("confirmed") is not True
             or report.get("before") not in ("inbox", "open", "next", "waiting", "scheduled", "someday")
             or report.get("after") != "next"):
-        raise Error("invalid", "Expected a child verification of next for this Task and context")
+        raise Error("invalid", "Expected a Task worker verification of next for this Task and context")
     for row in reports:
         previous = read(row)
         if (not row["corrected"] and previous.get("id") == task
@@ -330,7 +331,7 @@ def check_task_report(db, context, task, entry_id):
     if db.execute("""SELECT 1 FROM dispatches d JOIN workers w ON w.id=d.worker_id
                      WHERE d.context_id=? AND w.mode='edit' AND d.history_seq>=? LIMIT 1""",
                   (context, latest["seq"])).fetchone():
-        raise Error("conflict", "Have the child read next again before each edit")
+        raise Error("conflict", "Have the Task worker read next again before each edit")
 
 
 def reserve(db, args, prompt, parent_session=None):
@@ -372,7 +373,7 @@ def reserve(db, args, prompt, parent_session=None):
     if args.task_report is not None and args.task_next is None:
         raise Error("invalid", "--task-report requires --task-next")
     if mode == "edit" and task is not None and not args.task_report:
-        raise Error("invalid", "Have the Task child verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
+        raise Error("invalid", "Have the Task worker verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
     cwd, checkout = check_directory(project, path)
     if mode == "edit":
         check_editable(checkout)
@@ -396,6 +397,8 @@ def reserve(db, args, prompt, parent_session=None):
     if mode not in providers.ADAPTERS[name].REQUIRED:
         raise Error("unsupported", "%s does not support --mode %s. Choose from: %s" % (
             name, mode, ", ".join(providers.ADAPTERS[name].REQUIRED)))
+    if mode == "task" and not providers.ADAPTERS[name].task_server(cwd):
+        raise Error("unavailable", "Task workers need the meme-gtd MCP server registered in " + name)
     if mode not in info["modes"] or (worker_id and not info["resume"]):
         raise Error("unsupported", "CLI does not advertise required execution or permission flags")
     reconcile(db)

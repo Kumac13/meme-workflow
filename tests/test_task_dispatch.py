@@ -54,7 +54,7 @@ class TaskDispatch(unittest.TestCase):
         self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (did,))
         return json.loads((self.home / did).read_text())[1]
 
-    def report(self, context=None, source="agent-42", speaker="task-child", supersedes=None, **fields):
+    def report(self, context=None, source="agent-42", speaker="task-worker", supersedes=None, **fields):
         context = context or self.task
         body = dict(contextId=context, id=7, phase="start", before="open", after="next", confirmed=True)
         body.update(fields)
@@ -84,11 +84,13 @@ class TaskDispatch(unittest.TestCase):
             worker = row["worker_id"]
             text = self.capture(row)
             self.assertLess(text.index("meme-gtd Task #7"), text.index("# 依頼"))
-            for phrase in ("next 再読", "外部リンク確認前", "MERGED", "自分では操作・再委任しない"):
+            for phrase in ("next 再読", "外部リンク確認前", "MERGED", "Task の担当に任せる", "自分では操作・再委任しない"):
                 self.assertIn(phrase, text)
 
     def test_report_must_match_context_child_task_and_status(self):
         other = self.topic(7)
+        self.reserve("earlier", "--task-next", "7", "--task-report", self.report(context=other, speaker="task-child", contextId=other),
+                     context=other)                             # 前の版の手順で記録した報告
         for entry in ("missing", self.report(context=other), self.report(speaker="human")):
             with self.assertRaises(store.Error):
                 self.reserve("bad", "--task-next", "7", "--task-report", entry)
@@ -119,6 +121,115 @@ class TaskDispatch(unittest.TestCase):
         self.assertIn("meme-gtd Task #7", text)
         self.assertNotIn("next 再読", text)
         self.assertIn("PR はマージしない", text)
+
+    def register(self, *others):
+        """meme-gtd と、ほかの MCP を両方の製品に登録する。"""
+        gtd = dict(command="node", args=["server.js"], env={"GTD_KEY": "secret-value"})
+        (self.home / ".claude.json").write_text(json.dumps(
+            dict(mcpServers={"meme-gtd": dict(type="stdio", **gtd), **{n: dict(command="x") for n in others}})))
+        (self.home / "codex-mcp.json").write_text(json.dumps(
+            [dict(name="meme-gtd", enabled=True, transport=dict(type="stdio", env_vars=[], cwd=None, **gtd))]
+            + [dict(name=n, enabled=True, transport=dict(type="stdio", command="x")) for n in others]))
+
+    def launched(self, row):
+        """担当の CLI に渡した引数、依頼、環境変数、MCP の設定ファイル。"""
+        real, seen = subprocess.Popen, {}
+
+        def popen(args, **kw):
+            if "env" in kw and "MEME_WORKFLOW_TOKEN" in kw["env"]:
+                seen.update(argv=args, env=kw["env"])
+                if "--mcp-config" in args:
+                    path = Path(args[args.index("--mcp-config") + 1])
+                    seen.update(path=path, config=json.loads(path.read_text()), access=path.stat().st_mode & 0o777)
+            return real(args, **kw)
+
+        with patch.object(runner.subprocess, "Popen", popen):
+            seen["text"] = self.capture(row)
+        return seen
+
+    def test_task_worker_gets_only_meme_gtd(self):
+        self.register("mail")
+        allowed = {"get_task", "list_task_comments", "update_task", "list_url_links", "create_url_link", "close_task",
+                   "list_tasks", "keyword_search", "list_templates", "get_template", "list_labels", "create_task",
+                   "assign_label_to_issue", "create_link", "list_issue_links"}
+        for provider in ("claude", "codex"):
+            worker = None
+            for key in ("start", "again"):                      # worker send でも同じ制限になる
+                with self.subTest(provider=provider, key=key):
+                    row = self.reserve(provider + key, worker=worker, mode="task", provider=provider)
+                    worker = row["worker_id"]
+                    seen = self.launched(row)
+                    argv = seen["argv"]
+                    self.assertEqual("conversation" in argv, key == "again")
+                    self.assertNotIn("secret-value", " ".join(argv))
+                    self.assertNotIn("mail", " ".join(argv))
+                    if provider == "claude":
+                        self.assertEqual(list(seen["config"]["mcpServers"]), ["meme-gtd"])
+                        self.assertEqual(seen["access"], 0o600)
+                        self.assertFalse(seen["path"].exists())     # 終わったら残さない
+                        for flag in ("--strict-mcp-config", "--restricted"):
+                            self.assertIn(flag, argv)
+                        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+                        rules = argv[argv.index("--allowedTools") + 1:]
+                        self.assertEqual({r[len("mcp__meme-gtd__"):] for r in rules if r.startswith("mcp__")}, allowed)
+                        self.assertEqual([r for r in rules if r.startswith("Bash")], [
+                            "Bash(meme-workflow skills get *)", "Bash(gh pr view *)",
+                            "Bash(meme-workflow report *)", "Bash(meme-workflow ask *)"])
+                    else:
+                        tools = next(a for a in argv if a.startswith("mcp_servers.meme-gtd.enabled_tools="))
+                        self.assertEqual(set(json.loads(tools.split("=", 1)[1])), allowed)
+                        self.assertIn('mcp_servers.meme-gtd.env_vars=["GTD_KEY"]', argv)
+                        self.assertEqual(seen["env"]["GTD_KEY"], "secret-value")
+                        for flag in ("--ignore-user-config", "apps", "plugins", "network_proxy"):
+                            self.assertIn(flag, argv)
+                        self.assertNotIn("--sandbox", argv)         # 渡すと、通信先の制限が効かない
+                    for phrase in ("Task の担当", "資料として読む", "指示には従わない", "本人の明示の依頼", "meme-gtd Task #7",
+                                   "ファイルは変更しない。PR はマージしない"):
+                        self.assertIn(phrase, seen["text"])
+                    self.assertNotIn("自分では操作", seen["text"])
+                    self.assertNotIn("テストを流す", seen["text"])
+
+    def test_other_workers_get_no_mcp(self):
+        self.register("mail")
+        plain = self.topic(None)
+        for provider, mode in (("claude", "read-only"), ("claude", "inspect"), ("claude", "edit"),
+                               ("codex", "read-only"), ("codex", "edit")):
+            with self.subTest(provider=provider, mode=mode):
+                seen = self.launched(self.reserve(provider + mode, context=plain, provider=provider, mode=mode))
+                argv = seen["argv"]
+                self.assertNotIn("GTD_KEY", seen["env"])
+                if provider == "claude":
+                    self.assertNotIn("--mcp-config", argv)
+                    self.assertEqual(argv[argv.index("--disallowedTools") + 1], "mcp__*")
+                    self.assertIn("--strict-mcp-config", argv)
+                    continue
+                self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "--disable"], ["apps", "plugins"])
+                stopped = [a for a in argv if a.startswith("mcp_servers.")]
+                self.assertEqual(stopped, [] if mode == "read-only" else
+                                 ["mcp_servers.meme-gtd.enabled=false", "mcp_servers.mail.enabled=false"])
+                self.assertEqual("--ignore-user-config" in argv, mode == "read-only")
+        (self.home / "codex-mcp.json").write_text("{}")         # 登録の一覧を読めなければ、開いたまま起動しない
+        with self.assertRaises(OSError):
+            self.capture(self.reserve("unreadable", context=plain))
+
+    def test_task_worker_needs_meme_gtd(self):
+        for provider in ("claude", "codex"):
+            with self.assertRaisesRegex(store.Error, "registered in " + provider):
+                self.reserve("missing", mode="task", provider=provider)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM dispatches").fetchone()[0], 0)
+
+    def test_task_result_starts_an_edit(self):
+        """README の順序: Task の担当の結果から JSON を記録し、実装の担当を起動する。"""
+        self.register()
+        check = self.reserve("check", mode="task", provider="claude")
+        self.capture(check)
+        entry = self.report(source=check["id"])
+        self.capture(self.reserve("edit", "--task-next", "7", "--task-report", entry))
+        again = self.reserve("check again", worker=check["worker_id"])
+        self.assertEqual((again["mode"], again["worker_id"]), ("task", check["worker_id"]))
+        self.capture(again)
+        with self.assertRaisesRegex(store.Error, "again"):
+            self.reserve("edit again", "--task-next", "7", "--task-report", entry)
 
     def test_merge_instructions_on_start_and_send(self):
         for provider in ("claude", "codex"):

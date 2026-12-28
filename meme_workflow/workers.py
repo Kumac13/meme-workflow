@@ -95,7 +95,7 @@ def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
         # parents.provider が NULL の行は、前の版が書いた Claude Code の親。handoffs.thread が NULL の行は Claude Code
-        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title")),
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree")),
                                                   ("parents", ("provider",)), ("handoffs", ("thread",)))
                 for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
                 for c in columns if c not in have]
@@ -365,6 +365,8 @@ def reserve(db, args, prompt, parent_session=None):
         raise Error("invalid", "--task-report requires --task-next")
     if mode == "edit" and task is not None and not args.task_report:
         raise Error("invalid", "Have the Task child verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
+    from . import worktrees         # 消してある worktree なら、変更ごと戻してから使う
+    worktrees.bring_back(db, path)
     cwd, checkout = check_directory(project, path)
     if mode == "edit":
         check_editable(checkout)
@@ -391,7 +393,11 @@ def reserve(db, args, prompt, parent_session=None):
     if mode not in info["modes"] or (worker_id and not info["resume"]):
         raise Error("unsupported", "CLI does not advertise required execution or permission flags")
     reconcile(db)
-    with db:
+    # 片付け(worktrees.remove)と互いに守る。予約を書くまで、この worktree のロックを持つ。DB はロックの後に使う
+    with worktrees.checkout_lock(checkout), db:
+        if not Path(cwd).is_dir():
+            raise Error("busy", "The worktree was removed while starting. Try again", True)
+        worktree = worktrees.identity(checkout)
         db.execute("BEGIN IMMEDIATE")
         previous = existing()
         if previous:
@@ -415,10 +421,10 @@ def reserve(db, args, prompt, parent_session=None):
                           VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
-                      checkout,parent_session,title,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,'starting',
+                      checkout,parent_session,title,worktree,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting',
                       (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
                    (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
-                    headline(args.title, prompt), context))
+                    headline(args.title, prompt), worktree, context))
         store.emit(db, context, dispatch, "starting", "starting")
         return attempt(db, dispatch), True
 

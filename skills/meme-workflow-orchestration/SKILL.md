@@ -10,7 +10,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
 親が実行してよいのは次だけ。
 
 - `meme-workflow` のコマンド(project、context、worker、session handoff、doctor など。skills install は除く)
-- worktree の用意と始末: `git worktree add`、取り込みの `git merge --ff-only`、`git worktree remove`、`git branch -d`
+- worktree の用意と取り込み: `git worktree add`、`git merge --ff-only`
 - Note の記入(Edit と、そのための Read)
 
 それ以外は担当に渡す: ファイルを開く・探す、git diff / log / status、テスト、集計のスクリプト、push、PR の作成と merge、skills install など。
@@ -103,8 +103,8 @@ Task の有無を問わず、新規・既存 PR とも次の順で進める。�
 
 2. edit の担当を、その worktree を `--cwd` にして動かす。実装中の変更を調べる read-only / inspect も、同じ worktree で動かす。
 3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が報告を Note と照らす。ローカルだけで取り込む場合は本体で `git merge --ff-only 名前`。
-4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push 以降はその worktree の edit の担当に続けて頼む。PR はローカルで先に取り込まず「PR マージ前の確認」に従い、マージ後の同期まで worktree を残す。
-5. 取り込んだら `git worktree remove` と `git branch -d` で片付ける。拒まれたら、強制せずユーザに伝える。
+4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push 以降はその worktree の edit の担当に続けて頼む。PR はローカルで先に取り込まず「PR マージ前の確認」に従う。
+5. worktree は片付けない。使ったセッションが全部終わると、未保存の変更を保存してから自動で消える(担当の終了では消えない)。取り込み済みと確かめられたブランチも消え、ほかのブランチと PR は残る。セッションを再開するか、その場所で担当を動かすと、変更ごと戻る。手で消さず、ユーザに知らせたり頼んだりしない。
 
 ## server
 

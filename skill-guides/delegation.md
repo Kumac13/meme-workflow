@@ -68,10 +68,14 @@ worktree でサーバーを起動しない(確認用も、コマンドの直接�
 1. 担当が worktree で本体のブランチに rebase し、衝突を直して、テスト全体を1回通し、結果を報告する。
 2. 親が報告を Note と照らす。確かめ方は verification に従う。
 3. ローカルだけで取り込む場合は親が本体で `git merge --ff-only 名前`。できなければ本体が進んでいるので、1 に戻る。PR の場合は下記の手順で取り込む。
-4. 親が `git worktree remove` と `git branch -d` で片付ける。未コミットの変更や取り込んでいない commit があって拒まれたら、強制せず、ユーザに伝える。
+4. worktree は片付けない。使ったセッションが全部終わると、裏で自動で消える(担当の終了では消えない)。手で消さず、ユーザに知らせたり頼んだりしない。
+   - 未コミット・未追跡の変更と `.env` などの無視ファイルは、保存してから消す。作り直せるもの(`.venv`、`node_modules`、キャッシュ)は保存しない。
+   - 取り込み済みと確かめられたブランチは消える。ほかのブランチと PR は残る。
+   - セッションを再開するか、その場所を `--cwd` にした `worker start`、前の担当への `worker send` をすると、同じ場所に変更ごと戻る。`git worktree add` で作り直さない。
+   - プロセスが中を使っているなどで消せなければ、裏でやり直す。
 
 commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。
-push、PR の作成と merge、skills install は、片付ける前にその worktree の edit の担当に渡す。PR で取り込むときは上の「PR マージ前の確認」を経て、worktree の edit の担当が merge と `git fetch` まで行い、親が本体で `git merge --ff-only origin/本体のブランチ` を実行してから片付ける。
+push、PR の作成と merge、skills install は、その worktree の edit の担当に渡す。PR で取り込むときは上の「PR マージ前の確認」を経て、worktree の edit の担当が merge と `git fetch` まで行い、親が本体で `git merge --ff-only origin/本体のブランチ` を実行する。
 
 ## 渡した後
 

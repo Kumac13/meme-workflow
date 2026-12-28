@@ -85,7 +85,7 @@ def send(db, session_id):
             told = notice.parse(row["notified"])
             # 送る前に印を付ける。途中で落ちても、二重には送らない
             if told.untold and told.sent < notice.SENDS and mark(db, row, notice.posted(told.sent + 1, start, path)):
-                lines.append(notice.message(row["title"], row["state"], row["id"]))
+                lines.append(notice.message(row["title"], row["state"], row["id"], row["fixing"]))
         if not lines:
             return
         try:

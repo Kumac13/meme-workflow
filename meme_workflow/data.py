@@ -741,24 +741,41 @@ def load_projects(path=None):
     return projects, warnings
 
 
-def main_checkout(checkout) -> str:
-    """checkout がリンク worktree なら、本体の checkout のパス。違えば空。
+def common_dir(checkout):
+    """checkout がリンク worktree なら、本体の側の git の置き場。違えば None。
 
     リンク worktree の .git は、本体の側の置き場を指すファイルで、その置き場に commondir がある。
     """
     try:
         text = (Path(checkout) / ".git").read_text(encoding="utf-8", errors="replace")
         folder = Path(checkout) / text.partition("gitdir:")[2].strip()
-        common = Path(os.path.realpath(folder / (folder / "commondir").read_text(encoding="utf-8").strip()))
+        return Path(os.path.realpath(folder / (folder / "commondir").read_text(encoding="utf-8").strip()))
     except (OSError, ValueError):
-        return ""
-    return str(common.parent if common.name == ".git" else common)
+        return None
+
+
+def main_checkout(checkout) -> str:
+    """checkout がリンク worktree なら、本体の checkout のパス。違えば空。"""
+    common = common_dir(checkout)
+    return "" if common is None else str(common.parent if common.name == ".git" else common)
+
+
+def is_bare(common) -> bool:
+    """git の置き場 common が bare で、本体の checkout が無いか。"""
+    for name in ("config", "config.worktree"):      # extensions.worktreeConfig を使うと、後のほうに書かれる
+        try:
+            if re.search(r"^\s*bare\s*=\s*true\s*$", (common / name).read_text(encoding="utf-8", errors="replace"), re.M | re.I):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def server_refusal(folder: str) -> str:
-    """folder で server を動かせない理由。リンク worktree の中でなければ空。"""
+    """folder で server を動かせない理由。リンク worktree の中でなければ空。本体の checkout が無い構成でも、断らない。"""
     path = Path(os.path.realpath(folder))
-    main = next(filter(None, map(main_checkout, (path, *path.parents))), "")
+    top = next((p for p in (path, *path.parents) if common_dir(p)), None)
+    main = main_checkout(top) if top and not is_bare(common_dir(top)) else ""
     return main and "Servers do not run in a worktree (%s). Use the main checkout: %s" % (folder, main)
 
 

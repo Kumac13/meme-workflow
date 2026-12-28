@@ -3,10 +3,11 @@
 消す前に、git だけでは戻せないものを状態の保存先(worktrees/ID)へ写す。
   files/  変更・未追跡・ignored のファイル(中身を見て作り直せると分かるもの、__pycache__ や venv などは除く)
   git/    worktree の側の git の置き場(index、rebase や merge の途中の状態、reflog)
-index にしか無い内容と、ブランチに無い commit は、refs/meme-workflow/saved/ID に残す。
+HEAD の commit と、index にしか無い内容は、refs/meme-workflow/saved/ID に残す。後でブランチが消されても戻せる。
 
-手順は、保存 → 隣の名前へ移す → 保存したものと同じかをもう一度確かめる → 消す。移した後は、パスを使う書き込みが入らない。
-同じでなければ元の名前に戻して残す。途中で落ちたら、次に recover が片付ける。
+手順は、保存 → 隣の名前へ移す → 使っているプロセスが無く、保存したものと同じかを、もう一度確かめる → 消す。
+移した後はパスを使う書き込みが入らず、中を作業フォルダにしているか、ファイルを開いているプロセスは確かめで見つかる。
+使われているか、同じでなければ、元の名前に戻して残す。途中で落ちたら、次に recover が片付ける。
 ブランチと PR は残す。
 
 担当の起動・再開とは、worktree ごとのロック(checkout_lock)で互いに守る。取る順は「worktree のロック → DB」だけ。
@@ -27,15 +28,17 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import store
+from . import codex_threads, data, store
+from .shells import tmux
 from .store import Error
 
-# mark は identity の値、gitdir は worktree の側の git の置き場、ref は残した commit の参照(無ければ空)。
+# mark は identity の値、gitdir は worktree の側の git の置き場、ref は残した commit の参照(保存を確かめるまでは空)。
 # state は saving(まだ消してよいと確かめていない)か removed(保存を確かめた)。戻したら行を消す
 SCHEMA = """CREATE TABLE IF NOT EXISTS worktree_saves(
     id TEXT PRIMARY KEY, path TEXT NOT NULL, main TEXT NOT NULL, gitdir TEXT NOT NULL, mark TEXT NOT NULL,
     ref TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)"""
 LOCK_WAIT = 60.0        # 担当の起動が worktree のロックを待つ上限(秒)
+STARTING = 600          # 引き継いだセッションが始まるのを待つ時間(秒)。過ぎて、記録もペインも無ければ、始まらなかったとみなす
 RESTORED = "meme-workflow-restored"     # 戻した worktree の git の置き場に書く、保存の ID
 # git の置き場のうち、写さないもの。worktree を作ると git が書く
 OWN = {"gitdir", "commondir", "locked", RESTORED}
@@ -167,10 +170,12 @@ def users_of(out, top) -> list:
 # ---------- いまの中身 ----------
 
 def stamp(path):
-    """ファイル1つの印。中身が同じなら同じ。ソケットなど、写せないものは None。"""
+    """ファイル1つか、空のフォルダの印。中身が同じなら同じ。ソケットなど、写せないものは None。"""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode):
         return ["link", os.readlink(path)]
+    if stat.S_ISDIR(st.st_mode):
+        return ["dir", stat.S_IMODE(st.st_mode)]
     if not stat.S_ISREG(st.st_mode):
         return None
     digest = hashlib.sha256()
@@ -195,6 +200,21 @@ def under(top, name, skip=()) -> list:
         links = [d for d in dirs if os.path.islink(os.path.join(root, d))]
         dirs[:] = [d for d in dirs if d not in links and path[d] not in skip]
         found += [path[entry] for entry in files + links if path[entry] not in skip]
+    return found
+
+
+def empties(top, skip) -> list:
+    """空のフォルダの、top からの相対パス。git は知らせない。写せない種類のもの(ソケット、FIFO など)があれば Stay。"""
+    found = []
+    for root, dirs, files in walk(top):
+        at = os.path.relpath(root, top)
+        dirs[:] = [d for d in dirs if os.path.normpath(os.path.join(at, d)) not in skip]
+        if not dirs and not files and at != ".":
+            found.append(at)
+        for name in files:
+            mode = os.lstat(os.path.join(root, name)).st_mode
+            if not stat.S_ISREG(mode) and not stat.S_ISLNK(mode):
+                raise Stay("Cannot save this kind of file: " + os.path.join(root, name))
     return found
 
 
@@ -236,7 +256,7 @@ def present(top, name) -> bool:
 
 
 def look(top, gitdir) -> dict:
-    """worktree のいまの姿。head、branch、保存するファイル(files)、消えているファイル(gone)、git の置き場のファイル(git)。
+    """worktree のいまの姿。head、branch、保存するファイルと空のフォルダ(files)、消えているファイル(gone)、git の置き場のファイル(git)。
 
     git の管理するファイルに変更があれば changed が真。worktree も index も変えない。
     """
@@ -273,6 +293,7 @@ def look(top, gitdir) -> dict:
     gone = sorted(set(changed) - names)
     for name in extra:
         names.update(under(top, name, skip) if name.endswith("/") else [name])
+    names.update(empties(top, skip))
     return dict(head=need(top, "rev-parse", "--verify", "HEAD").strip(),
                 branch=run(top, "symbolic-ref", "--quiet", "HEAD").stdout.strip(), changed=bool(changed), gone=gone,
                 files=stamps(top, names), git=stamps(gitdir, [n for n in under(gitdir, "") if n not in OWN]))
@@ -288,6 +309,10 @@ def copy(source, target, files) -> None:
     for name, mark in files.items():
         to = os.path.join(target, name)
         os.makedirs(os.path.dirname(to), exist_ok=True)
+        if mark[0] == "dir":
+            os.makedirs(to, exist_ok=True)
+            os.chmod(to, mark[1])
+            continue
         if os.path.lexists(to):
             os.unlink(to)
         if mark[0] == "link":
@@ -300,7 +325,7 @@ def copy(source, target, files) -> None:
 
 
 def pin(top, gitdir, now, key) -> str:
-    """index にしか無い内容と、ブランチに無い commit を、参照を付けて残す。要らなければ空。"""
+    """HEAD の commit に参照を付けて残す。index にしか無い内容や途中の状態があれば、それを入れた commit に付ける。"""
     heads = [now["head"]]
     for name in now["git"]:
         # rebase や merge の途中の commit と、git が自動で退避した変更
@@ -310,8 +335,6 @@ def pin(top, gitdir, now, key) -> str:
             heads += [sha for sha in re.findall(r"^[0-9a-f]{40,64}\b", text, re.M)
                       if not run(top, "cat-file", "-e", sha + "^{commit}").returncode]
     staged = run(top, "diff", "--cached", "--quiet", "--ignore-submodules=none", "HEAD").returncode
-    if not staged and now["branch"] and len(set(heads)) == 1:
-        return ""
     commit = now["head"]
     if staged or len(set(heads)) > 1:
         with tempfile.TemporaryDirectory(dir=store.state_dir()) as scratch:
@@ -351,8 +374,31 @@ def history(db, top, mark) -> list:
                                 else bool(born) and int(r["at"]) >= int(float(born)))]
 
 
-def sessions(rows) -> set:
-    return {r["parent_session"] for r in rows if r["parent_session"]}
+def sessions(db, rows) -> set:
+    """担当を動かしたセッションと、そこから引き継いだセッション(session handoff、f、R)。引き継ぎの引き継ぎも含む。"""
+    found = {r["parent_session"] for r in rows if r["parent_session"]}
+    links = db.execute("SELECT id,source,thread,pane,launched FROM handoffs WHERE source IS NOT NULL AND state<>'failed'").fetchall()
+    while found:
+        after = [r for r in links if r["source"] in found]
+        if not after:
+            break
+        links = [r for r in links if r not in after]
+        found |= {sid for sid in (successor(db, r) for r in after) if sid}
+    return found
+
+
+def successor(db, row) -> str:
+    """引き継いだセッションの ID。始まらなかったものは空。始まったか分からなければ、終わりを確かめられない値にして、消させない。"""
+    sid, pane = row["id"] if row["thread"] is None else row["thread"], row["pane"] or ""
+    if not sid and pane:
+        sid = codex_threads.in_pane(pane)           # Codex の会話の ID は、起動した後で分かる
+        if sid:
+            db.execute("UPDATE handoffs SET thread=? WHERE id=?", (sid, row["id"]))
+    if sid and (row["thread"] is not None or data.known_closed(sid) or sid in data.load_live_sessions()):
+        return sid
+    waiting = time.time() - row["launched"] < STARTING or (
+        pane and tmux("display-message", "-p", "-t", pane, "#{pane_id}").strip() == pane)
+    return sid or "starting in " + pane if waiting else ""
 
 
 # ---------- 消す ----------
@@ -382,19 +428,26 @@ def delete(folder) -> None:
 def check(db, top, finished):
     """消してよいかを調べ、(印, 担当の試行, 本体のフォルダ) を返す。消せなければ Stay。
 
-    finished は、セッションの並びが全部終わっているかを、いま調べ直して答える。
+    finished は、セッションの並びが全部終わり、top の中で開いている会話も無いかを、いま調べ直して答える。
     """
     mark = identity(top)
     if mark is None:
         raise Stay("Not a linked worktree, or git could not read it")
     rows = history(db, top, mark)
-    if not any(r["mode"] == "edit" for r in rows) or not sessions(rows):
+    if not any(r["mode"] == "edit" for r in rows) or not any(r["parent_session"] for r in rows):
         raise Stay("No worker of a known session ran in this worktree")
     from .workers import ACTIVE
     if any(r["state"] in ACTIVE for r in rows):
         raise Stay("A worker is running")
-    if not finished(sessions(rows)):
-        raise Stay("A session that uses it is open")
+    if not finished(sessions(db, rows), top):
+        raise Stay("A session that uses it is open, or could not be checked")
+    projects, warnings = data.load_projects()
+    if warnings and not projects:
+        raise Stay("Could not read the registered projects")
+    for project in projects:
+        for folder in (project.root, *(data.resolve_subdir(project.root, s) for s in project.subdirs)):
+            if inside(os.path.realpath(folder), top):
+                raise Stay('It is a folder of project "%s"' % project.name)
     entries = listed(top)
     entry = next((e for e in entries[1:] if os.path.realpath(e["worktree"]) == top), None)
     if entry is None:
@@ -415,9 +468,11 @@ def remove(db, top, finished) -> None:
         mark, rows, main = check(db, top, finished)
         gitdir = need(top, "rev-parse", "--absolute-git-dir").strip()
         now = look(top, gitdir)
-        using = opened(top)
-        if using:
-            raise Stay("Processes are using it: " + "; ".join(using[:5]))
+        unused(top)
+        size = sum(os.lstat(os.path.join(base, name)).st_size
+                   for base, names in ((top, now["files"]), (gitdir, now["git"])) for name in names)
+        if size > shutil.disk_usage(store.state_dir()).free:
+            raise Stay("Not enough free space to save %d bytes" % size)
         key = str(uuid.uuid4())
         folder, hidden = folder_of(key), beside(top, key, "removing")
         db.execute("INSERT INTO worktree_saves(id,path,main,gitdir,mark,state) VALUES(?,?,?,?,?,'saving')",
@@ -429,9 +484,10 @@ def remove(db, top, finished) -> None:
             Path(folder, "state.json").write_text(json.dumps(now))
             ref = pin(top, gitdir, now, key)
             os.sync()                       # 保存がディスクに届いてから消す
-            if not finished(sessions(rows)):
+            if not finished(sessions(db, rows), top):
                 raise Stay("A session was opened again")
             os.rename(top, hidden)
+            unused(hidden)                  # 保存している間に中で始まったもの。相対パスや開いたファイルへの書き込みは、移した後も届く
             again = look(hidden, gitdir)
             if again != now:
                 raise Stay("It changed while it was being saved")
@@ -446,6 +502,12 @@ def remove(db, top, finished) -> None:
         finish(db.execute("SELECT * FROM worktree_saves WHERE id=?", (key,)).fetchone())
 
 
+def unused(top) -> None:
+    using = opened(top)
+    if using:
+        raise Stay("Processes are using it: " + "; ".join(using[:5]))
+
+
 def undo(db, row) -> None:
     """消してよいと確かめる前にやめた分を、元に戻す。"""
     hidden = beside(row["path"], row["id"], "removing")
@@ -453,6 +515,7 @@ def undo(db, row) -> None:
         if os.path.lexists(row["path"]):
             raise Stay("%s and %s both exist" % (row["path"], hidden))
         os.rename(hidden, row["path"])
+    delete(folder_of(row["id"]))        # 先に空きを戻す。容量不足でやめたときは、DB にも書けない
     forget(db, row)
 
 
@@ -526,7 +589,7 @@ def build(row) -> None:
         tip = run(main, "rev-parse", "--verify", "--quiet", branch).stdout.strip()
         if not tip:
             need(main, "update-ref", branch, head, "")
-        elif tip != head and (now["changed"] or row["ref"]):
+        elif tip != head and (now["changed"] or need(main, "rev-parse", row["ref"]).strip() != head):
             branch = ""                     # 消した後にブランチが進んだ。変更は、元の commit の上に戻す
         elif tip != head:
             head = tip
@@ -566,7 +629,7 @@ def discard(main, making) -> None:
 
 
 def bring_back(db, path) -> None:
-    """path を含む worktree を消してあれば、戻す。担当を動かす前に呼ぶ。"""
+    """path を含む worktree を消してあれば、戻す。担当か会話をそこで動かす前に呼ぶ。"""
     path = os.path.realpath(os.path.expanduser(path))
     for row in db.execute("SELECT * FROM worktree_saves ORDER BY rowid DESC").fetchall():
         if inside(path, row["path"]) and not os.path.lexists(row["path"]):

@@ -4,12 +4,13 @@ import os
 from argparse import Namespace
 from contextlib import closing
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from meme_workflow import conflicts, data, store, watch, workers, worktrees
+from meme_workflow import conflicts, data, handoffs, store, tui, watch, workers, worktrees
 
 A, B = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 CODEX = "01999999-1111-7111-8111-111111111111"
@@ -64,12 +65,13 @@ class Case(unittest.TestCase):
                            parent_session,worktree) VALUES(?,?,'c',?,'x','x',0,'succeeded',?,?,?)""",
                         ("d%d" % n, "w%d" % n, "r%d" % n, top, session, worktrees.identity(top) if marked else None))
 
-    def open(self, *sids):
+    def open(self, *sids, cwd=None):
         """稼働中の一覧にあるセッションを、sids だけにする。"""
         for path in (self.home / "sessions").iterdir():
             path.unlink()
         for sid in sids:
-            (self.home / "sessions" / (sid[:4] + ".json")).write_text(json.dumps(dict(sessionId=sid, pid=os.getpid())))
+            (self.home / "sessions" / (sid[:4] + ".json")).write_text(json.dumps(
+                dict(sessionId=sid, pid=os.getpid(), cwd=str(cwd or self.home))))
 
     def passes(self, count=2, keeper=None):
         keeper = keeper or watch.Keeper()
@@ -100,9 +102,10 @@ class Cleaning(Case):
         (self.top / "session-notes").symlink_to(self.home / "session-notes")     # 末尾が / の .gitignore は、リンクに効かない
         (self.top / "__pycache__").mkdir()
         (self.top / "__pycache__/x.pyc").write_text("x")
+        (self.top / "data/空").mkdir(parents=True)      # git は、空のフォルダを知らせない
 
         def shape():
-            names = [n for n in worktrees.under(str(self.top), "") if n != ".git" and "__pycache__" not in n]
+            names = [n for n in worktrees.under(str(self.top), "") if n != ".git" and "__pycache__" not in n] + ["data/空"]
             return (worktrees.stamps(str(self.top), names), self.git(self.top, "status", "--porcelain"),
                     self.git(self.top, "ls-files", "-v", "--stage"), self.git(self.top, "symbolic-ref", "HEAD"))
         before = shape()
@@ -193,6 +196,90 @@ class Cleaning(Case):
         self.open(A)
         self.passes(1)
         self.assertEqual((self.git(self.top, "rev-parse", "HEAD"), self.git(self.top, "branch", "--show-current")), (head, "fix"))
+
+    def stays(self, reason, keeper=None):
+        self.passes(2, keeper)
+        self.assertTrue(self.top.exists(), self.log())
+        self.assertIn(reason, self.log())
+        self.assertEqual(worktrees.saves(self.db), [])
+        folder = store.state_dir() / "worktrees"
+        self.assertEqual(list(folder.iterdir()) if folder.exists() else [], [])
+
+    def test_process_started_while_saving_keeps_the_worktree(self):
+        self.worker(A)
+        (self.top / "f").write_text("2\n")
+        self.opened.side_effect = lambda top: [] if top == str(self.top) else ["1 sh: x"]
+        self.stays("Processes are using it: 1 sh: x")
+        self.assertEqual((self.top / "f").read_text(), "2\n")
+
+    def test_what_cannot_be_saved_keeps_the_worktree(self):
+        self.worker(A)
+        (self.top / "f").write_text("2\n")
+        with patch.object(worktrees.shutil, "disk_usage", return_value=Namespace(free=1)):
+            self.stays("Not enough free space")
+        with patch.object(worktrees, "pin", side_effect=OSError("No space left")):
+            self.stays("No space left")                 # 途中まで写したものを残さない
+        os.mkfifo(self.top / "pipe")
+        self.stays("Cannot save this kind of file")
+
+    def test_registered_project_folder_stays(self):
+        self.worker(A)
+        (self.top / "sub").mkdir()
+        (self.home / "projects.json").write_text(json.dumps(dict(projects=[dict(name="tree", root=str(self.top / "sub"))])))
+        self.stays('It is a folder of project "tree"')
+
+    def test_conversations_without_a_worker_count_as_users(self):
+        self.worker(A)
+        self.open(B, cwd=self.top / "sub")              # 担当を動かしていない会話が、中で開いている
+        self.stays("A session that uses it is open")
+        handoffs.follow(self.db, A, B, str(self.home), "%1", False)     # R で入れ替えた会話が、パスで触っている
+        self.open(B)
+        keeper = self.passes(3)
+        self.assertTrue(self.top.exists() and keeper.busy)
+        self.open()
+        handoffs.follow(self.db, B, "x", str(self.home), "%2", True)    # その先の Codex。会話の ID がまだ分からない
+        with patch.object(worktrees.codex_threads, "in_pane", return_value=""):
+            keeper = self.passes(3)
+        self.assertTrue(self.top.exists() and keeper.busy)
+        (self.home / "codex").mkdir()
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT)")
+            db.execute("INSERT INTO threads VALUES(?,?)", (CODEX, str(self.home)))
+        with patch.object(worktrees.codex_threads, "in_pane", return_value=CODEX), \
+                patch.object(watch.codex_threads, "lock_owners", return_value=({}, set(), set(), set(), {})):
+            self.passes()
+        self.assertFalse(self.top.exists(), self.log())
+
+    def test_open_codex_conversation_in_it(self):
+        self.worker(A)
+        locks = self.home / "codex/thread-writer-locks"
+        locks.mkdir(parents=True)
+        (locks / (CODEX + ".lock")).touch()
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT)")
+        with patch.object(watch.codex_threads, "lock_owners", return_value=({}, set(), set(), {CODEX}, {})):
+            self.stays("could not be checked")          # 最初の発言の前で、場所が分からない
+            for cwd, vacant in ((self.top, False), (self.home, True)):
+                with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+                    db.execute("DELETE FROM threads")
+                    db.execute("INSERT INTO threads VALUES(?,?)", (CODEX, str(cwd)))
+                self.assertIs(watch.finished([A], str(self.top)), vacant)
+
+    def test_restores_after_the_branch_is_deleted(self):
+        self.worker(A)
+        (self.top / "f").write_text("a\n")
+        self.commit(self.top)
+        (self.top / "f").write_text("b\n")
+        head = self.git(self.top, "rev-parse", "HEAD")
+        self.passes()
+        self.assertFalse(self.top.exists(), self.log())
+        self.git(self.repo, "branch", "-D", "fix")
+        self.git(self.repo, "reflog", "expire", "--expire=now", "--all")
+        self.git(self.repo, "gc", "-q", "--prune=now")
+        screen = Namespace(message="")                  # 中で動いていた会話を r で開き直す前
+        self.assertTrue(tui.Screen.bring_back(screen, str(self.top)), screen.message)
+        self.assertEqual((self.git(self.top, "rev-parse", "HEAD"), self.git(self.top, "branch", "--show-current"),
+                          (self.top / "f").read_text()), (head, "fix", "b\n"))
 
     def test_starting_a_worker_restores_the_worktree(self):
         """予約だけを確かめる。担当は起動しない。"""

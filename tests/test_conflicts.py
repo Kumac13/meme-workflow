@@ -107,6 +107,95 @@ class Conflicts(unittest.TestCase):
         """次の発言のときに hook が渡す文。"""
         return notice.take(self.db, sid, "x")
 
+    def fix(self, name, sid, state="succeeded", about=None):
+        """知らせの全文を渡して、name の担当に直させる。about は、依頼に入れる文(省けば最後の知らせ)。"""
+        did = "fix-%d" % self.db.execute("SELECT count(*) FROM dispatches").fetchone()[0]
+        self.db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,history_seq,state,checkout,
+                           parent_session,title) VALUES(?,?,'c',?,'d',?,0,?,?,?,'直す')""",
+                        (did, name, did, about or self.notices()[-1]["body"], state, str(self.home / name), sid))
+        return did
+
+    def test_fixing_worker_is_not_reported_to_the_user(self):
+        self.work("a", ONE, "a\n")
+        self.work("b", TWO, "b\n")
+        self.land("a")
+        self.sweep()
+        self.told(TWO)
+        for state in ("succeeded", "waiting_input", "failed"):
+            did = self.fix("b", TWO, state)
+            text = self.told(TWO)
+            self.assertIn("ユーザに知らせず聞かず", text)
+            self.assertNotIn("ユーザに報告してください", text)
+            self.assertTrue(text.endswith("worker result " + did))
+        self.fix("b", TWO, about="別の作業")
+        self.assertIn("ユーザに報告してください", self.told(TWO))
+
+    def test_closed_before_fixing_is_handed_over(self):
+        self.work("a", ONE, "a\n")
+        b = self.work("b", TWO, "b\n")
+        self.land("a")
+        self.assertEqual(self.sweep(), [TWO])
+        self.told(TWO)
+        self.live = set()
+        self.assertEqual(self.sweep(), [])                              # 誰も居ない間に終わったと分かる
+        self.live = {TWO}
+        self.assertEqual(self.sweep(), [TWO])                           # 開き直せば、もう一度
+        self.told(TWO)
+        self.live = {ONE}
+        did = self.fix("b", TWO, "running")
+        self.assertEqual(self.sweep(), [])                              # 直す担当がまだ動いている
+        self.db.execute("UPDATE dispatches SET state='failed' WHERE id=?", (did,))
+        self.assertEqual(self.sweep(), [ONE])
+        text = self.told(ONE)
+        self.assertIn("この PR の動作確認もマージの可否も、ユーザに聞かない", text)
+        self.assertEqual((self.sweep(), [r["session"] for r in self.notices()]), ([], [ONE]))
+        self.fix("b", ONE)
+        self.git(b, "merge", "-q", "-s", "ours", "-m", "fix", "origin/main")
+        self.live = set()
+        self.told(ONE), self.told(TWO)                                  # 直す担当の結果の知らせ
+        self.assertEqual(self.sweep(), [])
+        self.live = {ONE, TWO}
+        self.assertEqual((self.sweep(), self.told(ONE), self.told(TWO)), ([], "", ""))      # 直した後は、誰にも知らせない
+
+    def test_commits_before_the_fix_are_not_counted(self):
+        self.work("a", ONE, "a\n")
+        b = self.work("b", TWO, "b\n")
+        self.land("a")
+        self.sweep()
+        self.told(TWO)
+        other = self.fix("b", TWO, "running", about="前からの作業")
+        self.commit(b, "f", "途中\n")
+        self.assertEqual(self.sweep(), [])
+        self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (other,))
+        self.assertEqual((self.sweep(), len(self.notices())), ([], 1))
+        self.fix("b", TWO)
+        self.commit(b, "f", "直したつもり\n")
+        self.assertEqual((self.sweep(), self.notices()[-1]["tries"]), ([TWO], 2))
+
+    def test_pull_request_created_after_the_push_is_found(self):
+        self.work("a", ONE, "a\n")
+        self.work("b", TWO, "b\n")
+        self.git(self.repo, "push", "-q", "origin", "b")
+        self.land("a")
+        self.open = {"a"}
+        self.assertEqual((self.sweep(), self.sweep(), self.asked), ([], [], 1))
+        self.open = {"a", "b"}
+        self.assertEqual((self.sweep(), self.asked), ([], 1))           # 5分たつまでは調べない
+        with patch.object(conflicts, "PULLS_EVERY", 0):
+            self.assertEqual(self.sweep(), [TWO])
+            self.told(TWO)
+            self.open = {"a"}                                           # 閉じて、開き直す
+            conflicts._pulls.clear()
+            self.assertEqual(self.sweep(), [])
+            self.open = {"a", "b"}
+            self.assertEqual((self.sweep(), len(self.notices())), ([TWO], 1))
+
+    def test_unpushed_commits_on_the_local_main_do_not_count(self):
+        self.work("a", ONE, "a\n")
+        self.work("b", TWO, "b\n")
+        self.commit(self.repo, "f", "まだ push していない\n")
+        self.assertEqual((self.sweep(), self.notices()), ([], []))
+
     def test_remaining_session_is_told_once(self):
         self.work("a", ONE, "a\n")
         b = self.work("b", TWO, "b\n")
@@ -131,6 +220,7 @@ class Conflicts(unittest.TestCase):
 
         # 直したつもりでまだぶつかっていれば、もう1回だけ。別の変更とぶつかれば、新しく数える
         for count, sessions in ((2, [TWO]), (2, [])):
+            self.fix("b", TWO)
             self.commit(b, "f", "b%d%s\n" % (count, sessions))
             self.assertEqual(self.sweep(), sessions)
             self.assertEqual([r["tries"] for r in self.notices()], [1, 2])

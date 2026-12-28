@@ -27,13 +27,15 @@ SENDS = 3               # 1つの知らせを送る回数の上限
 AT_ONCE = 10            # hook が1度に渡す知らせの数
 UNREAD = "coalesce(notified,'') NOT IN ('sent','hook','read')"
 # unknown は、tmux の応答が一時的に無いだけのことがある。しばらく続いたときだけ伝える
-SELECT = """SELECT d.id, d.state, d.notified, coalesce(d.title, c.title) AS title FROM dispatches d
+SELECT = """SELECT d.id, d.state, d.notified, coalesce(d.title, c.title) AS title, 0 AS fixing FROM dispatches d
             JOIN contexts c ON c.id=d.context_id WHERE d.parent_session=? AND """ + UNREAD + """
              AND (d.state IN ('succeeded','waiting_input','failed','cancelled','interrupted')
                   OR (d.state='unknown' AND d.updated_at<=datetime('now','-15 seconds')))
             ORDER BY d.updated_at, d.rowid"""
+# fixing は、衝突を直す担当か。依頼に、渡した知らせの衝突 ID が入っている
+FIXING = "EXISTS(SELECT 1 FROM conflict_notices n WHERE instr(d.prompt,n.id)) AS fixing"
 # title に、伝える文がそのまま入っている
-CONFLICTS = """SELECT id, state, notified, body AS title FROM conflict_notices
+CONFLICTS = """SELECT id, state, notified, body AS title, 0 AS fixing FROM conflict_notices
                WHERE session=? AND state='conflict' AND """ + UNREAD + " ORDER BY rowid"
 # 操作(コマンド、シェル、ファイルの参照)や、封筒の終わりと読まれうる文字
 _KEYS = str.maketrans({"/": "／", "!": "！", "@": "＠", "#": "＃", "\\": "＼", "`": "｀", "$": "＄", "<": "＜", ">": "＞"})
@@ -80,10 +82,10 @@ def plain(text):
 
 def rows(db, session_id):
     """この会話に、まだ伝わっていない知らせ。衝突の表は、新しい版が DB を開くまで無い。"""
-    found = db.execute(SELECT, (session_id,)).fetchall()
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='conflict_notices'").fetchone():
-        found += db.execute(CONFLICTS, (session_id,)).fetchall()
-    return found
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='conflict_notices'").fetchone():
+        return db.execute(SELECT, (session_id,)).fetchall()
+    return (db.execute(SELECT.replace("0 AS fixing", FIXING), (session_id,)).fetchall()
+            + db.execute(CONFLICTS, (session_id,)).fetchall())
 
 
 def table(state):
@@ -95,9 +97,12 @@ def sign(state, key):
     return key if state == "conflict" else "worker result " + key
 
 
-def message(title, state, dispatch):
+def message(title, state, dispatch, fixing=False):
     if state == "conflict":
         return title
+    if fixing:
+        return ("[meme-workflow] 担当「%s」%s。衝突を直す作業なので、ユーザに知らせず聞かず、次のコマンドを実行して結果を確かめてください: "
+                "meme-workflow worker result %s" % (label(title), WORDS[state], dispatch))
     return "[meme-workflow] 担当「%s」%s。次のコマンドを実行して結果を確かめ、ユーザに報告してください: meme-workflow worker result %s" % (
         label(title), WORDS[state], dispatch)
 
@@ -117,13 +122,13 @@ def take(db, session_id, prompt, path=""):
         return ""                   # 書き込みのロックを取らずに済ませる
     db.execute("BEGIN IMMEDIATE")
     lines = []
-    for dispatch, state, notified, title in rows(db, session_id):
+    for dispatch, state, notified, title, fixing in rows(db, session_id):
         arrived, told = sign(state, dispatch) in prompt, parse(notified)
         if not arrived and (len(lines) == AT_ONCE or not (told.untold or told.path != path)):
             continue
         db.execute("UPDATE %s SET notified=? WHERE id=?" % table(state), ("sent" if arrived else "hook", dispatch))
         if not arrived:
-            lines.append(message(title, state, dispatch))
+            lines.append(message(title, state, dispatch, fixing))
     db.execute("COMMIT")
     return "\n".join(lines)
 
@@ -131,5 +136,5 @@ def take(db, session_id, prompt, path=""):
 def take_conflicts(db, session_id):
     """衝突の知らせだけを渡し、読んだと記録する。Codex の親が worker wait / result を実行したときに使う。"""
     found = db.execute(CONFLICTS, (session_id,)).fetchall()
-    return [title for key, _, notified, title in found if db.execute(
+    return [title for key, _, notified, title, _ in found if db.execute(
         "UPDATE conflict_notices SET notified='read' WHERE id=? AND notified IS ?", (key, notified)).rowcount == 1]

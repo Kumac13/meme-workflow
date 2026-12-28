@@ -386,6 +386,9 @@ class Operation(Base):
             error = self.cli("add", "new", "--project", "one", "--cwd", str(folder), "--", "true", status=2)
             self.assertEqual((error["code"], error["message"]), ("invalid", refusal(folder)))
         self.assertEqual(self.config.read_text(), text)
+        (self.home / "one/.git/config").write_text("[core]\n\tbare = true\n")
+        self.assertEqual(data.server_refusal(str(tree / "sub")), "")      # 本体の checkout が無い
+        (self.home / "one/.git/config").write_text("[core]\n\tbare = false\n")
         self.cli("start", "one/api")
         self.cli("start", "two/web")
         raw = json.loads(text)                                         # 起動した後で、手で書き換えた

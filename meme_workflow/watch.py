@@ -25,8 +25,8 @@ LOG_SIZE = 1 << 20
 # ---------- セッションが終わっているか ----------
 
 def live_sessions():
-    """稼働中の Claude Code のセッションの ID。1つでも読めないものがあれば None。"""
-    folder, found = data.claude_home() / "sessions", set()
+    """稼働中の Claude Code のセッションの ID → 作業フォルダの並び。1つでも読めないものがあれば None。"""
+    folder, found = data.claude_home() / "sessions", {}
     try:
         names = os.listdir(folder)
     except OSError:
@@ -45,7 +45,7 @@ def live_sessions():
                 continue                # ファイルの名前は pid。プロセスが無ければ、書きかけで終わったもの
             return None
         if data.pid_alive(pid):
-            found.add(sid)
+            found.setdefault(sid, []).append(str(record.get("cwd") or ""))
     return found
 
 
@@ -89,18 +89,49 @@ class Sessions:
         if codex is None:
             return None
         if codex:
-            if self.locks == ():
-                self.locks = codex_threads.lock_owners()
-            if self.locks is None:
+            if self.owners() is None:
                 return None
             return not codex_threads.locked(sid) or sid in self.locks[2]
         return True if self.live is not None and data.known_closed(sid) else None
 
+    def owners(self):
+        if self.locks == ():
+            self.locks = codex_threads.lock_owners()
+        return self.locks
 
-def finished(sids) -> bool:
-    """全部のセッションが終わっているかを、いま調べ直す。"""
+    def vacant(self, top) -> bool:
+        """作業フォルダが top の中にある、開いている会話が無いと確かめられたか。Codex Desktop の会話は、プロセスの作業フォルダには出ない。"""
+        if self.live is None:
+            return False
+        places = [cwd for cwds in self.live.values() for cwd in cwds]
+        try:
+            ids = {name[:-len(".lock")] for name in os.listdir(codex_threads.home() / "thread-writer-locks") if name.endswith(".lock")}
+        except FileNotFoundError:
+            ids = set()                 # Codex を使っていない
+        except OSError:
+            return False
+        if ids:
+            if self.owners() is None:
+                return False
+            ids -= self.locks[2]
+        if ids:
+            try:
+                threads = dict(codex_threads.query(codex_threads.STATE_DB, "SELECT id,cwd FROM threads WHERE id IN (%s)" % (
+                    ",".join("?" * len(ids))), ids))
+            except (OSError, sqlite3.Error, ValueError):
+                return False
+            # 最初の発言の前の会話は、DB に無い。CLI のものは、プロセスの作業フォルダ(worktrees.opened)で分かる
+            if ids - set(threads) - set(self.locks[4]):
+                return False
+            places += [str(cwd or "") for cwd in threads.values()]
+        top = worktrees.plain_name(top)
+        return all(cwd and not worktrees.inside(worktrees.plain_name(os.path.realpath(cwd)), top) for cwd in places)
+
+
+def finished(sids, top="") -> bool:
+    """全部のセッションが終わり、top の中で開いている会話も無いかを、いま調べ直す。"""
     now = Sessions()
-    return all(now.closed(sid) for sid in sids)
+    return all(now.closed(sid) for sid in sids) and (not top or now.vacant(top))
 
 
 # ---------- 裏の処理 ----------
@@ -188,13 +219,13 @@ class Keeper:
         for row in worktrees.saves(db):
             self.attempt("recover " + row["path"], worktrees.recover, db, row)
         for row in worktrees.saves(db):
-            users = worktrees.sessions(worktrees.history(db, row["path"], row["mark"]))
+            users = worktrees.sessions(db, worktrees.history(db, row["path"], row["mark"]))
             if row["state"] == "removed" and any(now.closed(sid) is False for sid in users) and not self.tried(row["id"]):
                 self.retry(row["id"], "restore " + row["path"], worktrees.restore, db, row)
         workers.reconcile(db)           # 途中で消えた担当を、終わったものにしてから見る
         for top in worktrees.targets(db):
             mark = worktrees.identity(top)
-            users = worktrees.sessions(worktrees.history(db, top, mark)) if mark else set()
+            users = worktrees.sessions(db, worktrees.history(db, top, mark)) if mark else set()
             if not users:
                 continue
             key = top, mark

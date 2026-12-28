@@ -21,9 +21,6 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tests"))
-import guard  # noqa: E402,F401  本物の claude / codex を起動できなくする
-
 MANAGER = "meme-workflow"
 LIMIT = 12          # 1つの確認を待つ上限(秒)。過ぎたら失敗
 STEP = 0.05         # 見直す間隔(秒)

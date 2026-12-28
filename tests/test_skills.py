@@ -263,7 +263,6 @@ class SkillsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "requires node to exercise Codex functions.exec example")
     def test_task_worker_operations(self):
         guide = self.cli("get", "orchestration", "--reference", "task")
-        self.assertIn("`update_task` で status を変えるのは next にするときだけ", guide)
         logic = guide.split("```js\n")[1].split("```")[0]
         checks = Path(__file__).with_name("task_steps.js").read_text()
         subprocess.run(["node", "-"], input=logic + checks, text=True, check=True, cwd=self.home, timeout=10)

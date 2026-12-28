@@ -1,7 +1,9 @@
-"""Black-box workers, no credentials, no contact with the user's server."""
+"""Workers with a fake CLI: two runs on an isolated tmux server, the rest in this process."""
 import guard
+import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,11 +12,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 import uuid
 
-from meme_workflow import workers, providers
+from meme_workflow import journal, providers, runner, store, wake, workers
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = r'''
@@ -66,12 +70,16 @@ else:
 '''
 
 
-TESTING = ("\n- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。\n")
-# 親は報告だけで判断するので、担当の mode で出せる証拠を求める
-REPORT = "\n- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: 結論と根拠(ファイルと行、該当箇所の抜粋)、"
-CHANGES = "commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)、"
-COMMANDS = "実行したコマンドと結果の要約行(テストは件数と OK / 失敗)、"
-LEFT = "依頼のうちやらなかったこと・依頼から外れたこと、残っていること。\n"
+
+class Quick(threading.Event):
+    """runner.execute が担当の終了を見に行く間隔を短くする。"""
+    def wait(self, timeout=None):
+        return super().wait(.01)
+
+
+def ready(name):
+    """必要な引数がそろった CLI。本物の probe は、製品ごとに2回プロセスを起動する。"""
+    return dict(path="/" + name, version="test", modes=list(providers.ADAPTERS[name].REQUIRED), resume=True)
 
 
 class Safety(unittest.TestCase):
@@ -83,27 +91,297 @@ class Safety(unittest.TestCase):
             for d in (home, root / "escape"):
                 with self.assertRaises(workers.Error):
                     workers.check_directory({"root": str(root), "subdirs": ["escape"]}, d)
-        from unittest.mock import patch
         with patch.object(providers, "output", return_value="--model --resume"):
             self.assertFalse(providers.probe("claude")["modes"])
             self.assertFalse(providers.probe("codex")["modes"])
             self.assertFalse(providers.probe("codex")["resume"])
 
 
+class WorkerRules(unittest.TestCase):
+    """tmux も担当も起動せず、worker コマンドの中身を同じプロセスで呼ぶ。"""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.root = self.home / "test project"
+        for folder in (self.root / "nested", self.home / "other"):
+            folder.mkdir(parents=True)
+        for change in (patch.dict(os.environ, dict(HOME=str(self.home), PATH=str(self.home),
+                                                   MEME_WORKFLOW_CLAUDE_HOME=str(self.home)), clear=True),
+                       patch.object(providers, "probe", ready),
+                       patch.object(workers, "launch", lambda db, row: workers.public(row)),
+                       patch.object(wake, "ensure")):
+            change.start()
+            self.addCleanup(change.stop)
+        self.script("tmux", "exit 1")
+        self.configure()
+        self.db = store.connect()
+        self.addCleanup(self.db.close)
+        self.parser = argparse.ArgumentParser()
+        workers.register(self.parser.add_subparsers(dest="command"))
+        self.cid = self.topic("sample")
+
+    def script(self, name, body):
+        path = self.home / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o700)
+
+    def configure(self, shared=None, own=None):
+        """一番上の階層と Project の worker の設定を書く。"""
+        (self.home / "projects.json").write_text(json.dumps({"version": 1, "worker": shared or {}, "projects": [
+            {"name": name, "root": str(root), "worker": own or {}}
+            for name, root in (("sample", self.root), ("other", self.home / "other"))]}))
+
+    def topic(self, project):
+        return journal.contexts(self.db, argparse.Namespace(
+            action="create", project=project, title="topic", task=None))["id"]
+
+    def call(self, *args, prompt="ok", parent=None):
+        path = self.home / uuid.uuid4().hex
+        path.write_text(prompt)
+        return workers.handle(self.parser.parse_args([
+            "worker", *args, "--prompt-file", str(path), *(["--parent-session", parent] if parent else [])]))
+
+    def start(self, key, prompt="ok", provider="claude", mode="read-only", cwd=None, parent=None, context=None, model=None):
+        return self.call("start", "--context", context or self.cid, "--cwd", str(cwd or self.root), "--mode", mode,
+                         "--provider", provider, "--request-id", key, *(["--model", model] if model else []),
+                         prompt=prompt, parent=parent)
+
+    def send(self, row, key, prompt="ok", parent=None):
+        return self.call("send", row["worker_id"], "--request-id", key, prompt=prompt, parent=parent)
+
+    @contextlib.contextmanager
+    def refused(self, code, message=""):
+        with self.assertRaisesRegex(store.Error, message) as caught:
+            yield
+        self.assertEqual(caught.exception.code, code)
+
+    def end(self, row):
+        """担当が会話を残して終わった。"""
+        self.db.execute("UPDATE workers SET provider_id='conversation' WHERE id=?", (row["worker_id"],))
+        self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (row["dispatch_id"],))
+
+    def running(self, row, token="token"):
+        self.db.execute("UPDATE dispatches SET state='running',pid=?,pane='%1',token_hash=? WHERE id=?",
+                        (os.getpid(), hashlib.sha256(token.encode()).hexdigest(), row["dispatch_id"]))
+        return workers.attempt(self.db, row["dispatch_id"])
+
+    def execute(self, row):
+        """偽の担当を、tmux を通さずに起動する。"""
+        response = providers.Response()
+        code = runner.execute(self.db, self.running(row), "topic", response, "token", Quick(), Mock())
+        return code, response
+
+    def finish(self, row, code=0, response=None, **fields):
+        if response is None:
+            response = providers.Response()
+            vars(response).update(dict(conversation="conversation", text="ok", complete=True), **fields)
+        runner.finish(self.db, row["dispatch_id"], response, code, Mock())
+        return workers.attempt(self.db, row["dispatch_id"])
+
+    def fake(self, name):
+        path = self.home / name
+        path.write_text("#!" + sys.executable + "\n" + FAKE)
+        path.chmod(0o700)
+
+    def test_work_is_not_given_to_fable_or_astra(self):
+        for model in ("fable", "claude-fable-5-2", "Astra"):
+            with self.refused("invalid", "fable or astra"):
+                self.start("banned-" + model, model=model)
+        # Project の設定に書いてあっても起動しない。指定が無ければ Claude の Worker は opus
+        self.configure(own={"provider": "claude", "model": "fable"})
+        with self.refused("invalid", "fable or astra"):
+            self.start("banned-setting")
+        self.configure(own={"provider": "claude"})
+        self.assertEqual(self.start("default")["model"], "opus")
+
+    def test_editor_needs_a_worktree(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True,
+                           env=dict(HOME=str(self.home), PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1"))
+        tree = self.root / ".claude/worktrees/fix"
+        git("init", "-q", "-b", "main")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first")
+        git("worktree", "add", "-q", "-b", "fix", str(tree))
+        (tree / "nested").mkdir()
+        for cwd in (self.root, self.root / "nested"):
+            with self.refused("invalid", "--cwd: git -C '%s' worktree add -b NAME .claude/worktrees/NAME" % self.root):
+                self.start("main", mode="edit", cwd=cwd)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM dispatches").fetchone()[0], 0)
+        for mode in ("read-only", "inspect"):                    # 読むだけなら本体でも動く
+            self.start(mode, mode=mode)
+        row = self.start("tree", mode="edit", cwd=tree / "nested")
+        self.end(row)
+        self.end(self.send(row, "more"))
+        # 前の版が本体で動かした担当への send も、同じ検査を通る
+        self.db.execute("UPDATE workers SET cwd=? WHERE id=?", (str(self.root), row["worker_id"]))
+        with self.refused("invalid", "worktree add"):
+            self.send(row, "old")
+        shutil.rmtree(self.root / ".git")                        # git 管理外は、いままでどおり
+        self.start("plain", mode="edit")
+
+    def test_command_prefix(self):
+        def prefix(name="claude"):
+            return workers.command_prefix(store.project(self.db, "sample"), name)
+        shared = {"command_prefix": {"claude": ["wrapper", "--"]}}
+        self.script("wrapper", 'shift\nexport WRAPPED=yes\nexec "$@"')
+        self.configure(shared)
+        self.assertEqual((prefix(), prefix("codex")), (["wrapper", "--"], []))
+        self.fake("claude")
+        row = self.start("wrapped")
+        self.assertEqual(self.execute(row)[0], 0)
+        self.assertEqual(json.loads((self.home / row["dispatch_id"]).read_text())[4], "yes")
+        self.configure(shared, {"command_prefix": {}})           # Project の設定が優先する
+        self.assertEqual(prefix(), [])
+        self.configure({"command_prefix": {"claude": ["missing-wrapper"]}})
+        with self.refused("unavailable", "missing-wrapper"):
+            self.start("missing")
+        self.configure({"command_prefix": {"claude": "wrapper --"}})
+        with self.refused("invalid", "command_prefix"):
+            self.start("text")
+
+    def test_failures_and_report(self):
+        self.fake("claude")
+        with patch.object(workers, "identity", return_value="running"):
+            for prompt, reason in (("broken", "invalid_output"), ("authentication", "authentication")):
+                row = self.start(prompt, prompt)
+                code, response = self.execute(row)
+                failed = self.finish(row, code, response)
+                self.assertEqual((failed["state"], failed["error"]), ("failed", reason))
+            self.assertIn("command_prefix", workers.public(failed)["hint"])
+            self.assertEqual(providers.failure("quota"), "limit")
+            for reason, fields in (("limit", dict(error="limit")), ("missing_result", dict(text="")),
+                                   ("missing_provider_id", dict(conversation=None))):
+                row = self.start(reason)
+                self.running(row)
+                failed = self.finish(row, **fields)
+                self.assertEqual((failed["state"], failed["error"]), ("failed", reason))
+            with self.refused("resume_failed"):                  # 会話 ID が無いので、続けられない
+                self.send(row, "follow")
+
+            row = self.start("question")
+            self.running(row)
+            asked = self.finish(row, text='{"question":"which?"}')
+            self.assertEqual((asked["state"], asked["question"]), ("waiting_input", "which?"))
+            row = self.send(row, "answer")
+            self.running(row)
+            failed = self.finish(row, conversation="other")      # 別の会話につながった
+            self.assertEqual((failed["state"], failed["error"]), ("failed", "resume_failed"))
+
+            said = self.home / "said"
+            said.write_text("explicit")
+            for command, field, state in (("report", "result", "succeeded"), ("ask", "question", "waiting_input")):
+                def tell(token):
+                    with patch.dict(os.environ, MEME_WORKFLOW_DISPATCH=row["dispatch_id"], MEME_WORKFLOW_TOKEN=token):
+                        workers.handle(argparse.Namespace(command=command, file=str(said)))
+                row = self.start(command)
+                self.running(row)
+                with self.refused("forbidden"):
+                    tell("wrong")
+                tell("token")
+                done = self.finish(row)
+                self.assertEqual((done["state"], done[field]), (state, "explicit"))
+                with self.refused("forbidden"):                  # 終わった担当は、もう書けない
+                    tell("token")
+
+    def test_unknown_cannot_finish_successfully(self):
+        row = self.start("lost")
+        did = row["dispatch_id"]
+        self.running(row)
+        self.script("tmux", 'echo "%%1 %d meme_workflow.runner %s"' % (os.getpid(), did))
+        self.assertEqual(workers.identity(workers.attempt(self.db, did)), "running")
+        self.script("tmux", 'echo "%%2 %d meme_workflow.runner %s"' % (os.getpid(), did))       # 別のペイン
+        self.assertEqual(workers.handle(self.parser.parse_args(["worker", "result", did]))["state"], "unknown")
+        self.assertEqual(self.finish(row)["state"], "interrupted")
+
+    def test_limit_per_parent(self):
+        full = "Parent session parallel limit reached"
+        me, another = str(uuid.uuid4()), str(uuid.uuid4())
+        there = dict(cwd=self.home / "other", context=self.topic("other"))
+        done = self.start("done", parent=me)
+        self.end(done)
+        rows = [self.start(str(n), parent=me) for n in range(3)]
+        rows += [self.start(str(n), parent=me, **there) for n in range(2)]      # 別の Project の分も数える
+        for where in ({}, there):
+            with self.refused("busy", full):
+                self.start("over", parent=me, **where)
+        with self.refused("busy", full):
+            self.send(done, "over-send", parent=me)
+        # 別の親は、同じ Project でも、同じ担当への続きでも動かせる。その回は頼んだ親で数える
+        self.start("another", parent=another)
+        self.assertEqual(self.send(done, "another-send", parent=another)["parent_session"], another)
+        self.assertIsNone(self.start("no-parent")["parent_session"])
+        self.end(rows[0])
+        self.start("next", parent=me)
+        with self.refused("busy", full):
+            self.start("over-again", parent=me)
+
+    def test_limit_holds_when_started_together(self):
+        me, together = str(uuid.uuid4()), threading.Barrier(8)
+
+        def start(key):                         # handle は、呼ばれるたびに DB へつなぐ
+            together.wait(10)
+            try:
+                self.start(key, parent=me)
+            except store.Error as error:
+                return error.code, error.retryable
+            return "started"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(start, "12345678"))
+        self.assertEqual((results.count("started"), results.count(("busy", True))), (5, 3), results)
+
+    def test_limit_setting(self):
+        for shared, own, limit in ((None, 1, 5),                # Project に書いた値は使わない
+                                   (6, "3", 6),                 # 使わない値は検査もしない
+                                   (2, 9, 2),
+                                   ([], None, 5), (2.5, None, 5), (True, None, 5)):     # 文字列でも整数でもない値は捨てる
+            with self.subTest(shared=shared, own=own):
+                me = str(uuid.uuid4())
+                self.configure({} if shared is None else {"max_parallel": None if shared == [] else shared},
+                               {} if own is None else {"max_parallel": own})
+                for n in range(limit):
+                    self.start("%s-%d" % (me, n), parent=me)
+                with self.refused("busy"):
+                    self.start(me, parent=me)
+        for wrong in (0, "3"):
+            self.configure({"max_parallel": wrong})
+            with self.refused("invalid", "Invalid provider or max_parallel"):
+                self.start("wrong")
+
+    def test_races(self):
+        together = threading.Barrier(2)
+
+        def start(_):
+            together.wait(10)
+            return self.start("same", mode="edit")["dispatch_id"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.map(start, range(2))
+        self.assertEqual(a, b)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM dispatches").fetchone()[0], 1)
+        row = workers.public(workers.attempt(self.db, a))
+        with self.refused("conflict", "different input"):
+            self.start("same", "other", mode="edit")
+        with self.refused("conflict", "already has an editor"):
+            self.start("edit", mode="edit", cwd=self.root / "nested")
+        with self.refused("busy", "Worker is running"):
+            self.send(row, "more")
+        waited = workers.handle(self.parser.parse_args(["worker", "wait", a, "--timeout", "0"]))
+        self.assertTrue(waited["timed_out"])
+        self.running(row)                       # この PID は、担当の runner ではない
+        with self.refused("unknown"):
+            workers.stop(self.db, a)
+        self.assertEqual(workers.attempt(self.db, a)["state"], "running")
+
+
 @unittest.skipUnless(shutil.which("tmux"), "requires tmux")
 class WorkerCLI(unittest.TestCase):
+    """CLI から、隔離した tmux の中の偽の担当までを通す。"""
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.root = self.home / "test project"
         self.root.mkdir()
-        self.git("init", "-q", "-b", "main")
-        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first")
-        self.tree = self.root / ".claude/worktrees/fix"
-        self.git("worktree", "add", "-q", "-b", "fix", str(self.tree))
-        for folder in (self.root, self.tree):
-            (folder / "nested").mkdir()
         name = "mw-test-" + uuid.uuid4().hex
         self.env = {"HOME": str(self.home), "PATH": str(self.home) + ":" + os.defpath,
                     "MEME_WORKFLOW_CLAUDE_HOME": str(self.home), "PYTHONPATH": str(ROOT),
@@ -120,25 +398,6 @@ class WorkerCLI(unittest.TestCase):
             {"name": "sample", "root": str(self.root), "worker": {"provider":"claude","model":"opus"}}]}))
         self.cid = self.cli("context", "create", "--project", "sample", "--title", "CLI behavior")["context_id"]
 
-    def configure(self, shared=None, own=None):
-        """一番上の階層と Project の worker.max_parallel を書く。... は null。"""
-        def worker(value):
-            return {} if value is None else {"max_parallel": None if value is ... else value}
-        (self.home / "other").mkdir(exist_ok=True)
-        (self.home / "projects.json").write_text(json.dumps({"version": 1, "worker": worker(shared), "projects": [
-            {"name": name, "root": str(root), "worker": worker(own)}
-            for name, root in (("sample", self.root), ("other", self.home / "other"))]}))
-
-    def parent(self):
-        """担当を頼む親のセッション ID。知らせる処理は tmux の外で動くので、残さない。"""
-        sid = str(uuid.uuid4())
-        self.addCleanup(subprocess.run, ["pkill", "-f", "meme_workflow.wake " + sid], capture_output=True)
-        return sid
-
-    def git(self, *args):
-        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True,
-                       env=dict(HOME=str(self.home), PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1"))
-
     def cli(self, *args, prompt="", error=None, extra=None):
         p = subprocess.run([sys.executable, "-m", "meme_workflow", *args, "--json"],
                            env=dict(self.env, **(extra or {})), cwd=self.root, input=prompt,
@@ -149,34 +408,16 @@ class WorkerCLI(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
             self.assertEqual(obj["error"]["code"], error, obj)
             return obj["error"]["message"]
-        else:
-            self.assertEqual(p.returncode, 0, (p.stdout,p.stderr))
-            return obj["data"]
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        return obj["data"]
 
-    def test_work_is_not_given_to_fable_or_astra(self):
-        def start(key, model=None, error=None):
-            extra = ["--model", model] if model else []
-            return self.cli("worker", "start", "--context", self.cid, "--cwd", str(self.root),
-                            "--provider", "claude", "--prompt-file", "-", "--request-id", key, *extra,
-                            prompt="ok", error=error)
-        for model in ("fable", "claude-fable-5-2", "Astra"):
-            start("banned-" + model, model, error="invalid")
-        # Project の設定に書いてあっても起動しない。指定が無ければ Claude の Worker は opus
-        config = {"name": "sample", "root": str(self.root), "worker": {"provider": "claude", "model": "fable"}}
-        (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [config]}))
-        start("banned-setting", error="invalid")
-        del config["worker"]["model"]
-        (self.home / "projects.json").write_text(json.dumps({"version": 1, "projects": [config]}))
-        self.assertEqual(start("default")["model"], "opus")
+    def tmux(self, *args):
+        return subprocess.run([str(self.home / "tmux"), *args], capture_output=True, text=True, env=self.env).stdout
 
-    def start(self, key, prompt, provider="claude", mode="read-only", cwd=None, error=None, parent=None, context=None):
-        return self.cli("worker", "start", "--context", context or self.cid, "--cwd", str(cwd or self.root),
-                        "--provider", provider, "--mode", mode, "--prompt-file", "-", "--request-id", key,
-                        prompt=prompt, error=error, extra={"CLAUDE_CODE_SESSION_ID": parent} if parent else None)
-
-    def send(self, row, key, prompt, error=None, parent=None):
-        return self.cli("worker", "send", row["worker_id"], "--prompt-file", "-", "--request-id", key,
-                        prompt=prompt, error=error, extra={"CLAUDE_CODE_SESSION_ID": parent} if parent else None)
+    def start(self, key, prompt, provider="claude", parent=None):
+        return self.cli("worker", "start", "--context", self.cid, "--cwd", str(self.root),
+                        "--provider", provider, "--prompt-file", "-", "--request-id", key,
+                        prompt=prompt, extra={"CLAUDE_CODE_SESSION_ID": parent} if parent else None)
 
     def wait(self, row, state="succeeded"):
         did = row["dispatch_id"]
@@ -185,158 +426,51 @@ class WorkerCLI(unittest.TestCase):
         return self.cli("worker", "result", did)
 
     def test_round_trip(self):
-        self.cli("context", "append", self.cid, "--kind", "question", "--source", "chat:1",
-                 "--stdin", prompt="Which CLI?")
+        parent = str(uuid.uuid4())
+        waker = "meme_workflow.wake " + parent                  # 知らせる処理は tmux の外で動くので、残さない
+        self.addCleanup(subprocess.run, ["pkill", "-f", waker], capture_output=True)
         prompt = "日本語\n'\" # $(touch unexpected)\n"
-        for p in ("claude", "codex"):
-            row = self.start(p+"-01", prompt, p)
+        for p, more, expected in (("claude", "report", "explicit"), ("codex", "artifact", "done")):
+            row = self.start(p + "-01", prompt, p, parent)
+            self.assertEqual(row["parent_session"], parent)
             result = self.wait(row)
+            self.assertEqual(result["result"], "ok")
             self.assertNotIn(prompt, str(result))
+            self.assertEqual(self.tmux("show-options", "-p", "-v", "-t", result["pane"], "@mw_dispatch").strip(),
+                             row["dispatch_id"])
             argv, body, cwd, token, _ = json.loads((self.home / row["dispatch_id"]).read_text())
             self.assertTrue(body.endswith("\n\n# 依頼\n\n" + prompt), body)
             self.assertIn("dispatch_id: %s / 話題: CLI behavior" % row["dispatch_id"], body)
-            self.assertIn('{"question":"問い"}', body)          # Bash の無い担当には、使えないコマンドを案内しない
-            self.assertNotIn("meme-workflow report", body)
-            self.assertEqual("- ファイルを読むときは Read、探すときは Grep / Glob を使う。\n" in body, p == "claude")
-            for tool in ("Bash", "Edit"):                       # 無い道具は勧めない
-                self.assertNotIn(tool, body)
-            self.assertNotIn("テスト", body)                    # コマンドを実行できない担当には、流し方を案内しない
-            self.assertIn(REPORT + LEFT, body)
-            self.assertEqual(self.query("SELECT prompt FROM dispatches WHERE id=?", row["dispatch_id"]), prompt)
             self.assertEqual(cwd, str(self.root))
             self.assertNotIn(prompt, argv)
             self.assertFalse((self.root / "unexpected").exists())
             self.assertIn("read-only" if p == "codex" else "--restricted", argv)
             self.assertEqual("opus" in argv, p == "claude")
-            self.cli("events", "--context", self.cid, "--after", "0")
-            follow = self.send(row, p+"-02", "artifact")
-            self.assertEqual(self.wait(follow)["artifacts"], [{"ref":"file","version":"v1"}])
-            argv, body = json.loads((self.home / follow["dispatch_id"]).read_text())[:2]
-            self.assertIn("conversation", argv)
-            self.assertIn("dispatch_id: " + follow["dispatch_id"], body)
-            self.assertEqual(self.wait(row)["result"], "ok")
-            self.cli("report", "--file", "-", prompt="late", error="forbidden",
-                     extra={"MEME_WORKFLOW_TOKEN":token,"MEME_WORKFLOW_DISPATCH":row["dispatch_id"]})
-            self.assertEqual(self.wait(self.send(row,p+"-03","other"),"failed")["error"], "resume_failed")
-
-    def query(self, sql, *args):
-        with contextlib.closing(sqlite3.connect(self.home/"state"/"workflow.db")) as db:
-            return db.execute(sql, args).fetchone()[0]
-
-    def test_modes(self):
-        # Bash のある担当には report / ask を案内する。権限の確認を無効にする引数は使わない
-        cli = self.home / "meme-workflow"
-        cli.write_text("#!/bin/sh\n")
-        cli.chmod(0o700)
-        for mode, tools in (("inspect", "Read,Glob,Grep,Bash"), ("edit", "Read,Glob,Grep,Edit,Write,Bash")):
-            row = self.start(mode, "ok", mode=mode, cwd=self.tree)
-            self.wait(row)
-            argv, body = json.loads((self.home / row["dispatch_id"]).read_text())[:2]
-            self.assertEqual(argv[argv.index("--tools") + 1], tools)
-            self.assertEqual(argv[argv.index("--permission-mode") + 1], "auto")
-            self.assertFalse([a for a in argv if "skip-permissions" in a or "bypass" in a])
-            self.assertIn("meme-workflow ask --file -", body)
-            self.assertIn("meme-workflow report --file -", body)
-            self.assertEqual("ファイルは変更しない" in body, mode == "inspect")
-            self.assertIn("ファイルを読むときは Read、探すときは Grep / Glob", body)
-            self.assertIn("cat / sed / heredoc などでファイルを読み書きしない。\n", body)
-            self.assertEqual("変えるときは Edit / Write を使う" in body, mode == "edit")
-            self.assertEqual(body.count(TESTING), 1)
-            self.assertIn(REPORT + (CHANGES if mode == "edit" else "") + COMMANDS + LEFT, body)
-        self.start("codex", "ok", "codex", mode="inspect", error="unsupported")
-        row = self.start("codex-edit", "ok", "codex", mode="edit", cwd=self.tree)
-        self.wait(row)
-        body = json.loads((self.home / row["dispatch_id"]).read_text())[1]
-        self.assertEqual(body.count(TESTING), 1)
-        self.assertIn(REPORT + CHANGES + COMMANDS + LEFT, body)
-
-    def test_editor_needs_a_worktree(self):
-        for cwd in (self.root, self.root / "nested"):
-            message = self.start("main", "ok", mode="edit", cwd=cwd, error="invalid")
-            self.assertIn("git -C '%s' worktree add -b NAME .claude/worktrees/NAME" % self.root, message)
-            self.assertIn("--cwd", message)
-        self.assertEqual(self.query("SELECT count(*) FROM dispatches"), 0)
-        for mode in ("read-only", "inspect"):                    # 読むだけなら本体でも動く
-            self.wait(self.start(mode, "ok", mode=mode))
-        row = self.start("tree", "ok", mode="edit", cwd=self.tree / "nested")
-        self.wait(row)
-        self.wait(self.send(row, "more", "ok"))
-        # 前の版が本体で動かした担当への send も、同じ検査を通る
-        with contextlib.closing(sqlite3.connect(self.home / "state/workflow.db")) as db, db:
-            db.execute("UPDATE workers SET cwd=? WHERE id=?", (str(self.root), row["worker_id"]))
-        self.assertIn("worktree add", self.send(row, "old", "ok", error="invalid"))
-        self.start("outside", "ok", mode="edit", cwd=self.root, error="invalid")
-        shutil.rmtree(self.root / ".git")                        # git 管理外は、いままでどおり
-        self.wait(self.start("plain", "ok", mode="edit"))
-
-    def test_command_prefix(self):
-        def configure(shared, own=None):
-            entry = {"name": "sample", "root": str(self.root), "worker": {} if own is None else {"command_prefix": own}}
-            (self.home / "projects.json").write_text(json.dumps(
-                {"version": 1, "worker": {"command_prefix": shared}, "projects": [entry]}))
-        wrapper = self.home / "wrapper"
-        wrapper.write_text('#!/bin/sh\nshift\nexport WRAPPED=yes\nexec "$@"\n')
-        wrapper.chmod(0o700)
-        configure({"claude": ["wrapper", "--"]})
-        for name, wrapped in (("claude", "yes"), ("codex", None)):
-            row = self.start(name, "ok", name)
-            self.wait(row)
-            self.assertEqual(json.loads((self.home / row["dispatch_id"]).read_text())[4], wrapped)
-        configure({"claude": ["wrapper", "--"]}, {})        # Project の設定が優先する
-        row = self.start("own", "ok")
-        self.wait(row)
-        self.assertIsNone(json.loads((self.home / row["dispatch_id"]).read_text())[4])
-        configure({"claude": ["missing-wrapper"]})
-        self.start("missing", "ok", error="unavailable")
-        configure({"claude": "wrapper --"})
-        self.start("text", "ok", error="invalid")
-
-    def test_titles_and_pane(self):
-        prompt = "# 依頼\n\n目的: 再開を調べる\n範囲は全部\n"
-        first = self.start("t1", prompt)
-        self.assertEqual(first["title"], "再開を調べる")
-        self.wait(first)
-        again = self.cli("worker", "send", first["worker_id"], "--title", " 続きを\n調べる ", "--prompt-file", "-",
-                         "--request-id", "t2", prompt="artifact")
-        self.assertEqual(again["title"], "続きを 調べる")
-        self.wait(again)
-        self.assertEqual([w["title"] for w in self.cli("worker", "list", "--context", self.cid)["workers"]], ["続きを 調べる"])
-        self.assertEqual(self.query("SELECT title FROM dispatches WHERE id=?", first["dispatch_id"]), "再開を調べる")
-        failed = self.start("t3", "authentication")
-        self.wait(failed, "failed")
-        for row, words in ((again, ["続きを 調べる", "権限  調査(ファイルを読むだけ)", "── 完了  所要", "done"]),
-                           (failed, ["── 失敗  所要", "次にすること  担当の CLI が認証できなかった"])):
+            follow = self.cli("worker", "send", row["worker_id"], "--title", " 続きを\n調べる ", "--prompt-file", "-",
+                              "--request-id", p + "-02", prompt=more, extra={"CLAUDE_CODE_SESSION_ID": parent})
+            result = self.wait(follow)
+            self.assertEqual(result["result"], expected)
+            self.assertEqual(result["artifacts"], [{"ref": "file", "version": "v1"}] if more == "artifact" else [])
+            self.assertIn("conversation", json.loads((self.home / follow["dispatch_id"]).read_text())[0])
             for _ in range(50):
-                pane = subprocess.run([str(self.home / "tmux"), "capture-pane", "-p", "-J", "-S", "-", "-t",
-                                       "mw-job-%s:" % row["dispatch_id"]], capture_output=True, text=True, env=self.env).stdout
-                if all(w in pane for w in words):
+                pane = self.tmux("capture-pane", "-p", "-J", "-S", "-", "-t", result["pane"])
+                if "── 完了  所要" in pane and expected in pane:
                     break
-                time.sleep(.1)
-            for word in words:
+                time.sleep(.05)
+            for word in ("続きを 調べる", "── 完了  所要", expected):
                 self.assertIn(word, pane)
-            self.assertEqual(pane.count(row["dispatch_id"]), 1)
-            self.assertNotIn('{"result"', pane)
-            self.assertNotIn("assistant", pane)
+            self.cli("report", "--file", "-", prompt="late", error="forbidden",
+                     extra={"MEME_WORKFLOW_TOKEN": token, "MEME_WORKFLOW_DISPATCH": row["dispatch_id"]})
+            for read in (row, follow):
+                self.cli("worker", "result", read["dispatch_id"], extra={"CLAUDE_CODE_SESSION_ID": parent})
+        for _ in range(100):                                    # 親が全部読んだので、知らせる処理も終わる
+            if subprocess.run(["pgrep", "-f", waker], capture_output=True).returncode:
+                return
+            time.sleep(.05)
+        self.fail("The waker is still running")
 
-    def test_failures_and_report(self):
-        for value, reason in [("broken","invalid_output"),("authentication","authentication"),
-                              ("quota","limit"),("empty","missing_result")]:
-            self.assertEqual(self.wait(self.start(value,value),"failed")["error"], reason)
-        self.assertIn("command_prefix", self.start("authentication", "authentication")["hint"])
-        self.assertEqual(self.wait(self.start("r","report"))["result"], "explicit")
-        self.assertEqual(self.wait(self.start("q","ask"),"waiting_input")["question"], "explicit")
-        row = self.start("q2","question","codex")
-        self.assertEqual(self.wait(row,"waiting_input")["question"], "which?")
-        self.wait(self.send(row,"answer","confirmed"))
-
-    def test_missing_provider_id(self):
-        for name in ("claude", "codex"):
-            row = self.start(name, "no-id", name)
-            self.assertEqual(self.wait(row, "failed")["error"], "missing_provider_id")
-            self.send(row, name + "-next", "follow up", error="resume_failed")
-
-    def started(self, prompt):
-        row = self.start(prompt, prompt)
+    def started(self, key):
+        row = self.start(key, "slow")
         for _ in range(100):
             if (self.home / row["dispatch_id"]).exists():
                 return row
@@ -344,145 +478,9 @@ class WorkerCLI(unittest.TestCase):
         self.fail("Fake provider did not start")
 
     def test_tmux_loss(self):
-        row = self.started("slow")
-        subprocess.run([str(self.home/"tmux"), "kill-server"], check=True, env=self.env)
+        row = self.started("stopped")
+        self.cli("worker", "stop", row["dispatch_id"])
+        self.wait(row, "cancelled")
+        row = self.started("lost")
+        subprocess.run([str(self.home / "tmux"), "kill-server"], check=True, env=self.env)
         self.assertIn(self.wait(row, "interrupted")["error"], ("runner_lost", "interrupted"))
-
-    def test_running_worker_is_listed_under_its_parent(self):
-        """実際に動いている担当が、起動した会話の下の行になる(画面と同じ組み立てを使う list で確かめる)。"""
-        sid = str(uuid.uuid4())
-        (self.home / "sessions").mkdir()
-        (self.home / "sessions/parent.json").write_text(json.dumps(dict(
-            sessionId=sid, pid=os.getpid(), cwd=str(self.root), name="The parent", status="idle")))
-
-        # 親に知らせる処理は tmux の外で動く。途中で失敗しても、この会話の分は残さない
-        waker = "meme_workflow.wake " + sid
-        self.addCleanup(subprocess.run, ["pkill", "-f", waker], capture_output=True)
-
-        def listed():
-            return subprocess.run([sys.executable, "-m", "meme_workflow", "list"], env=self.env, cwd=self.root,
-                                  capture_output=True, text=True, timeout=20).stdout.splitlines()
-        row = self.cli("worker", "start", "--context", self.cid, "--cwd", str(self.root), "--provider", "claude",
-                       "--title", "Check the job", "--prompt-file", "-", "--request-id", "1", prompt="gated",
-                       extra={"CLAUDE_CODE_SESSION_ID": sid})
-        for _ in range(100):
-            rows = listed()
-            if any("running" in line for line in rows):
-                break
-            time.sleep(.05)
-        self.assertEqual(rows, [" sample", "   The parent  waiting  [%s]" % sid, "   └ Check the job  running"])
-        (self.home / "release").touch()
-        self.wait(row)
-        self.assertEqual(listed(), [" sample", "   The parent  idle  [%s]" % sid, "   └ Check the job  succeeded"])
-        self.cli("worker", "result", row["dispatch_id"], extra={"CLAUDE_CODE_SESSION_ID": sid})     # 親が読んだので、知らせる処理も終わる
-        for _ in range(100):
-            if subprocess.run(["pgrep", "-f", waker], capture_output=True).returncode:
-                return
-            time.sleep(.05)
-        self.fail("The waker is still running")
-
-    def test_unknown_cannot_finish_successfully(self):
-        row = self.started("gated")
-        with sqlite3.connect(self.home/"state"/"workflow.db", isolation_level=None) as db:
-            db.execute("UPDATE dispatches SET pane='%99999' WHERE id=?", (row["dispatch_id"],))
-        self.assertEqual(self.cli("worker", "result", row["dispatch_id"])["state"], "unknown")
-        (self.home / "release").touch()
-        self.wait(row, "interrupted")
-
-    def stop_all(self):
-        with contextlib.closing(sqlite3.connect(self.home/"state"/"workflow.db")) as db:
-            rows = db.execute("SELECT id FROM dispatches WHERE state IN ('starting','running')").fetchall()
-        for (did,) in rows:
-            self.cli("worker", "stop", did)
-            self.wait({"dispatch_id": did}, "cancelled")
-
-    def test_limit_per_parent(self):
-        full = "Parent session parallel limit reached"
-        me, another = self.parent(), self.parent()
-        done = self.start("done", "ok", parent=me)
-        self.wait(done)
-        rows = [self.start(str(n), "slow", parent=me) for n in range(5)]
-        self.assertEqual(self.start("over", "slow", parent=me, error="busy"), full)
-        self.assertEqual(self.send(done, "over-send", "slow", parent=me, error="busy"), full)
-        # 別の親は、同じ Project でも、同じ担当への続きでも動かせる。その回は頼んだ親で数える
-        self.start("another", "slow", parent=another)
-        self.assertEqual(self.send(done, "another-send", "slow", parent=another)["parent_session"], another)
-        self.assertIsNone(self.start("no-parent", "slow")["parent_session"])
-        self.cli("worker", "stop", rows[0]["dispatch_id"])
-        self.wait(rows[0], "cancelled")
-        self.start("next", "slow", parent=me)
-        self.assertEqual(self.start("over-again", "slow", parent=me, error="busy"), full)
-        self.stop_all()
-
-    def test_limit_spans_projects(self):
-        self.configure()
-        me = self.parent()
-        there = dict(parent=me, cwd=self.home / "other", context=self.cli(
-            "context", "create", "--project", "other", "--title", "Elsewhere")["context_id"])
-        for n in range(3):
-            self.start(str(n), "slow", parent=me)
-        for n in range(2):
-            self.start(str(n), "slow", **there)
-        self.start("over", "slow", parent=me, error="busy")
-        self.start("over", "slow", error="busy", **there)
-        self.stop_all()
-
-    def test_limit_holds_when_started_together(self):
-        me = self.parent()
-
-        def start(key):
-            p = subprocess.run([sys.executable, "-m", "meme_workflow", "worker", "start", "--context", self.cid,
-                                "--cwd", str(self.root), "--prompt-file", "-", "--request-id", key, "--json"],
-                               env=dict(self.env, CLAUDE_CODE_SESSION_ID=me), cwd=self.root, input="slow",
-                               capture_output=True, text=True, timeout=20)
-            error = json.loads(p.stdout).get("error")
-            return (error["code"], error["retryable"]) if error else "started"
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(start, "12345678"))
-        self.assertEqual((results.count("started"), results.count(("busy", True))), (5, 3), results)
-        self.stop_all()
-
-    def test_limit_setting(self):
-        me, another = self.parent(), self.parent()
-        self.configure(own=1)                   # Project に書いた値は使わず、既定の5つ
-        for n in range(5):
-            self.start(str(n), "slow", parent=me)
-        self.start("over-5", "slow", parent=me, error="busy")
-        self.configure(shared=6, own="3")       # 使わない値は検査もしない
-        self.start("6", "slow", parent=me)
-        self.start("over-6", "slow", parent=me, error="busy")
-        self.configure(shared=2, own=9)
-        for n in range(2):
-            self.start("another-%d" % n, "slow", parent=another)
-        self.start("another-over-2", "slow", parent=another, error="busy")
-        for dropped in (..., 2.5, True):        # 文字列でも整数でもない値は捨てるので、既定の5つ
-            self.configure(shared=dropped)
-            self.start("me-%s" % dropped, "slow", parent=me, error="busy")
-            self.start("another-%s" % dropped, "slow", parent=another)
-        for wrong in (0, "3"):
-            self.configure(shared=wrong)
-            self.assertEqual(self.start("wrong", "ok", error="invalid"), "Invalid provider or max_parallel")
-        self.configure()
-        self.stop_all()
-
-    def test_races(self):
-        self.configure(shared=2)
-        me = self.parent()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            a, b = pool.map(lambda k:self.start(k,"slow",mode="edit",cwd=self.tree,parent=me), ["same","same"])
-        self.assertEqual(a["dispatch_id"], b["dispatch_id"])
-        self.start("same","other",parent=me,error="conflict")
-        self.start("edit","slow",mode="edit",cwd=self.tree/"nested",parent=me,error="conflict")
-        self.send(a,"more","details",parent=me,error="busy")
-        self.assertTrue(self.cli("worker","wait",a["dispatch_id"],"--timeout","0")["timed_out"])
-        second = self.start("two","slow",parent=me)
-        self.start("three","slow",parent=me,error="busy")
-        with sqlite3.connect(self.home/"state"/"workflow.db", isolation_level=None) as db:
-            db.execute("UPDATE dispatches SET pid=? WHERE id=?", (os.getpid(),a["dispatch_id"]))
-            self.cli("worker","stop",a["dispatch_id"],error="unknown")
-            db.execute("UPDATE dispatches SET pid=? WHERE id=?", (b["pid"] or
-                       int(subprocess.check_output([str(self.home/"tmux"),"display-message","-p","-t",
-                           "mw-job-"+a["dispatch_id"]+":","#{pane_pid}"],env=self.env)), a["dispatch_id"]))
-        for row in (a,second):
-            self.cli("worker","stop",row["dispatch_id"])
-            self.wait(row,"cancelled")

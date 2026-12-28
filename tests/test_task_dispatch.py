@@ -1,18 +1,23 @@
-"""Drive start and send up to provider stdin without tmux, MCP or GitHub."""
+"""Task checks and the instructions given to a worker, without starting one."""
 import guard
 import argparse
+import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from meme_workflow import handoffs, journal, providers, runner, sessions, store, workers
-from test_workers import FAKE
+from test_workers import ready
+
+# 親は報告だけで判断するので、担当の mode で出せる証拠を求める
+REPORT = "\n- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: 結論と根拠(ファイルと行、該当箇所の抜粋)、"
+CHANGES = "commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)、"
+COMMANDS = "実行したコマンドと結果の要約行(テストは件数と OK / 失敗)、"
+LEFT = "依頼のうちやらなかったこと・依頼から外れたこと、残っていること。\n"
 
 
 class TaskDispatch(unittest.TestCase):
@@ -20,14 +25,15 @@ class TaskDispatch(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
-        env = patch.dict(os.environ, dict(HOME=str(self.home), PATH=str(self.home),
-                                          MEME_WORKFLOW_CLAUDE_HOME=str(self.home)), clear=True)
-        env.start()
-        self.addCleanup(env.stop)
+        for change in (patch.dict(os.environ, dict(HOME=str(self.home), PATH=str(self.home),
+                                                   MEME_WORKFLOW_CLAUDE_HOME=str(self.home)), clear=True),
+                       patch.object(providers, "probe", ready)):
+            change.start()
+            self.addCleanup(change.stop)
         (self.home / "projects.json").write_text(json.dumps({"projects": [{"root": str(self.home), "name": "demo"}]}))
-        for name in ("tmux", "codex", "claude"):
+        for name in ("tmux", "meme-workflow"):
             stub = self.home / name
-            stub.write_text("#!" + sys.executable + "\n" + FAKE)
+            stub.write_text("#!/bin/sh\nexit 1\n")
             stub.chmod(0o700)
         self.db = store.connect()
         self.addCleanup(self.db.close)
@@ -45,28 +51,18 @@ class TaskDispatch(unittest.TestCase):
         parsed = self.parser.parse_args(["worker", *args, "--prompt-file", "-", "--request-id", key, *options])
         return workers.reserve(self.db, parsed, prompt)[0]
 
-    def capture(self, row):
-        did = row["id"]
-        self.db.execute("UPDATE dispatches SET state='running',pid=? WHERE id=?", (os.getpid(), did))
-        response = providers.Response()
-        code = runner.execute(self.db, row, "topic", response, "test", threading.Event(), Mock())
-        self.assertEqual(code, 0)
-        self.db.execute("UPDATE workers SET provider_id=? WHERE id=?", (response.conversation, row["worker_id"]))
-        self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (did,))
-        return json.loads((self.home / did).read_text())[1]
-
     def report(self, context=None, source="agent-42", speaker="task-child", supersedes=None, **fields):
         context = context or self.task
         body = dict(contextId=context, id=7, phase="start", before="open", after="next", confirmed=True)
         body.update(fields)
-        args = ["--supersedes", supersedes] if supersedes else []
-        result = subprocess.run([sys.executable, "-m", "meme_workflow", "context", "append", context,
-                                 "--kind", "verification", "--speaker", speaker, "--source", source,
-                                 "--stdin", "--json", *args], input=json.dumps(body), text=True, check=True,
-                                capture_output=True, timeout=10)
-        return json.loads(result.stdout)["data"]["entry_id"]
+        with patch.object(sys, "stdin", Mock(buffer=io.BytesIO(json.dumps(body).encode()))):
+            return journal.contexts(self.db, argparse.Namespace(
+                action="append", id=context, kind="verification", speaker=speaker, source=source, version=None,
+                supersedes=supersedes))["entry_id"]
 
     def test_task_gate_and_resumed_prompt(self):
+        with self.assertRaisesRegex(store.Error, "match"):
+            self.reserve("wrong", "--task-next", "7", context=self.topic(None))
         worker = previous = None
         for key in ("start", "again"):
             with self.assertRaisesRegex(store.Error, "verify next"):
@@ -82,11 +78,10 @@ class TaskDispatch(unittest.TestCase):
             args = (key, "--task-next", "7", "--task-report", previous)
             row = self.reserve(*args, worker=worker)
             self.assertEqual(self.reserve(*args, worker=worker)["id"], row["id"])
+            self.assertEqual(row["task"], 7)
             worker = row["worker_id"]
-            text = self.capture(row)
-            self.assertLess(text.index("meme-gtd Task #7"), text.index("# 依頼"))
-            for phrase in ("next 再読", "外部リンク確認前", "MERGED", "自分では操作・再委任しない"):
-                self.assertIn(phrase, text)
+            self.db.execute("UPDATE workers SET provider_id='conversation' WHERE id=?", (worker,))
+            self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (row["id"],))
 
     def test_report_must_match_context_child_task_and_status(self):
         other = self.topic(7)
@@ -102,50 +97,52 @@ class TaskDispatch(unittest.TestCase):
         self.report(speaker="human", supersedes=entry)
         with self.assertRaises(store.Error):
             self.reserve("corrected", "--task-next", "7", "--task-report", entry)
+        # done の後は、next を書き直しても始められない
+        ended = self.topic(7)
+        entry = self.report(ended)
+        self.report(ended, phase="finish", before="next", after="done")
+        for reason, entry in (("latest", entry), ("ended", self.report(ended))):
+            with self.assertRaisesRegex(store.Error, reason):
+                self.reserve("done", "--task-next", "7", "--task-report", entry, context=ended)
 
-    def test_done_invalidates_evidence_even_if_next_is_reposted(self):
-        entry = self.report()
-        self.report(phase="finish", before="next", after="done")
-        with self.assertRaisesRegex(store.Error, "latest"):
-            self.reserve("done", "--task-next", "7", "--task-report", entry)
-        with self.assertRaisesRegex(store.Error, "ended"):
-            self.reserve("done", "--task-next", "7", "--task-report", self.report())
-
-    def test_unlinked_and_read_only(self):
-        plain = self.topic(None)
-        with self.assertRaisesRegex(store.Error, "match"):
-            self.reserve("wrong", "--task-next", "7", context=plain)
-        self.assertNotIn("meme-gtd", self.capture(self.reserve("plain", context=plain)))
-        text = self.capture(self.reserve("inspect", mode="read-only"))
-        self.assertIn("meme-gtd Task #7", text)
-        self.assertNotIn("next 再読", text)
-        self.assertIn("PR はマージしない", text)
-
-    def test_merge_instructions_on_start_and_send(self):
-        for provider in ("claude", "codex"):
-            for linked in (False, True):
-                with self.subTest(provider=provider, linked=linked):
-                    context = self.topic(7 if linked else None)
-                    worker = None
-                    target = "https://github.com/a/b/pull/2 " + "a" * 40 + " fix → a/b main"
-                    for key, prompt in (("create", "PR を作成して報告"),
-                                        ("preview", target + " の作業版を専用環境で試せるよう準備・確認して報告"),
-                                        ("merge", target + " で本人が動作確認済み。本人の回答「マージしてよい」。"
-                                                  "承認対象 " + target + " のマージを依頼")):
-                        options = ["--task-next", "7", "--task-report", self.report(context)] if linked else []
-                        row = self.reserve(key, *options, worker=worker, context=context, provider=provider, prompt=prompt)
-                        worker = row["worker_id"]
-                        instructions, request = self.capture(row).split("\n# 依頼\n\n")
-                        self.assertEqual(request, prompt)
-                        self.assertEqual("外部リンク確認前に作業版の準備やマージに進まない" in instructions, linked)
-                        for phrase in ("PR 作成・レビューの依頼ではマージしない", "作業版の準備", "マージせず",
-                                       "無関係な設定や並行中の環境を変更しない", "本人が使う入口", "試せる状態を保ち",
-                                       "場所・開き方・head SHA・確認箇所と操作・期待動作・実測結果・未確認点",
-                                       "準備できない場合は理由", "本人の動作確認結果", "本人の明示承認", "別途マージ",
-                                       "実行直前に PR を再取得", "URL・head SHA・head/base・取り込み先",
-                                       "`gh pr merge URL --match-head-commit 承認済みSHA`", "`--auto`",
-                                       "固定を外して再試行せず", "マージせず停止", "親に再確認"):
-                            self.assertIn(phrase, instructions)
+    def test_instructions_by_mode(self):
+        with self.assertRaisesRegex(store.Error, "does not support --mode inspect"):
+            self.reserve("codex", mode="inspect", context=self.topic(None))
+        for provider, mode in (("claude", "read-only"), ("claude", "inspect"), ("claude", "edit"),
+                               ("codex", "read-only"), ("codex", "edit")):
+            claude, edit, commands = provider == "claude", mode == "edit", mode != "read-only"
+            for task in (None, 7):
+                with self.subTest(provider=provider, mode=mode, task=task):
+                    text = runner.preamble(dict(id="job", provider=provider, mode=mode, task=task), "topic")
+                    self.assertTrue(text.endswith("\n\n# 依頼\n\n"))
+                    for phrase, given in (
+                            ("dispatch_id: job / 話題: topic", True),
+                            ("meme-gtd Task #7", task), ("自分では操作・再委任しない", task),
+                            ("next 再読報告", task and edit),
+                            ("外部リンク確認前に作業版の準備やマージに進まない", task and edit),
+                            ("ファイルは変更しない。PR はマージしない", not edit),
+                            # マージは、本人の確認と承認の後に、版を固定した場合だけ
+                            ("PR 作成・レビューの依頼ではマージしない", edit), ("本人の動作確認を代行しない", edit),
+                            ("本人の動作確認結果、その後の本人の明示承認", edit),
+                            ("`gh pr merge URL --match-head-commit 承認済みSHA`", edit),
+                            ("失敗したら固定を外して再試行せず停止", edit),
+                            ("不明・変更時はマージせず停止し、親に再確認", edit),
+                            # その担当に無い道具や、使えないコマンドは案内しない
+                            ("meme-workflow ask --file -", claude and commands),
+                            ("meme-workflow report --file -", claude and commands),
+                            ('{"question":"問い"}', not (claude and commands)),
+                            ("ファイルを読むときは Read、探すときは Grep / Glob", claude),
+                            ("変えるときは Edit / Write を使う", claude and edit),
+                            ("Bash", claude and commands),
+                            ("テスト全体は最後に1回だけ流す", commands),
+                            (REPORT + (CHANGES if edit else "") + (COMMANDS if commands else "") + LEFT, True)):
+                        self.assertEqual(phrase in text, bool(given), phrase)
+        # 権限の確認を無効にする引数は使わない
+        for mode, tools in (("inspect", "Read,Glob,Grep,Bash"), ("edit", "Read,Glob,Grep,Edit,Write,Bash")):
+            argv = providers.claude.command(mode, None, None)
+            self.assertEqual(argv[argv.index("--tools") + 1], tools)
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], "auto")
+            self.assertFalse([a for a in argv if "skip-permissions" in a or "bypass" in a])
 
     def test_no_grandchildren(self):
         for env in (dict(CODEX_SESSION_ID="parent", CODEX_THREAD_ID="child"), dict(MEME_WORKFLOW_DISPATCH="worker")):

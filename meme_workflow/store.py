@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS inbox ON events(context_id,id);
 
 
 def connect():
-    from . import handoffs, servers, workers, worktrees
+    from . import conflicts, handoffs, servers, workers, worktrees
     folder = state_dir()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = folder / "workflow.db"
@@ -68,7 +68,8 @@ def connect():
     db.execute(handoffs.SCHEMA)      # 前の版が作った DB にも、この表だけを足す
     workers.migrate(db)
     db.execute(servers.SCHEMA)
-    db.execute(worktrees.SCHEMA)
+    for schema in (worktrees.SCHEMA, *conflicts.SCHEMAS):
+        db.execute(schema)
     return db
 
 

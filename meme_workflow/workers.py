@@ -114,6 +114,13 @@ def received(db, row, parent):
                    (row["id"], row["state"]))
 
 
+def conflicts_for(db, parent):
+    """Codex の親が待っている間に見つかった衝突の知らせ。Claude Code の親には wake が送る。"""
+    from . import wake
+    found = notice.take_conflicts(db, parent) if parent and wake.is_codex(parent) else []
+    return {"conflicts": found} if found else {}
+
+
 def headline(title, prompt):
     """この回の作業を表す題。指定が無ければ、依頼の最初の意味のある行から作る。作れなければ None。"""
     lines = [] if not title else [view.line_of(title)]
@@ -494,7 +501,7 @@ def handle(args):
             row = attempt(db, dispatch)
             if row["state"] not in ACTIVE:
                 received(db, row, parent)
-                return dict(public(row), timed_out=False)
+                return dict(public(row), timed_out=False, **conflicts_for(db, parent))
             if time.monotonic() >= until:
                 return dict(public(row), timed_out=True)
             if time.monotonic() >= check:
@@ -506,4 +513,4 @@ def handle(args):
     received(db, row, parent)
     artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
     return dict(public(row), result=row["result"], question=row["question"],
-                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts])
+                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], **conflicts_for(db, parent))

@@ -1,8 +1,8 @@
-"""親に伝える担当の知らせ。
+"""親に伝える知らせ。担当が終わったこと(dispatches)と、直してほしい衝突(conflict_notices。conflicts.py が書く)。
 
 hooks/note-sync.py(python3 -I で単体で動く)からも読むので、標準ライブラリだけを使い、ほかのモジュールを import しない。
 
-dispatches.notified の値(N は送った回数、PATH は送った先の socket):
+notified の値(N は送った回数、PATH は送った先の socket):
   NULL             まだ伝えていない
   posted:N:B:PATH  送ったが、会話が受け付けたかを確かめていない(B は送る前の会話記録の大きさ)
   queued:N:PATH    会話が受け付けた。親はまだ読んでいない
@@ -32,6 +32,9 @@ SELECT = """SELECT d.id, d.state, d.notified, coalesce(d.title, c.title) AS titl
              AND (d.state IN ('succeeded','waiting_input','failed','cancelled','interrupted')
                   OR (d.state='unknown' AND d.updated_at<=datetime('now','-15 seconds')))
             ORDER BY d.updated_at, d.rowid"""
+# title に、伝える文がそのまま入っている
+CONFLICTS = """SELECT id, state, notified, body AS title FROM conflict_notices
+               WHERE session=? AND state='conflict' AND """ + UNREAD + " ORDER BY rowid"
 # 操作(コマンド、シェル、ファイルの参照)や、封筒の終わりと読まれうる文字
 _KEYS = str.maketrans({"/": "／", "!": "！", "@": "＠", "#": "＃", "\\": "＼", "`": "｀", "$": "＄", "<": "＜", ">": "＞"})
 
@@ -69,7 +72,32 @@ def label(text, limit=40):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def plain(text):
+    """パスやブランチの名前を、そのまま読める形で文に入れる。改行と、封筒の終わりやファイルの参照と読まれうる文字だけを変える。"""
+    text = "".join(" " if unicodedata.category(c)[0] == "C" else c for c in str(text))
+    return text.translate({ord(c): _KEYS[ord(c)] for c in "<>@`"})
+
+
+def rows(db, session_id):
+    """この会話に、まだ伝わっていない知らせ。衝突の表は、新しい版が DB を開くまで無い。"""
+    found = db.execute(SELECT, (session_id,)).fetchall()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='conflict_notices'").fetchone():
+        found += db.execute(CONFLICTS, (session_id,)).fetchall()
+    return found
+
+
+def table(state):
+    return "conflict_notices" if state == "conflict" else "dispatches"
+
+
+def sign(state, key):
+    """送った文の中で、その知らせだと分かる部分。衝突の文にも担当の ID が出るので、担当の知らせは ID だけでは決めない。"""
+    return key if state == "conflict" else "worker result " + key
+
+
 def message(title, state, dispatch):
+    if state == "conflict":
+        return title
     return "[meme-workflow] 担当「%s」%s。次のコマンドを実行して結果を確かめ、ユーザに報告してください: meme-workflow worker result %s" % (
         label(title), WORDS[state], dispatch)
 
@@ -85,16 +113,23 @@ def take(db, session_id, prompt, path=""):
     prompt が送った知らせなら、伝わったことを記録するだけにする。path は、この会話の socket(Codex には無いので空)。
     同じ socket に送ったものは後から届くので、ここでは渡さない。
     """
-    if not db.execute(SELECT, (session_id,)).fetchone():
+    if not rows(db, session_id):
         return ""                   # 書き込みのロックを取らずに済ませる
     db.execute("BEGIN IMMEDIATE")
     lines = []
-    for dispatch, state, notified, title in db.execute(SELECT, (session_id,)).fetchall():
-        arrived, told = dispatch in prompt, parse(notified)
+    for dispatch, state, notified, title in rows(db, session_id):
+        arrived, told = sign(state, dispatch) in prompt, parse(notified)
         if not arrived and (len(lines) == AT_ONCE or not (told.untold or told.path != path)):
             continue
-        db.execute("UPDATE dispatches SET notified=? WHERE id=?", ("sent" if arrived else "hook", dispatch))
+        db.execute("UPDATE %s SET notified=? WHERE id=?" % table(state), ("sent" if arrived else "hook", dispatch))
         if not arrived:
             lines.append(message(title, state, dispatch))
     db.execute("COMMIT")
     return "\n".join(lines)
+
+
+def take_conflicts(db, session_id):
+    """衝突の知らせだけを渡し、読んだと記録する。Codex の親が worker wait / result を実行したときに使う。"""
+    found = db.execute(CONFLICTS, (session_id,)).fetchall()
+    return [title for key, _, notified, title in found if db.execute(
+        "UPDATE conflict_notices SET notified='read' WHERE id=? AND notified IS ?", (key, notified)).rowcount == 1]

@@ -7,7 +7,7 @@ index にしか無い内容と、ブランチに無い commit は、refs/meme-wo
 
 手順は、保存 → 隣の名前へ移す → 保存したものと同じかをもう一度確かめる → 消す。移した後は、パスを使う書き込みが入らない。
 同じでなければ元の名前に戻して残す。途中で落ちたら、次に recover が片付ける。
-ブランチは、既定のブランチに取り込み済みと確かめられたものだけ消す。
+ブランチと PR は残す。
 
 担当の起動・再開とは、worktree ごとのロック(checkout_lock)で互いに守る。取る順は「worktree のロック → DB」だけ。
 """
@@ -410,7 +410,7 @@ def check(db, top, finished):
 
 
 def remove(db, top, finished) -> None:
-    """保存してから、worktree を消す。取り込み済みのブランチも消す。消せなければ、何も変えずに Stay。"""
+    """保存してから、worktree を消す。ブランチは残す。消せなければ、何も変えずに Stay。"""
     with checkout_lock(top, 0):
         mark, rows, main = check(db, top, finished)
         gitdir = need(top, "rev-parse", "--absolute-git-dir").strip()
@@ -444,8 +444,6 @@ def remove(db, top, finished) -> None:
             undo(db, db.execute("SELECT * FROM worktree_saves WHERE id=?", (key,)).fetchone())
             raise
         finish(db.execute("SELECT * FROM worktree_saves WHERE id=?", (key,)).fetchone())
-        if now["branch"]:
-            drop_branch(db, key, main, now["branch"], now["head"])
 
 
 def undo(db, row) -> None:
@@ -479,37 +477,6 @@ def unregister(main, gitdir, path) -> None:
         return
     if at == os.path.join(path, ".git") and not os.path.lexists(path):
         need(main, "worktree", "remove", "--force", path)
-
-
-def merged(main, branch, head) -> bool:
-    """ブランチの変更が、既定のブランチ(手元か origin)に全部入っていると確かめられるか。squash と rebase も含む。"""
-    found = set(need(main, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin").split())
-    default = run(main, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").stdout.strip()[len("origin/"):]
-    name = next((n for n in (default, "main", "master", "trunk", "develop")
-                 if n and found & {"refs/heads/" + n, "refs/remotes/origin/" + n}), None)
-    if name is None or branch == "refs/heads/" + name:
-        return False
-    # 作ってから動いていないブランチは、取り込んだのではなく、まだ commit が無い
-    if len(run(main, "reflog", "show", "--format=%H", branch, "--").stdout.split()) < 2:
-        return False
-    for ref in sorted(found & {"refs/heads/" + name, "refs/remotes/origin/" + name}):
-        if not run(main, "merge-base", "--is-ancestor", head, ref).returncode:
-            return True
-        tree = run(main, "merge-tree", "--write-tree", "--no-messages", ref, head)
-        if not tree.returncode and tree.stdout.strip() == need(main, "rev-parse", ref + "^{tree}").strip():
-            return True
-    return False
-
-
-def drop_branch(db, key, main, branch, head) -> None:
-    if any(e.get("branch") == branch for e in listed(main)) or not merged(main, branch, head):
-        return
-    if not db.execute("SELECT ref FROM worktree_saves WHERE id=?", (key,)).fetchone()[0]:
-        ref = "refs/meme-workflow/saved/" + key         # squash では commit がどこにも残らない。戻せるようにしておく
-        need(main, "update-ref", ref, head)
-        db.execute("UPDATE worktree_saves SET ref=? WHERE id=?", (ref, key))
-    need(main, "update-ref", "-d", branch, head)        # 確かめた後に進んでいれば、消えない
-    run(main, "config", "--remove-section", "branch." + branch[len("refs/heads/"):])
 
 
 # ---------- 戻す ----------

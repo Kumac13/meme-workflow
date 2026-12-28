@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from meme_workflow import store, watch, workers, worktrees
+from meme_workflow import conflicts, data, store, watch, workers, worktrees
 
 A, B = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 CODEX = "01999999-1111-7111-8111-111111111111"
@@ -74,7 +74,7 @@ class Case(unittest.TestCase):
     def passes(self, count=2, keeper=None):
         keeper = keeper or watch.Keeper()
         for _ in range(count):
-            keeper.clean(self.db)
+            keeper.clean(self.db, keeper.look())
         return keeper
 
     def log(self):
@@ -179,19 +179,17 @@ class Cleaning(Case):
         self.assertIn("changed while it was being saved", self.log())
         self.assertEqual(worktrees.saves(self.db), [])
 
-    def test_removes_only_merged_branches(self):
+    def test_keeps_merged_branches(self):
         self.worker(A)
-        head = self.git(self.top, "rev-parse", "HEAD")
-        self.assertFalse(worktrees.merged(str(self.repo), "refs/heads/fix", head))      # まだ commit が無い
         for text in ("a\n", "b\n"):
             (self.top / "f").write_text(text)
             self.commit(self.top)
         head = self.git(self.top, "rev-parse", "HEAD")
-        self.assertFalse(worktrees.merged(str(self.repo), "refs/heads/fix", head))
         self.git(self.repo, "merge", "-q", "--squash", "fix")
         self.commit(self.repo)
         self.passes()
-        self.assertEqual(self.git(self.repo, "branch", "--format=%(refname:short)"), "main", self.log())
+        self.assertEqual(self.git(self.repo, "branch", "--format=%(refname:short)"), "fix\nmain", self.log())
+        self.assertFalse(self.top.exists(), self.log())
         self.open(A)
         self.passes(1)
         self.assertEqual((self.git(self.top, "rev-parse", "HEAD"), self.git(self.top, "branch", "--show-current")), (head, "fix"))
@@ -207,6 +205,39 @@ class Cleaning(Case):
         with patch.object(workers.providers, "probe", return_value=info), patch.object(workers.shutil, "which", return_value="x"):
             row, new = workers.reserve(self.db, args, "続き", B)
         self.assertEqual((new, row["worktree"], (self.top / "f").read_text()), (True, worktrees.identity(str(self.top)), "2\n"))
+
+
+    def test_one_round_sweeps_before_removing(self):
+        self.worker(A)
+        keeper, calls = watch.Keeper(), []
+
+        def sweep(db, now):
+            calls.append((self.top.exists(), now.ended(A)))
+            conflicts.observe(db)
+            raise ValueError("sweep broke")
+        with patch.object(conflicts, "sweep", sweep):
+            keeper.once()
+            keeper.once()
+            self.assertEqual(calls, [(True, None), (True, True)])       # 2回続けて居なければ終わり。消す前に必ず呼ぶ
+            self.assertFalse(self.top.exists(), self.log())             # sweep が失敗しても片付ける
+            self.assertEqual(self.db.execute("SELECT branch FROM work_branches").fetchone()[0], "fix")
+            with patch.object(keeper, "clean", side_effect=ValueError("clean broke")):
+                keeper.once()
+                keeper.once()
+        self.assertEqual(len(calls), 4)                                 # 片付けが失敗しても sweep は続く
+        for reason in ("conflicts: ValueError: sweep broke", "clean: ValueError: clean broke"):
+            self.assertIn(reason, self.log())
+
+    def test_editors_run_only_in_linked_worktrees(self):
+        self.assertEqual((data.main_checkout(self.top), data.main_checkout(self.repo)), (str(self.repo), ""))
+        workers.check_editable(self.top)
+        workers.check_editable(self.home)                               # git 管理外
+        module = self.home / "module"                                   # submodule の .git もファイルだが、リンク worktree ではない
+        module.mkdir()
+        (module / ".git").write_text("gitdir: ../repo/.git\n")
+        for folder in (self.repo, module):
+            with self.assertRaisesRegex(store.Error, "main checkout"):
+                workers.check_editable(folder)
 
 
 class Judging(Case):

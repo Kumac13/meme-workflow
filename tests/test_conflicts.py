@@ -1,4 +1,5 @@
 """既定のブランチに入った変更と、残りの作業のブランチとの衝突の知らせ。本物の git と、一時フォルダのリポジトリで確かめる。"""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -6,10 +7,20 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from meme_workflow import codex_threads, conflicts, data, notice, store, wake, workers
+from meme_workflow import conflicts, notice, store, wake, workers
 
 ONE, TWO = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 CODEX = "33333333-3333-7333-8333-333333333333"
+
+
+class Living:
+    """watch.Sessions の代わり。live に居なければ終わっている。"""
+
+    def __init__(self, live):
+        self.live = live
+
+    def ended(self, sid):
+        return sid not in self.live
 
 
 class Conflicts(unittest.TestCase):
@@ -20,9 +31,17 @@ class Conflicts(unittest.TestCase):
         self.patch(patch.dict(os.environ, dict(HOME=str(self.home), PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1",
                                                MEME_WORKFLOW_CLAUDE_HOME=str(self.home)), clear=True))
         self.live = {ONE, TWO}
-        self.patch(patch.object(data, "load_live_sessions", lambda: {sid: {} for sid in self.live}))
-        self.patch(patch.object(data, "known_closed", lambda sid: True))
-        self.patch(patch.object(codex_threads, "closed", lambda ids: ids - self.live))
+        self.open, self.asked, run = {"a", "b", "c"}, 0, subprocess.run
+
+        def without_gh(args, **options):
+            """gh だけを代える。open は PR が開いているブランチ、None なら gh が失敗する。"""
+            if args[0] != "gh":
+                return run(args, **options)
+            self.asked += 1
+            prs = [dict(headRefName=name, isCrossRepository=False) for name in self.open or ()]
+            prs.append(dict(headRefName="forked", isCrossRepository=True))
+            return subprocess.CompletedProcess(args, self.open is None, json.dumps(prs), "")
+        self.patch(patch.object(conflicts.subprocess, "run", without_gh))
         self.ensure = self.patch(patch.object(wake, "ensure"))
         self.patch(patch.object(conflicts, "FETCH_EVERY", 0))
         self.repo = self.home / "repo"
@@ -78,6 +97,9 @@ class Conflicts(unittest.TestCase):
         self.git(self.repo, "update-ref", "refs/remotes/origin/main", before)
         return head
 
+    def sweep(self):
+        return conflicts.sweep(self.db, Living(self.live))
+
     def notices(self):
         return self.db.execute("SELECT * FROM conflict_notices ORDER BY rowid").fetchall()
 
@@ -88,7 +110,7 @@ class Conflicts(unittest.TestCase):
     def test_remaining_session_is_told_once(self):
         self.work("a", ONE, "a\n")
         b = self.work("b", TWO, "b\n")
-        self.assertEqual(conflicts.sweep(self.db), [])                  # まだ取り込まれていない
+        self.assertEqual(self.sweep(), [])                  # まだ取り込まれていない
         main, head = self.land("a"), self.git(b, "rev-parse", "HEAD")
         (b / "f").write_text("書きかけ\n")
 
@@ -97,7 +119,7 @@ class Conflicts(unittest.TestCase):
                 self.git(folder, "status", "--porcelain") for folder in (self.repo, b)]
 
         before = local()
-        self.assertEqual(conflicts.sweep(self.db), [TWO])
+        self.assertEqual(self.sweep(), [TWO])
         self.ensure.assert_called_with(TWO)
         self.assertEqual(local(), before)                               # 作業ツリーもブランチも変えない
         self.assertEqual(self.git(self.repo, "rev-parse", "origin/main"), main)
@@ -105,46 +127,70 @@ class Conflicts(unittest.TestCase):
         for part in ("ぶつかったファイル: f\n", "ブランチ b、head " + head, "ブランチ origin/main、head " + main, "作業「作業a」(依頼: a を速くする)",
                      "worker result --json dispatch-a", "worker result --json dispatch-b", "git fetch origin", "git merge origin/main"):
             self.assertIn(part, text)
-        self.assertEqual((conflicts.sweep(self.db), self.told(TWO), self.told(ONE)), ([], "", ""))
+        self.assertEqual((self.sweep(), self.told(TWO), self.told(ONE)), ([], "", ""))
 
         # 直したつもりでまだぶつかっていれば、もう1回だけ。別の変更とぶつかれば、新しく数える
         for count, sessions in ((2, [TWO]), (2, [])):
             self.commit(b, "f", "b%d%s\n" % (count, sessions))
-            self.assertEqual(conflicts.sweep(self.db), sessions)
+            self.assertEqual(self.sweep(), sessions)
             self.assertEqual([r["tries"] for r in self.notices()], [1, 2])
             self.told(TWO)
         self.git(b, "merge", "-q", "-s", "ours", "-m", "fix", "origin/main")
-        self.assertEqual(conflicts.sweep(self.db), [])
+        self.assertEqual(self.sweep(), [])
         self.assertEqual(self.notices()[-1]["state"], "resolved")
         self.work("c", ONE)
         self.git(self.home / "c", "reset", "-q", "--hard", "origin/main")
         self.commit(self.home / "c", "f", "c\n")
         self.land("c")
-        self.assertEqual((conflicts.sweep(self.db), self.notices()[-1]["tries"]), ([TWO], 1))
+        self.assertEqual((self.sweep(), self.notices()[-1]["tries"]), ([TWO], 1))
 
     def test_merged_side_fixes_when_the_other_is_closed(self):
         self.work("a", ONE, "a\n")
         self.work("b", TWO, "b\n")
         self.live = {ONE}
-        conflicts.sweep(self.db)
+        self.sweep()
         self.git(self.repo, "worktree", "remove", str(self.home / "b"))     # 終わったセッションの worktree は消える
         self.land("a")
         self.live = set()
-        self.assertEqual((conflicts.sweep(self.db), self.notices()), ([], []))      # 直せるセッションが無い
+        self.assertEqual((self.sweep(), self.notices()), ([], []))      # 直せるセッションが無い
         self.live = {ONE}
-        self.assertEqual(conflicts.sweep(self.db), [ONE])
+        self.assertEqual(self.sweep(), [ONE])
         self.assertIn("先に取り込んだ側のこのセッションが直します", self.told(ONE))
 
     def test_unread_notice_moves_or_disappears(self):
         self.work("a", ONE, "a\n")
         b = self.work("b", TWO, "b\n")
         self.land("a")
-        self.assertEqual(conflicts.sweep(self.db), [TWO])                   # 導入したときに、すでにあった衝突
+        self.assertEqual(self.sweep(), [TWO])                   # 導入したときに、すでにあった衝突
         self.live = {ONE}
-        self.assertEqual(conflicts.sweep(self.db), [ONE])
+        self.assertEqual(self.sweep(), [ONE])
         self.assertEqual([r["session"] for r in self.notices()], [ONE])
         self.git(b, "merge", "-q", "-s", "ours", "-m", "fix", "origin/main")
-        self.assertEqual((conflicts.sweep(self.db), self.told(ONE)), ([], ""))
+        self.assertEqual((self.sweep(), self.told(ONE)), ([], ""))
+
+    def test_only_branches_with_an_open_pull_request(self):
+        self.work("a", ONE, "a\n")
+        b = self.work("b", TWO, "b\n")
+        self.git(self.repo, "branch", "forked", "b")
+        self.db.execute("UPDATE dispatches SET notified='read'")
+        self.land("a")
+        self.open = None
+        self.assertEqual((self.sweep(), self.sweep(), self.asked, self.notices()), ([], [], 2, []))     # 毎回調べ直す
+        self.open = {"a"}
+        self.assertEqual((self.sweep(), self.sweep(), self.asked, self.notices()), ([], [], 3, []))     # 何も変わらなければ調べない
+        self.open = {"a", "b"}
+        self.commit(b, "f", "b2\n")
+        self.assertEqual((self.sweep(), self.sweep(), self.asked), ([TWO], [TWO], 4))
+        text = self.told(TWO)
+        self.assertIn("`worker send` すれば自動で戻る", text)
+        self.assertIn("両立しなければ、main に入った変更に自分の側を合わせ", text)
+
+    def test_unknown_end_is_not_told(self):
+        self.work("a", ONE, "a\n")
+        self.work("b", TWO, "b\n")
+        self.land("a")
+        with patch.object(Living, "ended", lambda _, sid: False if sid == ONE else None):
+            self.assertEqual((self.sweep(), self.notices()), ([], []))
 
     def test_squashed_branch_is_finished(self):
         self.work("a", ONE, "a\n")
@@ -155,7 +201,7 @@ class Conflicts(unittest.TestCase):
         self.commit(c, "f", "c\n")
         self.land("c")
         self.work("b", TWO, "b\n")
-        self.assertEqual(conflicts.sweep(self.db), [TWO])
+        self.assertEqual(self.sweep(), [TWO])
         self.assertEqual([r["branch"] for r in self.notices()], ["b"])
         for name in ("a", "c"):
             self.assertIn("worker result --json dispatch-" + name, self.notices()[0]["body"])
@@ -166,7 +212,7 @@ class Conflicts(unittest.TestCase):
         self.land("a")
         self.live = {ONE, CODEX}
         self.db.execute("UPDATE dispatches SET notified=NULL WHERE id='dispatch-b'")
-        conflicts.sweep(self.db)
+        self.sweep()
         self.assertEqual(wake.remaining(self.db, CODEX), ["p"])
         # 衝突の文に出てくる担当の ID を、その担当の知らせが届いたものと取り違えない
         row = self.notices()[0]

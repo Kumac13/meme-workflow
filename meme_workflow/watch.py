@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import closing
 
-from . import codex_threads, data, store, workers, worktrees
+from . import codex_threads, conflicts, data, store, workers, worktrees
 
 EVERY = 30              # 調べる間隔(秒)
 RETRY = 60              # 消せなかった worktree をやり直す間隔。続けて失敗すると、倍にしていく
@@ -63,14 +63,26 @@ def is_codex(sid):
 
 
 class Sessions:
-    """セッションが終わっているか。1つの Sessions の間は、同じときに読んだ一覧で答える。"""
+    """セッションが終わっているか。1つの Sessions の間は、同じときに読んだ一覧で答える。衝突の側も片付けの側も、これで決める。
 
-    def __init__(self):
+    absent は、前の回に居なかったセッション。居なかったものは gone に残し、次の回の absent にする。
+    """
+
+    def __init__(self, absent=()):
         self.live = live_sessions()
         self.locks = ()                 # まだ調べていない
+        self.absent, self.gone = absent, set()
+
+    def ended(self, sid):
+        """2回続けて居なければ True、動いていれば False、分からないか、居ないのが1回目なら None。"""
+        state = self.closed(sid)
+        if state:
+            self.gone.add(sid)
+            return True if sid in self.absent else None
+        return state
 
     def closed(self, sid):
-        """終わっていれば True、動いていれば False、分からなければ None。"""
+        """いま居なければ True、動いていれば False、分からなければ None。"""
         if sid in (self.live or ()):
             return False
         codex = is_codex(sid)
@@ -93,24 +105,11 @@ def finished(sids) -> bool:
 
 # ---------- 裏の処理 ----------
 
-def conflicts_sweep(db) -> None:
-    """既定のブランチとの衝突を調べる。conflicts.py が無いか、sweep が無ければ何もしない。"""
-    try:
-        from . import conflicts
-    except ImportError as e:
-        if e.name in ("meme_workflow", "meme_workflow.conflicts"):
-            return
-        raise
-    sweep = getattr(conflicts, "sweep", None)
-    if sweep is not None:
-        sweep(db)
-
-
 class Keeper:
     def __init__(self):
         self.mine = False       # このプロセスが受け持っているか
         self.busy = True        # まだ見届けるものがあるか(開いているセッションが使う worktree か、消し終えていない worktree)
-        self.absent = set()     # 前の回に、稼働中の一覧に居なかったセッション
+        self.gone = set()       # 前の回に居なかったセッション
         self.failed = {}        # (worktree, 印) → (失敗した回数, 次にやり直す時刻)
         self.logged = {}        # 何について → 最後に書いた理由
 
@@ -132,14 +131,21 @@ class Keeper:
         try:
             with closing(store.connect()) as db:
                 # 消す前に、衝突の側に worktree とブランチの対応を記録させる
-                for job in (conflicts_sweep, self.clean):
+                now = self.look()
+                for name, job in (("conflicts", conflicts.sweep), ("clean", self.clean)):
                     try:
-                        job(db)
-                        self.note(job.__name__, "")
+                        job(db, now)
+                        self.note(name, "")
                     except Exception as e:          # 片方が失敗しても、もう片方と次の回は動かす
-                        self.note(job.__name__, "%s: %s" % (type(e).__name__, e))
+                        self.note(name, "%s: %s" % (type(e).__name__, e))
         except (OSError, sqlite3.Error, store.Error) as e:
             self.note("state", str(e))
+
+    def look(self) -> Sessions:
+        """この回の Sessions。前の回に居なかったセッションを引き継ぐ。"""
+        now = Sessions(self.gone)
+        self.gone = now.gone
+        return now
 
     def note(self, about, reason) -> None:
         """理由が変わったときだけ、watch.log に書く。"""
@@ -177,8 +183,8 @@ class Keeper:
         self.failed[key] = tries + 1, time.monotonic() + min(RETRY_MAX, RETRY * 2 ** min(tries, 10))
         return tries + 1
 
-    def clean(self, db) -> None:
-        now, waiting = Sessions(), False
+    def clean(self, db, now) -> None:
+        waiting = False
         for row in worktrees.saves(db):
             self.attempt("recover " + row["path"], worktrees.recover, db, row)
         for row in worktrees.saves(db):
@@ -186,22 +192,19 @@ class Keeper:
             if row["state"] == "removed" and any(now.closed(sid) is False for sid in users) and not self.tried(row["id"]):
                 self.retry(row["id"], "restore " + row["path"], worktrees.restore, db, row)
         workers.reconcile(db)           # 途中で消えた担当を、終わったものにしてから見る
-        gone = set()
         for top in worktrees.targets(db):
             mark = worktrees.identity(top)
             users = worktrees.sessions(worktrees.history(db, top, mark)) if mark else set()
-            closed = {sid for sid in users if now.closed(sid)}
-            gone |= closed
             if not users:
                 continue
             key = top, mark
-            if closed != users or not closed <= self.absent:
+            if not all([now.ended(sid) for sid in users]):      # 途中でやめず、全員を gone に残す
                 self.failed.pop(key, None)
                 waiting = True
                 continue
             tries = self.tried(key) or self.retry(key, "remove " + top, worktrees.remove, db, top, finished)
             waiting = waiting or 0 < tries < TRIES
-        self.absent, self.busy = gone, waiting
+        self.busy = waiting
 
 
 def acquire():

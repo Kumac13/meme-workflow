@@ -1,9 +1,10 @@
 """既定のブランチに入った変更と、残りの作業のブランチとの衝突を見つけ、直す側のセッションに知らせる。
 
-裏の処理が sweep(conn) を繰り返し呼ぶ。画面にもユーザにも出さない。モデルは呼ばない。
+裏の処理(watch.py)が sweep(conn, sessions) を繰り返し呼ぶ。画面にもユーザにも出さない。モデルは呼ばない。
 作業ツリー、index、作業のブランチは変えない。書くのは、fetch による origin の既定のブランチの記録と、下の2つの表だけ。
 
 - 対象は、ファイルを変える担当(edit)がリンク worktree で動いたブランチ。worktree を消した後も追えるよう、work_branches に残す
+- そのうち知らせるのは、既定のブランチに向けた PR が開いているブランチだけ。gh で確かめられなければ、送らずに次の回で調べ直す
 - 直すのは、残ったブランチの担当を動かしたセッション。終わっていれば、ぶつかった変更を取り込んだ側のセッション。
   どちらも終わっていれば何も残さず、どちらかを開き直した後の sweep で知らせる
 - 同じブランチと head には1回だけ知らせる。直した後も同じ変更とぶつかっていれば、もう1回だけ知らせる(REPAIRS)
@@ -11,12 +12,13 @@
 
 渡し方は、担当が終わった知らせと同じ(notice.py、wake.py)。
 """
+import json
 import os
 import subprocess
 import time
 import uuid
 
-from . import codex_threads, data, notice, wake, workers
+from . import notice, wake, workers
 from .checkouts import git
 
 # head は、既定のブランチに入る前に最後に見た commit、base はそのとき分かれていた commit。まだ commit が無ければどちらも空
@@ -34,6 +36,7 @@ OTHERS = 20             # そのうち、どの作業が入れたものかを調
 SHOWN = 3               # 知らせに書く、取り込まれた変更と報告の数
 FILES = 20              # 知らせに書くファイルの数
 _fetched = {}           # リポジトリ → 最後に fetch した時刻
+_pulls = {}             # リポジトリ → (調べたときの commit の並び, PR が開いているブランチ)
 _merges = {}            # (commit, commit) → マージの結果。commit の中身は変わらないので、調べ直さない
 
 
@@ -89,6 +92,34 @@ def fetch(repo, name):
                        env=dict(os.environ, GIT_TERMINAL_PROMPT="0", SSH_ASKPASS_REQUIRE="never"))
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def pulls(repo, now, branches):
+    """既定のブランチに向けた PR が開いている、このリポジトリのブランチ。確かめられなければ None。
+
+    既定のブランチか、branches の手元か origin の commit が変わったときだけ、gh で調べ直す。
+    """
+    name, _, tip, _ = now
+    listed = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes/origin")
+    if listed is None:
+        return None
+    wanted = {prefix + branch for branch in branches for prefix in ("refs/heads/", "refs/remotes/origin/")}
+    seen = tip, tuple(line for line in listed.splitlines() if line.partition(" ")[2] in wanted)
+    if repo in _pulls and _pulls[repo][0] == seen:
+        return _pulls[repo][1]
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GIT_DIR", "GIT_WORK_TREE")}
+    try:
+        out = subprocess.run(["gh", "pr", "list", "--state", "open", "--base", name, "--limit", "1000",
+                              "--json", "headRefName,isCrossRepository"], cwd=repo, stdin=subprocess.DEVNULL,
+                             capture_output=True, encoding="utf-8", timeout=30, start_new_session=True,
+                             env=dict(env, GH_PROMPT_DISABLED="1"))
+        # fork からの PR は、ブランチの名前が同じでも別のもの
+        found = {pr["headRefName"] for pr in json.loads(out.stdout) if not pr["isCrossRepository"]} if not out.returncode else None
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        found = None
+    if found is not None:
+        _pulls[repo] = seen, found
+    return found
 
 
 def landed(repo, base, tip, files) -> list:
@@ -195,28 +226,10 @@ def works(db, repo) -> dict:
 
 # ---------- 直す側 ----------
 
-class Sessions:
-    """セッションが動いているか。1回の sweep の間は、同じ答えを使う。"""
-
-    def __init__(self):
-        self.live = data.load_live_sessions()
-        self.known = {}
-
-    def alive(self, session):
-        """動いていれば True、終わっていれば False、分からなければ None。"""
-        if session not in self.known:
-            if session in self.live:
-                self.known[session] = True
-            elif wake.is_codex(session):
-                self.known[session] = session not in codex_threads.closed({session})
-            else:
-                self.known[session] = False if data.known_closed(session) else None
-        return self.known[session]
-
-    def first(self, rows):
-        """rows の担当を動かしたセッションのうち、動いている最初のもの。(セッション, 残りが全部終わっているか)。"""
-        states = [(row["parent_session"], self.alive(row["parent_session"])) for row in rows]
-        return next((sid for sid, state in states if state), None), all(state is False for _, state in states)
+def first(sessions, rows):
+    """rows の担当を動かしたセッションのうち、動いている最初のもの。(セッション, 全部終わっているか)。"""
+    states = [(row["parent_session"], sessions.ended(row["parent_session"])) for row in rows]
+    return next((sid for sid, ended in states if ended is False), None), all(ended for _, ended in states)
 
 
 # ---------- 知らせの文 ----------
@@ -247,10 +260,11 @@ def compose(key, tries, repo, now, branch, head, files, mine, theirs, session) -
         lines.append("  - 入った変更 %s「%s」%s" % (sha, notice.label(subject, 80), "" if not rows else "。ブランチ %s、head %s。%s" % (
             plain(rows[0]["branch"]), rows[0]["head"], described(rows))))
     lines += ["- 手順: 相手の変更の目的を報告で確かめ、直す側のブランチの担当(worker result の worker_id)に `worker send` で渡す。"
-              "担当が動いていれば、終わってから渡す。worktree が無ければ `git worktree add` で同じ場所にそのブランチを出す。",
-              "  担当に頼むこと: %s`git merge %s` で最新の %s を自分のブランチに取り込み、両方の目的を残して衝突を直し、テストを通して commit する。"
-              "PR があれば、同じブランチに強制せずに push する。PR はマージしない。" % (
-                  "`git fetch origin` の後に " if ref != name else "", plain(ref), plain(name))]
+              "担当が動いていれば、終わってから渡す。worktree が消えていても、`worker send` すれば自動で戻る。",
+              "  担当に頼むこと: %s`git merge %s` で最新の %s を自分のブランチに取り込み、相手の依頼と報告を読んで、両方の目的を満たすように衝突を直す。"
+              "両立しなければ、%s に入った変更に自分の側を合わせ、合わせた内容を報告に書く。"
+              "テストを通して commit し、同じブランチに強制せずに push する。PR はマージしない。" % (
+                  "`git fetch origin` の後に " if ref != name else "", plain(ref), plain(name), plain(name))]
     return "\n".join(lines)
 
 
@@ -259,7 +273,7 @@ def compose(key, tries, repo, now, branch, head, files, mine, theirs, session) -
 def judge(db, repo, now, sessions) -> list:
     """残りのブランチを1つずつ調べる。知らせを待っているセッションの並びを返す。"""
     name, _, tip, local = now
-    everyone, waiting = works(db, repo), []
+    everyone, waiting, asked = works(db, repo), [], []
     for branch, mine in everyone.items():
         if branch == name:
             continue
@@ -274,6 +288,12 @@ def judge(db, repo, now, sessions) -> list:
             commits = landed(repo, (git(repo, "merge-base", tip, head) or "").strip(), tip, files)
             if any(brought(repo, c, head) for c in commits):
                 files = []          # squash で取り込み済み。その後に同じ所が変わった
+        if files:
+            asked = asked or [pulls(repo, now, everyone)]      # 確かめられなくても、1回の sweep で何度も調べない
+            opened = asked[0]
+            if opened is None:
+                continue            # 確かめられない。次の回に調べ直す
+            files = files if branch in opened else []
         if not files:
             db.execute("UPDATE conflict_notices SET state='resolved' WHERE repo=? AND branch=? AND state='conflict'", (repo, branch))
             continue
@@ -288,23 +308,23 @@ def judge(db, repo, now, sessions) -> list:
                 if tries > REPAIRS:
                     continue
             else:
-                unread, here = last, sessions.alive(last["session"])
-                if here and ((last["head"], last["target"]) == (head, tip) or not notice.parse(last["notified"]).untold):
+                unread, here = last, sessions.ended(last["session"])
+                if here is False and ((last["head"], last["target"]) == (head, tip) or not notice.parse(last["notified"]).untold):
                     waiting.append(last["session"])
                     continue
                 if here is None:
                     continue
-        session, ended = sessions.first(mine)
+        session, ended = first(sessions, mine)
         if not session and not ended:
             continue
         others = [rows for b, rows in everyone.items() if b != branch and rows[0]["head"]]
-        if not session and not sessions.first([row for rows in others for row in rows])[0]:
+        if not session and not first(sessions, [row for rows in others for row in rows])[0]:
             continue                # 直せるセッションが無い。開き直した後に、また調べる
         theirs = []
         for n, commit in enumerate(commits):
             found = [rows for rows in others if brought(repo, commit, rows[0]["head"], rows[0]["base"])] if n < OTHERS else []
             theirs.append((commit, next((r for r in found if r[0]["head"] in commit[1][1:]), found[0] if found else [])))
-        session = session or sessions.first([row for _, rows in theirs for row in rows])[0]
+        session = session or first(sessions, [row for _, rows in theirs for row in rows])[0]
         if not session:
             continue
         key = unread["id"] if unread else str(uuid.uuid4())
@@ -323,14 +343,14 @@ def judge(db, repo, now, sessions) -> list:
     return waiting
 
 
-def sweep(conn) -> list:
+def sweep(conn, sessions) -> list:
     """登録済みの作業のブランチを全部調べ、ぶつかったものを直す側のセッションに知らせる。知らせを待っているセッションの並びを返す。
 
-    繰り返し呼んでよい。conn は store.connect() のもの。重ねて呼んでも、同じ知らせは1つしか作らない。
+    繰り返し呼んでよい。conn は store.connect() のもの、sessions は watch.Sessions。重ねて呼んでも、同じ知らせは1つしか作らない。
     """
-    sessions, waiting = Sessions(), []
+    waiting = []
     for repo in observe(conn):
-        if not sessions.first([row for rows in works(conn, repo).values() for row in rows])[0]:
+        if not first(sessions, [row for rows in works(conn, repo).values() for row in rows])[0]:
             continue                # 直せるセッションが無い
         now = read(repo)
         if not now:

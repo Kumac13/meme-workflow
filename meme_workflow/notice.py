@@ -82,7 +82,7 @@ def envelope(lines):
 def take(db, session_id, prompt, path=""):
     """発言のときに渡す文。渡す分には、出す前に印を付ける。
 
-    prompt が送った知らせなら、伝わったことを記録するだけにする。path は、この会話の socket。
+    prompt が送った知らせなら、伝わったことを記録するだけにする。path は、この会話の socket(Codex には無いので空)。
     同じ socket に送ったものは後から届くので、ここでは渡さない。
     """
     if not db.execute(SELECT, (session_id,)).fetchone():

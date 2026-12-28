@@ -140,7 +140,7 @@ class OriginalScreen(unittest.TestCase):
         self.replace(tui.sessions, "dashboard", return_value=(
             {pane: dict(role="worker", project="other", state=state, provider=provider, id=pane, title=provider,
                         dispatch_id="d", context_id="c", cwd="/")
-             for pane, state, provider in (("%4", "running", "codex"), ("%5", "waiting_input", "claude"))}, {}, {}))
+             for pane, state, provider in (("%4", "running", "codex"), ("%5", "waiting_input", "claude"))}, {}, {}, set()))
         store.connect().close()
         self.screen.plain = True
         self.press()
@@ -745,15 +745,14 @@ class OriginalScreen(unittest.TestCase):
                            "VALUES(?,'c','p','/',?,?,'read-only')", (str(i), provider, sid))
         self.screen.all_ended = True
         self.screen.reload()
-        self.assertEqual([r.session_id for r in self.screen.rows],
-                         [self.sid, "0000****-000000000004"])
+        self.assertEqual([r.session_id for r in self.screen.rows], [self.sid])     # Codex の担当も同じ
         shown = [c.row.session_id for c in self.screen.group("main")[1] if c.row]
-        self.assertEqual(shown, [self.sid, "0000****-000000000004"])
+        self.assertEqual(shown, [self.sid])
 
     def test_finished_workers_are_hidden_until_all_ended(self):
         store.connect().close()
         worker = dict(role="worker", project="main", state="running", id="w", title="Job")
-        self.replace(tui.sessions, "dashboard", return_value=({"%2": worker}, {}, {}))
+        self.replace(tui.sessions, "dashboard", return_value=({"%2": worker}, {}, {}, set()))
         for state, always in (("starting", True), ("running", True), ("stopping", True), ("unknown", True),
                               ("waiting_input", True), ("succeeded", False), ("failed", False),
                               ("cancelled", False), ("interrupted", False)):

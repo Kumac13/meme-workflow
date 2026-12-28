@@ -5,7 +5,8 @@
 知らせは、Claude Code が会話ごとに開いている socket に、別の会話からのメッセージとして送る。親の入力欄には何も書かない。
 socket は受領を返さない。親が読むと UserPromptSubmit の hook(hooks/note-sync.py)が動き、伝えたことを記録する。
 送れなかった分は、次の発言のときに同じ hook が渡す。
-親が Codex の会話なら何もしない。Codex の親は `worker wait` で自分で待つ。
+親が Codex の会話なら何もしない。知らせても次の発言になり、ユーザの操作なしにトークンを使い始めるため。
+Codex の親は `worker wait` で自分で待つ。待っていなかった分は、ユーザの次の発言のときに hook が渡す。
 """
 import fcntl
 import json
@@ -30,6 +31,10 @@ WAITING = ("idle", "shell")     # 発言を待っている状態。shell は、�
 
 
 # ---------- 送る ----------
+
+def is_codex(session_id):
+    return codex_threads.is_ours(session_id) or codex_threads.exists(session_id)
+
 
 def address(session_id):
     """稼働中の親の socket。会話を開き直すと変わるので、送る直前に引く。会話が無ければ None、socket が無ければ ""。"""
@@ -171,9 +176,9 @@ def watch(session_id):
 def ensure(session_id):
     """この親に伝えるものがあれば、待つ処理を裏で起動する。すでに動いていれば、起動した側がすぐ終わる。
 
-    Codex の親は worker wait で自分で待つので、起動しない。
+    Codex の親には送らないので、起動しない。
     """
-    if not session_id or not (store.state_dir() / "workflow.db").exists() or codex_threads.exists(session_id):
+    if not session_id or not (store.state_dir() / "workflow.db").exists() or is_codex(session_id):
         return
     try:
         with closing(store.connect()) as db:

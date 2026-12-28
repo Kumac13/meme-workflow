@@ -65,8 +65,8 @@ def connect():
     if not version:
         db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + workers.SCHEMA +
                          "\nPRAGMA user_version=1; COMMIT;")
-    workers.migrate(db)
     db.execute(handoffs.SCHEMA)      # 前の版が作った DB にも、この表だけを足す
+    workers.migrate(db)
     db.execute(servers.SCHEMA)
     return db
 

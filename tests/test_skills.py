@@ -163,6 +163,42 @@ class SkillsTests(unittest.TestCase):
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())
 
+    def test_merge_approval_in_parent_guides(self):
+        package = Path(__file__).resolve().parents[1] / "meme_workflow"
+        for name in ("parent_guide.md", "codex_parent.md"):
+            entry = (package / name).read_text()
+            self.assertIn("PR マージ前の確認", entry)
+            self.assertIn("承認前にマージを委任しない", entry)
+        for options in ((), ("--reference", "delegation")):
+            guide = self.cli("get", "orchestration", *options)
+            section = guide.split("## PR マージ前の確認")[1].split("\n## ")[0]
+            for phrase in ("Task の有無", "URL", "SHA", "取り込み先", "変更点", "検証結果", "未確認・残件",
+                           "質問ツール", "なければ会話", "一問ずつ", "返答なし", "曖昧", "レビュー", "テスト成功"):
+                self.assertIn(phrase, section)
+            self.assertLess(section.index("質問ツール"), section.index("明示承認後"))
+            self.assertLess(section.index("明示承認後"), section.index("直前"))
+
+    def test_merge_target_example(self):
+        guide = self.cli("get", "orchestration", "--reference", "delegation")
+        example = guide.split("```python\n")[1].split("```")[0]
+        namespace = {"__builtins__": {}}
+        exec(example, namespace)
+        matches = namespace["matches_approval"]
+        target = dict(url="https://github.com/a/b/pull/2", headRefOid="a" * 40,
+                      headRefName="fix", baseRefName="main")
+        current = dict(target, state="OPEN")
+        self.assertFalse(matches(None, target, current))
+        self.assertFalse(matches(target, target, None))
+        self.assertFalse(matches(target, target, dict(current, state="CLOSED")))
+        for key, value in (("url", "https://github.com/a/c/pull/2"), ("headRefOid", "b" * 40),
+                           ("headRefName", "other"), ("baseRefName", "release")):
+            changed = dict(target, **{key: value})
+            self.assertFalse(matches(target, changed, current))
+            self.assertFalse(matches(target, target, dict(changed, state="OPEN")))
+            self.assertFalse(matches(target, changed, dict(changed, state="OPEN")))
+            self.assertTrue(matches(changed, changed, dict(changed, state="OPEN")))
+        self.assertTrue(matches(target, target, current))
+
     def test_current_project_warnings(self):
         config = self.home / ".config/meme-workflow/projects.json"
         config.parent.mkdir(parents=True)

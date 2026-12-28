@@ -104,6 +104,14 @@ run-shell "~/.local/bin/meme-workflow"
 Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。Worker と Codex には渡さない(Codex の親には上記の AGENTS.md を使う)。
 再開(`r` と、前の親を開き直す `p`)では、Claude Code が会話の最初に記録したシステムプロンプトを使い続けるので、引数の指示は届かない。その分と、手で起動したセッションには、[hook](#任意の-hook) が1回だけ渡す。
 
+### PR マージ前の確認
+
+Task の有無を問わず、PR 作成とマージは別の依頼にする。新規・既存 PR の特定と必要な Task の外部リンク確認が済んだら、親が PR の URL、head ブランチと完全な SHA、取り込み先のリポジトリとブランチ、変更点、検証結果、未確認・残件を簡潔に示す。質問ツールがあればそれを使い、なければ会話で、本人にマージしてよいかを PR ごとに一問ずつ尋ねる。
+
+親は本人の明示承認を待つ。返答なし、曖昧な返答、別の PR や版への承認、作成やレビューの依頼、テスト成功だけではマージを委任しない。承認後、親が回答と承認対象を明記して子に別途マージを依頼する。子は直前に PR を再取得し、承認された URL・head・取り込み先と一致するか確認する。変更や不明点があれば停止し、親が本人に再確認する。
+
+この確認は親と子の手順で、CLI は本人の回答を判定しない。両製品の edit Worker には確認手順を自動で前置きする。
+
 ### Task を指定した作業
 
 親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら子が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
@@ -112,7 +120,7 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 1. 親は [Task 手順](skill-guides/task.md) と話題 ID・対象を MCP の使える標準の子一人に渡す。子が着手前に状態を読み、必要なときだけ next にして再読する。
 2. 親が子の報告を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した報告を照合する。MCP の照会や報告の真正性の検証は行わない。Task なしの依頼や読み取り専用の Worker にはどちらも不要。
-3. 新規・既存の各 PR の完全な URL を子が外部リンクと照合し、未登録分だけ追加して再読する。許可された merge、必要な反映などの委任と検証を済ませ、親が対象 PR の全件を子に渡す。子は全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読する。親は finish 報告も同じ手順で記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
+3. 新規・既存の各 PR の完全な URL を子が外部リンクと照合し、未登録分だけ追加して再読する。上記の確認を経た merge、必要な反映などの委任と検証を済ませ、親が対象 PR の全件を子に渡す。子は全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読する。親は finish 報告も同じ手順で記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
 
 Task 123 の例。CTX は話題 ID、CHILD は標準の子の ID、REPORT はその子から受け取った JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際の報告を使う。
 

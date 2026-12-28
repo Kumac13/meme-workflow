@@ -17,6 +17,14 @@ description: 「調べて」「実装して」「直して」「確認して」�
 ユーザに、`p`、Worker の起動、コマンド、キー操作、「Worker に任せて」の一言を求めない。
 作業は子に委任する。短い独立作業と Task 操作は標準サブエージェント、同じ担当に続きを頼む実装は Worker に渡す。すべての子に「あなたは担当。再委任禁止」と明記する。Claude では opus などを使い、fable と astra は使わない。
 
+## PR マージ前の確認
+
+Task の有無を問わず、新規・既存 PR とも次の順で進める。標準の子にも Worker にも、PR 作成・レビューの依頼ではマージせず報告するよう伝える。
+
+1. PR 作成または既存 PR の特定後、必要な Task の外部リンクの再照合を済ませる。親は担当の報告から **PR の完全な URL、head ブランチと完全な SHA、取り込み先のリポジトリと base ブランチ、変更点、検証結果、未確認・残件** を簡潔に本人に示す。
+2. 親が質問ツール（なければ会話）で「この PR のこの版をこの取り込み先にマージしてよいですか？」と PR ごとに一問ずつ尋ね、本人の明示承認を待つ。返答なし・曖昧な返答・別の PR や版への承認・作成やレビューの依頼・テスト成功だけではマージを委任しない。本人がマージを禁じている場合はその範囲で止める。
+3. 明示承認後だけ、本人の回答と承認対象（URL、head ブランチと SHA、取り込み先と base ブランチ）を明記して、子に別途マージを依頼する。Task 付き edit ではこの回も下の 3・4 に従う。子に実行直前の PR 再取得を指示し、OPEN かつ承認対象・依頼・現状が一致した場合だけ実行させる。未確認・不一致・更新時は停止し、親が変更後の内容を示して改めて本人に確認する。
+
 ## Task と着手・PR・完了の順序
 
 1. 実作業の前に、今回の依頼と訂正、該当する Note の task、`meme-workflow project current --json` の context_id や選んだ話題の `meme-workflow context show ID --json` の task を照合する。PR・Issue 番号や古い話題だけから推測しない。対象がなければ Task なしの話題で従来どおり進める。番号だけ、候補が複数、番号の食い違いなら、まず下の子に読み取りだけを頼み、本人の依頼と対象が決まるまで更新・実装しない。番号ごとに話題と完了条件を分ける。新しい話題は `context create --project NAME --title 題 --task N --json`。番号が違う・未設定の話題を流用しない。話題の作成で Task は作らない。新しい Task を作るのは本人が明示的に依頼したときだけ。
@@ -26,7 +34,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
 3. 読み取りだけ・リンクだけの依頼では状態を変えない。着手・再開前は start を先行させる。子の `get_task({id})` → 必要時だけ `update_task({id,status:"next"})` → 同じ番号を再読した報告を待つ。next の確認まで worktree 作成や実装に進まない。
 4. 子が返した JSON をそのまま `meme-workflow context append ID --kind verification --speaker task-child --source 子のID --stdin --json` の標準入力に渡す。話題 contextId、Task 番号 id、phase が start、before は更新前の状態、after が next、confirmed が true であることを確認する。実装担当にも番号と確認結果を伝え、Task 付き edit の worker start / send に `--task-next N --task-report ENTRY_ID` を付ける。ENTRY_ID は append の data.entry_id。新しい依頼や差し戻しでは毎回 3 からやり直し、前の報告を使い回さない。CLI は記録の照合だけを行う。
-5. 新規・既存の対象 PR ごとに link を頼む。`list_url_links({issueId})` の urlLinks に完全な URL がないときだけ `create_url_link({issueId,url,title})`、再照合まで待つ。PR 作成と merge は分ける。許可された全件の merge、必要な反映・同期・配布などの委任と検証、指摘対応を先に済ませる。
+5. 新規・既存の対象 PR ごとに link を頼む。`list_url_links({issueId})` の urlLinks に完全な URL がないときだけ `create_url_link({issueId,url,title})`、再照合まで待つ。上の「PR マージ前の確認」を経て全件の merge、必要な反映・同期・配布などの委任と検証、指摘対応を先に済ませる。
 6. 全作業の完了を確認したら、対象 PR 一覧を省略せずに渡して finish を一度頼む。子が全件の URL・対象版・head/base・MERGED・日時・外部リンクを再照合し、全件揃った場合だけ `close_task({id})` → 再読で done。4 と同じ方法で finish 報告を記録し、done 後に `--task-next` で続行しない。リンクだけの依頼、部分 merge、失敗、残件あり、担当の終了だけでは閉じない。
 
 報告ごとに対象と証拠を照合し、失敗や残件も話題に残す。再開時は履歴と結果を読み、未確認の段階から子に再照合させる。拒否・MCP 不足・再読失敗なら依存する作業を保留する。Task 連携自体は push・PR・merge の許可を与えない。
@@ -91,8 +99,8 @@ description: 「調べて」「実装して」「直して」「確認して」�
    ```
 
 2. edit の担当を、その worktree を `--cwd` にして動かす。実装中の変更を調べる read-only / inspect も、同じ worktree で動かす。
-3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が報告を Note と照らす → 本体で `git merge --ff-only 名前`。
-4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push から後ろは、片付ける前に、その worktree の edit の担当に続けて頼む。
+3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が報告を Note と照らす。ローカルだけで取り込む場合は本体で `git merge --ff-only 名前`。
+4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push 以降はその worktree の edit の担当に続けて頼む。PR はローカルで先に取り込まず「PR マージ前の確認」に従い、マージ後の同期まで worktree を残す。
 5. 取り込んだら `git worktree remove` と `git branch -d` で片付ける。拒まれたら、強制せずユーザに伝える。
 
 ## server

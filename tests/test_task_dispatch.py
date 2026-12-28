@@ -1,4 +1,4 @@
-"""Drive start and send up to the actual Codex stdin without tmux or MCP."""
+"""Drive start and send up to provider stdin without tmux, MCP or GitHub."""
 import argparse
 import json
 import os
@@ -24,7 +24,7 @@ class TaskDispatch(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         (self.home / "projects.json").write_text(json.dumps({"projects": [{"root": str(self.home), "name": "demo"}]}))
-        for name in ("tmux", "codex"):
+        for name in ("tmux", "codex", "claude"):
             stub = self.home / name
             stub.write_text("#!" + sys.executable + "\n" + FAKE)
             stub.chmod(0o700)
@@ -38,11 +38,11 @@ class TaskDispatch(unittest.TestCase):
         args = argparse.Namespace(action="create", project="demo", title="work", task=number)
         return journal.contexts(self.db, args)["id"]
 
-    def reserve(self, key, *options, worker=None, context=None, mode="edit"):
+    def reserve(self, key, *options, worker=None, context=None, mode="edit", provider="codex", prompt="work"):
         args = ["send", worker] if worker else [
-            "start", "--context", context or self.task, "--cwd", str(self.home), "--provider", "codex", "--mode", mode]
+            "start", "--context", context or self.task, "--cwd", str(self.home), "--provider", provider, "--mode", mode]
         parsed = self.parser.parse_args(["worker", *args, "--prompt-file", "-", "--request-id", key, *options])
-        return workers.reserve(self.db, parsed, "work")[0]
+        return workers.reserve(self.db, parsed, prompt)[0]
 
     def capture(self, row):
         did = row["id"]
@@ -118,6 +118,27 @@ class TaskDispatch(unittest.TestCase):
         text = self.capture(self.reserve("inspect", mode="read-only"))
         self.assertIn("meme-gtd Task #7", text)
         self.assertNotIn("next 再読", text)
+        self.assertIn("PR はマージしない", text)
+
+    def test_merge_instructions_on_start_and_send(self):
+        for provider in ("claude", "codex"):
+            for linked in (False, True):
+                with self.subTest(provider=provider, linked=linked):
+                    context = self.topic(7 if linked else None)
+                    worker = None
+                    for key, prompt in (("create", "PR を作成して報告"),
+                                        ("merge", "本人の回答「マージしてよい」。承認対象 https://github.com/a/b/pull/2 "
+                                                  + "a" * 40 + " fix → a/b main のマージを依頼")):
+                        options = ["--task-next", "7", "--task-report", self.report(context)] if linked else []
+                        row = self.reserve(key, *options, worker=worker, context=context, provider=provider, prompt=prompt)
+                        worker = row["worker_id"]
+                        instructions, request = self.capture(row).split("\n# 依頼\n\n")
+                        self.assertEqual(request, prompt)
+                        self.assertEqual("外部リンク確認前" in instructions, linked)
+                        for phrase in ("PR 作成・レビューの依頼ではマージしない", "本人の明示承認", "別途マージ",
+                                       "実行直前に PR を再取得", "URL・head SHA・head/base・取り込み先",
+                                       "マージせず停止", "親に再確認"):
+                            self.assertIn(phrase, instructions)
 
     def test_no_grandchildren(self):
         for env in (dict(CODEX_SESSION_ID="parent", CODEX_THREAD_ID="child"), dict(MEME_WORKFLOW_DISPATCH="worker")):

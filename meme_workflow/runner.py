@@ -26,11 +26,18 @@ def preamble(row, title):
         lines.append("- meme-gtd Task #%d。依頼と番号や対象が違えば進めず親に返す。"
                      "Task の照合・更新・再読は親が別の標準の子に任せる。自分では操作・再委任しない。" % row["task"])
         if row["mode"] == "edit":
-            lines.append("- Task 担当の next 再読報告を親が確認済み。PR 作成・既存判明時は各 URL と head SHA・head/base ブランチを返し、"
-                         "外部リンク確認前に merge しない。許可された merge 後は対象 URL と MERGED の証拠、残件を返す。"
+            lines.append("- Task 担当の next 再読報告を親が確認済み。外部リンク確認前にマージしない。"
                          "Task 番号や内容を公開しない。担当の終了だけで done にしない。")
-    if row["mode"] != "edit":
-        lines.append("- ファイルは変更しない。")
+    if row["mode"] == "edit":
+        lines += [
+            "- PR 作成・レビューの依頼ではマージしない。新規・既存 PR の完全な URL、head SHA、head/base ブランチ、"
+            "変更点、検証結果、未確認・残件を親に返す。",
+            "- 親が本人の明示承認の回答と承認対象を示し、別途マージを依頼した場合だけマージする。"
+            "実行直前に PR を再取得し、OPEN であること、URL・head SHA・head/base・取り込み先が承認内容と依頼の両方に一致することを確認。"
+            "承認なし・不明・変更時はマージせず停止し、親に再確認を求める。実行後は URL と MERGED の証拠を返す。",
+        ]
+    else:
+        lines.append("- ファイルは変更しない。PR はマージしない。")
     if row["mode"] in adapter.TOOL_HINTS:
         lines.append("- " + adapter.TOOL_HINTS[row["mode"]])
     if row["mode"] != "read-only":                             # コマンドを実行できる mode

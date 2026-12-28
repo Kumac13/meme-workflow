@@ -1,10 +1,13 @@
 """Codex の会話の行。DB は一時フォルダに作った sqlite、tmux と open は偽物を使う。"""
 import argparse
+import contextlib
 from contextlib import closing
 import curses
+import io
 import itertools
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -14,11 +17,11 @@ from unittest.mock import patch
 
 import test_original_tui
 import test_wake
-from meme_workflow import codex_threads, data, journal, sessions, store, tui, wake
+from meme_workflow import cli, codex_threads, data, journal, sessions, store, tui, wake
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
+CLAUDE = CLI[:14] + "4" + CLI[15:]      # Claude Code の ID は、UUID の版が 4
 OUTPUT = codex_threads.output      # setUp で偽物に替える前のもの
-REFUSED = "Not a Claude Code session"
 DESKTOP = "/Applications/Some App.app/Contents/Resources/codex-cli/codex -c features.x=true app-server --analytics-default-enabled"
 TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
 
@@ -50,6 +53,10 @@ class Case(unittest.TestCase):
         if self.broken:
             return None
         return "".join("p%s\n" % pid + "".join("f5\nn/x/%s.lock\n" % sid for sid in ids) for pid, (_, ids) in self.held.items())
+
+    def note(self, sid, **fields):
+        """会話の Note。data.build_rows は、動いている Claude Code でない Note を、終了したセッションの行にする。"""
+        self.rows.append(data.Row(sid, "ended", cwd=str(self.main), has_note=True, **fields))
 
     def later(self):
         self.clock.return_value += codex_threads.LOOK_EVERY
@@ -112,7 +119,8 @@ class Case(unittest.TestCase):
 
     def select(self):
         self.screen.reload()
-        self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, self.only().key
+        item = self.only()
+        self.screen.ws, self.screen.level, self.screen.inner[item.group] = item.group, tui.SESSIONS, item.key
 
 
 class Codex(Case):
@@ -232,13 +240,14 @@ class Codex(Case):
         self.set_state("%7", "succeeded")
         self.held = {}
         self.later()
-        self.assertEqual(self.items(), [])                      # 閉じていて、担当が一覧から消えれば、親も消える
-        self.screen.all_ended = True
+        self.assertEqual(self.items(), [])                      # 閉じた会話は、Note があるときだけ残る
+        self.note(APP)
         self.assertEqual(self.only().row.shown_state, "ended")
 
     def test_closed_parent_is_ended_with_its_question(self):
         """担当の質問が残っている間、閉じた親は ended で残る。発言の途中で強制終了しても同じ。"""
         self.delegate(("%7", "waiting_input", CLI, "Ask", False))
+        self.note(CLI)
         for turn, file, originator in itertools.product(("completed", "inProgress"), (True, False), ("codex-tui", "Codex Desktop")):
             with self.subTest(turn=turn, file=file, originator=originator):
                 for path in self.codex.glob("*.sqlite"):
@@ -255,7 +264,7 @@ class Codex(Case):
                 self.assertEqual(self.only().row.shown_state, "ended")
                 rows = self.listed()
                 at = next(i for i, row in enumerate(rows) if row.startswith("   Fix "))
-                self.assertRegex(rows[at], r"Codex  ended *$")
+                self.assertRegex(rows[at], r"^   Fix +ended *$")
                 self.assertRegex(rows[at + 1], r"^   └ Ask +waiting_input$")
                 self.held = {"50": ("ttys09 codex", [CLI])}     # また開いた
                 self.lock(CLI)
@@ -277,15 +286,24 @@ class Codex(Case):
         self.assertFalse(text.startswith("+"), text)
         self.assertEqual(row.session_id, self.sid)
 
-    def test_closed_parents_are_listed_besides_the_recent_ended(self):
-        """閉じた親は、終了した Claude Code のセッションの件数に入らず、担当のある Project に出る。"""
+    def test_closed_conversations_count_as_recent_ended(self):
+        """閉じた会話は、終了した Claude Code のセッションと同じ並びで、合わせて直近の3件だけ出る。"""
         self.rows += [data.Row("done%d" % n, "ended", name="Done %d" % n, cwd=str(self.main), since_ms=9 * 10 ** 12 - n)
                       for n in range(data.RECENT_ENDED + 1)]
-        self.thread(CLI, name="Fix", cwd="other", turns=["completed"])
-        self.delegate(("%7", "waiting_input", CLI, "Ask", False))
-        self.assertEqual(self.only().group, "main")
-        self.assertEqual([c.row.title for c in self.screen.group("main")[1] if c.kind == "session" and c.row.state == "ended"],
-                         ["Done 0", "Done 1", "Done 2", "Fix"])
+        self.thread(CLI, name="Fix", turns=["completed"])
+        self.thread(APP, name="Old", turns=["completed"])
+        self.note(CLI, since_ms=10 ** 13)
+        self.note(APP, since_ms=1)
+
+        def ended():
+            self.screen.reload()
+            return [c.row.title for c in self.screen.group("main")[1] if c.kind == "session" and c.row.state == "ended"]
+
+        self.assertEqual(ended(), ["Fix", "Done 0", "Done 1"])
+        self.screen.all_ended = True
+        self.assertEqual(ended(), ["Fix", "Done 0", "Done 1", "Done 2", "Done 3", "Old"])
+        self.db("state_5.sqlite", ("UPDATE threads SET archived=1 WHERE id=?", (APP,)))
+        self.assertNotIn("Old", ended())
 
     def test_failed_look_keeps_what_was_shown(self):
         self.lock(CLI)
@@ -293,6 +311,8 @@ class Codex(Case):
         self.thread(CLI, name="Cli", turns=["inProgress"])
         self.thread(APP, name="App", originator="Codex Desktop", turns=["completed"])
         self.delegate(("%7", "waiting_input", CLI, "Ask", False), ("%8", "waiting_input", APP, "Ask", False))
+        self.note(CLI)
+        self.note(APP)
 
         def shown():
             self.later()
@@ -308,7 +328,7 @@ class Codex(Case):
         self.set_state("%8", "succeeded")                       # 担当が終わっても、開いていた親は残る
         self.assertEqual(shown(), {CLI: "ended", APP: "idle"})
         self.broken = False
-        self.assertEqual(shown(), {CLI: "ended"})
+        self.assertEqual(shown(), {CLI: "ended", APP: "ended"})
 
     def test_failed_look_keeps_subagents(self):
         self.thread(CLI, name="Fix")
@@ -354,24 +374,21 @@ class Codex(Case):
         self.assertEqual(self.output.call_count, calls)         # 続けては調べない
         self.later()
         self.assertEqual(self.items(), [])
-        self.screen.all_ended = True
-        self.assertEqual(self.only().row.title, "Chat")         # 閉じた会話は h のときだけ
-        self.screen.all_ended = False
         (self.codex / "thread-writer-locks" / (APP + ".lock")).unlink()
         calls = self.output.call_count
         self.later()
         self.assertEqual(self.items(), [])
         self.assertEqual(self.output.call_count, calls)         # ロックのファイルが無ければ、調べるまでもない
 
-    def test_finished_parent_in_a_pane_stays_in_the_project_of_its_workers(self):
+    def test_conversation_is_listed_once_in_the_project_of_its_directory(self):
         self.thread(CLI, name="Fix", cwd="other")
         self.pane(CLI + " | Ready")
         self.panes[-1].path = str(self.home / "other")
         self.delegate(("%7", "succeeded", CLI, "Work", False))
-        self.assertEqual([(i.group, i.pane.pane_id) for i in self.items()], [("main", "%5"), ("other", "%5")])
+        self.assertEqual([(i.group, i.pane.pane_id) for i in self.items()], [("other", "%5")])
         self.output.assert_not_called()                         # ペインにあれば、ロックは調べない
 
-    def test_parent_row_in_each_project(self):
+    def test_workers_in_another_project_are_listed_there_alone(self):
         self.thread(CLI, cwd="other")
         self.pane(CLI + " | Ready")
         self.delegate(("%7", "running", CLI, "In main", False), ("%8", "running", CLI, "In other", False))
@@ -381,15 +398,10 @@ class Codex(Case):
             db.execute("UPDATE dispatches SET title='In other' WHERE id='d8'")      # 話題は main のもの
         items = self.items()
         self.assertEqual([(i.group, i.key, i.pane.pane_id) for i in items],
-                         [("main", ("session", CLI, "main"), "%5"), ("other", ("pane", "%5"), "%5")])
-        for group, title in (("main", "In main"), ("other", "In other")):
-            children = self.screen.group(group)[1]
-            at = next(i for i, c in enumerate(children) if c.row is not None and c.row.session_id == CLI)
-            self.assertEqual((children[at + 1].sub.title, children[at + 1].tree), (title, "└ "))
-        self.screen.ws, self.screen.level = "main", tui.SESSIONS
-        self.screen.inner["main"] = items[0].key
-        self.screen.reload()
-        self.assertEqual((self.screen.ws, self.screen.current().key), ("main", items[0].key))
+                         [("other", ("pane", "%5"), "%5")])
+        subs = [(g.group, c.sub.title, c.tree) for g, children in self.screen.groups for c in children
+                if c.kind == "sub" and c.sub.title.startswith("In ")]
+        self.assertEqual(subs, [("main", "In main", ""), ("other", "In other", "└ ")])
 
     def test_list_is_unchanged_when_the_database_cannot_be_read(self):
         self.thread(CLI)
@@ -449,22 +461,31 @@ class Codex(Case):
         self.live.pane = "%5"                                   # Claude Code の居るペインは、題に関わらず Claude Code の行
         self.assertEqual(self.items(), [])
 
-    def test_claude_operations_are_refused(self):
+    def test_note_operations(self):
         self.thread(CLI, name="Fix")
         self.pane(CLI + " | Ready")
         self.press("g", "j")
         self.assertEqual(self.screen.current().row.session_id, CLI)
         with patch.object(tui, "close_session") as close, patch.object(tui, "edit_note") as edit:
-            for key in ("e", "m", "f", "R"):
+            self.press("e")
+            edit.assert_called_once_with(self.window, self.screen.current().row)
+            self.assertIn("Move to:", self.press("m"))
+            self.assertIn("Cancelled", self.press("\x1b"))
+            self.pane(CLI[:29] + "... | Ready")
+            self.db("state_5.sqlite", ("DELETE FROM threads WHERE id=?", (CLI,)))
+            for key in ("e", "m", "f", "R"):                    # ID の残りが分からないと、Note の名前が決まらない
                 with self.subTest(key):
-                    self.assertIn(REFUSED, self.press(key))
+                    self.assertIn("The ID of this session is not known yet", self.press(key))
                     self.assertEqual((self.screen.confirm, self.screen.mover, self.screen.modeler), (None, None, None))
+            self.lock(CLI)                                      # ロックのファイルがあれば分かる
+            self.assertIn("Move to:", self.press("m"))
             close.assert_not_called()
-            edit.assert_not_called()
+            edit.assert_called_once()
         self.launch.assert_not_called()
 
     def test_resume(self):
         self.thread(CLI, name="Fix", cwd="main/src")
+        self.note(CLI)
         self.delegate(("%7", "running", CLI, "Work", False))
         self.select()
         with patch.object(wake, "ensure") as ensure:
@@ -553,6 +574,7 @@ class Codex(Case):
 
     def test_parent_opened_in_codex(self):
         self.thread(CLI, name="Fix", cwd="elsewhere")
+        self.note(CLI)
         self.delegate(("%7", "running", CLI, "Work", False))
         with closing(store.connect()) as db:
             db.execute("INSERT INTO parents(id,project_id,provider_id,cwd,pane,selected,state,provider) "
@@ -562,6 +584,7 @@ class Codex(Case):
             self.assertEqual((self.only().group, self.only().key), ("main", ("pane", "%5")))    # 開いた Project に出す
             self.assertRegex(self.press(), r"(?m)^   Parent Fix +Codex  waiting ")
         self.panes[:] = [p for p in self.panes if p.pane_id != "%5"]
+        self.db("state_5.sqlite", ("UPDATE threads SET cwd=?", (str(self.main),)))
         self.select()
         with patch.object(sessions, "open_parent", return_value=dict(pane="%5")) as reopen:
             self.press("r")                                     # 親の記録ごと開き直す
@@ -570,6 +593,7 @@ class Codex(Case):
 
     def test_desktop_is_neither_closed_nor_resumed(self):
         self.thread(APP, name="Chat", originator="Codex Desktop")
+        self.note(APP)
         self.delegate(("%7", "running", APP, "Work", False))
         self.select()
         with patch.object(tui, "close_session") as close:
@@ -595,8 +619,8 @@ class Codex(Case):
                 for path in self.codex.iterdir():
                     path.unlink()
                 self.thread(APP, name="Chat", originator=originator)
-                if opened:
-                    self.delegate(("%7", "running", APP, "Work", False))
+                self.rows[1:] = []
+                self.note(APP)
                 self.screen.reload()
                 self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, self.only().key
                 with patch.object(tui.subprocess, "run") as run:
@@ -604,7 +628,7 @@ class Codex(Case):
                     frame = self.press("\n")
                     calls = [c.args[0] for c in run.call_args_list if c.args[0][0] == "open"]
                     self.assertEqual(calls, [["open", "codex://threads/" + APP]] if opened else [])
-                    self.assertEqual("This session is not in a tmux pane" in frame, not opened)
+                    self.assertEqual("Session has ended. Press r to resume" in frame, not opened)
                     run.return_value.returncode = 1
                     if opened:
                         self.assertIn("Could not open the session", self.press("\n"))
@@ -653,6 +677,7 @@ class Codex(Case):
     def test_conversation_not_held_by_desktop_is_unchanged(self):
         self.replace(wake, "ensure")
         self.thread(CLI, name="Fix")
+        self.note(CLI)
         self.lock(CLI)
         self.delegate(("%7", "running", CLI, "Work", False))
         for held in ({}, {"91": ("?? " + DESKTOP, [PAST])},             # アプリは別の会話を開いている
@@ -663,7 +688,9 @@ class Codex(Case):
                 self.held = held
                 self.later()
                 self.select()
-                self.assertIn("This session is not in a tmux pane", self.press("\n"))
+                ended = CLI not in sum((ids for _, ids in held.values()), [])
+                self.assertIn("Session has ended. Press r to resume" if ended else "This session is not in a tmux pane",
+                              self.press("\n"))
                 self.press("r")
                 self.assertIn("codex resume %s -c " % CLI, self.launch.call_args.args[2])
                 opening.assert_not_called()
@@ -696,6 +723,225 @@ class Codex(Case):
             with patch.dict(os.environ, env):
                 self.assertEqual(wake.caller(), sid)
                 self.assertEqual(wake.caller(CHILD), CHILD)
+
+
+class LikeClaude(Case):
+    """同じ場面を Claude Code と Codex で作り、一覧の出方が同じことを確かめる。違うのは Codex の印だけ。"""
+
+    def scene(self, provider, state="idle", cwd="other", pane=True, note=None, workers=()):
+        """会話 CLI の行がある画面。state が ended なら閉じている。pane が偽なら、開いているが tmux の外。"""
+        sid = CLI if provider == "codex" else CLAUDE
+        self.rows[1:] = []
+        self.panes[2:] = []
+        self.held = {}
+        for path in [*self.codex.glob("*.sqlite"), *self.codex.glob("thread-writer-locks/*")]:
+            path.unlink()
+        if note is not None:
+            note.setdefault("note_text", "---\ntask: 7\n---\n# 目的\n本文")
+        opened = state != "ended"
+        if provider == "claude":
+            if opened or note is not None:
+                self.rows.append(data.Row(sid, state, name="Fix", cwd=str(self.home / cwd), pane="%5" if pane and opened else "",
+                                          has_note=note is not None, since_ms=0 if opened else 5, **(note or {})))
+        else:
+            self.thread(CLI, name="Fix", cwd=cwd, turns=["completed" if state == "idle" else "inProgress"])
+            self.lock(CLI)
+            if opened:
+                self.held = {"50": ("ttys05 codex", [CLI])}
+            if note is not None:
+                self.note(CLI, since_ms=5, **note)
+        if opened and pane:
+            self.pane(CLI + (" | Ready" if state == "idle" else " | Working") if provider == "codex" else "x",
+                      "codex" if provider == "codex" else "claude")
+            self.panes[-1].path = str(self.home / cwd)
+        with closing(store.connect()) as db:
+            for table in ("dispatches", "workers", "contexts", "projects"):
+                db.execute("DELETE FROM " + table)
+        self.delegate(*[("%%%d" % (7 + i), worker, sid, "Work %d" % i, False) for i, (worker, _) in enumerate(workers)])
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO projects(id,name,root) VALUES('o','other',?)", (str(self.home / "other"),))
+            for i, (_, project) in enumerate(workers):
+                if project == "other":
+                    db.execute("UPDATE workers SET project_id='o' WHERE id=?", ("worker%d" % (7 + i),))
+        live = dict(tui.data.load_live_sessions())
+        if provider == "claude" and opened:
+            live[sid] = dict(sessionId=sid, pid=1, status=state)
+        self.replace(data, "load_live_sessions", return_value=live)
+        self.later()
+        self.screen.reload()
+        found = []
+        for group, children in self.screen.groups:
+            for c in children:
+                if c.row is not None and c.row.session_id == sid:
+                    found.append((group.group, c.key if c.key[0] == "pane" else c.key[0], c.pane and c.pane.pane_id, c.row.shown_state, c.row.title, c.row.task,
+                                  c.row.status, c.row.has_note, c.row.note_text, c.tree))
+                elif c.kind == "sub" and c.sub.title.startswith("Work"):
+                    found.append((group.group, c.sub.title, c.sub.state, c.tree))
+        return found
+
+    def both(self, **scene):
+        claude, codex = (self.scene(provider, **dict(scene, note=scene.get("note") and dict(scene["note"])))
+                         for provider in ("claude", "codex"))
+        self.assertEqual(claude, codex)
+        self.assertLessEqual(sum(len(f) > 4 for f in codex), 1)         # 1つの会話は1行まで
+        return codex
+
+    def test_every_scene_is_listed_alike(self):
+        note = dict(task="7", status="実装", purpose="目的の行")
+        workers = {"none": (), "running": (("running", "main"),), "done": (("succeeded", "main"),), "asking": (("waiting_input", "main"),),
+                   "same project": (("running", "other"),), "two projects": (("running", "main"), ("running", "other"))}
+        for all_ended, state, pane, noted, (name, jobs) in itertools.product(
+                (False, True), ("idle", "busy", "ended"), (True, False), (None, note), workers.items()):
+            with self.subTest(all_ended=all_ended, state=state, pane=pane, note=bool(noted), workers=name):
+                self.screen.all_ended = all_ended
+                self.both(state=state, pane=pane, note=noted, workers=jobs)
+
+    def test_conversation_is_not_repeated_where_its_workers_are(self):
+        """会話の cwd は other、担当は main。担当の行だけが main に出る。"""
+        for state, workers in (("running", [("main", "Work 0", "running", "")]), ("succeeded", [])):
+            found = self.both(workers=((state, "main"),))
+            self.assertEqual([f for f in found if len(f) == 4], workers)
+            self.assertEqual([f[:3] for f in found if len(f) > 4], [("other", ("pane", "%5"), "%5")])
+
+    def test_closed(self):
+        self.assertEqual(self.both(state="ended"), [])                  # Note が無ければ残らない
+        note = dict(purpose="目的の行")
+        self.assertEqual([f[:4] for f in self.both(state="ended", note=note)], [("other", "session", None, "ended")])
+        self.assertEqual([f[:4] for f in self.both(state="ended", note=note, workers=(("waiting_input", "main"),))],
+                         [("main", "Work 0", "waiting_input", ""), ("other", "session", None, "ended")])
+
+    def frame(self, provider, **scene):
+        self.scene(provider, **scene)
+        self.screen.ws, self.screen.level = "other", tui.SESSIONS
+        self.screen.inner["other"] = next(c.key for c in self.screen.group("other")[1] if c.row is not None)
+        return self.press()
+
+    def test_note_and_row(self):
+        note = dict(task="7", status="実装", purpose="目的の行", note_text="---\ntask: 7\nstatus: 実装\n---\n# 目的\n目的の行")
+        for state in ("idle", "ended"):
+            for given in (note, dict(note_text=data.NOTE_TEMPLATE), None):
+                if state == "ended" and given is None:
+                    continue
+                with self.subTest(state=state, note=given):
+                    claude, codex = (self.frame(p, state=state, note=given and dict(given)) for p in ("claude", "codex"))
+                    row = next(line for line in codex.splitlines() if line.startswith("   " + ("目的の行" if given is note else "Fix")))
+                    self.assertEqual("Codex" in row, state != "ended")
+                    self.assertEqual("#7 実装" in row, given is note)
+                    self.assertEqual("#7" in codex.split("─ NOTE")[1], given is note)
+                    self.assertEqual("No note yet. Press e to create and edit it." in codex, given is None)
+                    same = [[line.replace("Codex", "").replace(" ", "").replace("─", "").rstrip("20815d")
+                             for line in frame.splitlines()] for frame in (claude, codex)]
+                    self.assertEqual(*same)
+
+
+class Notes(Case):
+    """Codex の会話の Note。ここでは、本物の data.build_rows とファイルを使う。"""
+
+    def setUp(self):
+        real = data.build_rows
+        super().setUp()
+        data.build_rows.side_effect = real
+        self.replace(data, "load_live_sessions", return_value={})
+        self.thread(CLI, name="Fix", cwd="other")
+        self.pane(CLI + " | Ready")
+
+    def move(self, key):
+        self.select()
+        self.press("m", key)
+        return self.only()
+
+    def test_move(self):
+        self.assertEqual(self.only().group, "other")
+        item = self.move("1")
+        self.assertEqual((item.group, item.key, self.screen.ws, self.screen.current().key), ("main", ("pane", "%5"), "main", item.key))
+        self.assertIn('Moved to "main"', self.window.text)
+        self.assertIn("project: main", data.note_path(CLI).read_text())
+        self.panes[:] = [p for p in self.panes if p.pane_id != "%5"]    # 閉じても、同じ Project に残る
+        self.assertEqual((self.only().group, self.only().row.state), ("main", "ended"))
+        self.assertEqual(self.move("0").group, "other")
+        self.assertIn("Override removed. Now in other", self.window.text)
+        self.assertNotIn("project:", data.note_path(CLI).read_text())
+
+    def test_move_from_the_command_line(self):
+        for args, group in ((["project", "assign", CLI, "main"], "main"), (["project", "clear", CLI], "other")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(args), 0)
+            self.assertEqual(self.only().group, group)
+            self.assertIn("cwd: %s\n" % (self.home / "other"), data.note_path(CLI).read_text())
+
+    def test_desktop_folder_does_not_decide_the_project(self):
+        """Desktop が作ったフォルダの会話は、最後に担当を起動した Project に出す。ホームが Project でも同じ。"""
+        settings = json.loads(self.config.read_text())
+        self.delegate(("%7", "succeeded", APP, "First", False), ("%8", "succeeded", APP, "Second", False))
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO projects(id,name,root) VALUES('o','other',?)", (str(self.home / "other"),))
+            db.execute("UPDATE workers SET project_id='o' WHERE id='worker8'")
+        self.panes[:] = [p for p in self.panes if p.pane_id != "%5"]
+        self.lock(APP)
+        self.held = {"91": ("?? " + DESKTOP, [APP])}
+        for home in (False, True):
+            if home:
+                settings["projects"].insert(0, dict(name="home", root="~"))
+                self.config.write_text(json.dumps(settings))
+            for cwd, launched, own in (("Documents/Codex/2026-12-28/x", "other", "home" if home else data.OTHER), ("main", "main", "main")):
+                with self.subTest(home=home, cwd=cwd):
+                    (self.codex / "state_5.sqlite").unlink()
+                    (self.codex / "thread_history_1.sqlite").unlink()
+                    self.thread(APP, name="Chat", cwd=cwd, originator="Codex Desktop")
+                    self.later()
+                    self.assertEqual(self.only().group, launched)
+                    self.thread(PAST, name="Chat", cwd=cwd, originator="Codex Desktop")      # 担当を起動していない
+                    self.lock(PAST)
+                    self.held["91"][1].append(PAST)
+                    self.later()
+                    self.assertEqual({i.row.session_id: i.group for i in self.items()}[PAST], own)
+                    self.held["91"][1].remove(PAST)
+                    self.db("state_5.sqlite", ("DELETE FROM threads WHERE id=?", (PAST,)))
+        (self.codex / "state_5.sqlite").unlink()
+        self.thread(APP, name="Chat", cwd="Documents/Codex/2026-12-28/x", originator="Codex Desktop")
+        self.assertEqual(self.move("1").group, "home")                  # 利用者が選んだ Project が先
+        self.assertEqual(self.move("0").group, "other")
+
+    def test_note_of_an_unknown_conversation_is_not_a_claude_session(self):
+        data.set_note_project(APP, "main", str(self.main))              # 発言の無いまま閉じた Codex の会話
+        data.set_note_project(self.sid, "main", str(self.main))
+        self.screen.reload()
+        self.assertEqual([c.row.session_id for c in self.screen.group("main")[1] if c.row is not None], [self.sid])
+        (self.codex / "state_5.sqlite").unlink()
+        self.screen.reload()
+        self.assertEqual([c.row.session_id for _, children in self.screen.groups for c in children if c.row is not None], [self.sid])
+
+    def test_fork_and_rotate(self):
+        self.replace(tui.shutil, "which", return_value="/bin/codex")
+        self.launch.return_value = "%6"
+        data.set_note_project(CLI, "main", str(self.home / "other"))
+        self.select()
+        self.assertIn("Model:   [1] default   Esc: cancel", self.press("f"))
+        self.press("2", "\n")
+        group, cwd, command, product = self.launch.call_args.args
+        name, prompt, *options = shlex.split(command)
+        self.assertEqual((group, cwd, product, name, options[:2]), ("main", str(self.home / "other"), "Codex", "codex", ["-c", TITLE]))
+        self.assertIn("引き継ぎ元の Note %s を読んで" % data.note_path(CLI), prompt)
+        self.thread(APP, name="New", cwd="other")                       # 起動した会話も、元と同じ Project に出す
+        self.pane(APP + " | Ready", pane="%6")
+        self.assertEqual({i.row.session_id: i.group for i in self.items()}, {CLI: "main", APP: "main"})
+        self.assertIn("project: main", data.note_path(APP).read_text())
+        self.launch.reset_mock()
+        with patch.object(tui, "close_session", return_value=True) as close, patch.object(tui, "wait_exit"), \
+                patch.object(data, "pid_alive", return_value=False):
+            self.pane(CLI + " | Working")
+            self.lock(CLI)
+            self.held = {"90": ("??", [CLI])}
+            (self.codex / "app-server-daemon").mkdir()
+            (self.codex / "app-server-daemon/daemon.pid").write_text('{"pid": 90}')
+            self.screen.reload()
+            self.screen.inner["main"] = ("pane", "%5")
+            self.assertIn("Not rotated", self.press("R", "\n"))         # 共有のデーモンの中で、作業が続く
+            close.assert_not_called()
+            self.pane(CLI + " | Ready")
+            self.assertIn('Rotated "', self.press("R", "\n"))
+            close.assert_called_once()
+        self.launch.assert_called_once()
 
 
 class DefaultTitle(Case):
@@ -922,7 +1168,8 @@ class Parent(test_wake.Case):
         self.assertEqual(self.state()[0], "busy")
         again = sessions.open_parent(self.db, "demo", provider="codex")
         self.assertEqual((again["pane"], again["id"], again["context_id"], len(self.opened)), ("%11", parent["id"], "c", 1))
-        self.assertEqual(list((self.home / "session-notes").glob("*")) if (self.home / "session-notes").exists() else [], [])
+        note = data.note_path(CLI).read_text()                          # ID が分かった時点で、Claude Code の親と同じ Note ができる
+        self.assertEqual(data.parse_note(note)[0], dict(task="", status="", cwd=str(self.root), context_id="c"))
         with patch.dict(os.environ, MEME_WORKFLOW_PARENT_ID=parent["id"]):
             current = journal.projects(self.db, argparse.Namespace(action="current"))
         self.assertEqual((current["name"], current["context_id"]), ("demo", "c"))

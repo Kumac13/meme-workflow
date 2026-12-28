@@ -176,7 +176,7 @@ def opened(ids: set) -> set:
 def closed(ids: set) -> set:
     """ペインの無い会話 ids のうち、誰も開いていないもの。調べられなければ、前に閉じていたものだけ。"""
     global _closed
-    files = {sid for sid in ids if locked(sid)}
+    files = ids & {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}
     gone = ids - opened(files)
     if files and not _locks[2]:
         return ids - files | files & _closed
@@ -222,27 +222,23 @@ def title_of(thread) -> str:
 SPAWNED = '{"subagent":{"thread_spawn":{"parent_thread_id":"'       # サブエージェントの会話の source の先頭。親の会話の ID が続く
 
 
-def read_threads(prefixes=(), ids=(), places=(), parents=()) -> list:
-    """ID の先頭が prefixes のどれか、ID が ids のどれか、cwd が places のどれかの会話と、parents のどれか(ID の先頭でもよい)が
-    起動したサブエージェント。自動審査などの子も含む。
-    """
-    where = (["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids) + ["archived=0 AND cwd=?"] * len(places)
-             + ["source>=? AND source<?"] * len(parents))
+def read_threads(prefixes=()) -> list:
+    """ユーザの会話すべてと、そのサブエージェント。ID の先頭が prefixes のどれかなら、自動審査などの子も含む。"""
     # g は、ID に使われるどの文字よりも後ろ。title は最初の発言の全文なので、題に使う分だけ読む
-    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator,updated_at_ms "
-                           "FROM threads WHERE " + " OR ".join(where),
-                 [v for prefix in prefixes for v in (prefix, prefix + "g")] + list(ids) + list(places)
-                 + [v for parent in parents for v in (SPAWNED + parent, SPAWNED + parent + "g")])
+    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator,updated_at_ms,archived "
+                           "FROM threads WHERE coalesce(thread_source,'user')='user' OR source>=? AND source<?"
+                 + " OR id>=? AND id<?" * len(prefixes),
+                 [SPAWNED, SPAWNED + "g"] + [v for prefix in prefixes for v in (prefix, prefix + "g")])
 
 
-def subagents_of(sid: str, threads: list, turns: dict, live) -> list:
-    """会話 sid が直接起動したサブエージェント。古い順。終わったとみなす決まりは data.load_subagents と同じ。
+def subagents_of(threads: list, turns: dict, live) -> list:
+    """会話が直接起動したサブエージェント threads の行。古い順。終わったとみなす決まりは data.load_subagents と同じ。
 
     Codex の親子の記録(thread_spawn_edges)の status は、終わっても open のままなので、最新の発言で決める。
     強制終了では inProgress が残る。動いている間は親の Codex が子のロックを開いているので、live(ID の集合)に無ければ終わっている。
     """
     found = []
-    for t in sorted(t for t in threads if str(t[5]).startswith(SPAWNED + sid)):
+    for t in sorted(threads):
         path = str(json.loads(t[5])["subagent"]["thread_spawn"].get("agent_path") or "")
         moved = (t[8] or 0) / 1000
         found.append(Subagent(path.rpartition("/")[2] or t[0][:8], "", mtime=moved, finished=(
@@ -280,15 +276,16 @@ def read_turns(ids) -> dict:
         ON t.thread_id=m.thread_id AND t.rollout_ordinal=m.last""" % ",".join("?" * len(ids)), ids)}
 
 
-def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list:
-    """一覧に出す Codex の会話の行。題に ID の出ているペインの会話、題から1つに決まるペインの会話と、担当を起動した会話。
+def load(panes: list, delegating=(), noted=(), all_ended: bool = False) -> tuple:
+    """(Codex の会話の行, DB にある Codex の会話の ID の集合)。DB を読めなければ、どちらも空。
 
-    parents:   一覧に出ている担当を起動した会話の ID → その担当が動いているか。Codex の会話でない ID は無視する。
-    past:      担当を起動したことのある会話の ID → 担当のある Project の名前。担当がすべて終わっても、開いている間は出す。
-    all_ended: 真なら、past の閉じた会話も出す。
+    Claude Code のセッションと同じく、開いている会話は、ペインや担当や Note が無くても出す。閉じた会話は、Note があるものを ended で出す。
+    Codex でしまった(archived)会話は、閉じていれば出さない。
+
+    delegating: 起動した担当が動いている会話の ID。
+    noted:      Note のある会話の ID。
+    all_ended:  真なら、閉じた会話のサブエージェントも読む。
     """
-    past = past or {}
-    near = {sid for sid in past if locked(sid)}
     shown, guesses = {}, {}
     for pane in panes:
         # 強制終了した Codex の題は、シェルに戻っても、ほかのプログラムを動かしても、ペインに残る
@@ -299,41 +296,57 @@ def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list
             shown.setdefault(found[0], (pane, found[1]))
         elif read_default_title(pane.title):
             guesses[pane.pane_id] = (pane, *read_default_title(pane.title))
-    ids = set(parents) | (set(past) if all_ended else near)
-    if not shown and not ids and not guesses:
-        return []
     try:
-        threads = read_threads(list(shown), sorted(ids), sorted({pane.path for pane, *_ in guesses.values()}),
-                               list(shown) + sorted(ids))
+        threads = read_threads(list(shown))
         people = [t for t in threads if (t[6] or "user") == "user" and not str(t[5]).startswith('{"subagent"')]
         at = {t[0]: place for t in people for prefix, place in shown.items() if t[0].startswith(prefix)}
-        linked = link(guesses, [t for t in people if t[0] not in at])
-        for pane_id, sid in linked.items():
+        for pane_id, sid in link(guesses, [t for t in people if t[0] not in at and not t[9]]).items():
             at[sid] = guesses[pane_id][0], guesses[pane_id][3]
-        children = [t for t in threads if str(t[5]).startswith(SPAWNED)]
-        if set(linked.values()) - ids:              # ID が分かったのは今なので、まだ読んでいない
-            children = list({t[0]: t for t in children + read_threads(parents=sorted(set(linked.values()) - ids))}.values())
-        stay = set(past) if all_ended else set(at) | opened({t[0] for t in people if t[0] in near and t[0] not in at})
-        people = [t for t in people if t[0] in at or t[0] in parents or t[0] in stay]
-        children = [t for t in children if any(t[5].startswith(SPAWNED + p[0]) for p in people)]
-        turns = read_turns([t[0] for t in people + children])
-        live = opened({t[0] for t in children if working(turns.get(t[0])) and locked(t[0])})
+        ids = {t[0] for t in people}
+        gone = closed(ids - set(at))
+        people = [t for t in people if t[0] not in gone or t[0] in noted and not t[9]]
+        # サブエージェントを出す会話。閉じた会話のものは、終わったものとして all_ended のときだけ出る
+        owners = {t[0] for t in people if all_ended or t[0] not in gone}
+        children = {}
+        for t in threads:
+            if str(t[5]).startswith(SPAWNED):
+                children.setdefault(t[5][len(SPAWNED):].partition('"')[0], []).append(t)
+        children = {sid: found for sid, found in children.items() if sid in owners}
+        below = [t[0] for found in children.values() for t in found]
+        turns = read_turns([t[0] for t in people if t[0] not in gone] + below)
+        live = opened({sid for sid in below if working(turns.get(sid)) and locked(sid)})
         for sid in asking([sid for sid, (_, state) in at.items() if state == APPROVAL and turns.get(sid, ("",))[0] == "inProgress"]):
             at[sid] = at[sid][0], "busy"            # 題は承認待ちと同じだが、作業は続いている
-        gone = closed({t[0] for t in people if t[0] not in at})
-        rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False), subagents_of(t[0], children, turns, live),
+        rows = [thread_row(t, turns.get(t[0]), t[0] in delegating, subagents_of(children.get(t[0], []), turns, live),
                            *at.get(t[0], (None, "ended" if t[0] in gone else ""))) for t in people]
-        for row in rows:
-            row.projects = past.get(row.session_id, ()) if row.session_id in stay else ()
     except (OSError, sqlite3.Error, ValueError, TypeError):
-        return []
-    # 最初の発言をするまで、会話は DB に無い
-    return rows + [Row(prefix, "busy" if state == "busy" else "idle", cwd=pane.path, pane=pane.pane_id, provider="codex")
-                   for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)]
+        return [], set()
+    # 最初の発言をするまで、会話は DB に無い。ID の残りは、ロックのファイルの名前から分かる
+    return rows + [Row(full_id(prefix) or prefix, "busy" if state == "busy" else "idle", cwd=pane.path, pane=pane.pane_id,
+                       provider="codex")
+                   for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)], ids
+
+
+def is_ours(sid: str, ids=()) -> bool:
+    """Codex の会話の ID か。ids は load の答え。
+
+    Codex の ID は UUID の版が 7 で、Claude Code は 4。発言の無かった会話や、DB を読めないときの会話も、形で分かる。
+    古い Codex の会話には版が 4 のものもあるので、DB にある ID も見る。
+    """
+    return sid[14:15] == "7" or sid in ids
+
+
+def transcript_path(sid: str) -> str:
+    """会話記録のパス。分からなければ空。"""
+    try:
+        found = query(STATE_DB, "SELECT rollout_path FROM threads WHERE id=?", (sid,))
+    except (OSError, sqlite3.Error, ValueError):
+        return ""
+    return found[0][0] if found and os.path.isfile(found[0][0]) else ""
 
 
 def thread_row(thread, turn, delegating: bool, subagents: list, pane, state: str) -> Row:
-    sid, _, _, cwd, recency, _, _, originator, _ = thread
+    sid, _, _, cwd, recency, _, _, originator, *_ = thread
     delegating = delegating or any(not a.finished for a in subagents)
     status, started, completed = turn or ("", None, None)
     state = state or ("busy" if status == "inProgress" else "idle")

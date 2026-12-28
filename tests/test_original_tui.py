@@ -140,7 +140,7 @@ class OriginalScreen(unittest.TestCase):
         self.replace(tui.sessions, "dashboard", return_value=(
             {pane: dict(role="worker", project="other", state=state, provider=provider, id=pane, title=provider,
                         dispatch_id="d", context_id="c", cwd="/")
-             for pane, state, provider in (("%4", "running", "codex"), ("%5", "waiting_input", "claude"))}, {}, {}))
+             for pane, state, provider in (("%4", "running", "codex"), ("%5", "waiting_input", "claude"))}, {}, {}, set()))
         store.connect().close()
         self.screen.plain = True
         self.press()
@@ -753,7 +753,7 @@ class OriginalScreen(unittest.TestCase):
     def test_finished_workers_are_hidden_until_all_ended(self):
         store.connect().close()
         worker = dict(role="worker", project="main", state="running", id="w", title="Job")
-        self.replace(tui.sessions, "dashboard", return_value=({"%2": worker}, {}, {}))
+        self.replace(tui.sessions, "dashboard", return_value=({"%2": worker}, {}, {}, set()))
         for state, always in (("starting", True), ("running", True), ("stopping", True), ("unknown", True),
                               ("waiting_input", True), ("succeeded", False), ("failed", False),
                               ("cancelled", False), ("interrupted", False)):

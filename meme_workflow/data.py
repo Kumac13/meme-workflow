@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import glob
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -154,6 +155,16 @@ def set_note_project(session_id: str, project_name=None, cwd: str = "") -> Path:
     if new != text:
         path.write_text(new, encoding="utf-8")
     return path
+
+
+def note_context(session_id: str, context_id, cwd: str = "") -> None:
+    """親の Note を雛形から作り、話題の ID を `context_id:` に書く。話題が無ければ、Note を作るだけ。"""
+    note = ensure_note(session_id, cwd)
+    if context_id:
+        text = note.read_text(encoding="utf-8")
+        updated = note_set_field(text, "context_id", context_id)
+        if updated != text:
+            note.write_text(updated, encoding="utf-8")
 
 
 def ensure_note(session_id: str, cwd: str = "") -> Path:
@@ -797,6 +808,19 @@ def match_project(cwd: str, projects):
     return best
 
 
+DESKTOP_DIRS = "~/Documents/Codex"      # Codex Desktop が、フォルダを選ばずに始めた会話ごとに、作業ディレクトリを作る場所
+
+
+def is_placeless(cwd: str, projects) -> bool:
+    """Codex Desktop の会話の cwd から、Project が決まらないか。
+
+    Desktop が作った作業ディレクトリは、ユーザの選んだ場所ではない。ホームを Project にしていると必ずそこに入るが、決まったとはみなさない。
+    """
+    found = match_project(cwd, projects)
+    made = normalize_dir(DESKTOP_DIRS)
+    return found is None or (_inside(normalize_dir(cwd), made) and found is match_project(os.path.dirname(made), projects))
+
+
 def subdir_label(cwd: str, project) -> str:
     """Project の root から見た相対パス。root そのもの、または Project の外なら空。
 
@@ -940,20 +964,24 @@ def pick_product(default: str, ch) -> str:
 MODEL_CHOICES = ("fable", "opus", "sonnet")     # f / R で選べるモデル。[1] は Project の既定
 
 
-def model_parts(project) -> list:
-    """モデルを選ぶ案内。例: ["[1] default (fable)", "[2] fable", "[3] opus", "[4] sonnet"]"""
+def model_parts(project, codex: bool = False) -> list:
+    """モデルを選ぶ案内。例: ["[1] default (fable)", "[2] fable", "[3] opus", "[4] sonnet"]。Codex では既定だけ。"""
+    if codex:
+        return ["[1] default"]
     default = project.default_model if project is not None else ""
     return ["[1] default (%s)" % (default or "claude default")] + [
         "[%d] %s" % (i + 2, name) for i, name in enumerate(MODEL_CHOICES)]
 
 
-def pick_model(project, ch):
+def pick_model(project, ch, codex: bool = False):
     """押されたキーに当たるモデル。(当たったか, --model に渡す値。空なら付けない)。
 
     1 か Enter は Project の既定(default_model。無ければ Claude Code の既定)。2〜 は MODEL_CHOICES。
     """
     if not isinstance(ch, str) or len(ch) != 1:
         return False, ""
+    if codex:
+        return ch in "1\n\r", ""            # モデルは codex_command が Project の設定から決める
     if ch in "1\n\r":
         return True, project.default_model if project is not None else ""
     if ch.isdigit() and 2 <= int(ch) <= len(MODEL_CHOICES) + 1:
@@ -971,11 +999,12 @@ def handoff_cwd(row, project) -> str:
     return project.root if project is not None else os.path.expanduser("~")
 
 
-def handoff_prompt(row, mode: str) -> str:
+def handoff_prompt(row, mode: str, transcript=None) -> str:
     """f(fork)/ R(rotate)で起動する新しいセッションに、最初の発言として渡す1行の文。
 
     Note の中身は埋め込まず、Note のファイルを読ませる(コマンドラインが長くならず、改行や引用符で壊れない)。
     Note が無いセッションでは、分かっていること(会話記録のパス・cwd・worktree)だけを渡す。
+    transcript は会話記録のパス。None なら Claude Code の記録から探す。
     """
     sid = row.session_id
     facts = []
@@ -993,7 +1022,7 @@ def handoff_prompt(row, mode: str) -> str:
     else:
         if row.cwd:
             facts.append("cwd: " + row.cwd)
-        transcript = transcript_path(sid)
+        transcript = transcript_path(sid) if transcript is None else transcript
         body = "前セッションに Note は無い。"
         if transcript:
             body += "必要なときだけ、会話記録 %s の末尾を参照する(全文は読まない)。" % transcript
@@ -1360,7 +1389,7 @@ class Row:
     waiting: bool = False # 発言待ちで、自分が起動したサブエージェントか Worker(sessions.dashboard が入れる)が動いている
     provider: str = "claude"  # claude / codex。codex の行は codex_threads.load が作る
     desktop: bool = False # Codex Desktop の会話
-    projects: tuple = ()  # Codex の会話が担当を起動したことのある Project の名前。担当が一覧に無くても、そこに行を出す
+    launched: str = ""    # cwd から Project の決まらない Codex Desktop の会話が、最後に担当を起動した Project(tui.arrange が入れる)
 
     @property
     def shown_state(self) -> str:
@@ -1442,14 +1471,18 @@ def row_order(row):
             -row.since_ms if row.state == "ended" else row.since_ms, row.session_id)
 
 
-def add_codex(rows: list, found: list) -> list:
-    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。"""
-    ids = {r.session_id for r in found}
-    # Codex の会話の ID で Note があると、終了した Claude Code のセッションとして rows に入っている
-    rows = [r for r in rows if r.state != "ended" or r.session_id not in ids]
+def add_codex(rows: list, found: list, is_codex) -> list:
+    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。is_codex は、ID が Codex の会話のものか。"""
+    # Codex の会話の Note は、終了した Claude Code のセッションとして rows に入っている。Note から読んだものを会話の行に移す
+    notes = {r.session_id: r for r in rows if r.state == "ended" and is_codex(r.session_id)}
     for row in found:
-        rows.insert(next((i for i, r in enumerate(rows) if row_order(r) > row_order(row)), len(rows)), row)
-    return rows
+        note = notes.get(row.session_id)
+        if note is not None:
+            for name in ("has_note", "note_text", "task", "status", "project", "purpose", "worktree"):
+                setattr(row, name, getattr(note, name))
+            if row.state == "ended":
+                row.since_ms = note.since_ms
+    return list(heapq.merge([r for r in rows if r.session_id not in notes], sorted(found, key=row_order), key=row_order))
 
 
 # ---------- 表示用 ----------
@@ -1580,7 +1613,6 @@ class Item:
     key は、tmux のペインに1つだけ居る行なら ("pane", ペイン ID)、居ない行(終了済みなど)なら ("session", セッション ID)。
     ペインで後から Claude Code が起動しても、同じ key のまま session の行になる。
     同じペインに稼働中の会話が2つ以上あるとき(claude rc の下の会話)は、その全行を ("session", セッション ID) にする。
-    Codex の会話を2つ以上の Project に出すときと、ペインに居ないときは ("session", セッション ID, Project 名)。
     その行にも pane は入れるので、ペインから行を探すときは key ではなく pane を見る。
     """
     kind: str
@@ -1655,7 +1687,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     Project の中の並びは、稼働中のセッション → 親が並びに居ない担当 → Claude Code の無いペイン → 終了済み(新しい順)。
     親が居る担当は、親のすぐ下に枝を付けて、1階層で並べる。担当が使ったサブエージェントは出さない。
     同じペインに会話が2つ以上あれば、発言のないものは出さない(drop_silent)。
-    Codex の会話は、ペインに居れば cwd の Project に出す。ほかの Project で担当を起動していれば、そこにも親の行として出す。
+    Codex の会話も同じ。ただし cwd から Project の決まらない Codex Desktop の会話は、最後に担当を起動した Project に入れる。
 
     keep       : {ペイン ID: Project 名}。Claude Code が無くても、その Project の行として出すペイン
                  (管理画面で作ったばかりの窓。claude が起動するまでの間も選んだままにするため)
@@ -1681,27 +1713,18 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         # 登録に無い名前なら cwd で決め、その名前を row.project_warning に残す(画面で知らせるため)
         known = row.project in by_name
         row.project_warning = "" if known or not row.project else row.project
-        return row.project if known else group_of(row.cwd)
+        return row.project if known else row.launched if row.launched in by_name else group_of(row.cwd)
 
     sharing = Counter(r.pane for r in rows if r.state != "ended")      # ペイン ID → そこに居る稼働中の会話の数
 
     def session_item(row, name, pane=None):
         alone = pane is not None and sharing[pane.pane_id] == 1
         key = ("pane", pane.pane_id) if alone else ("session", row.session_id)
-        if row.provider == "codex" and (pane is None or name != row_group(row)):
-            key = ("session", row.session_id, name)
         return Item("session", key, group=name, project=by_name.get(name), pane=pane, row=row,
                     label=subdir_label(row.cwd, by_name.get(name)))
 
     def task_group(task):
         return task.project if task.project in children else OTHER
-
-    def places(row, pane):
-        """会話の行を出す Project。"""
-        if row.provider != "codex":
-            return [row_group(row)]
-        names = {task_group(t) for t in tasks.values() if t.parent == row.session_id} | set(row.projects) & set(children)
-        return names | {row_group(row)} if pane is not None else names
 
     def block(item, subagents):
         """[行, そのサブエージェントの行, …]"""
@@ -1720,8 +1743,8 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         pane = by_id.get(r.pane)
         if pane is not None:
             session_panes.add(pane.pane_id)
-        for name in places(r, pane):
-            children[name].append(block(session_item(r, name, pane), r.subagents))
+        name = row_group(r)
+        children[name].append(block(session_item(r, name, pane), r.subagents))
 
     served = {s.pane for s in servers}
     plain_blocks = []
@@ -1738,18 +1761,14 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         plain_blocks.append([Item("pane", ("pane", p.pane_id), group=name, project=by_name.get(name),
                                   pane=p, label=subdir_label(p.path, by_name.get(name)))])
 
-    ended, count = {}, Counter()
+    ended = {}
     for r in rows:                               # 終了済みは build_rows が新しい順に並べている
         if r.state != "ended":
             continue
-        if r.provider == "codex":                # 担当の親の行なので、件数に数えず、省かない
-            for name in places(r, None):
-                ended.setdefault(name, []).append(block(session_item(r, name), r.subagents))
-            continue
         name = row_group(r)
-        count[name] += 1
-        if all_ended or count[name] <= RECENT_ENDED:
-            ended.setdefault(name, []).append(block(session_item(r, name), r.subagents))
+        ended.setdefault(name, [])
+        if all_ended or len(ended[name]) < RECENT_ENDED:
+            ended[name].append(block(session_item(r, name), r.subagents))
 
     under = {}                                   # (Project, 会話の ID) → その下に並べる担当
     for name in children:
@@ -1825,7 +1844,7 @@ def right_segments(row, now=None, room=None) -> list:
     state = state_text(row.shown_state, since)
 
     def build(compact):
-        context = "" if row.state == "ended" and row.provider != "codex" else context_tag(row, compact)
+        context = "" if row.state == "ended" else context_tag(row, compact)
         return [(t, k) for t, k in ((tags, "tags"), (context, "context"), (state, "state")) if t]
 
     parts = build(False)
@@ -1986,10 +2005,10 @@ def note_body(text: str) -> str:
 
 def context_label(row) -> str:
     """NOTE の区切り線に出す、本体モデルとコンテキスト量(fable 214k)。Codex の会話では Codex。どちらも無ければ空。"""
-    if row is not None and row.provider == "codex":
-        return "Codex"
     if row is None or row.state == "ended":
         return ""
+    if row.provider == "codex":
+        return "Codex"
     return " ".join(t for t in (row.model, format_tokens(row.context_tokens)) if t)
 
 

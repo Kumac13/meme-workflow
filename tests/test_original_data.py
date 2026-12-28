@@ -121,6 +121,52 @@ class Notes(Original):
         data.note_path(self.sid).unlink()
         self.assertIn("未作成", self.hook(msg))
 
+    def test_hook_treats_codex_like_claude(self):
+        """雛形・記入の指示・渡し済みの印は、Claude Code と Codex で同じ。違うのは、ファイルを書く道具の名前だけ。"""
+        work = self.home / "work"
+        config = self.home / "projects.json"
+        config.write_text(json.dumps({"projects": [dict(name="demo", root=str(work))]}))
+        seen = {}
+        for provider, sid in (("claude", self.sid), ("codex", self.sid[:14] + "7" + self.sid[15:])):
+            with self.subTest(provider):
+                note = data.note_path(sid)
+                turn = dict(turn_id="t") if provider == "codex" else {}
+
+                def prompt():
+                    return self.hook(json.dumps(dict(turn, session_id=sid, cwd=str(work), hook_event_name="UserPromptSubmit",
+                                                     prompt="hi")))
+
+                def wrote(name=str(note)):
+                    tool = dict(tool_name="apply_patch", tool_input=dict(command="*** Begin Patch\n*** Update File: %s\n" % name)) \
+                        if provider == "codex" else dict(tool_name="Edit", tool_input=dict(file_path=name))
+                    self.assertEqual(self.hook(json.dumps(dict(turn, session_id=sid, cwd=str(work), hook_event_name="PostToolUse",
+                                                               **tool))), "")
+
+                asked = []
+                with patch.dict(os.environ, MEME_WORKFLOW_DISPATCH="d"):
+                    self.assertEqual(prompt(), "")                  # 担当の中では何もしない
+                self.assertFalse(note.exists())
+                asked.append(prompt())
+                self.assertIn("cwd: %s\n" % work, note.read_text())
+                self.assertIn(str(note), asked[0])
+                asked.append(prompt())                              # 記入されるまで毎回
+                self.assertTrue(asked[1])
+                body = note.read_text().replace("# 目的\n", "# 目的\n確認\n")
+                note.write_text(body)
+                wrote()
+                self.assertEqual(prompt(), "")                      # 自分で書いた分は送り返さない
+                note.write_text(body + "外から\n")
+                wrote(str(self.home / "other.md"))
+                asked.append(prompt())
+                self.assertIn("外から", asked[2])
+                self.assertEqual(prompt(), "")
+                seen[provider] = [t.replace(sid, "ID") for t in asked]
+        guide = (Path(data.__file__).parent / "parent_guide.md").read_text().strip()
+        self.assertIn(guide, seen["claude"][0])                     # 親の指示は Claude Code のもの
+        self.assertNotIn(guide, seen["codex"][0])
+        self.assertIn("apply_patch で記入", seen["codex"][1])
+        self.assertEqual([t.replace("apply_patch", "Edit") for t in seen["codex"][1:]], seen["claude"][1:])
+
     def test_hook_ignores_invalid_payloads(self):
         for raw in ("{", "{}", '{"session_id":"../abcde123"}', '{"session_id":"abc"}'):
             self.assertEqual(self.hook(raw), "")

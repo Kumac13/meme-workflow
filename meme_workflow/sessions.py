@@ -82,6 +82,11 @@ def refresh_codex(db, parent):
         row.update(state="starting")
     else:                       # 終わった Codex の題は、シェルに戻った後も残る
         row.update(state="ended", pane=None)
+    if thread and thread != parent["provider_id"]:      # 会話の ID が分かった。Claude Code の親と同じ Note を用意する
+        try:
+            data.note_context(thread, row["context_id"], row["cwd"])
+        except (OSError, ValueError):
+            pass                # 次の発言のときに hook が作る
     if any(row[k] != parent[k] for k in ("state", "pane", "provider_id")):
         db.execute("UPDATE OR IGNORE parents SET state=?,pane=?,provider_id=? WHERE id=? AND selected=?",
                    (row["state"], row["pane"], row["provider_id"], row["id"], row["selected"]))
@@ -172,16 +177,11 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
               pane=excluded.pane, pid=excluded.pid, selected=excluded.selected,state=excluded.state,
               provider_id=excluded.provider_id""", dict(row, provider_id=row["provider_id"] or row["id"]))
     sid = row["provider_id"]
-    if name_of == "codex":
-        return row                  # Codex の会話では Note を使わない。話題は親の記録だけに残す
-    if old:
+    if not sid:
+        return row                  # Codex の会話の ID はまだ決まっていない。分かったときに refresh_codex が Note を作る
+    if old and name_of != "codex":
         wake.ensure(sid)            # 閉じている間に動いていた担当の分
-    note = data.ensure_note(sid, row["cwd"])
-    if context_id:
-        text = note.read_text(encoding="utf-8")
-        updated = data.note_set_field(text, "context_id", context_id)
-        if updated != text:
-            note.write_text(updated, encoding="utf-8")
+    data.note_context(sid, context_id, row["cwd"])
     return row
 
 
@@ -230,13 +230,13 @@ def handle(db, args):
 
 
 def launchers(db, projects) -> dict:
-    """担当を起動したことのある会話の ID → その担当のある Project の名前。Claude Code の会話も含む。"""
+    """担当を起動したことのある会話の ID → 最後に起動した担当のある Project の名前。Claude Code の会話も含む。"""
     names, found = {p.root: p.name for p in projects}, {}
-    for sid, root in db.execute("""SELECT DISTINCT d.parent_session,p.root FROM dispatches d
+    for sid, root in db.execute("""SELECT d.parent_session,p.root FROM dispatches d
             JOIN workers w ON d.worker_id=w.id JOIN projects p ON w.project_id=p.id
-            WHERE d.parent_session IS NOT NULL"""):
+            WHERE d.parent_session IS NOT NULL ORDER BY d.rowid"""):
         if root in names:
-            found[sid] = found.get(sid, ()) + (names[root],)
+            found[sid] = names[root]
     return found
 
 
@@ -276,11 +276,12 @@ def dashboard(db, projects, rows):
                 by_pane[item["pane"]] = item
     for row in rows:
         parent = parents.get(row.session_id)
-        if parent and parent["pane"]:
+        # rows にある Codex の会話は、Note だけの行。稼働は codex_threads.load が作る行で分かる
+        if parent and parent["pane"] and parent["provider"] != "codex":
             row.pane = parent["pane"]
             row.project = parent["project"]
             row.state = parent["state"]
         # 承認や質問の画面(waiting)は、ユーザの返事が要るので含めない
         row.waiting = (row.session_id in delegating
                        and live.get(row.session_id, {}).get("status") in wake.WAITING)
-    return by_pane, parents, counts
+    return by_pane, parents, counts, delegating

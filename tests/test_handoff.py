@@ -1,4 +1,5 @@
 """session handoff: 指示文の保存、起動の行、二重起動の防止、起動しなかったとき。tmux は隔離したものだけを使う。"""
+import guard
 import argparse
 from contextlib import closing
 import json
@@ -297,7 +298,7 @@ class Handoff(unittest.TestCase):
         (self.bin / "tmux").unlink()
         (self.bin / "tmux").symlink_to(self.tmux_path)
         os.environ.update(TMUX_TMPDIR=str(self.home), SHELL="/bin/sh", TERM="xterm-256color", LANG="en_US.UTF-8")
-        (self.home / ".profile").write_text("claude() { echo LOGIN-EXPIRED; }\n")
+        (self.home / ".profile").write_text("PATH='%s':/usr/bin:/bin\n" % self.bin + "claude() { echo LOGIN-EXPIRED; }\n")
         subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "mw-demo", "-x", "200", "-y", "40"], check=True)
         self.addCleanup(subprocess.run, ["tmux", "kill-server"], capture_output=True)
 

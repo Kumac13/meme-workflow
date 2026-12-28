@@ -1,3 +1,4 @@
+import guard
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -227,6 +229,9 @@ class Base(unittest.TestCase):
         for key in ("MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_STATE_DIR", "CLAUDE_CODE_SESSION_ID",
                     "MEME_WORKFLOW_DISPATCH", "MEME_WORKFLOW_TOKEN"):
             os.environ.pop(key, None)
+        env = unittest.mock.patch.dict(os.environ, PATH="/usr/bin:/bin")
+        env.start()
+        self.addCleanup(env.stop)
         os.environ["MEME_WORKFLOW_CLAUDE_HOME"] = str(self.home)
         (self.home / "sessions").mkdir()
         (self.home / "session-notes").mkdir()

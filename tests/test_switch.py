@@ -1,4 +1,5 @@
 """行を移した後の、右のペインの切り替え。時間ではなく、呼ばれた回数と tmux を起動した回数で確かめる。"""
+import guard
 import curses
 import os
 from pathlib import Path

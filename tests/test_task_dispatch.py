@@ -1,4 +1,5 @@
 """Drive start and send up to provider stdin without tmux, MCP or GitHub."""
+import guard
 import argparse
 import json
 import os

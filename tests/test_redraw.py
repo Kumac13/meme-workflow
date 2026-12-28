@@ -1,4 +1,5 @@
 """一覧の画面が、どの操作の後も、全部描き直した画面と同じになるか。本物の curses と、使い捨ての tmux サーバーで確かめる。"""
+import guard
 from contextlib import contextmanager
 import os
 from pathlib import Path

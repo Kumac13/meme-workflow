@@ -1,4 +1,5 @@
 """Codex の会話の行。DB は一時フォルダに作った sqlite、tmux と open は偽物を使う。"""
+import guard
 import argparse
 import contextlib
 from contextlib import closing

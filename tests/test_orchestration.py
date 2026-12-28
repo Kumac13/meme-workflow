@@ -1,4 +1,5 @@
 """CLI and legacy Note regressions. No user tmux, accounts, settings or network."""
+import guard
 import json
 import os
 from pathlib import Path

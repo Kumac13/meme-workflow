@@ -1,4 +1,5 @@
 """担当が終わったことを親に知らせる処理。隔離した tmux と、socket で受け取る偽の Claude Code を使う。"""
+import guard
 import contextlib
 import json
 import os
@@ -17,7 +18,7 @@ import uuid
 
 from meme_workflow import data, notice, store, wake, workers
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT, TMUX = Path(__file__).resolve().parents[1], shutil.which("tmux")
 # 実物(2.1.358)と同じく、socket で受けた文を会話記録に書き、読むときに hook を動かす。ペインに打ち込まれた文字は記録する。
 # control の中身で状態を切り替える。busy: 受け付けるが読まない / deaf: 受け付けの印も残さない / exit: 閉じる
 PARENT = r'''
@@ -110,7 +111,7 @@ class Case(unittest.TestCase):
         clean = {k: v for k, v in os.environ.items()
                  if not k.startswith(("MEME_WORKFLOW", "CLAUDE", "TMUX"))}
         self.patch(patch.dict(os.environ, dict(clean, MEME_WORKFLOW_CLAUDE_HOME=str(self.home), LANG="en_US.UTF-8",
-                                               PATH=str(self.home / "bin") + ":" + os.environ["PATH"]), clear=True))
+                                               HOME=str(self.home), PATH="%s/bin:/usr/bin:/bin" % self.home), clear=True))
         (self.home / "projects.json").write_text(json.dumps(
             {"projects": [{"name": "demo", "root": str(self.root)}]}))
         self.sid = str(uuid.uuid4())
@@ -256,14 +257,14 @@ class Journal(Case):
         self.assertEqual(wake.remaining(db, self.sid), [])
 
 
-@unittest.skipUnless(shutil.which("tmux"), "requires tmux")
+@unittest.skipUnless(TMUX, "requires tmux")
 class Wake(Case):
     def setUp(self):
         super().setUp()
         (self.home / "bin").mkdir()
         wrapper = self.home / "bin/tmux"
         wrapper.write_text('#!/bin/sh\necho "$@" >> "%s/tmux.log"\nexec "%s" -S "%s/socket" -f /dev/null "$@"\n' % (
-            self.home, shutil.which("tmux"), self.home))
+            self.home, TMUX, self.home))
         wrapper.chmod(0o700)
         self.addCleanup(subprocess.run, [str(wrapper), "kill-server"], capture_output=True)
         self.addCleanup(self.nothing_typed)

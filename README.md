@@ -960,6 +960,8 @@ Claude Code セッションが動いているかは、`~/.claude/sessions/` に�
 
 原本の挙動を検証する `test_compatibility.py`、`test_original_data.py`、`test_original_tui.py` と、追加機能の試験をまとめて実行する。テストには一時ディレクトリ、偽の CLI、隔離した tmux サーバーを使う。Node.js があれば Task 手順の実行例も偽の MCP で試す。
 
+テストは、どの流し方でも、本物の claude / codex の実行と普段の tmux サーバーへの接続を macOS の `sandbox-exec` で拒否した中で動く(`tests/guard`)。効かせられないとき(macOS でない、別の sandbox の中にいるなど)は、テストを始めずに失敗する。新しい `tests/test_*.py` には `import guard` を最初の import として書く。無いファイルがあると、どのテストも始まらない。
+
 リポジトリのルートから実行する場合
 
 ```sh

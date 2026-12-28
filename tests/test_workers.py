@@ -1,4 +1,5 @@
 """Black-box workers, no credentials, no contact with the user's server."""
+import guard
 import concurrent.futures
 import contextlib
 import json

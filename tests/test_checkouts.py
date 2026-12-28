@@ -1,4 +1,5 @@
 """隣に開くペインの場所と名前。本物の git と、一時フォルダのリポジトリで確かめる。"""
+import guard
 from contextlib import closing
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ class Checkouts(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
-        env = patch.dict(os.environ, dict(HOME=str(self.home), PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1",
+        env = patch.dict(os.environ, dict(HOME=str(self.home), PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1",
                                           MEME_WORKFLOW_CLAUDE_HOME=str(self.home)), clear=True)
         env.start()
         self.addCleanup(env.stop)

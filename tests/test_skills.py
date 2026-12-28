@@ -2,6 +2,7 @@
 
 Set MEME_WORKFLOW_TEST_CLI to the absolute path in a test venv to test a wheel.
 """
+import guard
 import hashlib
 import json
 import os
@@ -13,6 +14,9 @@ import sys
 import tempfile
 import unittest
 
+# asdf の shim は利用者の PATH が無いと動かないので、実体を使う
+NODE = shutil.which("node", path=":".join(p for p in os.environ.get("PATH", "").split(":") if not p.endswith("shims")))
+
 
 class SkillsTests(unittest.TestCase):
     def setUp(self):
@@ -23,7 +27,7 @@ class SkillsTests(unittest.TestCase):
         self.target = self.skills / "meme-workflow/SKILL.md"
 
     def cli(self, *args, code=0, **env_vars):
-        env = dict(os.environ, HOME=str(self.home))
+        env = dict(os.environ, HOME=str(self.home), PATH="/usr/bin:/bin")
         for key in ("MEME_WORKFLOW_CLAUDE_HOME", "MEME_WORKFLOW_STATE_DIR", "PYTHONPATH",
                     "CODEX_HOME", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "MEME_WORKFLOW_DISPATCH"):
             env.pop(key, None)
@@ -250,9 +254,10 @@ class SkillsTests(unittest.TestCase):
         config.write_text(json.dumps({"projects": [{}, {"root": str(self.home)}]}))
         self.assertIn("--task-report", json.loads(self.cli(*args))["data"])
 
-    @unittest.skipUnless(shutil.which("node"), "requires node to exercise Codex functions.exec example")
+    @unittest.skipUnless(NODE, "requires node to exercise Codex functions.exec example")
     def test_child_task_operations(self):
         guide = self.cli("get", "orchestration", "--reference", "task")
         logic = guide.split("```js\n")[1].split("```")[0]
         checks = Path(__file__).with_name("task_steps.js").read_text()
-        subprocess.run(["node", "-"], input=logic + checks, text=True, check=True, cwd=self.home, timeout=10)
+        subprocess.run([NODE, "-"], input=logic + checks, text=True, check=True, cwd=self.home, timeout=10,
+                       env=dict(HOME=str(self.home), PATH="/usr/bin:/bin"))

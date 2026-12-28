@@ -1,4 +1,5 @@
 """会話の隣にペインを開くキー。本物のペインの動きは、通しテスト(sides / side_folders / outside)で確かめる。"""
+import guard
 import curses
 import unittest
 from types import SimpleNamespace

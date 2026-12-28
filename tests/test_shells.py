@@ -1,4 +1,5 @@
 """Claude Code が終わった窓を閉じるか残すか。本物の fish と、使い捨ての tmux サーバーで確かめる。"""
+import guard
 import os
 from pathlib import Path
 import shutil
@@ -72,6 +73,8 @@ class Window(unittest.TestCase):
         wrapper.write_text('#!/bin/sh\nexec "%s" -S "%s/socket" -f /dev/null "$@"\n' % (TMUX, self.home))
         wrapper.chmod(0o755)
         (self.home / ".config/fish/config.fish").write_text(
+            # ログインシェルが /etc/paths の分を PATH の前に足し、本物の claude が先に見つかるのを防ぐ
+            "set -gx PATH '%s/bin' /usr/bin /bin\n" % self.home +
             "set -g fish_greeting\nfunction fish_prompt; echo 'PROMPT> '; end\n"
             "function claude; echo CLAUDE; $argv; end\n")
         env = patch.dict(os.environ, dict(HOME=str(self.home), PATH="%s/bin:/usr/bin:/bin" % self.home, SHELL=FISH,

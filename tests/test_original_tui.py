@@ -1,4 +1,5 @@
 """Black-box key sequences from a1b5af0. Real pane tests: bash tests/e2e.sh."""
+import guard
 import contextlib
 import curses
 import io

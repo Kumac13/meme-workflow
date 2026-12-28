@@ -13,7 +13,8 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from .data import SUBAGENT_SILENCE, Row, Subagent
+from . import data
+from .data import SUBAGENT_SILENCE, Row, Subagent, Transcript
 from .shells import tmux
 
 STATE_DB, HISTORY_DB = "state_5.sqlite", "thread_history_1.sqlite"
@@ -52,6 +53,24 @@ def exists(thread_id: str) -> bool:
         return False
 
 
+def in_pane(pane: str) -> str:
+    """ペインで動いている Codex の会話の ID。Codex が居ないか、まだ題に出ていなければ空。"""
+    command, _, title = tmux("display-message", "-p", "-t", pane, "#{pane_current_command}|#{pane_title}").partition("|")
+    found = read_title(title) if command == "codex" else None
+    return full_id(found[0]) if found else ""
+
+
+def turn_state(sid: str) -> str:
+    """誰かが開いている会話の、いまの状態(busy / idle)。閉じていれば空。開いているかは、最大 LOOK_EVERY 秒前の答え。"""
+    if not locked(sid) or not opened({sid}):
+        return ""
+    try:
+        turn = read_turns([sid]).get(sid)
+    except (OSError, sqlite3.Error):
+        return "busy"               # 分からない間は、話しかけない
+    return "busy" if turn is not None and turn[0] == "inProgress" else "idle"
+
+
 def full_id(prefix: str) -> str:
     """題に出る先頭だけの ID から、会話の ID。最初の発言の前は、Codex が会話ごとに作るロックの名前から取る。決まらなければ空。"""
     if len(prefix) == 36:
@@ -87,7 +106,7 @@ def lock_owners():
     """会話のロックを開いているもの。
 
     (端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合, ロックはあるが誰も開いていない ID の集合,
-     Codex Desktop が開いている ID の集合)
+     Codex Desktop が開いている ID の集合, 会話の ID → それだけを開いている CLI の pid)
     単独で動く Codex はペインのプロセスが、デーモンを使うものはデーモンだけが開いている。
     Desktop では、アプリの中の codex が app-server として開いている。端末の無い codex exec などと区別する。
     調べられなければ None。
@@ -103,9 +122,11 @@ def lock_owners():
             pid = line[1:]
         elif line.startswith("n") and line.endswith(".lock"):
             held.setdefault(pid, set()).add(Path(line[1:]).stem)
-    terminals, apps = {}, set()
+    terminals, apps, servers = {}, set(), set()
     for line in output("ps", "-ww", "-o", "pid=,tty=,args=", "-p", ",".join(held)).splitlines() if held else ():
         owner, tty, *command = line.split()
+        if "app-server" in command and "exec" not in command[:command.index("app-server")]:
+            servers.add(owner)          # Desktop とデーモン。1つのプロセスが、いくつもの会話を持つ
         if "?" not in tty:
             terminals.setdefault("/dev/" + tty, set()).update(held.get(owner, ()))
         elif "app-server" in command and ".app/Contents/Resources/" in " ".join(command[:command.index("app-server")]):
@@ -115,7 +136,8 @@ def lock_owners():
     except (OSError, ValueError, KeyError, TypeError):
         daemon = ""
     return (terminals, held.get(daemon, set()), files.difference(*held.values()),
-            set().union(*(held.get(owner, ()) for owner in apps - {daemon})))
+            set().union(*(held.get(owner, ()) for owner in apps - {daemon})),
+            {sid: int(owner) for owner, ids in held.items() if owner not in servers | {daemon} for sid in ids})
 
 
 def output(*args, strict: bool = False):
@@ -142,7 +164,7 @@ def look() -> bool:
     if time.monotonic() - _locks[0] < LOOK_EVERY:
         return False
     owners = lock_owners()
-    nobody = {}, set(), {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}, set()
+    nobody = {}, set(), {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}, set(), {}
     _locks = time.monotonic(), owners or _locks[1] or nobody, owners is not None
     return True
 
@@ -155,6 +177,12 @@ def shared(sid: str) -> bool:
     """会話を、いま共有のデーモンが開いているか。"""
     owners = lock_owners() if locked(sid) else None
     return owners is not None and sid in owners[1]
+
+
+def owner(sid: str) -> int:
+    """会話を開いている CLI の pid。Desktop か共有のデーモンが開いているとき、誰も開いていないときは 0。"""
+    owners = lock_owners() if locked(sid) else None
+    return owners[4].get(sid, 0) if owners is not None else 0
 
 
 def in_desktop(sid: str) -> bool:
@@ -225,7 +253,8 @@ SPAWNED = '{"subagent":{"thread_spawn":{"parent_thread_id":"'       # サブエ�
 def read_threads(prefixes=()) -> list:
     """ユーザの会話すべてと、そのサブエージェント。ID の先頭が prefixes のどれかなら、自動審査などの子も含む。"""
     # g は、ID に使われるどの文字よりも後ろ。title は最初の発言の全文なので、題に使う分だけ読む
-    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator,updated_at_ms,archived "
+    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator,updated_at_ms,archived,"
+                           "model,rollout_path "
                            "FROM threads WHERE coalesce(thread_source,'user')='user' OR source>=? AND source<?"
                  + " OR id>=? AND id<?" * len(prefixes),
                  [SPAWNED, SPAWNED + "g"] + [v for prefix in prefixes for v in (prefix, prefix + "g")])
@@ -327,6 +356,44 @@ def load(panes: list, delegating=(), noted=(), all_ended: bool = False) -> tuple
                    for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)], ids
 
 
+PATCH = re.compile(r"\*\*\* Begin Patch.*?(?:\*\*\* End Patch|\Z)", re.S)
+PATCHED = re.compile(r"\*\*\* (?:Add File|Update File|Delete File|Move to): ([^\n\\]+)")
+
+
+def rollout_line(raw: bytes) -> Transcript:
+    """Codex の会話記録の1行にある、コンテキスト量と、道具の入力にある worktree。モデルは DB にあるので読まない。
+
+    input_tokens は、キャッシュから読んだ分を含む。
+    """
+    out = Transcript()
+    if b'"token_count"' not in raw and not (b".claude/worktrees/" in raw and b"_call" in raw):
+        return out
+    try:
+        payload = json.loads(raw)["payload"]
+        if payload["type"] == "token_count":
+            out.context_tokens = int(payload["info"]["last_token_usage"]["input_tokens"])
+        elif payload["type"] in ("function_call", "custom_tool_call"):
+            # patch の本文は見ない(書いている文に出てくるパスは、触っている場所ではない)。書き換えるファイルの名前だけ残す
+            out.worktree = data._worktree_in(PATCH.sub(lambda m: " ".join(PATCHED.findall(m.group())),
+                                                       payload.get("arguments") or payload.get("input") or ""))
+    except (ValueError, KeyError, TypeError):
+        pass
+    return out
+
+
+def models() -> list:
+    """f / R で選べるモデル。Codex が保存している一覧にあるもののうち、系統(sol など)ごとに一番上のもの。読めなければ空。"""
+    first = {}
+    try:
+        found = json.loads((home() / "models_cache.json").read_text(encoding="utf-8"))["models"]
+        for m in sorted(found, key=lambda m: m["priority"]):
+            if m["visibility"] == "list":
+                first.setdefault(data.model_short(m["slug"]), m["slug"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return list(first.values())[:8]
+
+
 def is_ours(sid: str, ids=()) -> bool:
     """Codex の会話の ID か。ids は load の答え。
 
@@ -346,11 +413,14 @@ def transcript_path(sid: str) -> str:
 
 
 def thread_row(thread, turn, delegating: bool, subagents: list, pane, state: str) -> Row:
-    sid, _, _, cwd, recency, _, _, originator, *_ = thread
+    sid, _, _, cwd, recency, _, _, originator, _, _, model, rollout = thread
     delegating = delegating or any(not a.finished for a in subagents)
     status, started, completed = turn or ("", None, None)
     state = state or ("busy" if status == "inProgress" else "idle")
     since = started if state == "busy" else completed
+    info = data.load_transcript(sid, rollout or "", rollout_line) if state != "ended" else Transcript()
     return Row(sid, state if state in ("busy", "ended") else "idle", name=title_of(thread), cwd=str(cwd),
+               model=data.model_short(model) if state != "ended" else "", context_tokens=info.context_tokens,
+               worktree=data.worktree_label(info.worktree, str(cwd)),
                pane=pane.pane_id if pane is not None else "", since_ms=int(since * 1000 if since else recency or 0),
                subagents=subagents, waiting=state == "idle" and delegating, provider="codex", desktop=originator == "Codex Desktop")

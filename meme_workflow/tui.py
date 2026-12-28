@@ -29,7 +29,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import checkouts, codex_threads, data, servers, sessions, shells, store, wake, workers
+from . import checkouts, codex_threads, data, handoffs, servers, sessions, shells, store, wake, workers
 from .providers import codex
 
 MANAGER = "meme-workflow"
@@ -794,7 +794,12 @@ def default_product(project) -> str:
     return "codex" if starts_codex(project) else "claude"
 
 
-def codex_command(project, cwd: str = "", thread_id: str = "", prompt: str = "") -> str:
+def codex_default(project) -> str:
+    """Project で新しく始める Codex の会話のモデル。指定が無ければ空。"""
+    return str(project.orchestrator.get("model") or "") if starts_codex(project) else ""
+
+
+def codex_command(project, cwd: str = "", thread_id: str = "", prompt: str = "", model: str = "") -> str:
     """Project で Codex CLI を起動するコマンド。thread_id があれば、その会話を再開する。prompt は最初の発言として渡す。
 
     新しい会話のモデルは orchestrator の model。default_model は Claude Code のものなので使わない。
@@ -802,7 +807,7 @@ def codex_command(project, cwd: str = "", thread_id: str = "", prompt: str = "")
     """
     if thread_id and codex_threads.shared(thread_id):
         return shlex.join(["codex", "resume", thread_id])
-    model = str(project.orchestrator.get("model") or "") if starts_codex(project) and not thread_id else ""
+    model = model or ("" if thread_id else codex_default(project))
     name, *options = codex.parent_argv(thread_id, model, data.add_dirs(project, cwd))
     return shlex.join([name, *([prompt] if prompt else []), *options])
 
@@ -838,7 +843,7 @@ def open_desktop(thread_id: str) -> bool:
 def close_session(row) -> bool:
     """セッションのプロセスに終了シグナルを送る。"""
     if row.provider == "codex":
-        row.pid = codex_process(row.pane)
+        row.pid = codex_process(row.pane) if row.pane else codex_threads.owner(row.session_id)
         if not row.pid:
             return False
     elif not is_claude_process(row.pid):
@@ -906,14 +911,13 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False, sett
     everywhere = panes
     panes = [p for p in panes if p.pane_id not in sides]
     rows = [r for r in rows if r.pane not in sides]
-    managed, parents, unread, delegating, talks, past, error = {}, {}, {}, set(), set(), {}, ""
+    managed, parents, unread, delegating, talks, past, titles, error = {}, {}, {}, set(), set(), {}, {}, ""
     try:
         if (store.state_dir() / "workflow.db").is_file():
             with closing(store.connect()) as db:
-                talks = {r[0] for r in db.execute("SELECT provider_id FROM workers "
-                                                  "WHERE provider='claude' AND provider_id IS NOT NULL")}
+                talks = {r[0] for r in db.execute("SELECT provider_id FROM workers WHERE provider_id IS NOT NULL")}
                 managed, parents, unread, delegating = sessions.dashboard(db, projects, rows)
-                past = sessions.launchers(db, projects)
+                past, titles = sessions.launchers(db, projects), handoffs.titles(db)
     except (OSError, sqlite3.Error, store.Error) as exc:
         error = str(exc)
     try:
@@ -937,7 +941,10 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False, sett
     # 隣のペインと Worker のペインも渡し、そこにある会話を、ペインの無い会話と取り違えないようにする
     found, ids = codex_threads.load([p for p in everywhere if p.pane_id not in live], delegating,
                                     {r.session_id for r in rows if r.has_note}, all_ended)
-    found = [r for r in found if r.pane not in sides and r.pane not in jobs]
+    found = [r for r in found if r.pane not in sides and r.pane not in jobs and r.session_id not in talks]
+    for row in found:
+        if not row.purpose:
+            row.name = titles.get(row.session_id) or row.name
     rows = data.add_codex(rows, found, lambda sid: codex_threads.is_ours(sid, ids))
     if settle is not None:
         settle(found)
@@ -1001,7 +1008,7 @@ class Screen:
         self.mover = None      # セッションを移す先を選んでいる間の (行の key, Row, その時点の Project の並び)
         self.modeler = None    # f / R でモデルを選んでいる間の ("fork" / "rotate", Row, Project の名前, Project)
         self.started = set()   # Claude Code が動いているのを見たペイン
-        self.codex_started = set()     # Codex の会話の行があるペイン。隣のペインを閉じる判断には使わない
+        self.codex_started = set()     # そのうち、Codex の会話の行があったペイン
         self.pending = {}      # f / R で作ったペインの ID → Project の名前。cwd だけではその Project に入らないもの
         self.adder = None      # 新しい Project を足している間の [段階("path" / "name"), 打ち込んだ文, 決まったパス]
         self.top = 0
@@ -1145,7 +1152,9 @@ class Screen:
         live = {r.pane for r in self.rows if r.state != "ended" and r.pane in alive}
         for pane_id in live - self.started:
             mark_pane(pane_id, "starting", "started %d" % time.time())
-        self.started = live
+        # Codex は、題から会話が分からなくなっても(名前を変えた、/new の直後など)、前面で動いている間は終わっていない
+        self.codex_started &= {p.pane_id for p in panes if p.command == "codex"}
+        self.started = live | self.codex_started
         self.close_sides()
         hidden = self.hidden_panes() - live
         panes = [p for p in panes if p.pane_id not in hidden]
@@ -1154,7 +1163,8 @@ class Screen:
         talking = {r.pane for r in self.rows if r.provider == "codex" and r.pane}
         for pane_id in talking - self.codex_started:
             mark_pane(pane_id, "starting", "started %d" % time.time())
-        self.codex_started = talking
+        self.codex_started |= talking
+        self.started |= talking
         if error:
             self.message = error
         self.groups = data.group_items(items)
@@ -1606,7 +1616,7 @@ class Screen:
         elif self.mover is not None:
             help_lines = data.pack(["Move to:"] + data.move_parts(self.mover[2]) + ["Esc: cancel"], width - 1)
         elif self.modeler is not None:
-            models = data.model_parts(self.modeler[3], self.modeler[1].provider == "codex")
+            models = data.model_parts(self.modeler[3], self.modeler[4])
             help_lines = data.pack(["Model:"] + models + ["Esc: cancel"], width - 1)
         elif self.inside or self.level == PANE:
             help_lines = data.pack(inside_help(self.prefix, on_server), width - 1)
@@ -1921,10 +1931,11 @@ class Screen:
             self.message = "Session has ended. Press r to resume it, or f to fork from its note"
         elif row.provider == "codex" and not shutil.which("codex"):
             self.message = "Codex CLI executable not found"
-        elif row.provider == "codex" and mode == "rotate" and item.pane is None:
-            self.message = "Not a Codex CLI session" if row.desktop else "This session is not in a tmux pane"
+        elif mode == "rotate" and not self.closable(row, item.pane):
+            pass
         else:
-            self.modeler = (mode, row, item.group, item.project)
+            codex_models = (codex_default(item.project), codex_threads.models()) if row.provider == "codex" else None
+            self.modeler = (mode, row, item.group, item.project, codex_models)
             title = data.clip(row.title, 40)
             # 幅が狭いと後ろが切れるので、何をするかを先に、題名を後ろに書く
             if mode == "rotate":
@@ -1933,16 +1944,26 @@ class Screen:
             else:
                 self.message = 'Fork = new session from its note: "%s"' % title
 
+    def closable(self, row, pane) -> bool:
+        """x / R で終わらせられるか。できなければ、理由を知らせの行に出す。
+
+        ペインの無い Codex の会話のうち、Desktop と共有のデーモンが開いているものは、1つのプロセスがほかの会話も持っている。
+        """
+        if row.provider != "codex" or pane is not None or codex_threads.owner(row.session_id):
+            return True
+        self.message = "Not a Codex CLI session" if row.desktop else "This session is not in a tmux pane"
+        return False
+
     def handle_modeler(self, ch) -> None:
         """モデルを選んでいる間のキー。1 か Enter で Project の既定、2〜4 で指定。Esc で取り消す。ほかのキーは受けない。"""
-        mode, row, group, project = self.modeler
+        mode, row, group, project, codex_models = self.modeler
         if ch == "\x1b":
             self.modeler = None
             self.message = "Cancelled"
             return
         if ch == curses.KEY_ENTER:
             ch = "\n"
-        found, model = data.pick_model(project, ch, row.provider == "codex")
+        found, model = data.pick_model(project, ch, codex_models)
         if found:
             self.modeler = None
             self.message = ""
@@ -1959,7 +1980,7 @@ class Screen:
             self.message = "Directory not found: %s" % data.short_path(cwd)
             return
         if row.provider == "codex":
-            command = codex_command(project, cwd, prompt=data.handoff_prompt(
+            command = codex_command(project, cwd, model=model, prompt=data.handoff_prompt(
                 row, mode, codex_threads.transcript_path(row.session_id)))
             if mode == "rotate" and row.state == "busy" and codex_threads.shared(row.session_id):
                 # 画面を閉じても、共有のデーモンの中で作業が続く。2つ同時に動かさない
@@ -2298,13 +2319,16 @@ class Screen:
             return
         row = item.row
         pane = item.pane
-        if (row is not None and row.provider == "codex" and (ch in ("\n", "\r", "i", "r") or ch == curses.KEY_ENTER)
+        if (row is not None and row.provider == "codex" and (ch in ("\n", "\r", "i") or ch == curses.KEY_ENTER)
                 and codex_threads.in_desktop(row.session_id)):
             # アプリが持っている間は、CLI で開いても読むだけになる
             if not open_desktop(row.session_id):
                 self.message = "Could not open the session"
             return
-        if self.management(item) and ch == "r" and row and (row.state == "ended" or (row.provider == "codex" and pane is None)):
+        # 共有のデーモンは、画面を閉じた後も会話を開いたままにする。外の端末に画面があるかは分からないので、開き直せるようにする
+        adrift = (ch == "r" and row is not None and row.provider == "codex" and pane is None and row.state != "ended"
+                  and codex_threads.shared(row.session_id))
+        if self.management(item) and ch == "r" and row and (row.state == "ended" or adrift):
             self.parent(self.group()[0], item)
             return
         if row is None:
@@ -2320,10 +2344,8 @@ class Screen:
                 self.message = "Not a Claude Code session"
         elif unnamed(row) and ch in ("e", "m", "f", "R"):
             self.message = "The ID of this session is not known yet"      # Note の名前が決まらない
-        elif row.desktop and pane is None and ch in ("x", "r"):
-            self.message = "Not a Codex CLI session"        # 会話を持っているのはアプリで、閉じるとほかの会話も止まる
         elif ch in ("\n", "\r", "i") or ch == curses.KEY_ENTER:
-            if row.state == "ended" and not row.desktop:
+            if row.state == "ended":
                 self.message = "Session has ended. Press r to resume"
             elif pane is None and row.desktop:
                 if not open_desktop(row.session_id):
@@ -2335,9 +2357,7 @@ class Screen:
         elif ch == "x":
             if row.state == "ended":
                 self.message = "Session has already ended"
-            elif row.provider == "codex" and pane is None:
-                self.message = "This session is not in a tmux pane"
-            else:
+            elif self.closable(row, pane):
                 self.confirm = item.key
                 self.message = 'Close %s session "%s"%s? (y/n)' % (
                     "Codex" if row.provider == "codex" else "Claude Code",
@@ -2361,16 +2381,17 @@ class Screen:
             else:
                 self.leave(pane.pane_id)
         elif ch == "r":
-            if row.state != "ended" and (row.provider != "codex" or pane is not None):
+            if row.state != "ended" and not adrift:
                 self.message = "Only ended sessions can be resumed"
             elif not row.cwd or not os.path.isdir(row.cwd):
                 self.message = "Could not find the directory of this session"
             elif row.provider == "codex":
                 self.launch(item.group, row.cwd, codex_command(item.project, row.cwd, row.session_id), "Codex")
+                wake.ensure(row.session_id)     # 閉じている間に動いていた担当の分
             else:
                 # 元の作業ディレクトリで、同じ Project の窓として再開する
                 self.launch(item.group, row.cwd, resume_command(row.session_id, item.project, row.cwd))
-                wake.ensure(row.session_id)     # 閉じている間に動いていた担当の分
+                wake.ensure(row.session_id)
 
     def run(self):
         self.reload()

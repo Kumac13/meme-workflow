@@ -179,7 +179,7 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
     sid = row["provider_id"]
     if not sid:
         return row                  # Codex の会話の ID はまだ決まっていない。分かったときに refresh_codex が Note を作る
-    if old and name_of != "codex":
+    if old:
         wake.ensure(sid)            # 閉じている間に動いていた担当の分
     data.note_context(sid, context_id, row["cwd"])
     return row
@@ -189,6 +189,14 @@ def managed(db, pid, live):
     parents = [refresh(db, p, live) for p in db.execute(
         "SELECT * FROM parents WHERE project_id=? ORDER BY selected DESC", (pid,)).fetchall()]
     return parents + [dict(w, role="worker") for w in workers.sessions(db, pid)]
+
+
+def conversations():
+    """Claude Code と Codex の会話の行。一覧の表示に要るもの(担当など)は付けない。"""
+    from . import tui      # tui がこのファイルを import しているので、ここで読む
+    rows = data.build_rows()
+    found, ids = codex_threads.load(tui.list_panes(tui.Slot()), noted={r.session_id for r in rows if r.has_note})
+    return data.add_codex(rows, found, lambda sid: codex_threads.is_ours(sid, ids))
 
 
 def list_sessions(db, name=None):
@@ -202,13 +210,18 @@ def list_sessions(db, name=None):
             known.add(row.get("provider_id"))
             if not name or p.name == name:
                 result.append(row)
-    for row in data.build_rows():
+    past = launchers(db, projects)
+    for row in conversations():
         if row.session_id in known:
             continue
-        p = next((p for p in projects if p.name == row.project), None) or data.match_project(row.cwd, projects)
+        if row.desktop and data.is_placeless(row.cwd, projects):
+            row.launched = past.get(row.session_id, "")
+        p = (next((p for p in projects if p.name == row.project), None)
+             or next((p for p in projects if p.name == row.launched), None) or data.match_project(row.cwd, projects))
         if not name or (p and p.name == name):
-            result.append(dict(id=row.session_id, role="session", provider="claude",
-                               provider_id=row.session_id, state=row.state, pane=row.pane, pid=row.pid,
+            pid = codex_threads.owner(row.session_id) if row.provider == "codex" and row.state != "ended" else row.pid
+            result.append(dict(id=row.session_id, role="session", provider=row.provider,
+                               provider_id=row.session_id, state=row.state, pane=row.pane, pid=pid,
                                cwd=row.cwd, project_id=project(db, p.name)["id"] if p else None))
     return result
 

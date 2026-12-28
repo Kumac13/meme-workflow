@@ -90,9 +90,9 @@ def register(subparsers):
 def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
-        # parents.provider が NULL の行は、前の版が書いた Claude Code の親
+        # parents.provider が NULL の行は、前の版が書いた Claude Code の親。handoffs.thread が NULL の行は Claude Code
         return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title")),
-                                                  ("parents", ("provider",)))
+                                                  ("parents", ("provider",)), ("handoffs", ("thread",)))
                 for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
                 for c in columns if c not in have]
 

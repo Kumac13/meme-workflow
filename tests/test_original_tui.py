@@ -745,10 +745,9 @@ class OriginalScreen(unittest.TestCase):
                            "VALUES(?,'c','p','/',?,?,'read-only')", (str(i), provider, sid))
         self.screen.all_ended = True
         self.screen.reload()
-        self.assertEqual([r.session_id for r in self.screen.rows],
-                         [self.sid, "0000****-000000000004"])
+        self.assertEqual([r.session_id for r in self.screen.rows], [self.sid])     # Codex の担当も同じ
         shown = [c.row.session_id for c in self.screen.group("main")[1] if c.row]
-        self.assertEqual(shown, [self.sid, "0000****-000000000004"])
+        self.assertEqual(shown, [self.sid])
 
     def test_finished_workers_are_hidden_until_all_ended(self):
         store.connect().close()

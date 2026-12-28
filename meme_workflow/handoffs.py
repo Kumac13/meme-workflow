@@ -1,4 +1,4 @@
-"""引き継ぎ。指示文を保存し、それを読んで始める普通の Claude Code セッションを1つ起動する。
+"""引き継ぎ。指示文を保存し、それを読んで始める普通のセッションを1つ起動する。製品は、呼んだ会話と同じもの(端末からは Claude Code)。
 
 担当(workers.py)と違い、元のセッションには結び付けない。以後はユーザが新しいセッションと直接話す。
 """
@@ -9,14 +9,15 @@ import shutil
 import time
 import uuid
 
-from . import data, providers, sessions, store, wake, workers
+from . import codex_threads, data, providers, sessions, store, wake, workers
 from .store import Error
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS handoffs(
     id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, digest TEXT NOT NULL,
     title TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT, source TEXT,
     pane TEXT, state TEXT NOT NULL, error TEXT, launched REAL NOT NULL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP)"""      # id は新しいセッションの ID
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, thread TEXT)"""
+# id は新しいセッションの ID。Codex の会話の ID は起動するまで分からないので thread に書く(それまでは空。Claude Code では NULL)
 WAIT = 60       # セッションとして登録されるまで待つ上限(秒)
 
 
@@ -37,6 +38,10 @@ def prompt_path(session_id):
 def first_message(path) -> str:
     """起動の行に入れる最初の発言。/ で始まる発言はコマンドとして読まれうるので、パスを先頭に置かない。"""
     return "引き継ぎ: %s を読んで、そこに書かれた依頼を始めてください" % path
+
+
+def is_codex(row) -> bool:
+    return row["thread"] is not None
 
 
 def document(title, prompt, source, skipped=()) -> str:
@@ -108,31 +113,35 @@ def handoff(db, args):
         return wait(db, row["id"])
 
     caller = wake.caller()
-    source = next((r for r in data.build_rows() if r.session_id == caller), None) if caller else None
+    source = next((r for r in sessions.conversations() if r.session_id == caller), None) if caller else None
+    codex = bool(caller) and wake.is_codex(caller)
     if caller and source is None:
         source = data.Row(session_id=caller, state="ended")
     project, cwd = place(db, args, source)
-    for name in ("tmux", "claude"):
+    for name in ("tmux", "codex" if codex else "claude"):
         if not shutil.which(name):
             raise Error("unavailable", "Executable not found: " + name)
     group = project.name if project is not None else data.OTHER
     title = workers.headline(args.title, prompt) or args.title.strip()
     sid = str(uuid.uuid4())
     path = prompt_path(sid)
-    skipped = data.untrusted_dirs(data.add_dirs(project, cwd))
+    skipped = () if codex else data.untrusted_dirs(data.add_dirs(project, cwd))     # Codex は --add-dir を信頼するか聞かない
     save(path, document(title, prompt, source, skipped))
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = find(db, args.request_id, digest)
         if not row:
-            db.execute("""INSERT INTO handoffs(id,request_id,digest,title,project,cwd,model,source,state,launched)
-                          VALUES(?,?,?,?,?,?,?,?,'starting',?)""",
-                       (sid, args.request_id, digest, title, group, cwd, args.model, caller, time.time()))
+            db.execute("""INSERT INTO handoffs(id,request_id,digest,title,project,cwd,model,source,state,launched,thread)
+                          VALUES(?,?,?,?,?,?,?,?,'starting',?,?)""",
+                       (sid, args.request_id, digest, title, group, cwd, args.model, caller, time.time(), "" if codex else None))
     if row:                     # 同時に呼ばれた、もう一方が起動する
         path.unlink()
         return wait(db, row["id"])
-    pane = tui.open_window(group, cwd, data.claude_command(
-        project, cwd, model=args.model, prompt=first_message(path), session_id=sid, skip=skipped))
+    if codex:
+        command = tui.codex_command(project, cwd, prompt=first_message(path), model=args.model or "")
+    else:
+        command = data.claude_command(project, cwd, model=args.model, prompt=first_message(path), session_id=sid, skip=skipped)
+    pane = tui.open_window(group, cwd, command, *(["Codex"] if codex else []))
     if not pane:                # 何も起動していないので、同じ request-id でやり直せるようにする
         db.execute("DELETE FROM handoffs WHERE id=?", (sid,))
         path.unlink()
@@ -142,7 +151,7 @@ def handoff(db, args):
 
 
 def public(row):
-    return dict(session_id=row["id"], title=row["title"], project=row["project"], cwd=row["cwd"], model=row["model"],
+    return dict(session_id=row["thread"] or row["id"], title=row["title"], project=row["project"], cwd=row["cwd"], model=row["model"],
                 pane=row["pane"], state=row["state"], source_session=row["source"],
                 prompt_file=str(prompt_path(row["id"])))
 
@@ -154,21 +163,22 @@ def screen(pane) -> str:
 
 def ended(row):
     """起動しないと決まったときの理由。まだ起動の途中なら空。"""
+    name = "Codex" if is_codex(row) else "Claude Code"
     late = time.time() - row["launched"] >= sessions.START_GRACE
     if not row["pane"]:
         return "The command stopped before opening a window" if late else ""
     pane, _, shell = sessions.tmux("display-message", "-p", "-t", row["pane"],
                                    "#{pane_id} #{pane_pid}").strip().partition(" ")
     if pane != row["pane"]:
-        return "The window closed before Claude Code started"
+        return "The window closed before %s started" % name
     # 打ち込んだ直後は、まだシェルが前にいる
     if late and providers.output("ps", "-o", "tpgid=", "-p", shell) == shell:
-        return "Claude Code exited before it was registered. Last screen:\n" + screen(row["pane"])
+        return "%s exited before it was registered. Last screen:\n%s" % (name, screen(row["pane"]))
     return ""
 
 
 def wait(db, sid):
-    """Claude Code がセッションとして登録されるまで待つ。"""
+    """Claude Code がセッションとして登録されるまで待つ。Codex では、ペインの題に会話の ID が出るまで。"""
     end = time.monotonic() + WAIT
     while True:
         row = db.execute("SELECT * FROM handoffs WHERE id=?", (sid,)).fetchone()
@@ -176,9 +186,10 @@ def wait(db, sid):
             raise Error("launch_failed", "Could not open a tmux window", True)
         if row["state"] == "started":
             return public(row)
-        if sid in data.load_live_sessions():
-            keep_project(row)
-            db.execute("UPDATE handoffs SET state='started',error=NULL WHERE id=?", (sid,))
+        thread = codex_threads.in_pane(row["pane"]) if is_codex(row) and row["pane"] else None
+        if thread or (not is_codex(row) and sid in data.load_live_sessions()):
+            keep_project(row, thread or sid)
+            db.execute("UPDATE handoffs SET state='started',error=NULL,thread=? WHERE id=?", (thread, sid))
             continue
         error = row["error"] or ended(row)
         if error:
@@ -188,26 +199,31 @@ def wait(db, sid):
                     sessions.tmux("kill-pane", "-t", row["pane"])      # 残ったシェルだけの窓
             raise Error("launch_failed", error + "\nUse a new request ID to try again")
         if time.monotonic() >= end:
-            raise Error("timeout", "Claude Code is still starting in pane %s after %d seconds. Run the same command "
+            raise Error("timeout", "%s is still starting in pane %s after %d seconds. Run the same command "
                         "with the same request ID to keep waiting. Last screen:\n%s" % (
-                            row["pane"], WAIT, screen(row["pane"]) if row["pane"] else ""), True)
+                            "Codex" if is_codex(row) else "Claude Code", row["pane"], WAIT, screen(row["pane"]) if row["pane"] else ""), True)
         time.sleep(0.1)
 
 
-def keep_project(row):
+def keep_project(row, session_id):
     """場所だけではその Project に入らないとき、f と同じく Note の project: に書いて、その Project の下に出す。"""
     projects = data.load_projects()[0]
     home = data.match_project(row["cwd"], projects)
     if row["project"] != data.OTHER and (home is None or home.name != row["project"]):
         try:
-            data.assign_project(row["id"], row["project"], projects, row["cwd"])
+            data.assign_project(session_id, row["project"], projects, row["cwd"])
         except (OSError, ValueError):
             pass                # 表示だけのこと。セッションは動いている
 
 
+def titles(db) -> dict:
+    """引き継ぎで起動したセッションの ID → 題"""
+    return {r["thread"] or r["id"]: r["title"] for r in db.execute("SELECT id,thread,title FROM handoffs")}
+
+
 def name_rows(db, rows):
     """Note の目的がまだ無いセッションの行に、引き継いだときの題を出す。"""
-    titles = {r["id"]: r["title"] for r in db.execute("SELECT id,title FROM handoffs")}
+    names = titles(db)
     for row in rows:
         if not row.purpose:
-            row.name = titles.get(row.session_id) or row.name
+            row.name = names.get(row.session_id) or row.name

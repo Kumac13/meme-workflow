@@ -5,7 +5,8 @@
 知らせは、Claude Code が会話ごとに開いている socket に、別の会話からのメッセージとして送る。親の入力欄には何も書かない。
 socket は受領を返さない。親が読むと UserPromptSubmit の hook(hooks/note-sync.py)が動き、伝えたことを記録する。
 送れなかった分は、次の発言のときに同じ hook が渡す。
-親が Codex の会話なら何もしない。Codex の親は `worker wait` で自分で待つ。
+親が Codex の会話なら、`codex queue` で送る。Codex は受け取ったものを DB に置き、発言を待っている会話に次の発言として渡す。
+作業中の会話には送らない(区切りで読めないので、`worker wait` で自分で待っている親に、後から同じ知らせが届く)。
 """
 import fcntl
 import json
@@ -31,8 +32,23 @@ WAITING = ("idle", "shell")     # 発言を待っている状態。shell は、�
 
 # ---------- 送る ----------
 
+def is_codex(session_id):
+    return codex_threads.is_ours(session_id) or codex_threads.exists(session_id)
+
+
+def record(session_id):
+    """会話記録のパス。"""
+    return codex_threads.transcript_path(session_id) if is_codex(session_id) else data.transcript_path(session_id)
+
+
 def address(session_id):
-    """稼働中の親の socket。会話を開き直すと変わるので、送る直前に引く。会話が無ければ None、socket が無ければ ""。"""
+    """稼働中の親の socket。会話を開き直すと変わるので、送る直前に引く。会話が無ければ None、socket が無ければ ""。
+
+    Codex の会話では、発言を待っていれば notice.QUEUE、作業中なら ""。
+    """
+    if is_codex(session_id):
+        state = codex_threads.turn_state(session_id)
+        return notice.QUEUE if state == "idle" else "" if state else None
     session = data.load_live_sessions().get(session_id)
     if not session:
         return None
@@ -48,17 +64,18 @@ def mark(db, row, value):
 
 def transcript_size(session_id):
     try:
-        return os.path.getsize(data.transcript_path(session_id))
+        return os.path.getsize(record(session_id))
     except OSError:
         return 0                    # 最初の発言の前は、会話記録が無い
 
 
 def accepted(session_id, dispatch, start):
-    """会話記録の start バイト目より後に、この知らせの受付(queue-operation の enqueue)があるか。"""
+    """会話記録の start バイト目より後に、この知らせの受付(queue-operation の enqueue。Codex では発言)があるか。"""
+    marks = (b'"role":"user"',) if is_codex(session_id) else (b'"queue-operation"', b'"enqueue"')
     try:
-        with open(data.transcript_path(session_id), "rb") as f:
+        with open(record(session_id), "rb") as f:
             f.seek(start)
-            return any(b'"queue-operation"' in line and b'"enqueue"' in line and dispatch.encode() in line for line in f)
+            return any(dispatch.encode() in line and all(mark in line for mark in marks) for line in f)
     except OSError:
         return False
 
@@ -67,6 +84,9 @@ def send(db, session_id):
     """伝えていない知らせを、1通にまとめて送る。つながらなければ何も変えずに戻り、次の回にやり直す。"""
     path = address(session_id)
     if not path:
+        return
+    if path == notice.QUEUE:
+        send_codex(db, session_id)
         return
     with socket.socket(socket.AF_UNIX) as peer:
         peer.settimeout(5)
@@ -89,6 +109,27 @@ def send(db, session_id):
             peer.recv(1)            # 受け取った側が閉じるまで待つ
         except OSError:
             pass                    # 届いたかどうかは、受付の印で分かる
+
+
+def send_codex(db, session_id):
+    """Codex の会話に、1通にまとめて渡す。渡せれば、会話が閉じても Codex が持っているので、送り直さない。"""
+    posted = []
+    for row in db.execute(notice.SELECT, (session_id,)).fetchall():
+        told = notice.parse(row["notified"])
+        value = notice.posted(told.sent + 1, transcript_size(session_id), notice.QUEUE)
+        if told.untold and told.sent < notice.SENDS and mark(db, row, value):
+            posted.append((dict(row, notified=value), told.sent + 1))
+    if not posted:
+        return
+    text = "\n".join(notice.message(row["title"], row["state"], row["id"]) for row, _ in posted)
+    try:
+        done = subprocess.run(["codex", "queue", "--thread", session_id, "--message", text], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30, env=dict(os.environ, CODEX_HOME=str(codex_threads.home())))
+        sent = done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        sent = False                # queue の無い版か、codex が見つからない。続けば hook が渡す
+    for row, count in posted:
+        mark(db, row, "sent" if sent else notice.lost(count))
 
 
 def follow(db, session_id, path, since):
@@ -169,11 +210,8 @@ def watch(session_id):
 
 
 def ensure(session_id):
-    """この親に伝えるものがあれば、待つ処理を裏で起動する。すでに動いていれば、起動した側がすぐ終わる。
-
-    Codex の親は worker wait で自分で待つので、起動しない。
-    """
-    if not session_id or not (store.state_dir() / "workflow.db").exists() or codex_threads.exists(session_id):
+    """この親に伝えるものがあれば、待つ処理を裏で起動する。すでに動いていれば、起動した側がすぐ終わる。"""
+    if not session_id or not (store.state_dir() / "workflow.db").exists():
         return
     try:
         with closing(store.connect()) as db:

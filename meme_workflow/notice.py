@@ -4,6 +4,7 @@ hooks/note-sync.py(python3 -I で単体で動く)からも読むので、標準�
 
 dispatches.notified の値(N は送った回数、PATH は送った先の socket):
   NULL             まだ伝えていない
+  (Codex の会話では、PATH は QUEUE)
   posted:N:B:PATH  送ったが、会話が受け付けたかを確かめていない(B は送る前の会話記録の大きさ)
   queued:N:PATH    会話が受け付けた。親はまだ読んでいない
   lost:N           読まれる前に失われた。N が SENDS なら送り直さず、次の発言のときに hook が伝える
@@ -24,6 +25,7 @@ WORDS = {
     "unknown": "の状態を確認できません",
 }
 SENDS = 3               # 1つの知らせを送る回数の上限
+QUEUE = "codex queue"   # Codex の会話に送る手段。socket の代わりに書く
 AT_ONCE = 10            # hook が1度に渡す知らせの数
 UNREAD = "coalesce(notified,'') NOT IN ('sent','hook','read')"
 # unknown は、tmux の応答が一時的に無いだけのことがある。しばらく続いたときだけ伝える
@@ -82,7 +84,7 @@ def envelope(lines):
 def take(db, session_id, prompt, path=""):
     """発言のときに渡す文。渡す分には、出す前に印を付ける。
 
-    prompt が送った知らせなら、伝わったことを記録するだけにする。path は、この会話の socket。
+    prompt が送った知らせなら、伝わったことを記録するだけにする。path は、この会話の socket(Codex では QUEUE)。
     同じ socket に送ったものは後から届くので、ここでは渡さない。
     """
     if not db.execute(SELECT, (session_id,)).fetchone():

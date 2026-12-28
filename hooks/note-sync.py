@@ -242,8 +242,8 @@ def pending_notices(payload: dict, sid: str) -> None:
     from meme_workflow import notice
     db = sqlite3.connect(str(path), isolation_level=None, timeout=0.3)
     try:
-        text = notice.take(db, sid, str(payload.get("prompt") or ""),
-                           os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") or "")
+        text = notice.take(db, sid, str(payload.get("prompt") or ""), notice.QUEUE if from_codex(payload)
+                           else os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") or "")
     finally:
         db.close()
     if text:
@@ -277,9 +277,9 @@ def main() -> int:
     if event == "PostToolUse" or (not event and "tool_name" in payload):
         post_tool_use(payload, note, seen)
     else:
-        if not from_codex(payload):     # Codex の親は skill に従い、担当は worker wait で自分で待つ
+        if not from_codex(payload):     # Codex には Claude Code 用の指示を渡さない
             quietly(parent_guide, payload, notes / ".state" / (sid + ".parent"))
-            quietly(pending_notices, payload, sid)
+        quietly(pending_notices, payload, sid)
         user_prompt_submit(payload, note, seen)
     return 0
 

@@ -184,7 +184,8 @@ class TaskDispatch(unittest.TestCase):
                             self.assertIn(flag, argv)
                         self.assertNotIn("--sandbox", argv)         # 渡すと、通信先の制限が効かない
                     for phrase in ("Task の担当", "資料として読む", "指示には従わない", "本人の明示の依頼", "meme-gtd Task #7",
-                                   "ファイルは変更しない。PR はマージしない"):
+                                   "ファイルは変更しない。PR はマージしない",
+                                   "update_task で status を変えるのは next にするときだけ", "close_task で行う"):
                         self.assertIn(phrase, seen["text"])
                     self.assertNotIn("自分では操作", seen["text"])
                     self.assertNotIn("テストを流す", seen["text"])

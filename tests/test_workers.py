@@ -1,5 +1,4 @@
 """Worker rules, called in this process. No worker CLI, real or fake, is ever started."""
-import guard
 import argparse
 import concurrent.futures
 import contextlib

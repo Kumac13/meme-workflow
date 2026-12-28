@@ -1,5 +1,4 @@
 """隣に開くペインの場所と名前。本物の git と、一時フォルダのリポジトリで確かめる。"""
-import guard
 from contextlib import closing
 import os
 from pathlib import Path

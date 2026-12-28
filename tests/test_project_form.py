@@ -1,5 +1,4 @@
 """Project form and detail presentation on the 44-column manager pane."""
-import guard
 import curses
 import os
 from pathlib import Path

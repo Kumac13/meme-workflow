@@ -1,5 +1,4 @@
 """Task checks and the instructions given to a worker, without starting one."""
-import guard
 import argparse
 import io
 import json

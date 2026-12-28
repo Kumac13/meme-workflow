@@ -1,5 +1,4 @@
 """Original text CLI contracts and Project editing, without touching any real server."""
-import guard
 import json
 import os
 from pathlib import Path

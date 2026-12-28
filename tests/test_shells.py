@@ -1,5 +1,4 @@
 """Claude Code が終わった窓を閉じるか残すか。tmux の答えを差し替え、判断する関数を直接呼ぶ。"""
-import guard
 from contextlib import redirect_stdout
 import io
 import os

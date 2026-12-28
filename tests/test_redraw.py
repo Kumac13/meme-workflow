@@ -1,5 +1,4 @@
 """一覧の画面が、tmux が行を動かした後も、全部描き直した画面と同じになるか。本物の curses と、使い捨ての tmux サーバーで確かめる。"""
-import guard
 from contextlib import contextmanager
 import curses
 import os

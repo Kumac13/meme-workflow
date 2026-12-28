@@ -1,5 +1,4 @@
 """CLI and legacy Note regressions. No user tmux, accounts, settings or network."""
-import guard
 import contextlib
 import importlib.util
 import io

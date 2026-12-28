@@ -2,7 +2,6 @@
 
 Set MEME_WORKFLOW_TEST_CLI to the absolute path in a test venv to test a wheel.
 """
-import guard
 import hashlib
 import json
 import os

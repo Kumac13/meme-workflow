@@ -1,5 +1,4 @@
 """ログイン時の自動起動の、LaunchAgent の中身と記録。シェルを通して動かす流れは tests/e2e/flows/autostart.py。"""
-import guard
 import contextlib
 import io
 import os

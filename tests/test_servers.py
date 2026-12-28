@@ -1,5 +1,4 @@
 """server の登録、一覧の行、キー、CLI。本物の tmux で動かす流れは tests/e2e/flows/servers.py。"""
-import guard
 import contextlib
 import curses
 import io

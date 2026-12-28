@@ -1,5 +1,4 @@
 """担当のペインの文面。Claude Code の stream-json と Codex の --json の形のイベントを渡して確かめる。"""
-import guard
 from datetime import datetime
 import io
 import json

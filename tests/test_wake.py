@@ -1,5 +1,4 @@
 """担当が終わったことを親に知らせる処理。親の会話は開かず、判断する関数を直接呼ぶ。"""
-import guard
 import json
 import os
 from pathlib import Path

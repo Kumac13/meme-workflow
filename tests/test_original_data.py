@@ -3,7 +3,6 @@
 Run with either source tree on the import path. All records and session IDs
 are synthetic and each test has a separate HOME without any CLI on PATH.
 """
-import guard
 import contextlib
 import importlib.util
 import io

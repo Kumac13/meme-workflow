@@ -1,4 +1,3 @@
-import guard
 import contextlib
 import hashlib
 import importlib.util

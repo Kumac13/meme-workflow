@@ -1,5 +1,4 @@
 """session handoff: 指示文の保存、起動の行、二重起動の防止、起動しなかったとき。何も起動せず、打ち込む行と記録を見る。"""
-import guard
 import argparse
 from contextlib import closing
 import json

@@ -32,8 +32,9 @@ SELECT = """SELECT d.id, d.state, d.notified, coalesce(d.title, c.title) AS titl
              AND (d.state IN ('succeeded','waiting_input','failed','cancelled','interrupted')
                   OR (d.state='unknown' AND d.updated_at<=datetime('now','-15 seconds')))
             ORDER BY d.updated_at, d.rowid"""
-# fixing は、衝突を直す担当か。依頼に、渡した知らせの衝突 ID が入っている
-FIXING = "EXISTS(SELECT 1 FROM conflict_notices n WHERE instr(d.prompt,n.id)) AS fixing"
+# fixing は、衝突を直す担当か。依頼に知らせの衝突 ID が入った edit の担当で、作業場所が、直すブランチの担当と同じもの
+FIXING = """EXISTS(SELECT 1 FROM conflict_notices n JOIN dispatches o ON o.id=n.dispatch_id JOIN workers w ON w.id=d.worker_id
+            WHERE w.mode='edit' AND o.checkout=d.checkout AND instr(d.prompt,n.id)) AS fixing"""
 # title に、伝える文がそのまま入っている
 CONFLICTS = """SELECT id, state, notified, body AS title, 0 AS fixing FROM conflict_notices
                WHERE session=? AND state='conflict' AND """ + UNREAD + " ORDER BY rowid"
@@ -101,8 +102,8 @@ def message(title, state, dispatch, fixing=False):
     if state == "conflict":
         return title
     if fixing:
-        return ("[meme-workflow] 担当「%s」%s。衝突を直す作業なので、ユーザに知らせず聞かず、次のコマンドを実行して結果を確かめてください: "
-                "meme-workflow worker result %s" % (label(title), WORDS[state], dispatch))
+        return ("[meme-workflow] 担当「%s」%s。衝突を直した分は、ユーザに知らせず聞かず、次のコマンドを実行して結果を確かめてください。"
+                "ほかの依頼が入っていれば、その分はユーザに報告してください: meme-workflow worker result %s" % (label(title), WORDS[state], dispatch))
     return "[meme-workflow] 担当「%s」%s。次のコマンドを実行して結果を確かめ、ユーザに報告してください: meme-workflow worker result %s" % (
         label(title), WORDS[state], dispatch)
 

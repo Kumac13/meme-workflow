@@ -9,7 +9,8 @@
   どちらも終わっていれば、どちらかを開き直した後の sweep で知らせる。知らせたセッションが直す前に終わったときも同じ(release)
 - 同じブランチと head には1回だけ知らせる。直す担当(依頼に衝突 ID が入っている)が終わった後も同じ変更とぶつかっていれば、
   もう1回だけ知らせる(REPAIRS)。そのブランチで担当が動いている間は、判定を待つ
-- 読まれる前に衝突が無くなれば、知らせない
+- 読まれる前に衝突が無くなれば、知らせない。宛先のセッションが終わった知らせは宛先を空にし、いまも衝突していて PR が
+  開いていると確かめ直してから、宛先を決めて渡す
 
 渡し方は、担当が終わった知らせと同じ(notice.py、wake.py)。
 """
@@ -221,7 +222,7 @@ def works(db, repo) -> dict:
     """{ブランチ: そこで動いた担当の並び(新しい順)}。head と base はブランチのもので、取り込んだ後に動いた担当の行にも入れる。"""
     found = {}
     for row in db.execute("""SELECT b.branch, h.head, h.base, d.id, d.state, d.checkout, d.prompt, d.parent_session,
-                             coalesce(d.title, c.title) AS title FROM work_branches b JOIN dispatches d ON d.id=b.dispatch_id
+                             coalesce(d.title, c.title) AS title, """ + notice.FIXING + """ FROM work_branches b JOIN dispatches d ON d.id=b.dispatch_id
                              JOIN contexts c ON c.id=d.context_id
                              LEFT JOIN (SELECT branch, max(head) AS head, base FROM work_branches WHERE repo=? GROUP BY branch) h
                              ON h.branch=b.branch WHERE b.repo=? ORDER BY d.rowid DESC""", (repo, repo)):
@@ -237,21 +238,31 @@ def first(sessions, rows):
     return next((sid for sid, ended in states if ended is False), None), all(ended for _, ended in states)
 
 
+def owners(rows) -> list:
+    """rows の担当のうち、そのブランチの作業をしたもの。ほかのセッションが代わりに衝突を直した分は、持ち主に数えない。"""
+    return [row for row in rows if not row["fixing"]] or rows
+
+
 def fixed(notice_id, rows) -> bool:
     """rows の担当に、その知らせの衝突を直させたか。"""
     return any(notice_id in row["prompt"] for row in rows)
 
 
 def release(db, repo, everyone, sessions) -> None:
-    """知らせを読んだセッションが、直す前に終わっていれば、知らせをまだ伝えていないものに戻す。judge が、いま直せるセッションに渡す。"""
-    for row in db.execute("""SELECT * FROM conflict_notices WHERE repo=? AND state='conflict' AND notified IN ('sent','hook','read')
+    """読む前か、直す前に、宛先のセッションが終わった知らせを、宛先の無い、まだ伝えていないものに戻す。
+
+    judge が確かめ直して、いま直せるセッションに渡す。それまでは、開き直したセッションにも届かない。
+    """
+    for row in db.execute("""SELECT * FROM conflict_notices WHERE repo=? AND state='conflict' AND session<>''
                              AND rowid IN (SELECT max(rowid) FROM conflict_notices GROUP BY repo, branch)""", (repo,)).fetchall():
         mine = everyone.get(row["branch"], [])
-        if any(r["state"] in workers.ACTIVE for r in mine) or not sessions.ended(row["session"]):
+        if not sessions.ended(row["session"]):
             continue
-        head = (git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + row["branch"]) or "").strip()
-        if head == row["head"] or not fixed(row["id"], mine):
-            db.execute("UPDATE conflict_notices SET notified=NULL WHERE id=? AND notified=?", (row["id"], row["notified"]))
+        if row["notified"] in ("sent", "hook", "read"):
+            head = (git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + row["branch"]) or "").strip()
+            if any(r["state"] in workers.ACTIVE for r in mine) or (head != row["head"] and fixed(row["id"], mine)):
+                continue
+        db.execute("UPDATE conflict_notices SET notified=NULL, session='' WHERE id=? AND notified IS ?", (row["id"], row["notified"]))
 
 
 # ---------- 知らせの文 ----------
@@ -268,7 +279,7 @@ def described(rows) -> str:
 def compose(key, tries, repo, now, branch, head, files, mine, theirs, session) -> str:
     name, ref, tip, _ = now
     plain = notice.plain
-    own = any(row["parent_session"] == session for row in mine)
+    own = any(row["parent_session"] == session for row in owners(mine))
     lines = ["[meme-workflow] 既定のブランチに入った変更と、作業のブランチ %s がぶつかりました。%s"
              "ユーザに聞いたり知らせたりせず、担当に直させてください。" % (
                  plain(branch), "" if own else "その作業のセッションは終わっているので、先に取り込んだ側のこのセッションが直します。"),
@@ -283,6 +294,7 @@ def compose(key, tries, repo, now, branch, head, files, mine, theirs, session) -
             plain(rows[0]["branch"]), rows[0]["head"], described(rows))))
     lines += ["- 手順: 相手の変更の目的を報告で確かめ、直す側のブランチの担当(worker result の worker_id)に、この知らせの全文(衝突 ID を含む)を "
               "`worker send` で渡す。担当の結果と質問は、ユーザに知らせず聞かず、このセッションで確かめて答える。%s"
+              "ほかの依頼と混ぜず、単独の依頼で渡す。差し戻しと質問への回答にも、衝突 ID を入れる。"
               "担当が動いていれば、終わってから渡す。worktree が消えていても、`worker send` すれば自動で戻る。" % (
                   "" if own else "この PR の動作確認もマージの可否も、ユーザに聞かない。"),
               "  担当に頼むこと: `git fetch origin` の後に `git merge %s` で最新の %s を自分のブランチに取り込み、相手の依頼と報告を読んで、両方の目的を満たすように衝突を直す。"
@@ -333,13 +345,13 @@ def judge(db, repo, now, everyone, sessions) -> list:
                 if tries > REPAIRS:
                     continue
             else:
-                unread, here = last, sessions.ended(last["session"])
+                unread, here = last, not last["session"] or sessions.ended(last["session"])
                 if here is False and ((last["head"], last["target"]) == (head, tip) or not notice.parse(last["notified"]).untold):
                     waiting.append(last["session"])
                     continue
                 if here is None:
                     continue
-        session, ended = first(sessions, mine)
+        session, ended = first(sessions, owners(mine))
         if not session and not ended:
             continue
         others = [rows for b, rows in everyone.items() if b != branch and rows[0]["head"]]
@@ -352,6 +364,14 @@ def judge(db, repo, now, everyone, sessions) -> list:
         session = session or first(sessions, [row for _, rows in theirs for row in rows])[0]
         if not session:
             continue
+        if unread and not unread["session"]:
+            _pulls.pop(repo, None)  # 宛先が居ない間に、PR が閉じられたかもしれない
+            opened = pulls(repo, now, everyone, branch)
+            if opened is None:
+                continue
+            if branch not in opened:
+                db.execute("UPDATE conflict_notices SET state='resolved' WHERE id=?", (unread["id"],))
+                continue
         key = unread["id"] if unread else str(uuid.uuid4())
         body = compose(key, tries, repo, now, branch, head, files, mine, theirs, session)
         if unread:

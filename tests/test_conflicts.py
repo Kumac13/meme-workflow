@@ -125,10 +125,15 @@ class Conflicts(unittest.TestCase):
             did = self.fix("b", TWO, state)
             text = self.told(TWO)
             self.assertIn("ユーザに知らせず聞かず", text)
-            self.assertNotIn("ユーザに報告してください", text)
+            self.assertIn("ほかの依頼が入っていれば、その分はユーザに報告してください", text)
             self.assertTrue(text.endswith("worker result " + did))
         self.fix("b", TWO, about="別の作業")
-        self.assertIn("ユーザに報告してください", self.told(TWO))
+        self.assertIn("確かめ、ユーザに報告してください", self.told(TWO))
+        self.fix("a", TWO)                                              # 衝突 ID を引用した、別の場所の作業
+        self.assertIn("確かめ、ユーザに報告してください", self.told(TWO))
+        self.fix("b", TWO)
+        self.db.execute("UPDATE workers SET mode='inspect' WHERE id='b'")
+        self.assertIn("確かめ、ユーザに報告してください", self.told(TWO))
 
     def test_closed_before_fixing_is_handed_over(self):
         self.work("a", ONE, "a\n")
@@ -156,6 +161,21 @@ class Conflicts(unittest.TestCase):
         self.assertEqual(self.sweep(), [])
         self.live = {ONE, TWO}
         self.assertEqual((self.sweep(), self.told(ONE), self.told(TWO)), ([], "", ""))      # 直した後は、誰にも知らせない
+
+    def test_session_that_fixed_for_another_is_not_the_owner(self):
+        self.work("a", ONE, "a\n")
+        b = self.work("b", TWO, "b\n")
+        self.land("a")
+        self.live = {ONE}
+        self.assertEqual(self.sweep(), [ONE])
+        self.told(ONE)
+        self.fix("b", ONE)
+        self.commit(b, "f", "直したつもり\n")
+        self.live = {ONE, TWO}                                          # 持ち主が開き直した
+        self.assertEqual((self.sweep(), self.notices()[-1]["session"]), ([TWO], TWO))
+        self.live = {ONE}
+        self.assertEqual(self.sweep(), [ONE])
+        self.assertIn("この PR の動作確認もマージの可否も、ユーザに聞かない", self.notices()[-1]["body"])
 
     def test_commits_before_the_fix_are_not_counted(self):
         self.work("a", ONE, "a\n")

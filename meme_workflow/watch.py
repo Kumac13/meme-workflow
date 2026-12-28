@@ -85,6 +85,8 @@ class Sessions:
         """いま居なければ True、動いていれば False、分からなければ None。"""
         if sid in (self.live or ()):
             return False
+        if not data.SESSION_ID_RE.match(sid):
+            return None                 # 引き継ぎ先の ID が分かる前の、仮の値(worktrees.successor)
         codex = is_codex(sid)
         if codex is None:
             return None
@@ -100,10 +102,15 @@ class Sessions:
         return self.locks
 
     def vacant(self, top) -> bool:
-        """作業フォルダが top の中にある、開いている会話が無いと確かめられたか。Codex Desktop の会話は、プロセスの作業フォルダには出ない。"""
+        """作業フォルダか、最後に触った worktree が top の中にある、開いている会話が無いと確かめられたか。
+
+        Codex Desktop の会話は、プロセスの作業フォルダには出ない。
+        触った worktree は会話記録から取る。前の版の f / R で始めた会話は、引き継ぎ元の記録が無く、ほかでは分からない。
+        """
         if self.live is None:
             return False
         places = [cwd for cwds in self.live.values() for cwd in cwds]
+        touched = [data.load_transcript(sid).worktree for sid in self.live]
         try:
             ids = {name[:-len(".lock")] for name in os.listdir(codex_threads.home() / "thread-writer-locks") if name.endswith(".lock")}
         except FileNotFoundError:
@@ -116,14 +123,16 @@ class Sessions:
             ids -= self.locks[2]
         if ids:
             try:
-                threads = dict(codex_threads.query(codex_threads.STATE_DB, "SELECT id,cwd FROM threads WHERE id IN (%s)" % (
-                    ",".join("?" * len(ids))), ids))
+                threads = codex_threads.query(codex_threads.STATE_DB, "SELECT id,cwd,rollout_path FROM threads WHERE id IN (%s)" % (
+                    ",".join("?" * len(ids))), ids)
             except (OSError, sqlite3.Error, ValueError):
                 return False
             # 最初の発言の前の会話は、DB に無い。CLI のものは、プロセスの作業フォルダ(worktrees.opened)で分かる
-            if ids - set(threads) - set(self.locks[4]):
+            if ids - {t[0] for t in threads} - set(self.locks[4]):
                 return False
-            places += [str(cwd or "") for cwd in threads.values()]
+            places += [str(cwd or "") for _, cwd, _ in threads]
+            touched += [data.load_transcript(sid, path or "", codex_threads.rollout_line).worktree for sid, _, path in threads]
+        places += [os.path.expanduser(path) for path in touched if path]
         top = worktrees.plain_name(top)
         return all(cwd and not worktrees.inside(worktrees.plain_name(os.path.realpath(cwd)), top) for cwd in places)
 

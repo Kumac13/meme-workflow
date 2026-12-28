@@ -237,18 +237,41 @@ class Cleaning(Case):
         keeper = self.passes(3)
         self.assertTrue(self.top.exists() and keeper.busy)
         self.open()
-        handoffs.follow(self.db, B, "x", str(self.home), "%2", True)    # その先の Codex。会話の ID がまだ分からない
-        with patch.object(worktrees.codex_threads, "in_pane", return_value=""):
+        handoffs.follow(self.db, B, "x", str(self.home), "%27", True)    # その先の Codex。会話の ID がまだ分からない
+        with patch.object(worktrees.codex_threads, "in_pane", return_value=""), \
+                patch.object(watch.codex_threads, "lock_owners", return_value=({}, set(), set(), set(), {})):
             keeper = self.passes(3)
         self.assertTrue(self.top.exists() and keeper.busy)
         (self.home / "codex").mkdir()
         with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
-            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT)")
-            db.execute("INSERT INTO threads VALUES(?,?)", (CODEX, str(self.home)))
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT, rollout_path TEXT)")
+            db.execute("INSERT INTO threads VALUES(?,?,'')", (CODEX, str(self.home)))
         with patch.object(worktrees.codex_threads, "in_pane", return_value=CODEX), \
                 patch.object(watch.codex_threads, "lock_owners", return_value=({}, set(), set(), set(), {})):
             self.passes()
         self.assertFalse(self.top.exists(), self.log())
+
+    def test_worktree_an_open_conversation_touched_last(self):
+        """前の版の f / R で始めた会話。引き継ぎ元の記録が無く、作業フォルダも外にある。"""
+        call = "cat ~/%s/f" % self.top.relative_to(self.home)
+        self.open(B)
+        folder = self.home / "projects/p"
+        folder.mkdir(parents=True)
+        self.assertTrue(watch.finished([A], str(self.top)))             # 触った worktree が無い会話は、妨げない
+        (folder / (B + ".jsonl")).write_text(json.dumps(dict(type="assistant", message=dict(content=[
+            dict(type="tool_use", input=dict(command=call))]))) + "\n")
+        self.assertFalse(watch.finished([A], str(self.top)))
+        self.assertTrue(watch.finished([A], str(self.repo / "other")))
+        self.open()
+        (self.home / "codex/thread-writer-locks").mkdir(parents=True)
+        (self.home / "codex/thread-writer-locks" / (CODEX + ".lock")).touch()
+        rollout = self.home / "rollout.jsonl"
+        rollout.write_text(json.dumps(dict(payload=dict(type="function_call", arguments=call))) + "\n")
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT, rollout_path TEXT)")
+            db.execute("INSERT INTO threads VALUES(?,?,?)", (CODEX, str(self.home), str(rollout)))
+        with patch.object(watch.codex_threads, "lock_owners", return_value=({}, set(), set(), {CODEX}, {})):
+            self.assertFalse(watch.finished([A], str(self.top)))
 
     def test_open_codex_conversation_in_it(self):
         self.worker(A)
@@ -256,13 +279,13 @@ class Cleaning(Case):
         locks.mkdir(parents=True)
         (locks / (CODEX + ".lock")).touch()
         with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
-            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT)")
+            db.execute("CREATE TABLE threads(id TEXT, cwd TEXT, rollout_path TEXT)")
         with patch.object(watch.codex_threads, "lock_owners", return_value=({}, set(), set(), {CODEX}, {})):
             self.stays("could not be checked")          # 最初の発言の前で、場所が分からない
             for cwd, vacant in ((self.top, False), (self.home, True)):
                 with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
                     db.execute("DELETE FROM threads")
-                    db.execute("INSERT INTO threads VALUES(?,?)", (CODEX, str(cwd)))
+                    db.execute("INSERT INTO threads VALUES(?,?,'')", (CODEX, str(cwd)))
                 self.assertIs(watch.finished([A], str(self.top)), vacant)
 
     def test_restores_after_the_branch_is_deleted(self):

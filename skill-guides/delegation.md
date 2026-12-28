@@ -86,7 +86,7 @@ push、PR の作成と merge、skills install は、その worktree の edit の
 ### Claude Code の親
 
 発言を終えて、ユーザと話せる状態に戻る。担当が終わる・質問する・止まると、別の会話からのメッセージ(送り手 `meme-workflow`、本文は `[meme-workflow]` で始まる)が届く。待機中なら届いた時に動き出し、作業中なら区切りで読む。複数が重なれば1通に1行ずつ入る。
-届いたら、ユーザの発言を待たずに、書かれた `worker result DISPATCH_ID` を1つずつ実行して報告まで進める。衝突を直す担当の分だけは、ユーザに報告しない(知らせにそう書いてある)。
+届いたら、ユーザの発言を待たずに、書かれた `worker result DISPATCH_ID` を1つずつ実行して報告まで進める。衝突を直した分だけは、ユーザに報告しない(知らせにそう書いてある)。
 親が閉じていた間の分は、管理画面から開き直すと届く。送れなかった分は、次の発言のときに hook がまとめて渡す。先に `worker wait` や `worker result` で読んだ分は届かない。
 今すぐ結果が要るときだけ `worker wait DISPATCH_ID --timeout 30` で待つ。timed_out なら続いている。モデルを使った定期的な確認はしない。
 知らせの宛先は、起動した会話(CLAUDE_CODE_SESSION_ID。Codex では CODEX_SESSION_ID)。応答の parent_session が null なら `--parent-session セッションID` で指定する。

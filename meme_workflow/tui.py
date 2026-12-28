@@ -908,7 +908,7 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False, sett
     Worker のペインと会話は、担当の行としてだけ出す。普通のセッションやペインとしては出さない。
     """
     sides = side_panes()[1]        # 会話の隣に開いたペイン。行にしない
-    everywhere = panes
+    everywhere, everyone = panes, rows
     panes = [p for p in panes if p.pane_id not in sides]
     rows = [r for r in rows if r.pane not in sides]
     managed, parents, unread, delegating, talks, past, titles, error = {}, {}, {}, set(), set(), {}, {}, ""
@@ -924,6 +924,7 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False, sett
         served = servers.shown(projects)
     except (OSError, sqlite3.Error, store.Error) as exc:
         served, error = [], error or str(exc)
+    opened = {r.session_id for r in everyone if r.state != "ended"} | {sid for sid, v in parents.items() if v.get("pane")}
     tasks = {}
     launched = [(k, v) for k, v in managed.items() if v["role"] == "worker"]
     for pane_id, v in sorted(launched, key=lambda e: e[1].get("created_at") or ""):
@@ -939,8 +940,18 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False, sett
     panes = [p for p in panes if p.pane_id not in jobs]
     live = {key for r in rows if r.state != "ended" for key in (r.pane, r.session_id)}
     # 隣のペインと Worker のペインも渡し、そこにある会話を、ペインの無い会話と取り違えないようにする
-    found, ids = codex_threads.load([p for p in everywhere if p.pane_id not in live], delegating,
-                                    {r.session_id for r in rows if r.has_note}, all_ended)
+    found, ids, gone = codex_threads.load([p for p in everywhere if p.pane_id not in live], delegating,
+                                          {r.session_id for r in rows if r.has_note}, all_ended)
+    # 閉じた親への質問は、ほかの終わった担当と同じに扱う。DB の状態は変えないので、親を開き直せばまた返事待ちで出る
+    for pane_id, task in list(tasks.items()):
+        if task.state != "waiting_input" or not task.parent or task.parent in opened:
+            continue
+        if task.parent in gone or not codex_threads.is_ours(task.parent, ids) and data.known_closed(task.parent):
+            if all_ended:
+                task.state, task.finished = "succeeded", True
+            else:
+                del tasks[pane_id]
+    rows = [r for r in rows if r.pane in tasks or r.pane not in jobs]
     found = [r for r in found if r.pane not in sides and r.pane not in jobs and r.session_id not in talks]
     for row in found:
         if not row.purpose:

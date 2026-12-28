@@ -254,8 +254,8 @@ class Codex(Case):
         self.note(APP)
         self.assertEqual(self.only().row.shown_state, "ended")
 
-    def test_closed_parent_is_ended_with_its_question(self):
-        """担当の質問が残っている間、閉じた親は ended で残る。発言の途中で強制終了しても同じ。"""
+    def test_closed_parent_is_ended_without_its_question(self):
+        """閉じた親は Note があれば ended で残り、担当の質問は出ない。発言の途中で強制終了しても同じ。"""
         self.delegate(("%7", "waiting_input", CLI, "Ask", False))
         self.note(CLI)
         for turn, file, originator in itertools.product(("completed", "inProgress"), (True, False), ("codex-tui", "Codex Desktop")):
@@ -275,11 +275,24 @@ class Codex(Case):
                 rows = self.listed()
                 at = next(i for i, row in enumerate(rows) if row.startswith("   Fix "))
                 self.assertRegex(rows[at], r"^   Fix +ended *$")
-                self.assertRegex(rows[at + 1], r"^   └ Ask +waiting_input$")
+                self.assertFalse(any("Ask" in row for row in rows), rows)
                 self.held = {"50": ("ttys09 codex", [CLI])}     # また開いた
                 self.lock(CLI)
                 self.later()
                 self.assertNotEqual(self.only().row.shown_state, "ended")
+                self.assertRegex("\n".join(self.listed()), r"(?m)^   └ Ask +waiting_input$")
+
+    def test_question_is_hidden_after_codex_closed_its_database(self):
+        """Codex が DB を閉じると -wal と -shm が無くなり、読み取り専用では開けない。"""
+        self.thread(CLI, name="Fix", turns=["completed"])
+        self.delegate(("%7", "waiting_input", CLI, "Ask", False))
+        for path in self.codex.glob("*.sqlite"):
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+            for end in ("-wal", "-shm"):                        # macOS の sqlite は、閉じても残す
+                path.with_name(path.name + end).unlink(missing_ok=True)
+        self.assertFalse(any("Ask" in row for row in self.listed()))
+        self.assertFalse(list(self.codex.glob("*.sqlite-*")))   # 読むだけで、何も作らない
 
     def test_closed_parent_is_not_in_the_summary(self):
         self.thread(CLI, name="Fix", turns=["inProgress"])
@@ -328,13 +341,18 @@ class Codex(Case):
             self.later()
             return {i.row.session_id: i.row.shown_state for i in self.items()}
 
+        def asked():
+            return [c.sub.parent for c in self.screen.group("main")[1] if c.kind == "sub" and c.sub.title == "Ask"]
+
         self.broken = True                                      # 一度も調べられていない
         self.assertEqual(shown(), {CLI: "busy", APP: "idle"})
+        self.assertCountEqual(asked(), [CLI, APP])
         self.broken, self.held = False, {"91": ("?? " + DESKTOP, [APP])}
         self.assertEqual(shown(), {CLI: "ended", APP: "idle"})
         self.broken, self.held = True, {}
         for _ in range(2):
             self.assertEqual(shown(), {CLI: "ended", APP: "idle"})
+            self.assertEqual(asked(), [APP])                    # 担当の質問も、前の表示のまま
         self.set_state("%8", "succeeded")                       # 担当が終わっても、開いていた親は残る
         self.assertEqual(shown(), {CLI: "ended", APP: "idle"})
         self.broken = False
@@ -819,6 +837,10 @@ class LikeClaude(Case):
             note.setdefault("note_text", "---\ntask: 7\n---\n# 目的\n本文")
         opened = state != "ended"
         if provider == "claude":
+            talk = self.home / "projects/x" / (sid + ".jsonl")
+            talk.parent.mkdir(parents=True, exist_ok=True)
+            talk.touch()
+            (self.home / "sessions").mkdir(exist_ok=True)
             if opened or note is not None:
                 self.rows.append(data.Row(sid, state, name="Fix", cwd=str(self.home / cwd), pane="%5" if pane and opened else "",
                                           model="sol" if opened else "", context_tokens=87498 if opened else 0,
@@ -888,7 +910,55 @@ class LikeClaude(Case):
         note = dict(purpose="目的の行")
         self.assertEqual([f[:4] for f in self.both(state="ended", note=note)], [("other", "session", None, "ended")])
         self.assertEqual([f[:4] for f in self.both(state="ended", note=note, workers=(("waiting_input", "main"),))],
-                         [("main", "Work 0", "waiting_input", ""), ("other", "session", None, "ended")])
+                         [("other", "session", None, "ended")])
+
+    def test_question_follows_whether_the_parent_is_open(self):
+        """質問を残して終わった担当は、親が開いている間だけ返事待ち。DB の状態は変えない。"""
+        job = (("waiting_input", "main"),)
+        for note, state, pane in itertools.product((None, dict(purpose="目的の行")), ("idle", "busy"), (True, False)):
+            with self.subTest(note=note, state=state, pane=pane):
+                for _ in range(2):                              # 2回目は、開き直した後
+                    self.screen.all_ended = False
+                    self.assertIn(("main", "Work 0", "waiting_input", ""), self.both(state=state, pane=pane, note=note, workers=job))
+                    self.assertEqual([f for f in self.both(state="ended", note=note, workers=job) if len(f) == 4], [])
+                    self.screen.all_ended = True
+                    done = self.both(state="ended", note=note, workers=job)
+                    self.assertIn(("main", "Work 0", "succeeded", ""), done)
+                    with closing(store.connect()) as db:
+                        self.assertEqual(db.execute("SELECT state FROM dispatches").fetchone()[0], "waiting_input")
+                    self.assertEqual(done, self.both(state="ended", note=note, workers=(("succeeded", "main"),)))
+
+    def test_working_or_unknown_worker_stays_after_the_parent_closed(self):
+        for state in ("starting", "running", "stopping", "unknown"):
+            with self.subTest(state=state):
+                self.assertEqual(self.both(state="ended", workers=((state, "main"),)), [("main", "Work 0", state, "")])
+
+    def test_question_stays_when_the_parent_may_be_open(self):
+        job, asked = (("waiting_input", "main"),), [("main", "Work 0", "waiting_input", "")]
+
+        def shown():
+            self.screen.reload()
+            return [(g.group, c.sub.title, c.sub.state, c.tree) for g, cs in self.screen.groups for c in cs
+                    if c.kind == "sub" and c.sub.title.startswith("Work")]
+
+        for provider in ("claude", "codex"):
+            for all_ended in (False, True):
+                self.screen.all_ended = all_ended
+                with self.subTest("no record", provider=provider, all_ended=all_ended):
+                    self.scene(provider, "ended", workers=job)
+                    if provider == "claude":
+                        (self.home / "projects/x" / (CLAUDE + ".jsonl")).unlink()
+                    else:
+                        self.db("state_5.sqlite", ("DELETE FROM threads WHERE id=?", (CLI,)))
+                    self.assertEqual(shown(), asked)
+                with self.subTest("cannot look", provider=provider, all_ended=all_ended):
+                    self.broken = provider == "codex"
+                    codex_threads._closed = set()
+                    self.scene(provider, "ended", workers=job)
+                    if provider == "claude":
+                        (self.home / "sessions").rmdir()
+                    self.assertEqual(shown(), asked)
+                    self.broken = False
 
     def frame(self, provider, **scene):
         self.scene(provider, **scene)

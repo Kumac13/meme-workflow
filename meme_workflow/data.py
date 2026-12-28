@@ -206,6 +206,12 @@ def load_live_sessions() -> dict:
     return live
 
 
+def known_closed(session_id: str) -> bool:
+    """稼働中の一覧に無い Claude Code のセッションが、閉じているか。一覧を読めないか、セッションの記録が無ければ、分からないので偽。"""
+    return os.access(claude_home() / "sessions", os.R_OK | os.X_OK) and bool(
+        transcript_path(session_id) or (notes_dir() / (session_id + ".md")).is_file())
+
+
 @dataclass
 class Subagent:
     label: str            # 付けた名前。無ければ ID の先頭

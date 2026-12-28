@@ -41,8 +41,19 @@ def read_title(title: str):
 
 
 def query(name: str, sql: str, values) -> list:
-    with closing(sqlite3.connect((home() / name).absolute().as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
-        return db.execute(sql, list(values)).fetchall()
+    path = (home() / name).absolute()
+
+    def read(mode):
+        with closing(sqlite3.connect(path.as_uri() + mode, uri=True, timeout=0.3)) as db:
+            return db.execute(sql, list(values)).fetchall()
+
+    try:
+        return read("?mode=ro")
+    except sqlite3.OperationalError as exc:
+        # Codex が DB を閉じると -wal が消え、mode=ro では開けない。そのときは中身が全部このファイルにあるので、そのまま読む
+        if "unable to open" not in str(exc) or Path(str(path) + "-wal").exists():
+            raise
+        return read("?mode=ro&immutable=1")
 
 
 def exists(thread_id: str) -> bool:
@@ -306,7 +317,7 @@ def read_turns(ids) -> dict:
 
 
 def load(panes: list, delegating=(), noted=(), all_ended: bool = False) -> tuple:
-    """(Codex の会話の行, DB にある Codex の会話の ID の集合)。DB を読めなければ、どちらも空。
+    """(Codex の会話の行, DB にある Codex の会話の ID の集合, そのうち閉じているものの集合)。DB を読めなければ、どれも空。
 
     Claude Code のセッションと同じく、開いている会話は、ペインや担当や Note が無くても出す。閉じた会話は、Note があるものを ended で出す。
     Codex でしまった(archived)会話は、閉じていれば出さない。
@@ -349,11 +360,11 @@ def load(panes: list, delegating=(), noted=(), all_ended: bool = False) -> tuple
         rows = [thread_row(t, turns.get(t[0]), t[0] in delegating, subagents_of(children.get(t[0], []), turns, live),
                            *at.get(t[0], (None, "ended" if t[0] in gone else ""))) for t in people]
     except (OSError, sqlite3.Error, ValueError, TypeError):
-        return [], set()
+        return [], set(), set()
     # 最初の発言をするまで、会話は DB に無い。ID の残りは、ロックのファイルの名前から分かる
     return rows + [Row(full_id(prefix) or prefix, "busy" if state == "busy" else "idle", cwd=pane.path, pane=pane.pane_id,
                        provider="codex")
-                   for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)], ids
+                   for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)], ids, gone
 
 
 PATCH = re.compile(r"\*\*\* Begin Patch.*?(?:\*\*\* End Patch|\Z)", re.S)

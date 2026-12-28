@@ -294,6 +294,7 @@ tmux と親から同じ環境を使うこと。依頼や結果には機微な情
 - 起動した親がその Project の一覧に居ない Worker は、枝を付けずに出る
 - Worker の題は `worker start` / `worker send` の `--title`。無ければ、依頼の最初の意味のある行(先頭の「目的:」は除く)から作る。send で続きを頼むと新しい題に変わる。題を保存していない古い試行は、話題の題で出る
 - 終わった担当(Worker は succeeded / failed / cancelled / interrupted、サブエージェントは done)は、既定では出ない。`h` ですべて出す
+- 質問を残して終わった Worker は、起動した会話が開いている間は `waiting_input` で出る。会話が閉じると、ほかの終わった担当と同じく既定では出ず、`h` では `succeeded` で出る。会話を開き直すと、また `waiting_input` で出る。変わるのは表示だけで、`worker result` / `worker send` は閉じている間も使える。会話が閉じているか分からないときは `waiting_input` のまま
 - Worker の会話は、普通のセッションとしては一覧に出ない
 
 一覧を見るだけでは既読にならない。右ペインから一覧に戻るには Ctrl-q を使う。

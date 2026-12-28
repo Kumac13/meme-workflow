@@ -195,7 +195,7 @@ def conversations():
     """Claude Code と Codex の会話の行。一覧の表示に要るもの(担当など)は付けない。"""
     from . import tui      # tui がこのファイルを import しているので、ここで読む
     rows = data.build_rows()
-    found, ids = codex_threads.load(tui.list_panes(tui.Slot()), noted={r.session_id for r in rows if r.has_note})
+    found, ids, _ = codex_threads.load(tui.list_panes(tui.Slot()), noted={r.session_id for r in rows if r.has_note})
     return data.add_codex(rows, found, lambda sid: codex_threads.is_ours(sid, ids))
 
 

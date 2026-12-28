@@ -64,10 +64,18 @@ Codex Desktop では親の製品が CLI に伝わらない。worker.provider の
 
 取り込みは1件ずつ行う。2件目は、1件目を取り込んだ後の本体のブランチに rebase してから始める。
 
+並行している worktree どうしの重なりは、edit の担当の `worker result` の `conflicts` に付く(いつでも `meme-workflow conflicts --cwd worktree --json` で確かめ直せる)。知らせるだけで、担当の起動や作業は止めない。
+
+- `conflict` は、コミット済みの内容どうしがマージで衝突する組。`conflict_files` と両側の担当(`a_workers` / `b_workers`)を見て取り込む順を決め、後の側の担当に、先の側を取り込んだ後で rebase して衝突を直すよう頼む。
+- `overlap` は、同じファイルを変えている組。`uncommitted_files` が空ならマージは通る。空でなければ、コミットした後に確かめ直す。
+- `unknown`(`conflicts` が null のときも)は、判定できない。取り込む前に確かめ直す。
+- `same` / `included` は、同じ変更しかない組(確かめるために本体などで同じ版を出しているときなど)。何もしない。
+- ユーザは、管理画面の Project の中の `worktrees` の行で、同じ判定と片付けの事前判定を見られる。
+
 1. 担当が worktree で本体のブランチに rebase し、衝突を直して、テスト全体を1回通し、結果を報告する。
-2. 親が報告を Note と照らす。確かめ方は verification に従う。
+2. 親が報告を Note と照らす。確かめ方は verification に従う。`meme-workflow conflicts --cwd worktree --json` に `conflict` が残っていれば、1 に戻す。
 3. ローカルだけで取り込む場合は親が本体で `git merge --ff-only 名前`。できなければ本体が進んでいるので、1 に戻る。PR の場合は下記の手順で取り込む。
-4. 親が `git worktree remove` と `git branch -d` で片付ける。未コミットの変更や取り込んでいない commit があって拒まれたら、強制せず、ユーザに伝える。
+4. 親が `meme-workflow worktree clean worktree --dry-run --json` で見て、`meme-workflow worktree clean worktree --json` で片付ける。消すのは、取り込み済みで、未保存のファイル・使っているプロセス・server・ほかの担当が無いときだけ。残したものは `reasons` に理由が出る。強制せず、担当の作業なら担当に、利用者のファイルやプロセスならユーザに伝え、直ったら同じコマンドで確かめ直す。同じ worktree で担当を起動している途中なら、片付けは `worker_active` か `busy` で残り、片付けの途中に起動した担当は `invalid`(場所が無い)で起動しない。`busy` は少し待ってやり直す。
 
 commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。
 push、PR の作成と merge、skills install は、片付ける前にその worktree の edit の担当に渡す。PR で取り込むときは上の「PR マージ前の確認」を経て、worktree の edit の担当が merge と `git fetch` まで行い、親が本体で `git merge --ff-only origin/本体のブランチ` を実行してから片付ける。

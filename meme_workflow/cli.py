@@ -38,6 +38,12 @@ Additional commands (use --json for machine-readable output):
                               start the stopped servers you did not stop yourself
   meme-workflow server autostart install | remove
                               do that when you log in to macOS
+  meme-workflow server check begin PROJECT/NAME | end CHECK_ID | list
+                              keep others from stopping or restarting a server while you check it
+  meme-workflow conflicts [--cwd DIR]
+                              show worktrees that change the same files, and those that conflict when merged
+  meme-workflow worktree clean PATH... [--dry-run]
+                              remove merged worktrees and their branches, only when it is safe
   meme-workflow report --file FILE
   meme-workflow ask --file FILE
   meme-workflow events [ack] --context ID
@@ -141,7 +147,7 @@ def main(argv=None) -> int:
     if argv in (["--help"], ["-h"], ["project", "--help"], ["project", "-h"]):
         sys.stderr.write(USAGE + WORKFLOW_USAGE)
         return 2
-    if argv and argv[0] in {"context", "parent", "session", "worker", "server", "report", "ask", "events",
+    if argv and argv[0] in {"context", "parent", "session", "worker", "server", "conflicts", "worktree", "report", "ask", "events",
                             "skills", "doctor", "reload", "--json"}:
         return workflow_cli(argv)
     if len(argv) > 1 and argv[0] == "project" and argv[1] in {"list", "show", "current", "--json"}:
@@ -182,7 +188,7 @@ def workflow_cli(argv):
     import json
     import sqlite3
     from contextlib import closing
-    from . import journal, servers, sessions, skills_cli, workers, store
+    from . import conflicts, journal, servers, sessions, skills_cli, workers, worktrees, store
 
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -195,6 +201,8 @@ def workflow_cli(argv):
     workers.register(groups)
     skills_cli.register(groups)
     servers.register(groups)
+    conflicts.register(groups)
+    worktrees.register(groups)
     run = []
     if argv[:2] == ["server", "add"] and "--" in argv:
         at = argv.index("--")
@@ -208,6 +216,10 @@ def workflow_cli(argv):
         elif args.command == "server":
             args.run = run
             result = servers.handle(args)
+        elif args.command == "conflicts":
+            result = conflicts.handle(args)
+        elif args.command == "worktree":
+            result = worktrees.handle(args)
         elif args.command == "skills":
             result = skills_cli.handle(args)
         elif args.command in ("project", "context", "events", "session", "parent"):

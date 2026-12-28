@@ -222,7 +222,7 @@ class Operation(Base):
         def launch(db, server):
             self.calls.append(("launch", server.title))
             servers.remember(db, server, True)
-            self.pane(server.title, "%" + str(len(self.calls)))
+            self.pane(server.title, "%" + str(len(self.calls)), launch="L%d" % len(self.calls))
         self.launch = self.replace(servers, "launch", side_effect=launch)
         self.end = self.replace(servers, "terminate", side_effect=lambda server: (
             self.calls.append(("terminate", server.title)), self.pane(server.title, dead="1", stopped="1")))
@@ -380,6 +380,113 @@ class Operation(Base):
         self.config.write_text(json.dumps(raw))
         self.add()
         self.assertFalse(self.keep("one/api"))
+
+
+class Check(Operation):
+    """確かめている間は、ほかの人が止めたり起動し直したりできない。終わるときに、同じ起動のままかを返す。"""
+
+    def begin(self, title="one/api", *options, status=0):
+        return self.cli("check", "begin", title, *options, status=status)
+
+    def end_check(self, check):
+        return self.cli("check", "end", check["check_id"])
+
+    def verdict(self, check):
+        found = self.end_check(check)
+        return found["verdict"], found["recheck"]
+
+    def test_others_cannot_stop_or_restart_while_checking(self):
+        self.assertEqual(self.begin(status=1)["code"], "not_running")    # 止まっているものは確かめられない
+        self.cli("start", "one/api")
+        self.cli("start", "two/web")
+        check = self.begin("one/api", "--holder", "worker A")
+        self.assertEqual((check["holder"], check["server"]["launch"], check["server"]["checks"][0]["holder"]),
+                         ("worker A", "L1", "worker A"))
+        self.assertEqual([(c["server"], c["holder"]) for c in self.cli("check", "list")["checks"]], [("one/api", "worker A")])
+        self.calls.clear()
+        for action, done in (("stop", "Not stopped"), ("restart", "Not restarted")):
+            error = self.cli(action, "one/api", status=1)
+            self.assertEqual(error["code"], "in_use")
+            self.assertTrue(error["message"].startswith(done + ': "one/api" is being checked by worker A (until '), error)
+        with closing(store.connect()) as db, patch.object(servers.subprocess, "Popen") as popen:
+            for action in ("stop", "restart"):                         # 一覧の x / R も、裏の処理を始めずに断る
+                with self.assertRaises(store.Error) as e:
+                    servers.request(db, action, "one/api")
+                self.assertEqual(e.exception.code, "in_use")
+            popen.assert_not_called()
+            self.assertEqual(servers.start(db, "one/api").launch, "L1")   # 動いているものの start は、何もしない
+        self.assertEqual(self.calls, [])
+        self.cli("restart", "two/web")                                 # ほかの server は操作できる
+        self.assertEqual(self.verdict(check), ("same", False))
+        self.assertEqual(self.cli("check", "list")["checks"], [])
+        self.assertEqual(self.cli("check", "end", check["check_id"], status=1)["code"], "not_found")
+        self.assertEqual(self.cli("stop", "one/api")["state"], "stopped")  # 終えれば止められる
+
+    def test_changed_or_unknown_asks_to_check_again(self):
+        self.cli("start", "one/api")
+        check = self.begin()
+        self.pane("one/api", "%1", dead="1", pid="", status="1", dead_at=str(NOW))       # 確かめている間に落ちた
+        found = self.end_check(check)
+        self.assertEqual((found["verdict"], found["recheck"], found["reason"]), ("changed", True, '"one/api" is stopped now'))
+        self.cli("start", "one/api")
+        check = self.begin()
+        self.pane("one/api", "%1", dead="1", pid="", status="1", dead_at=str(NOW))
+        self.cli("start", "one/api")                                   # 落ちたものを起動するのは断らない。印が変わる
+        found = self.end_check(check)
+        self.assertEqual((found["verdict"], found["launch_before"], found["launch_now"]), ("changed", "L2", "L3"))
+        check = self.begin()
+        with patch.object(servers, "server_panes", side_effect=store.Error("unavailable", "NO-TMUX")):
+            self.assertEqual(self.end_check(check)["verdict"], "unknown")
+        check = self.begin()
+        self.panes[next(iter(self.panes))].pop("launch")               # 前の版が起動したもの。ペインと pid と時刻で比べる
+        self.assertEqual(self.verdict(check), ("changed", True))
+        old = self.begin()
+        self.assertEqual(self.verdict(old), ("same", False))
+
+    def test_own_check_and_marks_that_end_by_themselves(self):
+        self.cli("start", "one/api")
+        dispatch = dict(os.environ, MEME_WORKFLOW_DISPATCH="mine")
+        with patch.dict(os.environ, dispatch):
+            mine = self.begin()                                        # DB に無い担当は、終わったと決めず、期限まで残す
+            self.assertEqual(self.cli("restart", "one/api")["state"], "running")   # 自分の印では断らない
+        self.assertEqual(self.cli("stop", "one/api", status=1)["code"], "in_use")
+        self.assertEqual(self.verdict(mine), ("changed", True))
+        short = self.begin("one/api", "--minutes", "0.001")
+        time.sleep(0.1)
+        self.assertEqual(self.cli("check", "list")["checks"], [])      # 期限が過ぎた
+        self.cli("restart", "one/api")
+        found = self.end_check(short)
+        self.assertEqual((found["verdict"], found["expired"]), ("changed", True))
+        for bad in ("0", "-1", "1441"):
+            self.assertEqual(self.begin("one/api", "--minutes", bad, status=2)["code"], "invalid")
+
+    def test_mark_of_a_worker_ends_with_the_worker(self):
+        """担当が付けた印は、担当が終わるか、異常終了で居なくなると外れる。状態が分からない間は残す。"""
+        self.cli("start", "one/api")
+        with closing(store.connect()) as db:
+            project = store.project(db, "one")["id"]
+            db.execute("INSERT INTO contexts(id,project_id,title) VALUES('c',?,'t')", (project,))
+            db.execute("INSERT INTO workers(id,context_id,project_id,cwd,provider,mode) VALUES('w','c',?,'/','claude','inspect')",
+                       (project,))
+            gone = subprocess.Popen(["/usr/bin/true"])
+            gone.wait()
+            for id, pid in (("alive", os.getpid()), ("lost", gone.pid)):
+                db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,history_seq,state,pid,pane,title)
+                              VALUES(?,'w','c',?,'x','x',0,'running',?,'%99',?)""", (id, id, pid, "check " + id))
+        checks = {}
+        for id in ("alive", "lost"):
+            with patch.dict(os.environ, dict(os.environ, MEME_WORKFLOW_DISPATCH=id)):
+                checks[id] = self.begin()
+        self.assertEqual(checks["alive"]["holder"], "worker check alive")
+        listed = [c["holder"] for c in self.cli("check", "list")["checks"]]
+        # lost の runner は居ない(interrupted になる)。alive は、tmux で確かめられない(unknown)ので残る
+        self.assertEqual(listed, ["worker check alive"])
+        with closing(store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dispatches WHERE id='lost'").fetchone()[0], "interrupted")
+            db.execute("UPDATE dispatches SET state='succeeded' WHERE id='alive'")
+        self.assertEqual(self.cli("check", "list")["checks"], [])
+        self.assertEqual(self.cli("stop", "one/api")["state"], "stopped")
+        self.assertEqual(self.verdict(checks["alive"]), ("changed", True))
 
 
 class Process(unittest.TestCase):

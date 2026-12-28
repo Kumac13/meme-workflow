@@ -95,7 +95,7 @@ def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
         # parents.provider が NULL の行は、前の版が書いた Claude Code の親
-        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title")),
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree")),
                                                   ("parents", ("provider",)))
                 for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
                 for c in columns if c not in have]
@@ -399,36 +399,45 @@ def reserve(db, args, prompt, parent_session=None):
     if mode not in info["modes"] or (worker_id and not info["resume"]):
         raise Error("unsupported", "CLI does not advertise required execution or permission flags")
     reconcile(db)
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        previous = existing()
-        if previous:
-            return previous, False
-        if args.task_report:
-            check_task_report(db, context, task, args.task_report)
-        active = db.execute(JOIN + "WHERE d.state IN (?,?,?,?)", ACTIVE).fetchall()
-        if worker_id:
-            if any(r["worker_id"] == worker_id for r in active):
-                raise Error("busy", "Worker is running", True)
-            if not db.execute("SELECT provider_id FROM workers WHERE id=?", (worker_id,)).fetchone()[0]:
-                raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
-        if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
-            raise Error("conflict", "Checkout already has an editor", True)
-        # 親が分からない起動は、どの親の数にも入れられないので止めない
-        if parent_session and sum(r["parent_session"] == parent_session for r in active) >= limit:
-            raise Error("busy", "Parent session parallel limit reached", True)
-        if not worker_id:
-            worker_id = str(uuid.uuid4())
-            db.execute("""INSERT INTO workers(id,context_id,project_id,cwd,provider,mode,model)
-                          VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
-        dispatch = str(uuid.uuid4())
-        db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
-                      checkout,parent_session,title,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,'starting',
-                      (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
-                   (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
-                    headline(args.title, prompt), context))
-        store.emit(db, context, dispatch, "starting", "starting")
-        return attempt(db, dispatch), True
+    from .worktrees import checkout_lock, identity      # worktrees → checkouts がこのファイルを import しているので、ここで読む
+    # 片付け(worktree clean)と互いに守る。場所を確かめ直してから、starting で予約するまで、この worktree のロックを持つ。
+    # 片付けが先に消していれば、ここで場所が無いと分かって起動しない。DB はロックの後に使う(片付けと同じ順)
+    with checkout_lock(checkout):
+        again = check_directory(project, path)
+        if again != (cwd, checkout):
+            raise Error("invalid", "The working directory changed while starting. Try again")
+        worktree = identity(checkout)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = existing()
+            if previous:
+                return previous, False
+            if args.task_report:
+                check_task_report(db, context, task, args.task_report)
+            active = db.execute(JOIN + "WHERE d.state IN (?,?,?,?)", ACTIVE).fetchall()
+            if worker_id:
+                if any(r["worker_id"] == worker_id for r in active):
+                    raise Error("busy", "Worker is running", True)
+                if not db.execute("SELECT provider_id FROM workers WHERE id=?", (worker_id,)).fetchone()[0]:
+                    raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
+            if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
+                raise Error("conflict", "Checkout already has an editor", True)
+            # 親が分からない起動は、どの親の数にも入れられないので止めない
+            if parent_session and sum(r["parent_session"] == parent_session for r in active) >= limit:
+                raise Error("busy", "Parent session parallel limit reached", True)
+            if not worker_id:
+                worker_id = str(uuid.uuid4())
+                db.execute("""INSERT INTO workers(id,context_id,project_id,cwd,provider,mode,model)
+                              VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
+            dispatch = str(uuid.uuid4())
+            # worktree: この担当が動いた worktree の印。片付けは、印の合う担当の履歴だけを数える
+            db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
+                          checkout,parent_session,title,worktree,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting',
+                          (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
+                       (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
+                        headline(args.title, prompt), worktree, context))
+            store.emit(db, context, dispatch, "starting", "starting")
+            return attempt(db, dispatch), True
 
 
 def launch(db, row):
@@ -508,4 +517,18 @@ def handle(args):
     received(db, row, parent)
     artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
     return dict(public(row), result=row["result"], question=row["question"],
-                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts])
+                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], conflicts=overlaps(row))
+
+
+def overlaps(row):
+    """ファイルを変える担当の worktree と、同じリポジトリのほかの worktree との重なりと衝突。読めなければ None。
+
+    親が結果を読むたびに、取り込む前に気づけるよう、worker result に添える。担当の作業は止めない。
+    """
+    if row["mode"] != "edit":
+        return []
+    from . import conflicts          # conflicts → checkouts がこのファイルを import しているので、ここで読む
+    try:
+        return conflicts.around(row["checkout"] or row["cwd"])
+    except Error:
+        return None

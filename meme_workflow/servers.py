@@ -9,6 +9,11 @@ id は projects.json の登録に書いてあるので、Project の名前やフ
 1つの server の操作は、server ごとのロック(hold)で同時に1つだけにする。終わるのを待っている間は、そのロックのファイルに
 STOPPING と書いておき、一覧と server list はそれを読む。待つ処理が途中で居なくなればロックも外れるので、stopping のまま残らない。
 一覧からの操作は、`python -m meme_workflow.servers` を裏で動かして待つ。一覧を閉じても入れ替えても、最後まで進む。
+
+同じ URL で確かめている間に、別の担当が server を止めたり起動し直したりすると、確かめる先が変わる。
+確かめる人は `server check begin` で印(server_checks)を付け、`server check end` で外す。印のある間は、ほかの人の
+stop / restart / remove(一覧の x / R も)を断る。起動ごとに変わる印(@mw_server_launch)を始めと終わりで比べ、
+入れ替わったか分からなければ、確かめ直すよう返す。印は、担当が付けたものなら担当が終わったとき、ほかは期限で外れる。
 """
 import hashlib
 import json
@@ -19,6 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -29,6 +35,10 @@ from .sessions import tmux, tmux_ok
 from .store import Error
 
 SCHEMA = "CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, keep_running INTEGER NOT NULL)"
+# 確かめている間の印。launch は始めたときの起動の印、dispatch は付けた担当(担当が終われば外れる)、expires は期限(UNIX 秒)
+CHECKS = """CREATE TABLE IF NOT EXISTS server_checks(id TEXT PRIMARY KEY, server_id TEXT NOT NULL, holder TEXT NOT NULL,
+    dispatch TEXT, launch TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL)"""
+CHECK_MINUTES = 30
 STOP_WAIT = 10.0      # 終了シグナルを送ってから、終わるのを待つ秒数。過ぎても動いていれば、起動し直さない
 STOPPING = b"stopping"
 SAID = "@mw_server_said"      # 裏で待った結果の知らせ。管理用の tmux セッションに、1行に1つの JSON で足していく
@@ -49,15 +59,24 @@ def register(groups):
     start.add_argument("--all", action="store_true", help="start the stopped servers you did not stop yourself")
     commands.add_parser("autostart", help="start them when you log in to macOS").add_argument(
         "change", choices=("install", "remove"))
+    checks = commands.add_parser("check", help="keep others from stopping or restarting a server while you check it").add_subparsers(
+        dest="step", required=True)
+    begin = checks.add_parser("begin")
+    begin.add_argument("server", metavar="PROJECT/NAME")
+    begin.add_argument("--holder", help="who is checking (default: the worker's title, or the calling session)")
+    begin.add_argument("--minutes", type=float, default=CHECK_MINUTES, help="the mark ends by itself after this (default: 30)")
+    checks.add_parser("end").add_argument("check_id")
+    checks.add_parser("list")
 
 
 # ---------- 状態 ----------
 
 def server_panes() -> dict:
     """{@mw_server の値: ペインの状態}。tmux が動いていなければ空。読めなければ Error(無いものとして二重に起動しないため)。"""
-    names = ("mw_server", "id", "pid", "dead", "status", "signal", "dead_at", "started_at", "stopped")
+    names = ("mw_server", "id", "pid", "dead", "status", "signal", "dead_at", "started_at", "stopped", "launch")
     fmt = "\t".join(("#{@mw_server}", "#{pane_id}", "#{pane_pid}", "#{pane_dead}", "#{pane_dead_status}",
-                     "#{pane_dead_signal}", "#{pane_dead_time}", "#{@mw_server_at}", "#{@mw_server_stopped}"))
+                     "#{pane_dead_signal}", "#{pane_dead_time}", "#{@mw_server_at}", "#{@mw_server_stopped}",
+                     "#{@mw_server_launch}"))
     try:
         out = subprocess.run(["tmux", "list-panes", "-a", "-F", fmt], capture_output=True, text=True,
                              errors="replace", timeout=5)
@@ -100,11 +119,16 @@ def listing(db, projects=None) -> list:
         return []
     panes = server_panes()
     keep = {r["id"]: bool(r["keep_running"]) for r in db.execute("SELECT * FROM servers")}
+    checks = active_checks(db)
     for server in found:
         server.keep_running = keep.get(server.id, False)
+        server.checks = [c for c in checks if c["server_id"] == server.id]
         pane = panes.get(server.id)
         if pane:
             server.pane, server.pid = pane["id"], int(pane["pid"] or 0)      # 止まったペインの pid は空
+            if pane["dead"] != "1":
+                # 前の版が起動したものには印が無い。ペインと pid と起動した時刻で代える
+                server.launch = pane.get("launch") or "%s:%s:%s" % (pane["id"], pane["pid"], pane["started_at"])
             if stopping(server):
                 server.state = "stopping"
             elif pane["dead"] == "1":
@@ -136,7 +160,8 @@ def public(server) -> dict:
     return dict(server=server.title, project=server.project, name=server.name, command=server.command,
                 cwd=server.folder, port=server.port, state=server.state, exit_code=server.exit_code,
                 since=since and since.strftime("%Y-%m-%d %H:%M:%S"), keep_running=server.keep_running,
-                pane=server.pane or None, pid=server.pid or None if server.state != "stopped" else None)
+                pane=server.pane or None, pid=server.pid or None if server.state != "stopped" else None,
+                launch=server.launch or None, checks=[shown_check(c) for c in server.checks])
 
 
 # ---------- 起動 ----------
@@ -283,6 +308,7 @@ def respawn(db, server) -> None:
     pane = server.pane or make_pane(server)
     shell = tmux("display-message", "-p", "-t", pane, "#{default-shell}").strip() or "/bin/sh"
     tmux("set-option", "-p", "-t", pane, "@mw_server_at", str(int(time.time())))
+    tmux("set-option", "-p", "-t", pane, "@mw_server_launch", uuid.uuid4().hex)
     for name in ("@mw_server_stopped", "@mw_server_left"):
         tmux("set-option", "-pu", "-t", pane, name)
     # -k は、いま作ったペインだけに付ける。動いているものがあれば、tmux が断る
@@ -399,6 +425,8 @@ def end(db, action, server, fd) -> None:
     """server を止める(stop)か、起動し直す(restart)。hold の中で呼ぶ。"""
     again = action == "restart"
     alive = server.state != "stopped"
+    if alive:
+        guard(db, server)
     if alive or not again:
         remember(db, server, again)      # 途中で居なくなっても、頼まれたことが残るよう、先に覚える
     if alive:
@@ -432,6 +460,7 @@ def request(db, action, title) -> str:
         if server.state == "stopped":
             end(db, action, server, fd)
             return '%s "%s"' % (DONE[action], server.title)
+        guard(db, server)                   # 確かめている人がいれば、裏の処理を始める前に断る
         os.pwrite(fd, STOPPING, 0)
         subprocess.Popen([sys.executable, "-m", "meme_workflow.servers", action, server.id, str(fd)],
                          cwd=str(data.Path(__file__).resolve().parent.parent), start_new_session=True, pass_fds=(fd,),
@@ -465,6 +494,106 @@ def take_said() -> list:
     return [json.loads(line) for line in out.splitlines() if line]
 
 
+# ---------- 確かめている間 ----------
+
+def active_checks(db) -> list:
+    """いま効いている、確かめている間の印。期限の過ぎたものと、付けた担当が終わったものは除く。"""
+    now = time.time()
+    rows = [dict(r) for r in db.execute("SELECT * FROM server_checks ORDER BY created") if r["expires"] > now]
+    owned = sorted({r["dispatch"] for r in rows if r["dispatch"]})
+    if owned:
+        from . import workers          # workers は store を通してこのファイルを読むので、ここで読む
+        workers.reconcile(db)          # 異常終了した担当を、終わったものにしてから見る
+        states = dict(db.execute("SELECT id, state FROM dispatches WHERE id IN (%s)" % ",".join("?" * len(owned)), owned))
+        # 状態の分からない担当(DB に無いものを含む)は、終わったと決めず、期限まで残す
+        rows = [r for r in rows if not r["dispatch"] or states.get(r["dispatch"], "unknown") in workers.ACTIVE]
+    return rows
+
+
+def at(seconds) -> str:
+    """server list の since と同じく UTC。"""
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def shown_check(check) -> dict:
+    return dict(check_id=check["id"], holder=check["holder"], dispatch=check["dispatch"], since=at(check["created"]),
+                until=at(check["expires"]))
+
+
+def guard(db, server) -> None:
+    """ほかの人が確かめている server なら、止める・起動し直す・登録を消すのを断る。自分(同じ担当)の印は数えない。"""
+    mine = os.getenv("MEME_WORKFLOW_DISPATCH") or None
+    others = [c for c in active_checks(db) if c["server_id"] == server.id and not (mine and c["dispatch"] == mine)]
+    if others:
+        raise Error("in_use", '"%s" is being checked by %s (until %s). Try again after server check end, or ask them' % (
+            server.title, ", ".join(c["holder"] for c in others), max(at(c["expires"]) for c in others)), True)
+
+
+def holder_of(db, dispatch) -> str:
+    """確かめている人の名前。担当なら題、親や端末ならセッション。"""
+    if dispatch:
+        row = db.execute("SELECT title FROM dispatches WHERE id=?", (dispatch,)).fetchone()
+        return "worker %s" % (row["title"] if row and row["title"] else dispatch)
+    from .wake import caller
+    session = caller()
+    return "session %s" % session if session else "terminal (pid %d)" % os.getppid()
+
+
+def check_begin(db, title, holder=None, minutes=CHECK_MINUTES) -> dict:
+    """確かめ始める。動いていなければ Error。印と、いまの起動の印を返す。"""
+    if not 0 < minutes <= 24 * 60:
+        raise Error("invalid", "--minutes must be more than 0 and at most 1440")
+    with hold(db, title) as (server, _):
+        if server.state != "running" or not server.launch:
+            raise Error("not_running", '"%s" is not running. Start it first with server start' % title)
+        dispatch = os.getenv("MEME_WORKFLOW_DISPATCH") or None
+        check = dict(id=uuid.uuid4().hex, server_id=server.id, holder=(holder or "").strip() or holder_of(db, dispatch),
+                     dispatch=dispatch, launch=server.launch, created=time.time())
+        check["expires"] = check["created"] + minutes * 60
+        db.execute("INSERT INTO server_checks(id,server_id,holder,dispatch,launch,created,expires) VALUES(?,?,?,?,?,?,?)",
+                   tuple(check[k] for k in ("id", "server_id", "holder", "dispatch", "launch", "created", "expires")))
+        return dict(shown_check(check), server=public(reread(db, server)))
+
+
+def check_end(db, check_id) -> dict:
+    """確かめ終える。始めたときと同じ起動のままか(verdict)を返し、印を外す。
+
+    same: 同じ起動のまま。changed: 止まったか、起動し直したか、入れ替わった。unknown: 確かめられない。
+    same でなければ recheck が真。始めからやり直す。
+    """
+    row = db.execute("SELECT * FROM server_checks WHERE id=?", (check_id,)).fetchone()
+    if row is None:
+        raise Error("not_found", "Unknown check. It may have been ended already")
+    title, now = None, None
+    try:
+        server = next((s for s in listing(db) if s.id == row["server_id"]), None)
+    except Error as e:
+        verdict, reason = "unknown", str(e)
+    else:
+        title = server and server.title
+        now = server and server.launch or None
+        if server is None:
+            verdict, reason = "unknown", "The server is no longer registered"
+        elif server.state != "running":
+            verdict, reason = "changed", '"%s" is %s now' % (title, server.state)
+        elif server.launch != row["launch"]:
+            verdict, reason = "changed", '"%s" was restarted or replaced during the check' % title
+        else:
+            verdict, reason = "same", '"%s" kept running as the same launch' % title
+    db.execute("DELETE FROM server_checks WHERE id=?", (check_id,))
+    return dict(check_id=check_id, server=title, verdict=verdict, recheck=verdict != "same", reason=reason,
+                expired=row["expires"] <= time.time(), launch_before=row["launch"], launch_now=now)
+
+
+def check(db, args) -> dict:
+    if args.step == "begin":
+        return check_begin(db, args.server, args.holder, args.minutes)
+    if args.step == "end":
+        return check_end(db, args.check_id)
+    titles = {s.id: s.title for p in data.load_projects()[0] for s in p.servers}
+    return dict(checks=[dict(shown_check(c), server=titles.get(c["server_id"])) for c in active_checks(db)])
+
+
 # ---------- 登録とログ ----------
 
 def add(db, args):
@@ -478,9 +607,11 @@ def remove(db, title):
     with hold(db, title) as (server, _):
         if server.state == "running":
             raise Error("busy", '"%s" is running. Stop it first with server stop' % title)
+        guard(db, server)
         with lock():
             data.remove_server(server.project, server.name)
         db.execute("DELETE FROM servers WHERE id=?", (server.id,))
+        db.execute("DELETE FROM server_checks WHERE server_id=?", (server.id,))     # 期限の切れた印
         if server.pane:
             tmux("kill-pane", "-t", server.pane)
         lock_path(server).unlink()
@@ -504,6 +635,8 @@ def handle(args):
             return public(add(db, args))
         if args.action == "list":
             return dict(servers=[public(s) for s in listing(db)])
+        if args.action == "check":
+            return check(db, args)
         if args.action == "start" and args.all == bool(args.server):
             raise ValueError("Give PROJECT/NAME or --all")
         if args.action == "start" and args.all:

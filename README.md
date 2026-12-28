@@ -244,7 +244,9 @@ Claude Code の親が閉じている間に終わった分は、管理画面か�
 | `session list --project NAME` / `session show ID` | 親・担当・従来のセッションを確認 |
 | `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める |
 | `worker list --context ID` / `worker stop DISPATCH_ID` | 担当の確認と試行の停止要求。stopping 中はまだ終了していない |
-| `server add` / `list` / `start` / `stop` / `restart` / `logs` / `remove` / `autostart` | [server](#server) の登録と操作 |
+| `server add` / `list` / `start` / `stop` / `restart` / `logs` / `remove` / `autostart` / `check` | [server](#server) の登録と操作、[確かめている間の印](#確かめている間の-server) |
+| `conflicts [--cwd DIR]` | [worktree の競合](#worktree-の競合)を確認 |
+| `worktree clean PATH... [--dry-run]` | 取り込み済みの [worktree の片付け](#worktree-の片付け) |
 | `report --file -` / `ask --file -` | 実行中の担当から結果・質問を記録。書き込みできない場合は最終応答を使う |
 | `skills list` / `skills get orchestration --full` / `skills get orchestration --reference verification` | 導入前でも同梱ガイドを参照 |
 | `doctor` | モデルを呼ばずに実行環境、対応機能、保存先を確認 |
@@ -271,6 +273,84 @@ succeeded は担当が応答を返したことを示し、正しさは示さな�
 状態と依頼本文はローカルの `~/.local/state/meme-workflow/` に保存する。
 `MEME_WORKFLOW_STATE_DIR` で変更できる。試験用に `MEME_WORKFLOW_CLAUDE_HOME` を指定すると既定の状態保存先もその配下になる。
 tmux と親から同じ環境を使うこと。依頼や結果には機微な情報が含まれうるため、状態領域や Note を公開しない。
+
+### worktree の競合
+
+`conflicts` は、登録した Project のリポジトリごとに worktree を2つずつ比べ、同じファイルを変更している組だけを出す。本体の checkout も比べる。
+知らせるだけで、担当の起動や作業は止めない。関係の無い worktree や、同じファイルの別の場所を変える worktree は、そのまま並行して進められる。
+
+```sh
+meme-workflow conflicts --json
+meme-workflow conflicts --cwd .claude/worktrees/fix --json      # その worktree を含む組だけ
+```
+
+| `status` | 意味 |
+|---|---|
+| `overlap` | 同じファイル(`files`)を変更している。コミット済みの内容どうしは、マージしても衝突しない。未コミットと未追跡の内容は、マージを試せないので、同じファイルかどうかだけを見る。そのファイルは `uncommitted_files` に出る(空なら、全部マージを試して通った) |
+| `conflict` | コミット済みの内容どうしをマージすると衝突する。衝突するファイルは `conflict_files` |
+| `unknown` | 変更かマージの結果を読めず、判定できない |
+| `same` | 同じ commit で、どちらにも重なるファイルの未コミットの変更が無い。同じ変更しかないので、調整することは無い(例えば、確かめるために本体で担当のブランチと同じ版を出しているとき) |
+| `included` | 片方の commit が、もう一方に入っている(`included_in` が入っている側)。ほかは `same` と同じ |
+
+`same` と `included` は、重なるファイルに未コミットか未追跡の変更が片方にでもあれば使わず、`overlap` などで判定する。
+
+ほかの項目は、両側のブランチ(`a_branch` / `b_branch`)と、そこで動いた担当(`a_workers` / `b_workers`。`worker_id`、`dispatch_id`、`title`、`state`、`parent_session`)。担当は、ファイルを変える担当(edit)と、いま動いている担当を、新しい順に出す。
+変更は、既定のブランチ(`origin/HEAD`、無ければ main / master / trunk / develop、どれも無ければ本体に出ているブランチ)から分かれた後のもの。改名は、元の名前と新しい名前の両方に数える。
+マージは `git merge-tree`(git 2.38 以上)で試し、作業ツリー、index、ブランチは変えない。衝突には、片方だけが取り込み済みの、既定のブランチの変更によるものも含む。
+
+親が早めに気づけるよう、edit の担当の `worker result` には、その担当の worktree を含む組が `conflicts` に付く(重なりが無ければ空、判定できなければ null)。親は、結果を読むたびにこれを見て、取り込む順を決め、後の側の担当に rebase を頼む。取り込む前には `conflicts --cwd` で確かめ直す(手順は skill の「ファイルを変えるとき」)。
+
+一覧(管理画面)でも、コマンドを使わずに見られる([worktrees の行](#worktrees-の行))。
+
+### worktree の片付け
+
+`worktree clean` は、取り込み済みの作業用 worktree とそのブランチを、安全なときだけ消す。対象は名前で渡したものだけ。まとめて探して消すことはしない。
+
+```sh
+meme-workflow worktree clean .claude/worktrees/fix --dry-run --json      # 消せるか、なぜ残すかを見る
+meme-workflow worktree clean .claude/worktrees/fix --json                # 消す
+```
+
+```json
+{"v": 1, "ok": true, "data": {"dry_run": false, "worktrees": [{"path": "/Users/me/work/demo/.claude/worktrees/fix", "repo": "/Users/me/work/demo", "branch": "fix", "head": "5602a5f…", "removable": true, "reasons": [], "removed": true, "branch_removed": true}]}}
+```
+
+次のどれかに当たれば消さずに残し、`reasons` に `code`、`detail`、あれば `items`(ファイル、プロセス、server など)を出す。直したら、同じコマンドで確かめ直す。
+
+| `code` | 残す理由 |
+|---|---|
+| `main_checkout` / `not_top` / `not_git` / `missing` | 本体の checkout、worktree の下のフォルダ、git 管理外、フォルダが無い |
+| `outside_projects` | 登録した Project のリポジトリではない |
+| `not_worker_worktree` | meme-workflow の edit の担当が動いていない(利用者が自分で作った worktree) |
+| `history_mismatch` | そのパスで edit の担当が動いた記録はあるが、いまの worktree のものではない。同じパスに作り直した worktree、別のブランチに切り替えた worktree、この版より前の記録だけのもの。担当は、起動したときの worktree の印(ブランチと、git の側の置き場 `.git/worktrees/名前` のフォルダそのもの)を残し、それが合うときだけ担当の worktree とみなす |
+| `other_parent` | ほかの親のセッションの担当が動いた(親から実行したとき。端末から実行したときは見ない) |
+| `worker_active` | 担当がいま動いているか、質問で止まっている。状態の分からない担当も含む |
+| `locked` / `git_operation` | `git worktree lock` されている、merge や rebase などの途中 |
+| `detached` / `protected_branch` | ブランチが無い、既定のブランチか本体に出ているブランチ |
+| `no_commits_yet` | 作ってから一度も commit していない。これから作業を始めるところかもしれない |
+| `not_merged` | 既定のブランチ(手元のもの)に入っていない commit がある |
+| `uncommitted` / `untracked` / `ignored_files` | 未コミット、未追跡、ignored のファイルがある。ignored は名前だけで決めず、中身まで見て作り直せると分かるものだけを消してよいものとして扱う: `.pyc` / `.pyo` だけの `__pycache__`、`pyvenv.cfg` があり venv の決まったものだけの `.venv` / `venv`、`CACHEDIR.TAG` のある `.pytest_cache` / `.mypy_cache` / `.ruff_cache`、`PKG-INFO` などだけの `*.egg-info`、隣に `package.json` があり中がパッケージのフォルダ(と `.bin` などの決まったもの)だけの `node_modules`、`.DS_Store`。リンクと、ほかのもの(`.env`、`*.log` など)は残す |
+| `server` | 登録した server がこの中で動く(止まっていても) |
+| `in_use` | ほかのプロセスが、この中を作業フォルダにしているか、中のファイルを開いている(端末、エディタ、Claude Code、server など。`lsof` で調べる) |
+| `unknown` | 確かめられない(git、DB、tmux、lsof が読めない) |
+
+- 消す直前に、もう一度全部を確かめる。見たときから HEAD が変わっていれば `changed` で残す
+- 消すのは `git worktree remove` と `git branch -d` だけ。強制(`--force`、`-D`)はしない。git が断れば、その文を `git_refused` / `branch_kept` で返す
+- worktree を消した後、ブランチがもう取り込み済みでなければ、ブランチは残す(`branch_kept`)
+- 同時に動く片付けは1つだけ
+- 担当の起動・再開(`worker start` / `worker send`)とは、worktree ごとのロックで互いに守る。担当は、場所を確かめ直してから起動を予約する(`starting` で記録する)までロックを持ち、片付けは、確かめ直してから worktree とブランチを消し終えるまでロックを持つ。担当が先なら、片付けは予約を見て `worker_active` で残す。片付けが先なら、担当はロックが外れた後で場所が無いと分かり、起動しない(`invalid`)。60秒待ってもロックが取れなければ、どちらも `busy`(やり直せる)
+- ロックは worktree ごとなので、別の worktree の担当の起動と片付けは待たずに並行して進む。取る順は「片付け全体 → worktree → DB」だけで、担当は worktree のロックの後に DB を使うので、待ち合いの輪はできない
+
+### いまできていないこと(worktree)
+
+- squash で取り込んだ PR のブランチは、既定のブランチに commit が入らないので `not_merged` で残る。手で確かめて消す
+- `no_commits_yet` は、ブランチの reflog で見る。reflog が消えた古いブランチも残す
+- meme-workflow を通らないもの(利用者の端末、エディタ、外のプロセス、手で打った git)は、ロックを取らない。確かめ直してから消し終えるまでの間に、その中で始めたものは防げない(git が断れば `git_refused` で残す)
+- 担当の起動の予約が30秒たっても起動しないと、予約は `interrupted` になり、片付けを止めなくなる
+- この版より前に動いた担当の記録には worktree の印が無いので、その worktree は `history_mismatch` で残る。手で確かめて消す
+- `node_modules` の中のパッケージを手で直したもの(patch-package を使わない直し)は見分けられない
+- `lsof` が、ほかのユーザのプロセスや、名前に特殊な文字を含むパスを読めないことがある
+- 一覧の worktrees の行は、調べた時点の結果。変わってから出るまで最大60秒かかる(`r` ですぐ調べ直す)。片付けの事前判定は、その行を選んだ Project だけ調べる
 
 ## 画面
 
@@ -336,6 +416,7 @@ NOTE に出るもの:
 | Note の無い Claude Code セッション | `No note yet. Press e to create and edit it.` |
 | Codex の会話と、Claude Code の無いペイン(シェルなど) | `No Claude Code session`。同じ Project の別のセッションの Note は出さない |
 | 行の無い Project | `No sessions here. Press n to start Claude Code or Codex.` |
+| [worktrees の行](#worktrees-の行) | その Project の worktree の重なり・衝突と、片付けの事前判定(区切り線は `─ WORKTREES`) |
 
 ### 一覧に出るもの
 
@@ -355,6 +436,67 @@ NOTE に出るもの:
 - この画面で `n` で作った窓は、Claude Code が起動する前でも、起動に失敗したときも出る
 - 会話の隣に開いたペインは、中で何が動いていても出ない
 - 管理用の tmux セッション自身は出ない
+- worktree のある Project には、中の最後に [worktrees の行](#worktrees-の行)が出る
+
+### worktrees の行
+
+Project のリポジトリに worktree があれば、その Project の中の最後に `worktrees (数)` の行が出る。数は本体を除いた worktree の数。コマンド([`conflicts`](#worktree-の競合) と [`worktree clean --dry-run`](#worktree-の片付け))と同じ判定を使い、読むだけで何も消さない。
+
+```
+ alpha                    2 conflict idle  20815d
+   目的A                 #1067 実装  idle  20815d
+   worktrees (4)                       2 conflict
+```
+
+- 行の右端は、`N conflict`(警告色)、無ければ `N unknown`、`N overlap`、どれも無ければ `no conflict`。調べられなかったときは `error`
+- 衝突(`conflict`)か判定できない組(`unknown`)があるときは、Project の行の右端の先頭にも数が出る。閉じた Project の行でも気付ける。幅が足りないときは、こちらを残す
+- 同じ変更しかない組(`same` / `included`)は、どの数にも入れない
+- PROJECTS の階層の NOTE には `worktrees: 4 (2 conflict, 3 overlap, 1 same)` のような1行が出る。まだ調べていない間は `worktrees: checking…`、調べられなかったときは `worktrees: could not check (理由)`、worktree が無ければ `worktrees: none`、git 管理外なら `worktrees: not a git repository`
+- まだ調べていない間と、worktree が無い Project には、行は出ない(並びを変えない)。調べられなかったときは出る
+
+行を選ぶと、NOTE(区切り線は `─ WORKTREES`)に次が出る。右には何も出さない。
+
+```
+ conflicts checked 0s ago, clean checked 0s ago
+ # Conflicts and overlaps
+ ! conflict: wt:fix (fix) <-> wt:other (other)
+     conflicts in: f.txt
+     same files: f.txt
+     wt:fix: "job fix" succeeded
+     wt:other: no worker
+ ~ overlap: wt:draft (draft) <-> wt:fix (fix)
+     same files: f.txt
+     not committed yet: f.txt
+ = same: wt:fix (fix) <-> wt:verify (verify/fix)
+     only the same changes (same commit). Nothing to adjust
+ # Worktrees (worktree clean --dry-run)
+ wt:fix (fix)
+     ~/repo-a/.claude/worktrees/fix
+     workers: "job fix" succeeded
+     clean: kept
+       not_merged: The branch has commits that are not in main
+       untracked: There are untracked files
+         notes.txt
+     server alpha/web: running; checking: worker A
+```
+
+- 組は、衝突(`!`)、判定できない(`?`)、重なり(`~`)、同じ変更だけ(`=`)の順。両側の worktree とブランチ(本体は `main checkout`)、同じファイル、衝突するファイル、未コミットのファイル、そこで動いた担当
+- worktree ごとに、パス(長ければ末尾を残す)、担当、片付けの事前判定(`can be removed` か `kept` と[残す理由](#worktree-の片付け)の `code`・文・ファイルなど)、中で動く server と、[確かめている](#確かめている間の-server)人
+- 長い行は語の切れ目で折り返し、続きは字下げする
+
+調べ方:
+
+- 重い判定(git、DB、lsof)は、描くたびには行わない。裏で1つずつ行い、結果を覚えておいて描く。一覧の操作は待たせない
+- 重なり・衝突は、Project ごとに60秒に1回(同時に2つまで)。片付けの事前判定と server は、worktrees の行を選んでいる Project だけ、60秒に1回か `r` を押したとき。`lsof` は、worktree ごとではなく1回の判定につき1回だけ走らせる(`worktree clean` で消すときは、毎回読み直す)
+- 先頭の行に、それぞれ何秒前に調べたかが出る。調べている間は `Checking…`。調べ直しに失敗したときは、前の結果を出したまま `Could not check: 理由` が出る
+
+| worktrees の行でのキー | 動き |
+|---|---|
+| `r` | いま調べ直す(片付けの事前判定も) |
+| `J` / `K`、`Ctrl-d` / `Ctrl-u` | NOTE を送る / 戻す |
+| `q` | PROJECTS へ戻る |
+| `x` / `e` / `f` / `m` / `o` / `R` | 使えない(`Not available on worktrees`)。消すときは `meme-workflow worktree clean` を使う |
+| `Enter` / `i` | 何もしない(NOTE に出ていることを知らせる) |
 
 ### Codex の会話
 
@@ -548,11 +690,40 @@ meme-workflow server start demo/mcp
 | `logs PROJECT/NAME` | 出力を出す |
 | `autostart install` / `autostart remove` | ログインしたときの[自動起動](#ログイン時の自動起動)を入れる / 外す |
 | `remove PROJECT/NAME` | 登録を消す。動いていれば消さない。先に `stop` する |
+| `check begin PROJECT/NAME [--holder 名前] [--minutes N]` / `check end CHECK_ID` / `check list` | [確かめている間の印](#確かめている間の-server)を付ける / 外す / 一覧 |
 
 - 起動したものは「動かしておくもの」、`stop` か `x` で止めたものは「自分で止めたもの」として覚える。まだ一度も起動していないものは、`start --all` でも起動しない
 - 止めるときは終了シグナル(SIGTERM)を送り、10秒待つ。終わらなければ、`Not stopped:` か `Not restarted:` で始まる理由を出し、再起動では新しく起動しない。強制終了はしない
 - 一覧の `x` / `R` は裏で待つ。一覧を閉じても、入れ替えても、最後まで進む。`stopping` の間は、同じ server の `x` / `r` / `R` を受け付けない。コマンドの `stop` / `restart` は、終わるまで待ってから結果を返す
 - 動かす場所は `meme-workflow-server` という tmux セッション。ペインに付けた印で見分けるので、右に出している間も操作できる。tmux を直接操作しない
+- `server list` の `launch` は、起動ごとに変わる印(止まっていれば null)。`checks` は、いま確かめている人
+
+### 確かめている間の server
+
+同じ URL で動作を確かめている間に、別の担当が server を止めたり起動し直したりすると、確かめる先が変わってしまう。確かめる人は、始めと終わりに次を実行する。
+
+```sh
+meme-workflow server check begin demo/api --json      # check_id と、いまの起動の印(server.launch)が返る
+# … http://127.0.0.1:3000 で確かめる …
+meme-workflow server check end CHECK_ID --json
+```
+
+```json
+{"v": 1, "ok": true, "data": {"check_id": "9f…", "server": "demo/api", "verdict": "same", "recheck": false, "reason": "\"demo/api\" kept running as the same launch", "expired": false, "launch_before": "c1…", "launch_now": "c1…"}}
+```
+
+| `verdict` | 意味 |
+|---|---|
+| `same` | 始めたときと同じ起動のまま。確かめた結果を使える |
+| `changed` | 確かめている間に、止まったか、起動し直したか、入れ替わった。`recheck` が true。始めから確かめ直す |
+| `unknown` | tmux が読めないか、登録が消えて、確かめられない。`recheck` が true |
+
+- 印のある間は、ほかの人の `stop` / `restart` / `remove` と、一覧の `x` / `R` を断る(`in_use`。文に確かめている人と期限が出る)。止まっているものの `start` と一覧の `r`、`start --all` は断らない(起動の印が変わるので、`end` で分かる)
+- 印を付けた担当が自分で `restart` するのは断らない。`end` は `changed` になる
+- 動いていない server には付けられない(`not_running`)。何人でも同時に付けられる
+- 印は、担当が付けたものなら、その担当が終わるか、異常終了で居なくなると外れる(状態の分からない担当の間は残す)。親や端末が付けたものは `--minutes`(既定 30 分、最大 1440 分)で外れる。外れた後でも `end` は使え、`expired` が true になる
+- 確かめている人の名前は、担当なら `worker 題`、親なら `session セッション ID`。`--holder` で変えられる
+- 前の版が起動した server には起動の印が無いので、ペイン、pid、起動した時刻で代える
 
 ### ログイン時の自動起動
 
@@ -603,6 +774,7 @@ PROJECTS ──Enter──▶ SESSIONS ──Enter / i──▶ INPUT
 
 - `x` は確認が出る。`y` で確定、それ以外で取り消し
 - `(servers)` の行では、`x` / `r` / `R` は [server](#server) を止める / 起動する / 起動し直すキーになる
+- [worktrees の行](#worktrees-の行)では、`r` は調べ直すキーになる。ほかの行の操作(`x` など)は使えない
 - `g` / `G` で一覧の先頭 / 末尾の選べる行へ
 - NOTE の送りは、選んでいる行が変わると先頭に戻る
 - 終了済みの行や、tmux の外で動いているセッションの行を選んでいる間は、右には何も出ない

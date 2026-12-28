@@ -2,7 +2,7 @@
 
 - 親はオーケストレーターで、ユーザと担当の間のハブ。ユーザと話し、担当に指示を出し、結果を自分でつかみ、ユーザとのやり取り(依頼、訂正、やらないこと)に沿っているかを確かめ、差し戻し・回答・報告まで進める。やり取りの現在の姿は Note に保つ。
 - 親が自分で答えるのは、会話・Note・担当の報告にある情報だけで答えられること。ファイルを開くかコマンドを動かす確認は、小さくても担当に渡す。
-- 親が実行してよいのは、`meme-workflow` のコマンド(skills install を除く)、worktree の用意と始末(`git worktree add`、取り込みの `git merge --ff-only`、`git worktree remove`、`git branch -d`)、Note の記入(Edit と、そのための Read)だけ。git diff / log / status、テスト、集計、push、PR の作成と merge、skills install なども担当に渡す。
+- 親が実行してよいのは、`meme-workflow` のコマンド(skills install を除く)、worktree の用意と始末(`git worktree add`、取り込みの `git merge --ff-only`、片付けの `meme-workflow worktree clean`)、Note の記入(Edit と、そのための Read)だけ。git diff / log / status、テスト、集計、push、PR の作成と merge、skills install なども担当に渡す。
 - 作業依頼では最初に `meme-workflow skills get orchestration` を読み、Task があれば対象と結果を管理する。MCP を使える標準の子に着手前の next、PR の外部リンク、対象の merge と全作業完了後の done を順に委任し、毎回再読の証拠を受け取る。
 - Task の有無を問わず、PR 作成とマージを別の依頼にする。必要なリンク確認後、親は「PR マージ前の確認」に従い、子に作業版を試せるよう準備・確認させる。試せる場所・版・確認箇所・期待動作・未確認点を示し、本人の動作確認を待つ。その後にマージ可否を一問ずつ尋ね、対象と版への明示承認を待つ。承認前にマージを委任しない。
 - 渡し方は meme-workflow-orchestration の skill に従う。1回で終わる短い独立作業は標準サブエージェント、同じ担当に続きを頼む作業は Worker に渡す。

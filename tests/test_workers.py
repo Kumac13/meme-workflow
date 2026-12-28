@@ -268,6 +268,56 @@ class WorkerCLI(unittest.TestCase):
         shutil.rmtree(self.root / ".git")                        # git 管理外は、いままでどおり
         self.wait(self.start("plain", "ok", mode="edit"))
 
+    def test_result_tells_conflicts_with_other_worktrees(self):
+        commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "work")
+        other = self.root / ".claude/worktrees/other"
+        self.git("worktree", "add", "-q", "-b", "other", str(other))
+        for folder, text in ((self.tree, "fix\n"), (other, "other\n")):
+            (folder / "f").write_text(text)
+            subprocess.run(["git", "-C", str(folder), "add", "f"], check=True, env=dict(PATH=os.defpath))
+            subprocess.run(["git", "-C", str(folder), *commit], check=True, env=dict(PATH=os.defpath, HOME=str(self.home)))
+        row = self.start("tree", "ok", mode="edit", cwd=self.tree / "nested")
+        result = self.wait(row)
+        self.assertEqual([(Path(p["a"]).name, Path(p["b"]).name, p["status"], p["conflict_files"],
+                           [w["dispatch_id"] for w in p["a_workers"]], p["b_workers"]) for p in result["conflicts"]],
+                         [("fix", "other", "conflict", ["f"], [row["dispatch_id"]], [])])
+        self.assertEqual(self.wait(self.start("read", "ok"))["conflicts"], [])      # 変えない担当には付けない
+        shutil.rmtree(other)
+        self.git("worktree", "prune")
+        self.assertEqual(self.cli("worker", "result", row["dispatch_id"])["conflicts"], [])      # 片方が無くなれば、出なくなる
+
+    def test_cleaning_and_starting_the_same_worktree(self):
+        """別のプロセスの片付けが worktree のロックを持つ間、worker start は待ち、消えた場所では起動しない。"""
+        from unittest.mock import patch
+        from meme_workflow import worktrees
+        run = lambda *args: subprocess.run(["git", "-C", str(self.tree), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                            *args], check=True, capture_output=True, env=dict(PATH=os.defpath, HOME=str(self.home)))
+        row = self.start("edit", "ok", mode="edit", cwd=self.tree)
+        self.wait(row)
+        (self.tree / "f").write_text("x\n")
+        run("add", "f")
+        run("commit", "-qm", "work")
+        self.git("merge", "-q", "--ff-only", "fix")
+        with patch.dict(os.environ, MEME_WORKFLOW_STATE_DIR=str(self.home / "state")):
+            with worktrees.checkout_lock(str(self.tree)):                # 片付けが消している途中
+                late = subprocess.Popen([sys.executable, "-m", "meme_workflow", "worker", "start", "--context", self.cid,
+                                         "--cwd", str(self.tree), "--provider", "claude", "--mode", "edit", "--prompt-file", "-",
+                                         "--request-id", "late", "--json"], env=self.env, cwd=self.root, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, text=True)
+                late.stdin.write("ok")
+                late.stdin.close()
+                time.sleep(1.5)
+                self.assertIsNone(late.poll())                           # ロックを待っている
+                done = self.cli("worktree", "clean", str(self.tree), "--dry-run")["worktrees"][0]
+                self.assertTrue(done["removable"], done)                 # 本物の担当の記録で、担当の worktree と分かる
+                self.git("worktree", "remove", str(self.tree))
+            late.wait(20)
+            out = json.loads(late.stdout.read())
+            late.stdout.close()
+        self.assertEqual((late.returncode, out["error"]["code"]), (2, "invalid"))
+        self.assertIn("missing", out["error"]["message"])
+        self.assertEqual(self.query("SELECT count(*) FROM dispatches WHERE request_id='late'"), 0)
+
     def test_command_prefix(self):
         def configure(shared, own=None):
             entry = {"name": "sample", "root": str(self.root), "worker": {} if own is None else {"command_prefix": own}}

@@ -351,7 +351,7 @@ class World:
         """画面と tmux の状態のうち、keys に要るもの。"""
         shown = self.capture(self.ui)
         lines = shown.split("\n")
-        at = next((i for i, line in enumerate(lines) if re.match("─ (NOTE|PROJECT)", line)), len(lines))
+        at = next((i for i, line in enumerate(lines) if re.match("─ (NOTE|PROJECT|WORKTREES)", line)), len(lines))
         mode = [line for line in lines if re.match(" (PROJECTS|SESSIONS|INPUT) ", line + " ")]
         now = dict(screen=shown, list="\n".join(lines[:at]), note="\n".join(lines[at:]), rule="".join(lines[at:at + 1]),
                    level=mode[-1].strip() if mode else "", borrowed=self.option("@mw_borrowed"))

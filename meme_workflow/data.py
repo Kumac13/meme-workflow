@@ -644,6 +644,8 @@ class Server:
     pane: str = ""
     pid: int = 0
     keep_running: bool = False                  # 動かしておくもの。自分で止めたものと、まだ起動していないものは偽
+    launch: str = ""                            # 起動ごとに変わる印。止まっていれば空
+    checks: list = field(default_factory=list)  # いま確認している人(servers.check_begin)
 
     @property
     def title(self) -> str:
@@ -1120,8 +1122,8 @@ def complete_subdir(text: str, root: str):
     return before + sep + pad_left + done[len(base):], names
 
 
-def project_lines(project, children=(), width=None) -> list:
-    """PROJECTS の階層で NOTE の場所に出す、Project の設定。project が None なら OTHER。"""
+def project_lines(project, children=(), width=None, worktrees="") -> list:
+    """PROJECTS の階層で NOTE の場所に出す、Project の設定。project が None なら OTHER。worktrees は overview.project_line の1行。"""
     rows = [c.row for c in children if c.kind != "sub" and c.row is not None]
     active = sum(1 for r in rows if r.state != "ended")
     count = "sessions: %d active, %d ended shown" % (active, len(rows) - active)
@@ -1154,6 +1156,7 @@ def project_lines(project, children=(), width=None) -> list:
         "Description  " + (project.description or "None"),
         "Model        " + (project.default_model or "Default"),
         count,
+        *([worktrees] if worktrees else []),
         "",
         "e: edit settings   N: new project",
         *full_paths,
@@ -1573,7 +1576,8 @@ def parse_panes(text: str) -> list:
 
 @dataclass
 class Item:
-    """一覧の1行。kind は project / session(Claude Code か Codex)/ pane(Claude Code の無いペイン)/ sub(担当)/ server。
+    """一覧の1行。kind は project / session(Claude Code か Codex)/ pane(Claude Code の無いペイン)/ sub(担当)/ server /
+    worktrees(その Project の worktree のようす。選ぶと NOTE に詳しく出す。ペインは持たない)。
 
     sub は、親が何を任せているかを見せるだけの行。選べず、ペインも持たない。
 
@@ -1593,6 +1597,7 @@ class Item:
     server: object = None    # Server
     tree: str = ""           # 起動したセッションの下に並べるときの枝(「├ 」か「└ 」)
     label: str = ""          # Project の root から見た相対パス(サブディレクトリで動いているとき)
+    summary: tuple = ()      # worktrees の行の (左, 右, 目立たせ方)。overview.row_text が作る
 
     @property
     def selectable(self) -> bool:
@@ -1784,7 +1789,7 @@ def workspace_dir(members: list, rows: list) -> str:
     return members[0].path if members else ""
 
 
-INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 3, "server": 3}
+INDENT = {"project": 1, "pane": 3, "session": 3, "sub": 3, "server": 3, "worktrees": 3}
 
 
 def indent_of(item: Item) -> int:
@@ -1846,6 +1851,8 @@ def item_parts(item: Item, now=None, room=None):
         return item.group, ""
     if item.kind == "sub":
         return item.sub.title, item.sub.state
+    if item.kind == "worktrees":
+        return (item.summary or ("worktrees", ""))[:2]
     if item.kind == "server":
         s = item.server
         state = s.state if s.exit_code is None else "%s (exit %d)" % (s.state, s.exit_code)
@@ -1898,13 +1905,14 @@ def group_items(items: list) -> list:
 
 
 def default_child(children: list):
-    """Project を選んだときに最初に指す行。Claude Code のセッションがあればそれ、無ければ最初の行。"""
+    """Project を選んだときに最初に指す行。Claude Code のセッションがあればそれ、無ければ最初の行。worktrees の行は最後。"""
     for c in children:
         if c.kind != "sub" and c.row is not None:
             return c
-    for c in children:
-        if c.kind != "sub":
-            return c
+    for kinds in (("sub", "worktrees"), ("sub",)):
+        for c in children:
+            if c.kind not in kinds:
+                return c
     return None
 
 

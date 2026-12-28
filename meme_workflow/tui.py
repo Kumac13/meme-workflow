@@ -29,7 +29,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import checkouts, codex_threads, data, servers, sessions, shells, store, wake, workers
+from . import checkouts, codex_threads, data, overview, servers, sessions, shells, store, wake, workers
 from .providers import codex
 
 MANAGER = "meme-workflow"
@@ -65,11 +65,16 @@ def inside_help(prefix: str = "prefix", server: bool = False) -> tuple:
             "%s then h/j/k/l: move, [: copy" % prefix, "C-j/C-k: next/prev project")
 
 
-def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", server: bool = False) -> tuple:
-    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、選んでいる行が server か。"""
+def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", server: bool = False,
+               worktrees: bool = False) -> tuple:
+    """その階層で使えるキーの案内。prefix は、利用者の tmux の prefix。server は、選んでいる行が server か。
+    worktrees は、選んでいる行が worktrees の行か。"""
     after = ("%s then t: tig, e: vim, s/v: shell" % prefix, "%s then h/j/k/l: move" % prefix)
     toggles = ("h: recent ended" if all_ended else "h: all ended",
                "a: hide other panes" if plain else "a: other panes")
+    if worktrees and level != PROJECTS:
+        return ("j/k: move", "r: check again", "J/K: scroll note", "n: new session", "N: new project") + toggles + (
+            "q: back to projects", "C-j/C-k: next/prev project")
     if level == PROJECTS:
         return ("j/k: move", "Enter: sessions", "i: input", "n: new session",
                 "e: edit project", "N: new project") + after + toggles + (
@@ -1008,6 +1013,7 @@ class Screen:
         self.back_level = SESSIONS
         self.labelled = False
         self.saved = ""        # 直前に @mw_view へ書いた内容
+        self.surveys = overview.Surveys()      # Project ごとの worktree のようす。裏のスレッドで調べる
 
     # --- 一覧の入れ替え ---
 
@@ -1148,6 +1154,7 @@ class Screen:
         if error:
             self.message = error
         self.groups = data.group_items(items)
+        self.add_worktrees()
         names = [g[0].group for g in self.groups]
         if self.ws not in names:
             self.ws = names[0] if names else None
@@ -1157,6 +1164,35 @@ class Screen:
         if self.confirm is not None and (now is None or now.key != self.confirm
                                          or target != (now.row.session_id if now.row is not None else "")):
             self.confirm, self.message = None, "Cancelled"      # 待っている間に、選んでいる行か、その中の会話が変わった
+        self.survey()
+
+    def add_worktrees(self) -> None:
+        """登録した Project の中の最後に、worktrees の行を足す。覚えている結果を使うだけで、ここでは調べない。
+
+        worktree が1つも無いと分かった Project には出さない。まだ調べていない間と、調べられなかったときは出す。
+        """
+        for g, children in self.groups:
+            if g.project is None:
+                continue                       # (other) と (servers)
+            got = self.surveys.get(g.group)
+            busy = self.surveys.busy(g.group)
+            if overview.shown(got, busy):
+                children.append(data.Item("worktrees", ("worktrees", g.group), group=g.group, project=g.project,
+                                          summary=overview.row_text(got, busy)))
+
+    def survey(self, force: bool = False) -> None:
+        """調べる頃になった Project の worktree を、裏で調べ始める。すぐ戻る。
+
+        どの Project も、重なり・衝突だけを EVERY 秒ごとに。worktrees の行を選んでいる Project は、
+        片付けの事前判定も DETAIL_EVERY 秒ごとに。force なら、選んでいる Project を今すぐ詳しく調べ直す。
+        """
+        item = self.current() if self.level != PROJECTS else None
+        detail = item is not None and item.kind == "worktrees" and item.project is not None
+        if detail and (force or self.surveys.due(item.group, True)):
+            self.surveys.request(item.project, self.projects, detail=True)
+        for g, _ in self.groups:
+            if g.project is not None and self.surveys.due(g.group, False):
+                self.surveys.request(g.project, self.projects)
 
     def keep_shown(self, shown) -> None:
         """並びや key が変わっても、右に出していたペインの行を選んだままにする。
@@ -1381,6 +1417,7 @@ class Screen:
             self.fit(ui)                           # 隣のペインの配置を覚える前に、一覧の幅を戻しておく
         self.adopt_strays(ui)                      # 入れ替えた後だと、分けたペインが移った先の会話のものになる
         self.show_current()
+        self.survey()                              # worktrees の行に移ったら、次の読み直しを待たずに調べ始める
 
     def fit(self, ui: str) -> None:
         if self.slot.moved:
@@ -1589,6 +1626,7 @@ class Screen:
         width = w - 1
         current = self.current()
         on_server = current is not None and current.kind == "server"
+        on_worktrees = current is not None and current.kind == "worktrees"
         if self.starter is not None:
             help_lines = data.pack(["Start:"] + data.product_parts(default_product(self.starter.project)) + ["Esc: cancel"], width - 1)
         elif self.picker is not None:
@@ -1600,7 +1638,8 @@ class Screen:
         elif self.inside or self.level == PANE:
             help_lines = data.pack(inside_help(self.prefix, on_server), width - 1)
         else:
-            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain, self.prefix, on_server), width - 1)
+            help_lines = data.pack(help_parts(self.level, self.all_ended, self.plain, self.prefix, on_server,
+                                              on_worktrees), width - 1)
         foot = len(help_lines) + 2
         body_h = max(1, h - foot)                  # 上から LIST、区切り線、NOTE
         list_h, note_h = data.split_heights(body_h)
@@ -1632,11 +1671,19 @@ class Screen:
                 count = self.unread.get(item.group, 0)
                 if count:
                     right = ("%d unread " % count) + right
+                # 衝突・判定できない組があれば、閉じた Project の行でも気付けるよう、右端の先頭に出す
+                mark = overview.project_mark(self.surveys.get(item.group)) if item.project is not None else ""
+                if mark:
+                    right = mark + (" " + right if right else "")
+                    if data.text_width(right) > width // 2:
+                        right = mark                 # 狭いときは、衝突の数を残す
                 rw = data.text_width(right)
                 put(scr, y, 1, data.clip(item.group, max(1, width - 2 - (rw + 2 if rw else 0))), attr)
                 if right:
                     put(scr, y, width - rw, right,
                         curses.A_REVERSE if chosen else self.state_attr(row))
+                    if mark and not chosen:
+                        put(scr, y, width - rw, mark, curses.color_pair(3) | curses.A_BOLD)
                 continue
             indent = data.indent_of(item)
             room = max(0, width - indent - 12)                       # 題名に 12 桁は残す
@@ -1668,8 +1715,13 @@ class Screen:
             put(scr, y, indent, data.clip(left, max(1, width - indent - (rw + 2 if rw else 0))), attr)
             if right:
                 work = item.sub or item.server
-                state = self.state_attr(item.row) if work is None else (
-                    curses.color_pair(1) if work.state == "running" else curses.A_DIM)
+                if item.kind == "worktrees":
+                    look = item.summary[2] if len(item.summary) > 2 else ""
+                    state = {"warn": curses.color_pair(3) | curses.A_BOLD, "bold": curses.A_BOLD,
+                             "dim": curses.A_DIM}.get(look, 0)
+                else:
+                    state = self.state_attr(item.row) if work is None else (
+                        curses.color_pair(1) if work.state == "running" else curses.A_DIM)
                 put(scr, y, width - rw, right, curses.A_REVERSE if chosen else state)
             if right and right == full and not replaced and data.context_warning(item.row):
                 # キャッシュ切れ・肥大化のセッションは、コンテキスト量だけを警告色で描き直す
@@ -1721,13 +1773,18 @@ class Screen:
             self.note_h = max(1, height)
             lines = []
             if ws is not None:
-                for line in data.project_lines(ws.project, children, width=width - 2):
+                trees = overview.project_line(self.surveys.get(ws.group), self.surveys.busy(ws.group)) if (
+                    ws.project is not None) else ""
+                for line in data.project_lines(ws.project, children, width=width - 2, worktrees=trees):
                     lines.extend(data.wrap(line, max(4, width - 2)))
             self.note_top = max(0, min(self.note_top, len(lines) - height))
             position = data.scroll_position(self.note_top, height, len(lines))
             put(self.scr, y, 0, data.note_rule(width, position=position, title="PROJECT"))
             for i, line in enumerate(lines[self.note_top:self.note_top + height]):
                 put(self.scr, y + 1 + i, 1, line, curses.A_BOLD if line.startswith("#") else 0)
+            return
+        if item is not None and item.kind == "worktrees":
+            self.draw_worktrees(y, width, height, item)
             return
         row = item.row if item is not None else None
         ident = (self.ws, item.key if item is not None else None,
@@ -1760,6 +1817,29 @@ class Screen:
                 attr = curses.A_DIM
             else:
                 attr = curses.A_BOLD if line.startswith("#") else 0
+            put(self.scr, y + 1 + i, 1, line, attr)
+
+    def draw_worktrees(self, y, width, height, item) -> None:
+        """worktrees の行を選んでいるときの NOTE。覚えている調べた結果を描くだけで、ここでは調べない。"""
+        ident = (self.ws, item.key)
+        if ident != self.note_ident:
+            self.note_ident, self.note_top = ident, 0
+        self.note_h = max(1, height)
+        text_w = max(4, width - 2)
+        got, busy = self.surveys.get(item.group), self.surveys.busy(item.group)
+        lines = overview.wrap_lines(overview.note_lines(got, busy, text_w), text_w)
+        self.note_top = max(0, min(self.note_top, len(lines) - height))
+        position = data.scroll_position(self.note_top, height, len(lines))
+        put(self.scr, y, 0, data.note_rule(width, position=position, title="WORKTREES"))
+        for i, line in enumerate(lines[self.note_top:self.note_top + height]):
+            if line.startswith("#"):
+                attr = curses.A_BOLD
+            elif line.startswith("! ") or line.startswith("Could not check"):
+                attr = curses.color_pair(3) | curses.A_BOLD
+            elif line.startswith("= "):
+                attr = curses.A_DIM
+            else:
+                attr = 0
             put(self.scr, y + 1 + i, 1, line, attr)
 
     def draw_adder(self, height, width) -> None:
@@ -2268,10 +2348,26 @@ class Screen:
         elif ch in ("e", "f", "m", "o"):
             self.message = "Not available on a server"
 
+    def key_worktrees(self, ch, item):
+        """worktrees の行でのキー。見るだけで、worktree・ブランチ・server には何もしない。"""
+        if ch == "r":
+            if self.surveys.busy(item.group):
+                self.message = "Already checking worktrees"
+            else:
+                self.survey(force=True)
+                self.message = "Checking worktrees of %s" % data.clip(item.group, 30)
+        elif ch in ("\n", "\r", "i") or ch == curses.KEY_ENTER:
+            self.message = "Details are in the note below. J/K: scroll"
+        elif ch in ("x", "e", "f", "m", "o", "R"):
+            self.message = "Not available on worktrees. Use meme-workflow worktree clean to remove"
+
     def key_session(self, ch, item):
         """1つの Project の中の行でのキー。"""
         if item.kind == "server":
             self.key_server(ch, item)
+            return
+        if item.kind == "worktrees":
+            self.key_worktrees(ch, item)
             return
         row = item.row
         pane = item.pane

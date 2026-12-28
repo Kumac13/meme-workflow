@@ -292,6 +292,11 @@ class Codex(Case):
         self.delegate(("%7", "running", CLI, "Work", False))
         for path in self.codex.iterdir():
             path.unlink()
+        self.press()
+        for _ in range(500):                  # worktree のようすを裏で調べ終えてから比べる(次は60秒後まで調べない)
+            if not self.screen.surveys.running:
+                break
+            time.sleep(0.01)
         before = self.press()
         self.pane(CLI + " | Ready")
         self.thread(CLI)
@@ -522,6 +527,10 @@ class Codex(Case):
                 self.later()
                 self.select()
                 self.screen.slot.focus.reset_mock()
+                for _ in range(500):          # worktree のようすを裏で調べ終えてから、open だけを数える
+                    if not self.screen.surveys.running:
+                        break
+                    time.sleep(0.01)
                 with patch.object(tui.subprocess, "run") as run:
                     for key in ("\n", "i", "r"):
                         run.reset_mock()

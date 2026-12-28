@@ -10,7 +10,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
 親が実行してよいのは次だけ。
 
 - `meme-workflow` のコマンド(project、context、worker、session handoff、doctor など。skills install は除く)
-- worktree の用意と始末: `git worktree add`、取り込みの `git merge --ff-only`、`git worktree remove`、`git branch -d`
+- worktree の用意と始末: `git worktree add`、取り込みの `git merge --ff-only`、片付けの `meme-workflow worktree clean`
 - Note の記入(Edit と、そのための Read)
 
 それ以外は担当に渡す: ファイルを開く・探す、git diff / log / status、テスト、集計のスクリプト、push、PR の作成と merge、skills install など。
@@ -102,14 +102,22 @@ Task の有無を問わず、新規・既存 PR とも次の順で進める。�
    ```
 
 2. edit の担当を、その worktree を `--cwd` にして動かす。実装中の変更を調べる read-only / inspect も、同じ worktree で動かす。
-3. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が報告を Note と照らす。ローカルだけで取り込む場合は本体で `git merge --ff-only 名前`。
-4. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push 以降はその worktree の edit の担当に続けて頼む。PR はローカルで先に取り込まず「PR マージ前の確認」に従い、マージ後の同期まで worktree を残す。
-5. 取り込んだら `git worktree remove` と `git branch -d` で片付ける。拒まれたら、強制せずユーザに伝える。
+3. edit の担当の `worker result` には、同じリポジトリのほかの worktree との重なり(`conflicts`)が付く。空なら何もしない。
+   - `conflict`: コミット済みの内容どうしがマージで衝突する。`conflict_files` と、両側の担当(`a_workers` / `b_workers`)を見て、先に取り込む側を決め、後の側の担当に、先の側を取り込んだ後の本体に rebase して衝突を直すよう頼む。
+   - `overlap`: 同じファイルを変えている。`uncommitted_files` が空なら、マージは通る(同じファイルの別の場所)。空でなければ、コミットした後に衝突するか分かる。どちらも担当は止めない。
+   - `unknown`、または `conflicts` が null: 判定できない。取り込む前に `meme-workflow conflicts --cwd worktree --json` で確かめ直す。
+   - `same` / `included`: 同じ変更しかない(確かめるために本体などで同じ版を出しているときなど)。何もしない。
+   - ユーザは、管理画面の Project の中の `worktrees` の行で、同じ判定と片付けの事前判定を見られる。
+4. 取り込みは1件ずつ。担当が worktree で本体のブランチに rebase してテスト全体を1回通し、結果を報告する → 親が報告を Note と照らし、`meme-workflow conflicts --cwd worktree --json` で、まだ衝突が残っていないかを確かめる → ローカルだけで取り込む場合は本体で `git merge --ff-only 名前`。
+5. commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。push 以降は、片付ける前に、その worktree の edit の担当に続けて頼む。PR はローカルで先に取り込まず「PR マージ前の確認」に従い、マージ後の同期まで worktree を残す。
+6. 取り込んだら `meme-workflow worktree clean worktree --dry-run --json` で片付けられるかを見て、`meme-workflow worktree clean worktree --json` で片付ける。worktree とブランチを、安全なときだけ消す。`removed` が false なら、`reasons` の理由で残している。強制せず、理由に従う(担当の作業が残っていれば担当に、利用者のファイルやプロセスならユーザに伝える)。直ったら同じコマンドで確かめ直す。
 
 ## server
 
 server(裏で動かしておく開発サーバーなど)の起動・停止・再起動は `meme-workflow server …` で行い、tmux を直接操作しない。
 対象は `meme-workflow server list --json` の名前(`Project/名前`)で指定する。出力は `meme-workflow server logs Project/名前` で読む。
+server の URL で動作を確かめる担当には、確かめる前に `meme-workflow server check begin Project/名前 --json`、終えたら `meme-workflow server check end CHECK_ID --json` を実行させ、`verdict` を報告に入れさせる。`same` でなければ(`changed` / `unknown`)、確かめている間に server が止まったか入れ替わったので、確かめ直させる。
+確かめている間は、ほかの人の stop / restart / remove は `in_use` で断られる。待つか、`message` にある確かめている人(担当)が終わってからやり直す。
 
 ## 引き継ぎ
 

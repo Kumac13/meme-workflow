@@ -1814,7 +1814,9 @@ class HandoffKeysTest(Base):
         _, group, cwd, command = self.opened()[0]
         self.assertEqual((group, cwd), ("hr", self.root))         # cwd が分からなければ Project の root
         self.assertIn("Note は無い", command)
-        self.assertNotIn("task", command)
+        # 引き継ぎの文に Task 番号の添え書き(`(task: #N, …)`)が付かない。起動の行にあるガイドのパスなどには左右されない
+        self.assertNotIn("task:", command)
+        self.assertNotRegex(command, r"#\d")
 
     def test_fork_keeps_the_project_of_an_overridden_session(self):
         # 元のセッションは、Project の外の cwd で動き、Note の project: で hr に入っている

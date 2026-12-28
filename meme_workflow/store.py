@@ -68,6 +68,7 @@ def connect():
     workers.migrate(db)
     db.execute(handoffs.SCHEMA)      # 前の版が作った DB にも、この表だけを足す
     db.execute(servers.SCHEMA)
+    db.execute(servers.CHECKS)
     return db
 
 

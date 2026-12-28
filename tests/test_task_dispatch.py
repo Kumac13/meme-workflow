@@ -142,7 +142,8 @@ class TaskDispatch(unittest.TestCase):
                                        "場所・開き方・head SHA・確認箇所と操作・期待動作・実測結果・未確認点",
                                        "準備できない場合は理由", "本人の動作確認結果", "本人の明示承認", "別途マージ",
                                        "実行直前に PR を再取得", "URL・head SHA・head/base・取り込み先",
-                                       "マージせず停止", "親に再確認"):
+                                       "`gh pr merge URL --match-head-commit 承認済みSHA`", "`--auto`",
+                                       "固定を外して再試行せず", "マージせず停止", "親に再確認"):
                             self.assertIn(phrase, instructions)
 
     def test_no_grandchildren(self):

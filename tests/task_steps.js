@@ -73,6 +73,34 @@ async function test() {
     await assert.rejects(run("finish", evidence))
     assert.ok(!calls.includes("close_task"))
   }
+  // Another PR blocks closing however its link is written, until the parent excludes it.
+  const third = "https://github.com/demo/project/pull/43"
+  for (const link of [third, third + "/files", third + "/changes", third + "/", third + "#issuecomment-1",
+                      third + "?w=1", third + ".diff", third.replace("https", "http")]) {
+    urlLinks.push({issueId:id, url:link})
+    await assert.rejects(run("finish", finish), /外部リンク/, link)
+    assert.ok(!calls.includes("close_task"))
+    assert.equal((await run("finish", {...finish, excluded:[link]})).after, "done")
+    task.status = "next"
+    urlLinks.pop()
+  }
+  // The same PR is neither linked twice nor missing when its link has a suffix or another case.
+  const plain = urlLinks.pop()
+  for (const link of [url + "/files", url + "/changes", url + "/", url + "#issuecomment-1",
+                      url.replace("demo", "Demo")]) {
+    urlLinks.push({issueId:id, url:link})
+    const found = await run("link")
+    assert.equal(found.confirmed, true)
+    assert.equal(found.link.url, link)
+    assert.deepEqual(calls, ["get_task", "list_url_links", "list_url_links"])
+    assert.equal((await run("finish", finish)).after, "done")
+    task.status = "next"
+    urlLinks.pop()
+  }
+  urlLinks.push({issueId:id, url:url + "0"}) // pull/420 is not pull/42
+  await assert.rejects(run("finish", finish))
+  urlLinks.pop()
+  urlLinks.push(plain)
   const closed = await run("finish", {...finish, prs:[second, first]})
   assert.equal(closed.after, "done")
   assert.equal(closed.prs.length, 2)

@@ -100,7 +100,9 @@ def codex_parent():
     start, end = marker + b" sha256=", marker + b":end -->"
     guide = (PACKAGE / "codex_parent.md").read_bytes()
     block = start + digest(guide).encode() + b" -->\n" + guide + end
-    if (any(p.is_symlink() for p in (home, *home.parents, path, override))
+    # Linked parents such as /tmp or /home are fine unless broken; mkdir would fail after skill writes.
+    if (any(p.is_symlink() for p in (home, path, override))
+            or any(p.is_symlink() and not p.exists() for p in home.parents)
             or (home.exists() and not home.is_dir())
             or (path.exists() and not path.is_file())
             or (override.exists() and (not override.is_file() or override.read_bytes().strip()))):

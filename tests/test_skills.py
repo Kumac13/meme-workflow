@@ -53,8 +53,8 @@ class SkillsTests(unittest.TestCase):
         result = self.cli("get", "operations", "--reference", "../README", "--json", code=2)
         self.assertFalse(json.loads(result)["ok"])
 
-    def install(self, *args, code=0):
-        return json.loads(self.cli("install", "--agent", "both", "--json", *args, code=code))
+    def install(self, *args, code=0, **env):
+        return json.loads(self.cli("install", "--agent", "both", "--json", *args, code=code, **env))
 
     def test_managed_upgrade_and_user_edit(self):
         self.install("--dry-run")
@@ -138,6 +138,30 @@ class SkillsTests(unittest.TestCase):
             self.assertEqual(self.install("--codex-parent", code=1)["error"]["code"], "conflict")
             self.assertEqual(target.read_bytes(), changed)
 
+    def test_codex_parent_below_a_symlink(self):
+        (self.home / "var").mkdir()
+        link = self.home / "link"
+        link.symlink_to(self.home / "var", target_is_directory=True)
+        home = link / "deep/codex"
+        self.install("--codex-parent", "--dry-run", CODEX_HOME=str(home))
+        self.install("--codex-parent", CODEX_HOME=str(home))
+        self.assertIn("meme-workflow:codex-parent", (self.home / "var/deep/codex/AGENTS.md").read_text())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(self.target.is_file())
+        self.install("--codex-parent", CODEX_HOME=str(home))
+
+    def test_codex_parent_rejects_linked_folder_and_broken_parent(self):
+        (self.home / "real").mkdir()
+        folder = self.home / "codex"
+        folder.symlink_to(self.home / "real", target_is_directory=True)
+        broken = self.home / "broken"
+        broken.symlink_to(self.home / "missing")
+        for home in (folder, broken / "codex"):
+            error = self.install("--codex-parent", code=1, CODEX_HOME=str(home))["error"]
+            self.assertEqual(error["code"], "conflict")
+        self.assertEqual(list((self.home / "real").iterdir()), [])
+        self.assertFalse(self.skills.exists())
+
     def test_installed_parent_entry_is_scoped(self):
         target = self.home / ".codex/AGENTS.md"
         self.install()
@@ -178,7 +202,8 @@ class SkillsTests(unittest.TestCase):
                            "本人が使う入口", "無関係な設定や並行中の環境を変更しない", "準備できない",
                            "試せる場所", "開き方", "確認箇所と操作", "期待動作", "実測結果", "未確認点",
                            "差し戻し", "更新版", "再提示", "動作確認だけ",
-                           "質問ツール", "なければ会話", "一問ずつ", "返答なし", "曖昧", "レビュー", "テスト成功"):
+                           "質問ツール", "なければ会話", "一問ずつ", "返答なし", "曖昧", "レビュー", "テスト成功",
+                           "`gh pr merge URL --match-head-commit 承認済みSHA`", "`--auto`", "固定を外して再試行せず"):
                 self.assertIn(phrase, section)
             steps = ("外部リンク", "作業版", "試せる場所", "質問ツール", "本人の動作確認の結果を待つ",
                      "マージしてよいですか", "明示承認後", "直前")

@@ -47,7 +47,7 @@ meme-workflow skills install --agent both --codex-parent --dry-run
 meme-workflow skills install --agent both --codex-parent
 ```
 
-[Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、シンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。同名の skill が複数見えても CLI の同梱手順を読む。
+[Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、Codex フォルダか両ファイルのシンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。同名の skill が複数見えても CLI の同梱手順を読む。
 
 導入後に始める新しいセッションで有効になる。管理画面の p・n、通常の CLI 起動、Desktop に共通。開いている会話には注入しない。そのまま続ける場合は親に「最初に `meme-workflow skills get orchestration --current-project` を読んで進めて」と伝える。登録外の場所や担当ではこのコマンドは空を返す。雑談や会話だけで答えられる質問では呼ばない。projects.json が壊れていればエラーで知らせる。登録済みの場所で空なら projects.json と作業ディレクトリ、コマンドが見つからなければ親から見える PATH を確認する。
 
@@ -112,7 +112,7 @@ Task の有無を問わず、PR 作成とマージは別の依頼にする。新
 
 本人がその版で期待どおりの動作を確認した後だけ、親は PR の URL、head ブランチと完全な SHA、取り込み先のリポジトリとブランチ、変更点、検証結果、未確認・残件を簡潔に示し、マージしてよいかを尋ねる。動作確認とマージ可否は質問ツール（なければ会話）で PR ごとに一問ずつ尋ねる。
 
-親は本人の明示承認を待つ。動作確認だけ、返答なし、曖昧な返答、別の PR や版への承認、作成やレビューの依頼、テスト成功だけではマージを委任しない。承認後、親が両方の回答と承認対象を明記して子に別途マージを依頼する。子は直前に PR を再取得し、動作確認・承認・依頼の URL・head・取り込み先と一致するか確認する。変更や不明点があれば停止し、更新版では動作確認からやり直す。
+親は本人の明示承認を待つ。動作確認だけ、返答なし、曖昧な返答、別の PR や版への承認、作成やレビューの依頼、テスト成功だけではマージを委任しない。承認後、親が両方の回答と承認対象を明記して子に別途マージを依頼する。子は直前に PR を再取得し、動作確認・承認・依頼の URL・head・取り込み先と一致するか確認する。マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止する。変更や不明点があれば停止し、更新版では動作確認からやり直す。
 
 この確認は親と子の手順で、CLI は本人の回答を判定しない。両製品の edit Worker には確認手順を自動で前置きする。
 

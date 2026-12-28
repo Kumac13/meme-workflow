@@ -4,7 +4,7 @@
 
 - まず `get_task({id})` の task.id、type、isDeleted、status、件名、本文を依頼と照合。番号だけなら `list_task_comments({taskId:id})` も確認し、本人の依頼と訂正、残件を親に返す。対象・目的が不明、別番号、削除済み、canceled、権限や MCP 不足なら書かず親に返す。done を next に戻さない。
 - start (実装前・再開時) は next でなければ `update_task({id,status:"next"})`。既に next でも再度 `get_task({id})` し、同じ Task の next を確認するまで実装に進めない。edit を開始・再開・追加依頼するたびに読み直す。
-- link (新規・既存 PR) は親の指定した完全な URL と対象リポジトリ・head/base を PR の事実と照合。`list_url_links({issueId:id})` の urlLinks で登録先と URL を照合し、未登録のときだけ `create_url_link({issueId:id,url,title:"PR #42"})` (42 は実際の PR 番号)。もう一度一覧を読み、登録先・URL・表示名を返す。既存リンクは改名しない。リンクだけの依頼で状態は変更しない。
+- link (新規・既存 PR) は親の指定した完全な URL と対象リポジトリ・head/base を PR の事実と照合。`list_url_links({issueId:id})` の urlLinks で登録先と URL を照合し(`/files`、`/changes`、末尾の `/`、`#…` などが付いた URL も同じ PR とみなす)、未登録のときだけ `create_url_link({issueId:id,url,title:"PR #42"})` (42 は実際の PR 番号)。もう一度一覧を読み、登録先・URL・表示名を返す。既存リンクは改名しない。リンクだけの依頼で状態は変更しない。
 - finish は親が全対象の merge と、その後の反映・配布・検証など依頼に含まれる全作業の完了を確認した後だけ。親から対象 PR 一覧を受け取り、自分で GitHub から全件を再取得する。完全な URL、検証済み head SHA、head/base ブランチ、MERGED と merge 日時を一件ずつ照合し、同じ Task の外部リンクも全件確認する。空・重複・不足・不一致や、対象か未判定のリンクがあれば親に戻す。Task を再読し、新たな指摘や未達があれば止める。すべて揃い next なら Task ごとに一度だけ `close_task({id})`、続く `get_task({id})` で done を確認する。既に done なら再度閉じない。ローカル取り込み、PR 作成、CLOSED、部分 merge、子の終了だけでは閉じない。
 - 失敗・応答途絶時も再読を先に行い、未確認の書き込みを繰り返さない。前後の番号・状態、操作か省略理由、再読値、PR と merge の証拠、失敗と残件を親へ返す。次の段階は親から別に受け取る。
 
@@ -14,7 +14,7 @@ functions.exec では次の関数を使える。call は利用できる同じ me
 contextId、id、phase は親の指定値、task は冒頭で照合した get_task の task。link の url は対象 PR の URL。finish では次を渡す。確認できない値を補わない。
 
 - targets は親が渡した対象全件の配列。各要素は `{url,headRefOid,headRefName,baseRefName}`。headRefOid は検証済みコミットの完全な SHA。本人の依頼・話題で管理した一覧から抜けがないことを確かめる。
-- prs は子が各 URL について取得した結果の配列。例えば `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state,mergedAt` の結果を集める。リンクに別件の PR があれば親に対象外の根拠を確認し、その URL だけを excluded に渡す。
+- prs は子が各 URL について取得した結果の配列。例えば `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state,mergedAt` の結果を集める。リンクに別件の PR があれば親に対象外の根拠を確認し、その URL だけを excluded に渡す。対象にも除外にもない PR らしいリンクが残れば例外で止まるので、親に返す。
 - allComplete は反映など merge 後の依頼を含めて親が判断した全作業の完了。
 
 ```js
@@ -46,6 +46,8 @@ async function taskStep(call, {contextId, id, phase, task, url, allComplete, tar
       verify("update_task", {id, status:"next"}, next)
   }
   const prUrl = /^https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/([1-9]\d*)$/
+  // 後ろに /files などが付いても同じ PR として比べる。揃えられない URL はそのまま返す。
+  const prKey = u => (/^https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/[1-9]\d*(?=[/?#]|$)/i.exec(u)?.[0] ?? u).toLowerCase()
   const links = async () => {
     const {urlLinks} = await call("list_url_links", {issueId:id})
     if (!Array.isArray(urlLinks) || urlLinks.some(l => l.issueId !== id || !l.url))
@@ -56,7 +58,7 @@ async function taskStep(call, {contextId, id, phase, task, url, allComplete, tar
     const number = prUrl.exec(url)?.[1]
     if (!number) throw Error("対象 PR が不明")
     const find = async () => {
-      evidence.link = (await links()).find(l => l.url === url)
+      evidence.link = (await links()).find(l => prKey(l.url) === prKey(url))
       return evidence.link
     }
     if (await find()) return {confirmed: !!(await find()), ...evidence}
@@ -65,21 +67,21 @@ async function taskStep(call, {contextId, id, phase, task, url, allComplete, tar
   }
   if (phase !== "finish" || allComplete !== true || !Array.isArray(targets) || !targets.length ||
       !Array.isArray(prs) || prs.length !== targets.length) throw Error("完了条件が不足")
-  const expected = new Set()
+  const expected = new Set(), others = new Set(excluded.map(prKey))
   for (const target of targets) {
     const {url, headRefOid, headRefName, baseRefName} = target
     const actual = prs.find(p => p.url === url)
-    if (!prUrl.test(url) || expected.has(url) || excluded.includes(url) ||
+    if (!prUrl.test(url) || expected.has(prKey(url)) || others.has(prKey(url)) ||
         !/^[a-f0-9]{40}$/.test(headRefOid) || !headRefName?.trim() || !baseRefName?.trim() ||
         actual?.headRefOid !== headRefOid || actual.headRefName !== headRefName ||
         actual.baseRefName !== baseRefName || actual.state !== "MERGED" ||
         typeof actual.mergedAt !== "string" || !Number.isFinite(Date.parse(actual.mergedAt)))
       throw Error("対象 PR の版・ブランチ・merge を再確認")
-    expected.add(url)
+    expected.add(prKey(url))
   }
-  const registered = (await links()).map(l => l.url)
-  if (targets.some(t => !registered.includes(t.url)) ||
-      registered.some(u => prUrl.test(u) && !expected.has(u) && !excluded.includes(u)))
+  const registered = (await links()).map(l => prKey(l.url))
+  if ([...expected].some(u => !registered.includes(u)) ||
+      registered.some(u => /\/pull\/\d/.test(u) && !expected.has(u) && !others.has(u)))
     throw Error("対象 PR 一覧と外部リンクを再確認")
   evidence.prs = prs
   if (before === "done") return {confirmed: (await read()) === "done", ...evidence}

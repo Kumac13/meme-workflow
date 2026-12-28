@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import test_original_tui
 import test_wake
-from meme_workflow import cli, codex_threads, data, journal, notice, sessions, store, tui, wake, workers
+from meme_workflow import cli, codex_threads, data, journal, notice, sessions, store, tui, wake
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 CLAUDE = CLI[:14] + "4" + CLI[15:]      # Claude Code の ID は、UUID の版が 4
@@ -503,7 +503,7 @@ class Codex(Case):
             self.launch.assert_called_once_with("main", str(self.main / "src"),
                                                 "codex resume %s -c '%s' --add-dir '%s'" % (
                                                     CLI, TITLE, self.home / "shared repo"), "Codex")
-            ensure.assert_called_once_with(CLI)             # 閉じている間に終わった担当の分
+            ensure.assert_not_called()                      # 起こさない。閉じている間に終わった分は、次の発言のときに hook が渡す
             self.pane(CLI + " | Ready")
             self.assertIn("Only ended sessions can be resumed", self.press("r"))
         self.launch.assert_called_once()
@@ -1278,7 +1278,7 @@ class Parent(test_wake.Case):
         again = sessions.open_parent(self.db, "demo", provider="codex")
         self.assertIn("codex resume %s -c " % CLI, self.opened[-1][2])
         self.assertEqual((again["id"], again["provider_id"], self.state()[:2]), (parent["id"], CLI, ("starting", CLI)))
-        wake.ensure.assert_called_with(CLI)                             # 閉じている間に動いていた担当の分
+        wake.ensure.assert_not_called()                                 # 起こさない。次の発言のときに hook が渡す
         self.shown(APP)                                                 # 中で別の会話に移った
         self.assertEqual(self.state()[:2], ("idle", APP))
 
@@ -1308,101 +1308,59 @@ class Parent(test_wake.Case):
 
 
 class Notice(test_wake.Case):
-    """担当の知らせ。発言を待っている Codex の親には codex queue で渡し、作業中の親には送らない。"""
+    """担当の知らせ。Codex の親は起こさず、次の発言のときに hook が1回だけ渡す。"""
 
     def setUp(self):
         super().setUp()
         self.sid = CLI
-        self.codex = self.home / "codex"
-        (self.codex / "thread-writer-locks").mkdir(parents=True)
-        (self.codex / "thread-writer-locks" / (CLI + ".lock")).touch()
-        (self.codex / "rollout.jsonl").write_text("")
-        with closing(sqlite3.connect(self.codex / "state_5.sqlite")) as db, db:
-            db.execute("CREATE TABLE threads(id TEXT, rollout_path TEXT)")
-            db.execute("INSERT INTO threads VALUES(?,?)", (CLI, str(self.codex / "rollout.jsonl")))
-        with closing(sqlite3.connect(self.codex / "thread_history_1.sqlite")) as db, db:
-            db.execute("CREATE TABLE thread_turns(thread_id TEXT, rollout_ordinal INTEGER, status TEXT, started_at INTEGER, "
-                       "completed_at INTEGER)")
+        (self.home / "codex").mkdir()
+        with closing(sqlite3.connect(self.home / "codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT)")
+            db.execute("INSERT INTO threads VALUES(?)", (CLI,))
         (self.home / "bin").mkdir()
-        self.fake()
-        self.open = {CLI}
-        patches = (patch.object(codex_threads, "opened", side_effect=lambda ids: ids & self.open), patch.object(wake, "POLL", 0.05),
-                   patch.object(wake, "GONE", 0.3), patch.object(wake, "SETTLE", 0))
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
-        self.db = self.connect()
-
-    def fake(self, code=0):
         for name in ("codex", "tmux"):
             fake = self.home / "bin" / name
-            fake.write_text('#!/bin/sh\nprintf "%%s\\n" "%s $CODEX_HOME $*" >> "%s/calls"\nexit %d\n' % (name, self.home, code))
+            fake.write_text('#!/bin/sh\necho "%s $@" >> "%s/calls"\n' % (name, self.home))
             fake.chmod(0o700)
+        self.db = self.connect()
 
-    def turn(self, status):
-        with closing(sqlite3.connect(self.codex / "thread_history_1.sqlite")) as db, db:
-            db.execute("DELETE FROM thread_turns")
-            db.execute("INSERT INTO thread_turns VALUES(?,0,?,1,2)", (CLI, status))
+    def prompt(self, text="つづき"):
+        """Codex でユーザが発言したときに、hook が渡した知らせの行。"""
+        out = subprocess.run([sys.executable, "-I", str(test_wake.ROOT / "hooks/note-sync.py")], capture_output=True, text=True, input=json.dumps(
+            dict(session_id=CLI, turn_id="t", prompt=text, cwd=str(self.root), hook_event_name="UserPromptSubmit"))).stdout
+        return [line for line in out.splitlines() if line.startswith("[meme-workflow] 担当")]
 
-    def calls(self):
-        path = self.home / "calls"
-        return path.read_text() if path.exists() else ""
+    def test_parent_is_not_started(self):
+        """終わっても、質問で止まっても、Codex は何も起動しない。保存した分を、次の発言で1回だけ渡す。"""
+        states = ("succeeded", "waiting_input", "failed", "cancelled", "interrupted")
+        dids = {state: self.dispatch(self.db, state) for state in states}
+        with patch.object(wake.subprocess, "Popen") as start:
+            wake.ensure(CLI)
+            start.assert_not_called()
+            wake.ensure(self.dispatch(self.db, sid=CLAUDE) and CLAUDE)      # Claude Code の親には、これまでどおり知らせる
+            start.assert_called_once()
+        with patch.object(wake, "POLL", 0.05), patch.object(wake, "GONE", 0.3):
+            wake.watch(CLI)                                                 # 前の版が起動したものが残っていても送らない
+        self.assertFalse((self.home / "calls").exists())
+        self.assertEqual([self.notified(self.db, did) for did in dids.values()], [None] * len(states))
+        self.assertEqual(self.prompt(), [notice.message("題", state, did) for state, did in dids.items()])
+        self.assertEqual({self.notified(self.db, did) for did in dids.values()}, {"hook"})
+        self.assertEqual(self.prompt(), [])
+        self.assertFalse((self.home / "calls").exists())
 
-    def hook(self, prompt="つづき"):
-        return subprocess.run([sys.executable, "-I", str(test_wake.ROOT / "hooks/note-sync.py")], capture_output=True, text=True, input=json.dumps(
-            dict(session_id=CLI, turn_id="t", prompt=prompt, cwd=str(self.root), hook_event_name="UserPromptSubmit"))).stdout
+    def test_what_the_parent_read_is_not_repeated(self):
+        for action, options in (("wait", ("--timeout", "5")), ("result", ())):
+            did = self.dispatch(self.db)
+            subprocess.run([sys.executable, "-m", "meme_workflow", "worker", action, did, *options, "--json"], capture_output=True, check=True,
+                           cwd=test_wake.ROOT, env=dict(os.environ, CODEX_SESSION_ID=CLI))
+            self.assertEqual((self.notified(self.db, did), self.prompt()), ("read", []), action)
 
-    def test_idle_parent_is_told_once(self):
-        self.turn("completed")
-        dids = [self.dispatch(self.db), self.dispatch(self.db, "waiting_input")]
-        wake.watch(CLI)
-        sent = self.calls()
-        self.assertEqual(sent.count(" queue "), 1)                       # 1通にまとめる
-        self.assertTrue(sent.startswith("codex %s queue --thread %s --message [meme-workflow] 担当「" % (self.codex, CLI)), sent)
-        for did in dids:
-            self.assertIn("meme-workflow worker result " + did, sent)
-            self.assertEqual(self.notified(self.db, did), "sent")
-        self.assertNotIn("[meme-workflow]", self.hook())                # 渡したものは、次の発言で重ねて渡さない
-        wake.watch(CLI)
-        self.assertEqual(self.calls(), sent)
-
-    def test_busy_or_closed_parent_is_told_by_the_hook(self):
-        for state in ("busy", "closed"):
-            with self.subTest(state):
-                self.turn("inProgress" if state == "busy" else "completed")
-                self.open = {CLI} if state == "busy" else set()
-                did = self.dispatch(self.db)
-                with patch.object(wake, "LIMIT", 0.5):
-                    wake.watch(CLI)
-                self.assertEqual((self.calls(), self.notified(self.db, did)), ("", None))
-                self.assertEqual(self.hook().count("worker result " + did), 1)
-                self.assertNotIn(did, self.hook())
-                self.assertEqual(self.notified(self.db, did), "hook")
-
-    def test_what_the_parent_waited_for_is_not_repeated(self):
-        self.turn("inProgress")                                         # worker wait で待つ間、ターンは続いている
+    def test_left_by_the_version_that_used_codex_queue(self):
+        """codex queue で送りかけたまま残ったものも、失わずに渡す。"""
         did = self.dispatch(self.db)
-        with patch.dict(os.environ, CODEX_SESSION_ID=CLI):
-            workers.handle(argparse.Namespace(command="worker", action="wait", dispatch_id=did, timeout=1.0, parent_session=None))
-        self.turn("completed")
-        wake.watch(CLI)
-        self.assertEqual(self.calls(), "")
-        self.assertNotIn(did, self.hook())
-
-    def test_version_without_queue(self):
-        self.fake(code=2)
-        self.turn("completed")
-        did = self.dispatch(self.db)
-        wake.watch(CLI)
-        self.assertEqual((self.calls().count(" queue "), self.notified(self.db, did)), (notice.SENDS, notice.lost(notice.SENDS)))
-        self.assertIn("worker result " + did, self.hook())
-
-    def test_watcher_starts_for_both(self):
-        for sid in (CLI, CLAUDE):
-            self.dispatch(self.db, sid=sid)
-            with patch.object(wake.subprocess, "Popen") as start:
-                wake.ensure(sid)
-                start.assert_called_once()
+        self.db.execute("UPDATE dispatches SET notified='posted:1:0:codex queue' WHERE id=?", (did,))
+        self.assertEqual(len(self.prompt()), 1)
+        self.assertEqual(self.prompt(), [])
 
     def test_wait_returns_every_end(self):
         for state in ("succeeded", "waiting_input", "failed", "cancelled", "interrupted"):

@@ -60,17 +60,6 @@ def in_pane(pane: str) -> str:
     return full_id(found[0]) if found else ""
 
 
-def turn_state(sid: str) -> str:
-    """誰かが開いている会話の、いまの状態(busy / idle)。閉じていれば空。開いているかは、最大 LOOK_EVERY 秒前の答え。"""
-    if not locked(sid) or not opened({sid}):
-        return ""
-    try:
-        turn = read_turns([sid]).get(sid)
-    except (OSError, sqlite3.Error):
-        return "busy"               # 分からない間は、話しかけない
-    return "busy" if turn is not None and turn[0] == "inProgress" else "idle"
-
-
 def full_id(prefix: str) -> str:
     """題に出る先頭だけの ID から、会話の ID。最初の発言の前は、Codex が会話ごとに作るロックの名前から取る。決まらなければ空。"""
     if len(prefix) == 36:

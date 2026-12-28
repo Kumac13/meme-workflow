@@ -242,7 +242,7 @@ def pending_notices(payload: dict, sid: str) -> None:
     from meme_workflow import notice
     db = sqlite3.connect(str(path), isolation_level=None, timeout=0.3)
     try:
-        text = notice.take(db, sid, str(payload.get("prompt") or ""), notice.QUEUE if from_codex(payload)
+        text = notice.take(db, sid, str(payload.get("prompt") or ""), "" if from_codex(payload)
                            else os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") or "")
     finally:
         db.close()

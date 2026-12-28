@@ -14,8 +14,7 @@ import sys
 import tempfile
 import unittest
 
-# asdf の shim は利用者の PATH が無いと動かないので、実体を使う
-NODE = shutil.which("node", path=":".join(p for p in os.environ.get("PATH", "").split(":") if not p.endswith("shims")))
+NODE = shutil.which("node")
 
 
 class SkillsTests(unittest.TestCase):
@@ -259,5 +258,7 @@ class SkillsTests(unittest.TestCase):
         guide = self.cli("get", "orchestration", "--reference", "task")
         logic = guide.split("```js\n")[1].split("```")[0]
         checks = Path(__file__).with_name("task_steps.js").read_text()
-        subprocess.run([NODE, "-"], input=logic + checks, text=True, check=True, cwd=self.home, timeout=10,
+        # PATH を渡さなくても動くよう、node 自身に実体の場所を聞く
+        node = subprocess.run([NODE, "-p", "process.execPath"], capture_output=True, text=True, check=True, timeout=10).stdout.strip()
+        subprocess.run([node, "-"], input=logic + checks, text=True, check=True, cwd=self.home, timeout=10,
                        env=dict(HOME=str(self.home), PATH="/usr/bin:/bin"))

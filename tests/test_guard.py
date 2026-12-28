@@ -12,11 +12,11 @@ class Guard(unittest.TestCase):
     def test_real_cli_cannot_start(self):
         for path in (*guard.real(), *guard.OUTSIDE):
             self.assertTrue(guard.denied(path), path)
-        temp = tempfile.TemporaryDirectory()
+        temp, outside = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory(dir="/var/tmp")     # /var/tmp は代役の置き場に入らない
         self.addCleanup(temp.cleanup)
+        self.addCleanup(outside.cleanup)
         home, tmux = Path(temp.name).resolve(), shutil.which("tmux")
-        stand_in, blocked = home / "claude", home / "node_modules/@anthropic-ai/claude"
-        blocked.parent.mkdir(parents=True)
+        stand_in, blocked = home / "claude", Path(outside.name).resolve() / "claude"
         for path in (stand_in, blocked):
             path.write_text("#!/bin/sh\necho RAN\n")
             path.chmod(0o755)

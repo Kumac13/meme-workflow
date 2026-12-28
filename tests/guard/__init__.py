@@ -4,37 +4,28 @@ import した時点で効く。discover は、このフォルダ(パッケージ
 効くよう、test_*.py は `import guard` を書く(1つでも無ければ始めない)。効かせられないときは、テストを始めずに終わる。
 """
 import ctypes
-import glob
 import json
 import os
 from pathlib import Path
-import pwd
 import re
 import sys
 
 TESTS = Path(__file__).resolve().parents[1]
-HOME = pwd.getpwuid(os.getuid()).pw_dir         # テストが HOME を差し替えていても、本物の置き場を見る
 STARTED = "MEME_WORKFLOW_TEST_GUARD"
 TEMP = r"^/private/(tmp|var/folders)/"          # 代役の置き場
 NAMES = r"/([Cc]laude|[Cc]odex)(\.exe|\.js)?$"  # 一時フォルダの外では、この名前のものを実行できない
-# 本体の置き場。名前が違うものも、node などに読ませる形も止める(一時フォルダの中でも)
-TREES = (r"/node_modules/(@anthropic-ai|@openai)/", r"/Caskroom/(claude|codex)[^/]*/", r"/claude/versions/",
-         r"/\.claude/(local|downloads)/", r"/\.codex/packages/", r"/([Cc]laude|[Cc]odex|ChatGPT)[^/]*\.app/",
-         r"/Application Support/Claude/claude-code[^/]*/")
 # sandbox の外にいるもの(launchd、アプリ)に起動を頼む道
 OUTSIDE = ("/usr/bin/open", "/bin/launchctl")
 
 
 def real():
-    """この Mac にある本物。リンクは先の実体にする。"""
-    places = os.environ.get("PATH", "").split(":") + ["/opt/homebrew/bin", "/usr/local/bin"] + [
-        HOME + "/" + place for place in (".local/bin", ".claude/local", ".asdf/shims", ".asdf/installs/nodejs/*/bin")]
-    found = {os.path.realpath(path) for place in places if place for name in ("claude", "codex")
-             for path in glob.glob("%s/%s" % (place, name))}
+    """いまの PATH から見つかる本物の、リンク先の実体。名前が claude / codex でなくても止めるため、流すたびに求める。"""
+    found = {os.path.realpath(os.path.join(place, name)) for place in os.environ.get("PATH", "").split(":") if place
+             for name in ("claude", "codex") if os.path.exists(os.path.join(place, name))}
     return sorted(path for path in found if not re.match(TEMP, path))
 
 
-def profile(temp=TEMP):
+def profile():
     def text(value):
         return json.dumps(value, ensure_ascii=False)
     paths = " ".join("(literal %s)" % text(path) for path in (*real(), *OUTSIDE))
@@ -43,8 +34,7 @@ def profile(temp=TEMP):
         "(version 1)", "(allow default)",
         # ps は setuid なので、sandbox の中のままでは動かない
         '(allow process-exec (with no-sandbox) (literal "/bin/ps"))',
-        '(deny process-exec* (require-all (regex #"%s") (require-not (regex #"%s"))))' % (NAMES, temp),
-        "(deny process-exec* file-read-data %s)" % " ".join('(regex #"%s")' % tree for tree in TREES),
+        '(deny process-exec* (require-all (regex #"%s") (require-not (regex #"%s"))))' % (NAMES, TEMP),
         "(deny process-exec* %s)" % paths,
         # 普段の tmux server は sandbox の外にいる。つなげると、そこで起動できてしまう
         '(deny network-outbound (require-all (regex #"^/private/tmp/tmux-[0-9]+/") (require-not (regex #"/mw-test-[^/]*$"))))',

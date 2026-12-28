@@ -1,4 +1,5 @@
 """A single tmux pane owns exactly one dispatch and one subprocess group."""
+import contextlib
 import hashlib
 import json
 import os
@@ -139,7 +140,8 @@ def terminate(process):
 
 
 def execute(db, row, title, response, token, interrupted, screen):
-    with tempfile.TemporaryDirectory(prefix="meme-workflow-") as folder:      # MCP の接続の設定を置く
+    # Task の担当だけ、MCP の接続の設定を置くフォルダを作る
+    with (tempfile.TemporaryDirectory(prefix="meme-workflow-") if row["mode"] == "task" else contextlib.nullcontext()) as folder:
         return run(db, row, title, response, token, interrupted, screen, folder)
 
 
@@ -147,6 +149,7 @@ def run(db, row, title, response, token, interrupted, screen, folder):
     adapter = providers.ADAPTERS[row["provider"]]
     env = dict(os.environ, MEME_WORKFLOW_DISPATCH=row["id"], MEME_WORKFLOW_TOKEN=token)
     project = store.project_by_id(db, row["project_id"])
+    prefix = workers.command_prefix(project, row["provider"])
     prompt = preamble(row, title) + row["prompt"]
     if workers.check_directory(project, row["cwd"]) != (row["cwd"], row["checkout"]):
         response.error = "directory_changed"
@@ -155,8 +158,7 @@ def run(db, row, title, response, token, interrupted, screen, folder):
         response.error = "unsupported"
         return None
     connection, extra = adapter.connect(row["mode"], row["cwd"], folder)
-    args = (workers.command_prefix(project, row["provider"])
-            + adapter.command(row["mode"], row["model"], row["provider_id"], connection))
+    args = prefix + adapter.command(row["mode"], row["model"], row["provider_id"], connection)
     env.update(extra)
     with db:
         db.execute("BEGIN IMMEDIATE")

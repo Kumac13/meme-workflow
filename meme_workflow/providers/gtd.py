@@ -1,4 +1,4 @@
-"""The one MCP server a Task worker may use, and the tools it may call. Every other mode gets no MCP server."""
+"""The one MCP server a Task worker may use, and the tools it may call. Other modes do not use this."""
 SERVER = "meme-gtd"
 TOOLS = (
     # Task の照合、next、PR リンク、done と、それぞれの再読

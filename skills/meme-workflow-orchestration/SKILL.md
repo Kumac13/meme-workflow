@@ -15,7 +15,7 @@ description: 「調べて」「実装して」「直して」「確認して」�
 
 それ以外は担当に渡す: ファイルを開く・探す、git diff / log / status、テスト、集計のスクリプト、push、PR の作成と merge、skills install など。
 ユーザに、`p`、担当の起動、コマンド、キー操作、「担当に任せて」の一言を求めない。
-担当は `meme-workflow worker start` で起動し、続きは同じ担当に `worker send` で頼む。調査、実装、Task の操作は、下の `--mode` で分ける。担当であることと再委任の禁止は自動で前置きされる。Claude では opus などを使い、fable と astra は使わない。
+担当は `meme-workflow worker start` で起動し、続きは同じ担当に `worker send` で頼む。調査、実装、Task の操作は、下の `--mode` で分ける。依頼には「あなたは担当。再委任禁止」と明記する。Claude では opus などを使い、fable と astra は使わない。
 
 ## PR マージ前の確認
 
@@ -31,7 +31,7 @@ Task の有無を問わず、新規・既存 PR とも次の順で進める。�
 ## Task と着手・PR・完了の順序
 
 1. 実作業の前に、今回の依頼と訂正、該当する Note の task、`meme-workflow project current --json` の context_id や選んだ話題の `meme-workflow context show ID --json` の task を照合する。PR・Issue 番号や古い話題だけから推測しない。対象がなければ Task なしの話題で従来どおり進める。番号だけ、候補が複数、番号の食い違いなら、まず下の Task の担当に読み取りだけを頼み、本人の依頼と対象が決まるまで更新・実装しない。番号ごとに話題と完了条件を分ける。新しい話題は `context create --project NAME --title 題 --task N --json`。番号が違う・未設定の話題を流用しない。話題の作成で Task は作らない。新しい Task を作るのは本人が明示的に依頼したときだけ。
-2. 親は Task ごとの目的・全完了条件・残件・PR・次の段階を管理し、照合・操作・再読は Task の担当に任せる。`--mode task` で起動した担当だけが meme-gtd を使える。Task ごとに一人にし、次の段階も同じ担当に `worker send` で一つずつ頼む。親は MCP を呼ばない。親も `meme-workflow skills get orchestration --reference task` を読み、毎回次の文の各値を埋めて渡す。`--cwd` は Project のメインフォルダでよい。
+2. 親は Task ごとの目的・全完了条件・残件・PR・次の段階を管理し、照合・操作・再読は `--mode task` で起動した Task の担当に任せる。ほかの担当には頼まない。Task ごとに一人にし、次の段階も同じ担当に `worker send` で一つずつ頼む。親は MCP を呼ばない。親も `meme-workflow skills get orchestration --reference task` を読み、毎回次の文の各値を埋めて渡す。`--cwd` は Project のメインフォルダでよい。
 
    > 話題 ID【…】の Task #N の【読み取りのみ / start / link / finish の一つ】だけを依頼する。新しい Task を作るときは番号の代わりに create と、本人の依頼の言葉をそのまま書く。本人の目的・訂正【…】対象リポジトリと版【…】全完了条件と残件【…】対象 PR 全件の完全な URL・検証済み head SHA・head/base ブランチ【…】許可範囲【…】。指定段階だけを実行し、番号・前後の状態・再読結果の JSON と根拠・残件を返す。対象不一致や失敗なら止めて親に返す。
 

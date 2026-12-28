@@ -1,16 +1,15 @@
 """Codex exec. Parent exec options (notably --sandbox) precede resume."""
 import json
-import re
 
 from . import gtd
 
 HELP = ["exec", "--help"]
 RESUME = "resume"
-_COMMON = ["--json", "--model", "--sandbox", "--config", "--disable"]
+_COMMON = ["--json", "--model", "--sandbox", "--config"]
 REQUIRED = {
     "read-only": _COMMON + ["read-only", "--ignore-user-config", "--ignore-rules"],
     "edit": _COMMON + ["workspace-write"],
-    "task": _COMMON + ["--enable", "--ignore-user-config", "--ignore-rules"],
+    "task": _COMMON + ["--enable", "--disable", "--ignore-user-config", "--ignore-rules"],
 }
 # sandbox が作業ディレクトリの外(状態の DB)への書き込みを止めるので、結果は最終応答で返す。
 # inspect(コマンドは動かし、ファイルは変えない)に当たる sandbox は無いので対応しない
@@ -31,7 +30,7 @@ def parent_argv(session_id, model, extra_dirs):
     return args
 
 
-# ChatGPT の連携(apps)と plugins も MCP のツールを足すので、担当では使わない
+# ChatGPT の連携(apps)と plugins も MCP のツールを足すので、Task の担当でだけ止める。ほかの担当は Codex の設定のまま動かす
 _NO_PLUGINS = ["--disable", "apps", "--disable", "plugins"]
 # Task の担当は、ファイルを読むだけで、通信は PR の照会先だけ。proxy が無いと domains は効かず、
 # 手元の meme-gtd の API を直接呼べてしまう
@@ -58,13 +57,8 @@ def task_server(cwd):
 
 def connect(mode, cwd, folder):
     """MCP の接続に使う引数と環境変数。env とヘッダーの値は秘密を含みうるので、引数には出さない。"""
-    if mode == "read-only":                                    # --ignore-user-config で、登録した MCP も読まない
+    if mode != "task":
         return [], {}
-    if mode == "edit":                                         # 利用者の設定を読むので、登録した MCP を1つずつ止める
-        servers = _mcp(cwd, "list")
-        if not isinstance(servers, list) or not all(re.fullmatch(r"[\w-]+", s["name"]) for s in servers):
-            raise OSError("cannot list MCP servers")
-        return [a for s in servers for a in ("--config", "mcp_servers.%s.enabled=false" % s["name"])], {}
     server = task_server(cwd)
     if server is None:
         raise OSError("meme-gtd is not configured")
@@ -85,9 +79,9 @@ def connect(mode, cwd, folder):
 
 
 def command(mode, model, resume, connection=()):
-    args = ["codex", "exec", "--json", "--config", 'approval_policy="never"', *_NO_PLUGINS, *connection]
+    args = ["codex", "exec", "--json", "--config", 'approval_policy="never"']
     if mode == "task":
-        args.extend(["--ignore-user-config", "--ignore-rules", *_TASK_ACCESS])
+        args.extend([*_NO_PLUGINS, *connection, "--ignore-user-config", "--ignore-rules", *_TASK_ACCESS])
     elif mode == "read-only":
         args.extend(["--sandbox", "read-only", "--ignore-user-config", "--ignore-rules"])
     else:

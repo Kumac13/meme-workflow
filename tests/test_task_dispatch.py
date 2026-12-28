@@ -189,28 +189,32 @@ class TaskDispatch(unittest.TestCase):
                     self.assertNotIn("自分では操作", seen["text"])
                     self.assertNotIn("テストを流す", seen["text"])
 
-    def test_other_workers_get_no_mcp(self):
+    def test_other_workers_keep_their_arguments(self):
+        """制限するのは Task の担当だけ。ほかの担当の引数を変えるときは、本人の指示を確かめる。"""
         self.register("mail")
+        (self.home / "codex-mcp.json").write_text("broken")     # 登録した MCP を調べもしない
         plain = self.topic(None)
-        for provider, mode in (("claude", "read-only"), ("claude", "inspect"), ("claude", "edit"),
-                               ("codex", "read-only"), ("codex", "edit")):
-            with self.subTest(provider=provider, mode=mode):
-                seen = self.launched(self.reserve(provider + mode, context=plain, provider=provider, mode=mode))
-                argv = seen["argv"]
-                self.assertNotIn("GTD_KEY", seen["env"])
-                if provider == "claude":
-                    self.assertNotIn("--mcp-config", argv)
-                    self.assertEqual(argv[argv.index("--disallowedTools") + 1], "mcp__*")
-                    self.assertIn("--strict-mcp-config", argv)
-                    continue
-                self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "--disable"], ["apps", "plugins"])
-                stopped = [a for a in argv if a.startswith("mcp_servers.")]
-                self.assertEqual(stopped, [] if mode == "read-only" else
-                                 ["mcp_servers.meme-gtd.enabled=false", "mcp_servers.mail.enabled=false"])
-                self.assertEqual("--ignore-user-config" in argv, mode == "read-only")
-        (self.home / "codex-mcp.json").write_text("{}")         # 登録の一覧を読めなければ、開いたまま起動しない
-        with self.assertRaises(OSError):
-            self.capture(self.reserve("unreadable", context=plain))
+        claude = ["claude", "--print", "--verbose", "--output-format", "stream-json",
+                  "--strict-mcp-config", "--disallowedTools", "mcp__*"]
+        report = ["--permission-mode", "auto", "--allowedTools", "Bash(meme-workflow report *)", "Bash(meme-workflow ask *)"]
+        codex = ["codex", "exec", "--json", "--config", 'approval_policy="never"', "--sandbox"]
+        for provider, mode, expected in (
+                ("claude", "read-only", claude + ["--restricted", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"]),
+                ("claude", "inspect", claude + ["--tools", "Read,Glob,Grep,Bash", *report]),
+                ("claude", "edit", claude + ["--tools", "Read,Glob,Grep,Edit,Write,Bash", *report]),
+                ("codex", "read-only", codex + ["read-only", "--ignore-user-config", "--ignore-rules"]),
+                ("codex", "edit", codex + ["workspace-write"])):
+            tail, resume = (["-"], ["resume", "conversation"]) if provider == "codex" else ([], ["--resume", "conversation"])
+            model = ["--model", "opus"] if provider == "claude" else []
+            worker = None
+            for key, extra in (("start", []), ("again", resume)):
+                with self.subTest(provider=provider, mode=mode, key=key):
+                    row = self.reserve(provider + mode + key, worker=worker, context=plain, provider=provider, mode=mode)
+                    worker = row["worker_id"]
+                    seen = self.launched(row)
+                    self.assertEqual(seen["argv"], expected + model + extra + tail)
+                    self.assertEqual({k: v for k, v in seen["env"].items() if os.environ.get(k) != v},
+                                     dict(MEME_WORKFLOW_DISPATCH=row["id"], MEME_WORKFLOW_TOKEN="test"))
 
     def test_task_worker_needs_meme_gtd(self):
         for provider in ("claude", "codex"):

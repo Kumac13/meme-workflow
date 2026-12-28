@@ -120,7 +120,7 @@ Task の有無を問わず、PR 作成とマージは別の依頼にする。新
 
 親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら Task の担当が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
 
-Task を読み書きするのは、`--mode task` で起動した担当だけ。meme-gtd のほかの MCP は使えず、Task の削除もできない。ほかの担当は、meme-gtd も含めて MCP を使えない。
+Task の読み書きは、`--mode task` で起動した担当に頼む。この担当は meme-gtd のほかの MCP を使えず、Task の削除もできない。
 
 新しい Task は本人の明示依頼があるときだけ、親が Task の担当に頼んで作る。話題の作成で Task は作らない。
 
@@ -275,7 +275,8 @@ AI が人間の発言を整理した記録には元発言への参照を付け�
 | `edit` | 読む、Bash、ファイルの変更 | 上に Edit / Write を足す、`auto` | sandbox `workspace-write` |
 | `task` | meme-gtd の Task の確認・更新・作成、ファイルを読む、PR の確認 | `--restricted`、Read / Glob / Grep / Bash(`gh pr view` と報告だけ)、`dontAsk` | 読むだけ。通信は `api.github.com` だけ |
 
-MCP は、`task` の担当が meme-gtd の決まったツールを使えるだけで、ほかはどの担当も使えない。接続の設定は、製品に登録した `meme-gtd` を使う(Claude Code は `~/.claude.json`、Codex は `codex mcp get meme-gtd`)。登録が無ければ起動しない。使えるツールは [gtd.py](meme_workflow/providers/gtd.py) にある。Codex の担当では、ChatGPT の連携と plugins も使えない。
+`task` の担当が使える MCP は、meme-gtd の決まったツールだけ。接続の設定は、製品に登録した `meme-gtd` を使う(Claude Code は `~/.claude.json`、Codex は `codex mcp get meme-gtd`)。登録が無ければ起動しない。使えるツールは [gtd.py](meme_workflow/providers/gtd.py) にある。
+ほかの mode では、Claude Code の担当は MCP を使わない。Codex の担当は制限せず、`edit` は利用者の Codex の設定(登録した MCP、ChatGPT の連携、plugins)のまま、`read-only` は `config.toml` を読まずに動く。
 mode を強制できない環境では起動を拒否する。`auto` は Claude Code がコマンドを1つずつ判定する mode で、権限の確認を無効にするものではない。inspect は Edit / Write を持たないが、Bash からの書き込みを OS で止めるものではない。
 担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、道具の使い分け(Claude のみ)、テストの流し方(`inspect` と `edit` のみ)、質問と報告の返し方、報告に入れる証拠を付ける。保存する依頼の本文は元のまま。
 `edit` は、git の本体の checkout では起動を拒否する。worktree を作って `--cwd` に渡す(エラーにコマンドの形が出る)。前に本体で動かした edit の担当への `worker send` も同じ。git 管理外のフォルダでは、そのまま動く。`read-only` と `inspect` は本体でも動く。

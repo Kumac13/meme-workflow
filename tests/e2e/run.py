@@ -1,12 +1,12 @@
-"""e2e を同時に動かす。
+"""e2e を1本ずつ順番に動かす。
 
-    bash tests/e2e.sh                全部を同時に
-    bash tests/e2e.sh open launch    選んだものだけ
+    bash tests/e2e.sh                全部
+    bash tests/e2e.sh open edit      選んだものだけ
     bash tests/e2e.sh -v open        確認を1つずつ出す
     bash tests/e2e.sh --list         一覧
 
 流れは flows/ に1本1ファイルで置く。ファイル名が名前、先頭の docstring の1行目が一覧に出る説明、run(w) が中身。
-置くだけで集まる。1本ずつ独立していて、同時に動かせること。本物の tmux と画面を通さないと確かめられない流れだけを置き、
+置くだけで集まる。1本ずつ独立していること。本物の tmux と画面を通さないと確かめられない流れだけを置き、
 画面の細かい出し分けと入力の検査は、単体テスト(tests/test_*.py)で確かめる。
 """
 import ast
@@ -21,7 +21,7 @@ import time
 
 import harness
 
-FLOW_LIMIT = 50         # 1本の上限(秒)
+FLOW_LIMIT = 50         # 1本の上限(秒)。1本ごとに計る
 HERE = Path(__file__).resolve().parent
 FLOWS = {path.stem: path for path in sorted((HERE / "flows").glob("[!_]*.py"))}
 
@@ -69,41 +69,35 @@ def signal_group(process, number):
 
 
 def main(names, verbose):
-    started, running, failed = time.monotonic(), {}, []
+    started, process, code, failed = time.monotonic(), None, 0, []
 
     def stop(number, _):
         raise harness.Stopped(number)
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, stop)
-    code = 0
     try:
         for name in names:
-            # 端末の Ctrl-C は、ここだけが受けて、1本ずつに伝える
-            out = tempfile.TemporaryFile("w+")
-            running[name] = (subprocess.Popen([sys.executable, str(HERE / "run.py"), "--child", name] + ["-v"] * verbose, stdout=out, stderr=subprocess.STDOUT,
-                                              stdin=subprocess.DEVNULL, start_new_session=True), out)
-        while running:
-            for name, (process, out) in list(running.items()):
-                late = time.monotonic() - started > FLOW_LIMIT
-                if process.poll() is None and late:
+            # 端末の Ctrl-C は、ここだけが受けて、動いている1本に伝える
+            with tempfile.TemporaryFile("w+") as out:
+                process = subprocess.Popen([sys.executable, str(HERE / "run.py"), "--child", name] + ["-v"] * verbose, stdout=out,
+                                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    process.wait(FLOW_LIMIT)
+                except subprocess.TimeoutExpired:
                     signal_group(process, signal.SIGTERM)
                     process.wait()
                     print("NG  %s: %d 秒で終わらない" % (name, FLOW_LIMIT))
-                if process.poll() is not None:
-                    out.seek(0)
-                    print(out.read(), end="", flush=True)
-                    if process.returncode:
-                        failed.append(name)
-                    del running[name]
-            time.sleep(0.05)
+                out.seek(0)
+                print(out.read(), end="", flush=True)
+            if process.returncode:
+                failed.append(name)
     except harness.Stopped as stopped:
         code = 128 + stopped.args[0]
     finally:
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, signal.SIG_IGN)
-        for process, _ in running.values():
+        if process and process.poll() is None:
             signal_group(process, signal.SIGTERM)
-        for process, _ in running.values():
             process.wait()
     if code:
         print("中断した")

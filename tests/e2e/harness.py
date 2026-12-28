@@ -1,7 +1,7 @@
 """e2e の1本が使う、使い捨ての環境。
 
 1本ごとに、一時フォルダ・HOME・tmux サーバー(ソケット)・状態の置き場を分ける。利用者の設定、履歴、
-~/.claude、動いている tmux には触らない。`claude` は、受け取った引数を記録する偽物にする。
+~/.claude、動いている tmux には触らない。会話を始める操作はしない。会話の行は、登録の記録と cat のペインで作る。
 """
 import errno
 import fcntl
@@ -25,10 +25,10 @@ sys.path.insert(0, str(ROOT / "tests"))
 import guard  # noqa: E402,F401  本物の claude / codex を起動できなくする
 
 MANAGER = "meme-workflow"
-GUIDE = "parent_guide.md"
 LIMIT = 12          # 1つの確認を待つ上限(秒)。過ぎたら失敗
 STEP = 0.05         # 見直す間隔(秒)
 COLS, ROWS = 200, 60
+MARK = "=====e2e====="       # 1回の tmux でまとめて読むときの区切り
 
 ENTER, ESC, TAB, DOWN, UP = "\r", "\x1b", "\t", "\x1b[B", "\x1b[A"
 
@@ -43,39 +43,13 @@ unset HISTFILE
 PS1='$ '
 PATH="$E2E_PATH"
 meme-workflow() { "$E2E_PYTHON" -m meme_workflow "$@"; }
-claude() {
-    ( "$E2E_PYTHON" "$HOME/claude.py" "$(exec sh -c 'echo $PPID')" "$@" && exec -a claude /bin/cat -v )
-}
 '''
-# 上と同じことをする fish の設定。関数は、偽の claude を別のシェルで動かす
+# 上と同じことをする fish の設定
 FISH = r'''
 set -g fish_greeting
 set -gx PATH (string split : $E2E_PATH)
 function fish_prompt; echo '$ '; end
 function meme-workflow; $E2E_PYTHON -m meme_workflow $argv; end
-function claude; /bin/bash $HOME/claude.sh $argv; end
-'''
-CLAUDE_SH = '"$E2E_PYTHON" "$HOME/claude.py" $$ "$@" && exec -a claude /bin/cat -v\n'
-# シェルが受け取った引数と作業ディレクトリを書き残し、起動中のセッションとして登録する。
-# hold があるあいだは、登録の手前で待つ(Claude Code が起動するまでの画面を確かめるため)
-CLAUDE = r'''
-import json, os, sys, time, uuid
-from pathlib import Path
-home, pid, args = Path.home(), int(sys.argv[1]), sys.argv[2:]
-log = home / "launches"
-number = len(log.read_text().splitlines()) + 1 if log.exists() else 1
-sid = next((args[i + 1] for i, a in enumerate(args) if a in ("--resume", "--session-id")), str(uuid.uuid4()))
-with open(log, "a") as f:
-    f.write(json.dumps(dict(args=args, cwd=os.getcwd(), pane=os.environ["TMUX_PANE"], sid=sid, pid=pid,
-        guide=os.getenv("MEME_WORKFLOW_GUIDE"), parent=os.getenv("MEME_WORKFLOW_PARENT_ID"))) + "\n")
-if (home / "fail").exists():
-    sys.exit("LAUNCH-ERROR")
-while (home / "hold").exists():
-    time.sleep(.05)
-(home / "config/sessions" / (sid + ".json")).write_text(json.dumps(dict(
-    pid=pid, sessionId=sid, cwd=os.getcwd(), tmux="x:@0." + os.environ["TMUX_PANE"],
-    name="started %d" % number, status="idle", statusUpdatedAt=int(time.time() * 1000))))
-print("CLAUDE-READY", number, flush=True)
 '''
 EDITOR = 'echo EDITOR-OPEN\nread -r line\necho EDITED >> "$1"\n'
 
@@ -114,8 +88,8 @@ class World:
         self.parent = os.getppid()
         self.client = self.master = None
         self.label = "(準備)"
-        self.ids = []           # この環境で使ったセッション ID。裏に残ったプロセスを見分けるのに使う
         self.ui = self.placeholder = ""
+        self.seen = ""          # 最後に見たとき、右に借りていたペイン
         self.said = None
         self.source = ROOT
         self.home = Path(tempfile.mkdtemp(prefix="mw-e2e-%s." % name, dir="/tmp")).resolve()
@@ -135,14 +109,12 @@ class World:
         self.outer = str(self.home / "outer") if nested else ""
         (self.home / ".config/fish").mkdir(parents=True)
         (self.home / ".config/fish/config.fish").write_text(FISH)
-        (self.home / "claude.sh").write_text(CLAUDE_SH)
+        # 新しい HOME の fish は、最初の起動で補完を裏で作り、その間は本当にコマンドが動いている。置き場があれば作らない
+        (self.home / ".cache/fish/generated_completions").mkdir(parents=True)
         for folder in ("bin", "config/sessions", "config/session-notes"):
             (self.home / folder).mkdir(parents=True)
         (self.home / "bin/tmux").symlink_to(self.real_tmux)
-        # 親を開く前の「claude があるか」の確認に答えるためのもの。起動の行は、上の関数が受け取る
-        (self.home / "bin/claude").symlink_to("/usr/bin/true")
         (self.home / ".bash_profile").write_text(PROFILE)
-        (self.home / "claude.py").write_text(CLAUDE)
         (self.home / "editor.sh").write_text(EDITOR)
         path = "%s/bin:/usr/bin:/bin" % self.home
         self.env = dict(
@@ -191,18 +163,14 @@ class World:
         if self.client:
             os.kill(self.client.pid, signal.SIGWINCH)
 
-    def sid(self):
-        self.ids.append(str(uuid.uuid4()))
-        return self.ids[-1]
-
     def note_file(self, sid):
         return self.config / "session-notes" / (sid + ".md")
 
     def session(self, name, cwd, mark, status="idle"):
-        """名前 name の tmux セッションに、動いている Claude Code を1つ置く。(セッション ID, ペイン, pid)"""
+        """名前 name の tmux セッションに cat のペインを1つ置き、会話として登録する。(セッション ID, ペイン, pid)"""
         pane, pid = self.tmux("new-session", "-d", "-s", name, "-x", str(COLS), "-y", str(ROWS), "-c", str(cwd), "-P", "-F",
-                              "#{pane_id} #{pane_pid}", "/bin/bash", "-c", "echo %s; exec -a claude /bin/cat -v" % mark).split()
-        sid = self.sid()
+                              "#{pane_id} #{pane_pid}", "/bin/bash", "-c", "echo %s; exec /bin/cat -v" % mark).split()
+        sid = str(uuid.uuid4())
         (self.config / "sessions" / (sid + ".json")).write_text(json.dumps(dict(
             pid=int(pid), sessionId=sid, cwd=str(cwd), tmux="x:@0." + pane, name=name, status=status, statusUpdatedAt=1)))
         return sid, pane, int(pid)
@@ -220,7 +188,7 @@ class World:
         self.plain = self.tmux("split-window", "-h", "-d", "-t", "=aa:", "-c", str(self.a), "-P", "-F", "#{pane_id}",
                                "echo P-TWO; exec /bin/cat -v")
         self.sid_b, self.pane_b, self.pid_b = self.session("bb", self.b, "P-BB", "busy")
-        self.sid_e, self.sid_o = self.sid(), self.sid()
+        self.sid_e, self.sid_o = str(uuid.uuid4()), str(uuid.uuid4())
         self.note_file(self.sid_a).write_text("---\ntask: 1067\nstatus: 実装\n---\n\n# 目的\n目的A\nNOTE-BODY-A\n"
                                               + "".join("ROW-%02d\n" % i for i in range(80)))
         self.note_file(self.sid_e).write_text("---\ncwd: %s/sub1\n---\n# 目的\n終了した目的\nNOTE-BODY-E\n" % self.a)
@@ -336,40 +304,29 @@ class World:
         """端末の一番下の行に出した知らせ(tmux の記録)。"""
         return "\n".join(line for line in self.tmux("show-messages", check=False).splitlines() if " message: " in line)
 
-    def launches(self):
-        """シェルの claude が受け取った起動の記録。"""
-        path = self.home / "launches"
-        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-        self.ids += [r["sid"] for r in rows if r["sid"] not in self.ids]
-        return rows
-
-    def launched(self, label, number):
-        """number 回目の起動の記録。"""
-        self.until(label, lambda: len(self.launches()) >= number)
-        rows = self.launches()
-        self.until(label + "(1回だけ)", lambda: len(rows) == number, rows)
-        return rows[-1]
-
-    def state(self, keys):
-        """画面と tmux の状態のうち、keys に要るもの。"""
-        shown = self.capture(self.ui)
+    def state(self):
+        """画面と tmux の状態。tmux は1回だけ起動する(右に出すペインが替わったときだけ、もう1回)。"""
+        parts = self.tmux(
+            "list-panes", "-a", "-F", "\t".join("#{%s}" % f for f in (
+                "pane_id", "session_name", "window_active", "pane_active", "pane_width", "@mw_borrowed", "@mw_owner", "@mw_title")),
+            ";", "display-message", "-p", MARK, ";", "list-clients", "-F", "#{client_session}", ";", "display-message", "-p", MARK,
+            ";", "capture-pane", "-p", "-t", self.ui or "%none", ";", "display-message", "-p", MARK,
+            ";", "capture-pane", "-p", "-t", self.seen or "%none", check=False).split(MARK + "\n")
+        rows, client, shown, right = (parts + [None] * 3)[:4]      # 無いペインがあれば、そこから後は出ない
+        rows = [row.split("\t") for row in rows.splitlines()]
+        mine = [row for row in rows if row[1] == MANAGER]
+        borrowed = mine[0][5] if mine else ""
+        if right is None or borrowed != self.seen:
+            self.seen, right = borrowed, self.capture(borrowed)
+        shown = (shown or "").rstrip("\n")
         lines = shown.split("\n")
         at = next((i for i, line in enumerate(lines) if re.match("─ (NOTE|PROJECT)", line)), len(lines))
         mode = [line for line in lines if re.match(" (PROJECTS|SESSIONS|INPUT) ", line + " ")]
-        now = dict(screen=shown, list="\n".join(lines[:at]), note="\n".join(lines[at:]), rule="".join(lines[at:at + 1]),
-                   level=mode[-1].strip() if mode else "", borrowed=self.option("@mw_borrowed"))
-        now["right"] = self.capture(now["borrowed"])
-        if "inside" in keys:
-            now["inside"] = self.info("=%s:" % MANAGER, "pane_id") not in (self.ui, self.placeholder)
-        if "on" in keys:
-            now["on"] = self.on()
-        if "panes" in keys:
-            now["panes"] = len(self.panes())
-        if "width" in keys:
-            now["width"] = int(self.info(self.ui, "pane_width") or 0)
-        if "homes" in keys:
-            now["homes"] = self.homes()
-        return now
+        return dict(screen=shown, list="\n".join(lines[:at]), note="\n".join(lines[at:]), rule="".join(lines[at:at + 1]),
+                    level=mode[-1].strip() if mode else "", borrowed=borrowed, right=right,
+                    inside=next((row[0] for row in mine if row[2] == row[3] == "1"), "") not in (self.ui, self.placeholder),
+                    on=(client or "").rstrip("\n"), panes=len(mine), named=sum(bool(row[6] and row[7]) for row in mine),
+                    width=next((int(row[4]) for row in rows if row[0] == self.ui), 0), homes={row[0]: row[1] for row in rows})
 
     # ---------- 確認 ----------
 
@@ -410,7 +367,7 @@ class World:
         等しい: level / borrowed / inside / on / panes / width。homes は {ペイン: tmux セッション}
         """
         def wrong():
-            now, bad = self.state(expected), []
+            now, bad = self.state(), []
             for key, want in expected.items():
                 absent = key.startswith("no_")
                 have = now[key[3:] if absent else key]
@@ -423,31 +380,19 @@ class World:
                     good = all((text in have) != absent for text in ([want] if isinstance(want, str) else want))
                 if not good:
                     bad.append("%s: 期待 %r / 実際 %r" % (key, want, have))
-            return bad
+            return now, bad
 
         last = []
 
         def check():
-            last[:] = wrong()
+            now, last[:] = wrong()
             if not last and expected.get("panes", 0) > 2:       # 隣のペインは、できた後に印と名前が付く
-                named = sum(session == MANAGER and bool(title) for session, title in self.sides().values())
-                last.extend(["印の付いた隣のペイン: %d" % named] if named != expected["panes"] - 2 else [])
+                last.extend(["印の付いた隣のペイン: %d" % now["named"]] if now["named"] != expected["panes"] - 2 else [])
             return not last
         try:
             self.until(label, check)
         except Failure:
             raise Failure("\n".join(last)) from None
-
-    def reach(self, label, key, **expected):
-        """期待する行に着くまで、key を1回ずつ押す。"""
-        self.label = label
-        for _ in range(12):
-            before = self.capture(self.ui)
-            self.keys(key)
-            self.until(label, lambda: self.capture(self.ui) != before)
-            if all(text in self.state(())[name] for name, text in expected.items()):
-                return self.expect(label, **expected)
-        raise Failure("着かない: %r" % expected)
 
     def pictures(self):
         """失敗したときに出す、全部のペインの画面。"""
@@ -458,7 +403,7 @@ class World:
             out += ["--- " + line, re.sub(r"\n\s*\n+", "\n", self.capture(line.split()[0]))]
         if self.said:
             out += ["--- 最後に実行した meme-workflow の出力", self.said.read_text() if self.said.exists() else ""]
-        return "\n".join(out + ["--- シェルが受け取った起動", *map(str, self.launches())])
+        return "\n".join(out)
 
     # ---------- 片付け ----------
 
@@ -466,10 +411,6 @@ class World:
         """自分が作ったプロセス・tmux サーバー・一時フォルダを消す。"""
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, signal.SIG_IGN)
-        try:
-            self.launches()
-        except (OSError, ValueError):
-            pass
         server = getattr(self, "server", None)
         known = processes()
         own = {server} if server in known and self.socket in known[server][2] else set()
@@ -478,9 +419,6 @@ class World:
             more = {pid for pid, row in known.items() if row[0] in own} - own
             own |= more
             grown = bool(more)
-        # 親に知らせる処理は、tmux の外の裏で動く。この環境のセッション ID を引数に持つものだけを選ぶ
-        own |= {pid for pid, row in known.items()
-                if any(row[2].endswith("meme_workflow.wake " + sid) for sid in self.ids)}
         if os.path.exists(self.socket):
             subprocess.run([self.real_tmux, "-S", self.socket, "kill-server"], capture_output=True, timeout=10)
         if getattr(self, "outer", ""):

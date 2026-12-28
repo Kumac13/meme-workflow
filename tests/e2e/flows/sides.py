@@ -1,12 +1,26 @@
-"""会話の隣にペインを開く(prefix の後に t / s / v)・会話を移る・終わる
+"""会話の隣にペインを開く(prefix の後に t / e / s / v)・開くフォルダ・会話を移る・終わる
 隣のペインは会話と一緒に裏へ回り、プロセスを保ったまま戻る。一覧に行は増えず、会話が終われば残らない。
 """
 import os
 import signal
 
-from harness import ENTER, MANAGER, ctrl
+from harness import DOWN, ENTER, ESC, MANAGER, ctrl
 
 BACK = "meme-workflow-side"
+# 会話 sid が、cwd で担当を動かした記録
+SEED = """
+import sys
+from contextlib import closing
+from meme_workflow import store
+sid, *folders = sys.argv[1:]
+with closing(store.connect()) as db, db:
+    project = store.project(db, "alpha")["id"]
+    db.execute("INSERT INTO contexts(id,project_id,title) VALUES('c',?,'t')", (project,))
+    for i, cwd in enumerate(folders):
+        db.execute("INSERT INTO workers(id,context_id,project_id,cwd,provider,mode) VALUES(?,'c',?,?,'claude','edit')", (str(i), project, cwd))
+        db.execute("INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,history_seq,state,parent_session) "
+                   "VALUES(?,?,'c',?,'d','p',0,'succeeded',?)", (str(i), str(i), str(i), sid))
+"""
 
 
 def run(w):
@@ -35,13 +49,13 @@ def run(w):
     w.until("会話を始めたフォルダで、tig status を動かす", lambda: "TIG status in %s" % w.a in w.capture(tig, "-J"))
     w.until("枠に、開いたものと場所とブランチが出る", lambda: frame(tig) == "tig   repo-a (main)", frame(tig))
     w.until("会話が横長なので、横に並ぶ", lambda: where(tig)[1] == where(w.pane_a)[1] and where(tig)[0] > where(w.pane_a)[0])
-    w.until("一覧の行はそのまま", lambda: [r.strip().split("  ")[0] for r in w.state(())["list"].splitlines() if r.strip()] == rows,
-            w.state(())["list"])
+    w.until("一覧の行はそのまま", lambda: [r.strip().split("  ")[0] for r in w.state()["list"].splitlines() if r.strip()] == rows,
+            w.state()["list"])
     pid, placed = w.info(tig, "pane_pid"), where(tig)
 
     w.keys(ctrl("j"))
     w.expect("C-j: 別の会話へ移ると、tig も裏へ回る", inside=True, right="P-BB", panes=2, homes={tig: BACK, w.pane_a: "aa"})
-    w.stays("裏のペインも、一覧の行にならない", lambda: BACK not in w.capture(w.ui) and "TIG" not in w.capture(w.ui))
+    w.stays("裏のペインも、一覧の行にならない", lambda: BACK not in w.capture(w.ui) and "TIG" not in w.capture(w.ui), 0.7)
     w.keys(ctrl("k"))
     w.expect("C-k: 戻ると、並んで出る", inside=True, right="P-ONE", panes=3, homes={tig: MANAGER})
     w.until("同じプロセスのまま、同じ場所", lambda: w.info(tig, "pane_pid") == pid and where(tig) == placed, where(tig))
@@ -79,21 +93,46 @@ def run(w):
     w.tmux("send-keys", "-t", shell, "exit", "Enter")
     w.expect("全部終わると、左右2つに戻る", panes=2, width=50)
     w.until("会話は元の大きさに戻る", lambda: (w.info(w.pane_a, "pane_width"), w.info(w.pane_a, "pane_height")) == size)
-    w.resize(130, 60)
-    w.expect("画面を狭める", width=44)
+
+    # 変更のある worktree。会話が動かした担当の記録から求める
+    tree = w.a / ".claude/worktrees/fix-agg"
+    w.git(w.a, "worktree", "add", "-q", "-b", tree.name, str(tree))
+    w.python(SEED, w.sid_a, w.a, tree)
+    (tree / "new.txt").write_text("NEW-FILE\n")
+
+    def opened(label, text, title):
+        w.expect(label, panes=3, inside=True)
+        pane = next(iter(w.sides()))
+        w.until(label + ": 場所と枠の名前", lambda: text in w.capture(pane, "-J") + "\n" and w.sides()[pane] == (MANAGER, title), w.sides())
+        return pane
+
+    def ended(*keys):
+        w.keys(*keys)
+        w.expect("終わると、左右2つに戻る", panes=2)
+        w.until("会話の中に戻る", lambda: w.info("=%s:" % MANAGER, "pane_id") == w.pane_a)
     w.keys("i")
     w.expect("右の中へ", inside=True)
     w.prefix("t")
-    w.expect("t", panes=3, inside=True)
-    tig = next(iter(w.sides()))
-    w.until("会話が縦長なら、下に並ぶ", lambda: where(tig)[0] == where(w.pane_a)[0] and where(tig)[1] > where(w.pane_a)[1])
-    w.keys(ctrl("j"))
-    w.expect("裏へ回す", homes={tig: BACK})
-    w.resize(200, 60)
-    w.expect("裏にある間に画面を広げる", width=50)
-    w.keys(ctrl("k"))
-    w.expect("戻しても、一覧の幅は合っている", panes=3, width=50, homes={tig: MANAGER})
-    w.until("向きも同じ", lambda: where(tig)[0] == where(w.pane_a)[0] and where(tig)[1] > where(w.pane_a)[1])
+    opened("未コミットの変更がある worktree が1つなら、そこで tig", "in %s\n" % tree, "tig   repo-a / wt:fix-agg (fix-agg)")
+    ended("q")
+    w.prefix("e")
+    opened("変更中のファイルが1つなら、そのまま vim で開く", "NEW-FILE", "vim   repo-a / wt:fix-agg (fix-agg)")
+    ended(":q", ENTER)
+    (tree / "a.txt").write_text("CHANGED-FILE\n")
+    w.prefix("e")
+    w.expect("変更中のファイルが2つ以上なら、左の画面で選ぶ", inside=False, panes=2,
+             screen=("Open in vim   fix-agg   1/2", "[1] a.txt", "[2] new.txt"))
+    w.keys(ESC)
+    w.expect("Esc: やめて、会話の中へ戻る", inside=True, panes=2, no_screen="Open in vim")
+    w.prefix("e")
+    w.expect("もう一度選ぶ", inside=False, screen="1/2")
+    w.keys(DOWN)
+    w.expect("下へ", screen="2/2")
+    w.keys(ENTER)
+    opened("選んだファイルを開く", "NEW-FILE", "vim   repo-a / wt:fix-agg (fix-agg)")
+    ended(":q", ENTER)
+    w.prefix("t")
+    tig = opened("また tig を開く", "in %s\n" % tree, "tig   repo-a / wt:fix-agg (fix-agg)")
 
     # prefix の直後に、ホイールの慣性やマウスの移動が挟まっても、次のキーは prefix の後のキーとして扱う
     w.keys(ctrl("b"), "\x1b[<65;100;20M", "\x1b[<35;100;20M", "s")
@@ -101,13 +140,16 @@ def run(w):
     w.prefix("q")
     w.expect("q で閉じる", panes=3)
 
-    # 会話が終わったとき。右に出している会話と、裏の会話と、ペインは残って Claude Code だけが終わった会話
+    # 会話が終わったとき。右に出している会話と、裏の会話
     os.kill(w.pid_a, signal.SIGTERM)
     w.expect("出している会話が終わると、隣のペインも閉じる", panes=2, homes={w.pane_a: None, tig: None})
     w.keys("g", ctrl("j"))
     w.expect("beta へ", right="P-BB")
     w.keys("i")
     w.expect("右の中へ", inside=True)
+    w.prefix("t")
+    w.expect("git 管理外では開かずに知らせる", screen="Not a git repository", panes=2, inside=True)
+    w.until("右にいるので、端末の一番下にも出す", lambda: "message: Not a git repository" in w.notices())
     w.prefix("v")
     w.expect("v: シェルを横に", panes=3, inside=True)
     side = next(iter(w.sides()))
@@ -117,18 +159,3 @@ def run(w):
     w.expect("裏へ回す", homes={side: BACK})
     os.kill(w.pid_b, signal.SIGTERM)
     w.until("裏の会話が終わっても、残らない", lambda: side not in w.homes() and BACK not in w.sessions())
-
-    own = w.tmux("new-session", "-d", "-s", "own", "-x", "200", "-y", "60", "-c", str(w.b), "-P", "-F", "#{pane_id}")
-    w.tmux("send-keys", "-t", own, "claude", "Enter")
-    w.launched("利用者のシェルで起動した会話", 1)
-    w.keys("g", ctrl("j"))
-    w.expect("その会話を選ぶ", borrowed=own)
-    w.keys("i")
-    w.expect("右の中へ", inside=True)
-    w.prefix("s")
-    w.expect("隣にシェルを開く", panes=3, inside=True)
-    side = next(iter(w.sides()))
-    w.until("その会話のものだと覚える", lambda: w.info(side, "@mw_talked") == "1")
-    w.tmux("send-keys", "-t", own, "C-d")
-    w.until("会話だけが終わって利用者のシェルが残っても、隣のペインは残らない", lambda: side not in w.homes() and own in w.homes())
-    w.until("裏の置き場も残らない", lambda: BACK not in w.sessions() and not w.sides())

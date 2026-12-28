@@ -2,6 +2,7 @@
 
 `python -m meme_workflow.wake <親のセッション ID>` を、親ごとに1つだけ裏で動かす(窓は作らない)。
 モデルは呼ばない。伝えるものが無くなるか、親がいなくなるか、LIMIT を過ぎたら終わる。
+一覧が動いていなければ、裏の処理(watch.py)も受け持ち、見届けるものが無くなるまで残る。
 知らせは、Claude Code が会話ごとに開いている socket に、別の会話からのメッセージとして送る。親の入力欄には何も書かない。
 socket は受領を返さない。親が読むと UserPromptSubmit の hook(hooks/note-sync.py)が動き、伝えたことを記録する。
 送れなかった分は、次の発言のときに同じ hook が渡す。
@@ -206,4 +207,7 @@ def caller(explicit=None):
 
 
 if __name__ == "__main__":
+    from . import watch as background
+    keeper = background.start()     # 一覧が無い間、衝突と worktree の片付けを代わりに受け持つ
     watch(sys.argv[1])
+    background.linger(keeper)

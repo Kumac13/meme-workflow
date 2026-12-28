@@ -29,7 +29,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import checkouts, codex_threads, data, handoffs, servers, sessions, shells, store, wake, workers
+from . import checkouts, codex_threads, data, handoffs, servers, sessions, shells, store, wake, watch, workers
 from .providers import codex
 
 MANAGER = "meme-workflow"
@@ -2542,6 +2542,7 @@ def _main(stdscr):
     atexit.register(screen.slot.restore)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
+    watch.start()
     screen.run()
 
 

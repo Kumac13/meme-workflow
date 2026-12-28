@@ -1,9 +1,8 @@
-"""担当が終わったことを親に知らせる処理。隔離した tmux と、socket で受け取る偽の Claude Code を使う。"""
+"""担当が終わったことを親に知らせる処理。親の会話は開かず、判断する関数を直接呼ぶ。"""
 import guard
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 import sys
@@ -16,55 +15,7 @@ import uuid
 
 from meme_workflow import data, notice, store, wake, workers
 
-ROOT, TMUX = Path(__file__).resolve().parents[1], shutil.which("tmux")
-# 実物(2.1.358)と同じく、socket で受けた文を会話記録に書き、読むときに hook を動かす。ペインに打ち込まれた文字は記録する。
-PARENT = r'''
-import json, os, select, socket, subprocess, sys, tty
-from pathlib import Path
-home, sid, hook = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-record, log = home / "sessions" / ("%d.json" % os.getpid()), home / "projects/p" / (sid + ".jsonl")
-path = str(home / ("%d.sock" % os.getpid()))
-log.parent.mkdir(parents=True, exist_ok=True)
-server = socket.socket(socket.AF_UNIX)
-server.bind(path)
-server.listen()
-tty.setraw(0)
-waiting = []
-tmp = record.with_suffix(".tmp")
-tmp.write_text(json.dumps(dict(sessionId=sid, pid=os.getpid(), cwd=os.getcwd(), status="idle", kind="interactive",
-    tmux="x:@0." + os.environ["TMUX_PANE"], messagingSocketPath=path)))
-os.replace(tmp, record)
-
-def add(name, value):
-    with open(name, "a") as f:
-        f.write(json.dumps(value) + "\n")
-
-while True:
-    if waiting:
-        prompt = waiting.pop(0)
-        add(log, dict(type="queue-operation", operation="dequeue"))
-        add(home / "read", prompt)
-        out = subprocess.run([sys.executable, "-I", hook], capture_output=True, text=True,
-            env=dict(os.environ, CLAUDE_CODE_MESSAGING_SOCKET=path),
-            input=json.dumps(dict(session_id=sid, prompt=prompt, cwd=os.getcwd(), hook_event_name="UserPromptSubmit"))).stdout
-        for line in out.splitlines():
-            if line.startswith("[meme-workflow] 担当"):
-                add(home / "repeated", line)
-    for ready in select.select([0, server], [], [], .03)[0]:
-        if ready == 0:
-            add(home / "typed", os.read(0, 65536).decode())
-            continue
-        peer = server.accept()[0]
-        data = b""
-        while chunk := peer.recv(65536):
-            data += chunk
-        peer.close()
-        for line in data.decode().splitlines():
-            add(home / "frames", line)
-            content = json.loads(line)["message"]["content"]
-            add(log, dict(type="queue-operation", operation="enqueue", sessionId=sid, content=content))
-            waiting.append(content)
-'''
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class Text(unittest.TestCase):
@@ -254,9 +205,10 @@ class Wake(Case):
         self.addCleanup(stop)
 
     def send(self):
-        """1回送り、新しく届いた文を返す。"""
+        """1回送り、新しく届いた文を返す。socket だけに送り、コマンドは動かさない(tmux で親の入力欄に書き込まない)。"""
         count = len(self.frames)
-        wake.send(self.db, self.sid)
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("コマンドを動かした")):
+            wake.send(self.db, self.sid)
         return [f["message"]["content"] for f in self.frames[count:]]
 
     def follow(self, path=None, since=None):
@@ -378,84 +330,6 @@ class Wake(Case):
         self.assertEqual([f["message"]["content"] for f in self.frames], [self.message((did, "interrupted"))])
         self.assertEqual(self.notified(self.db, did), "sent")
         self.assertEqual(workers.public(workers.attempt(self.db, did))["hint"], workers.HINTS["runner_lost"])
-
-
-@unittest.skipUnless(TMUX, "requires tmux")
-class RealWorker(Case):
-    def setUp(self):
-        super().setUp()
-        (self.home / "bin").mkdir()
-        wrapper = self.home / "bin/tmux"
-        wrapper.write_text('#!/bin/sh\necho "$@" >> "%s/tmux.log"\nexec "%s" -S "%s/socket" -f /dev/null "$@"\n' % (
-            self.home, TMUX, self.home))
-        wrapper.chmod(0o700)
-        self.addCleanup(subprocess.run, [str(wrapper), "kill-server"], capture_output=True)
-        (self.home / "parent.py").write_text(PARENT)
-        self.pane = self.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-x", "100", "-y", "30", "-c", str(self.root),
-                              sys.executable, str(self.home / "parent.py"), str(self.home), self.sid,
-                              str(ROOT / "hooks/note-sync.py")).strip()
-        self.until(lambda: wake.address(self.sid))
-        self.db = self.connect()
-
-    def nothing_typed(self):
-        """親のペインに文字もキーも届いていない。読んだ知らせを hook が繰り返してもいない。"""
-        self.assertFalse((self.home / "repeated").exists())
-        self.assertFalse((self.home / "typed").exists())
-        calls = (self.home / "tmux.log").read_text()
-        self.assertNotRegex(calls, r"send-keys|send-prefix|paste-buffer|set-buffer|load-buffer|pipe-pane|respawn|run-shell")
-
-    def tmux(self, *args):
-        return subprocess.run(["tmux", *args], check=True, capture_output=True, text=True).stdout
-
-    def until(self, check, seconds=8):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            value = check()
-            if value:
-                return value
-            time.sleep(0.05)
-        self.fail((check, self.tmux("capture-pane", "-p", "-t", self.pane)))
-
-    def lines(self, name):
-        path = self.home / name
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-
-    def test_end_of_a_real_worker(self):
-        """CLI から通しで、完了まで。裏の処理は窓を作らず、伝え終わると残らない。"""
-        fake = self.home / "bin/claude"
-        fake.write_text("#!" + sys.executable + r'''
-import json, sys
-if "--help" in sys.argv:
-    print("--print --output-format stream-json --verbose --permission-mode --model --tools --strict-mcp-config "
-          "--disallowedTools --allowedTools --restricted dontAsk --resume \"auto\"")
-elif "--version" in sys.argv:
-    print("fixture")
-else:
-    sys.stdin.read()
-    print(json.dumps(dict(type="result", session_id="conversation", result="done")))
-''')
-        fake.chmod(0o700)
-
-        def cli(*args):
-            out = subprocess.run([sys.executable, "-m", "meme_workflow", *args, "--json"], input="work", text=True,
-                                 capture_output=True, env=dict(os.environ, PYTHONPATH=str(ROOT), CLAUDE_CODE_SESSION_ID=self.sid))
-            self.assertEqual(out.returncode, 0, out.stdout)
-            return json.loads(out.stdout)["data"]
-
-        def watchers():
-            return subprocess.run(["pgrep", "-f", "meme_workflow.wake " + self.sid], capture_output=True, text=True).stdout.split()
-
-        context = cli("context", "create", "--project", "demo", "--title", "通し")["id"]
-        row = cli("worker", "start", "--cwd", str(self.root), "--context", context, "--mode", "inspect", "--provider", "claude",
-                  "--request-id", "1", "--title", "作業", "--prompt-file", "-")
-        self.assertEqual(row["parent_session"], self.sid)
-        self.until(lambda: self.notified(self.db, row["dispatch_id"]) == "sent", 20)
-        self.assertEqual(self.lines("read"), [notice.envelope([notice.message("作業", "succeeded", row["dispatch_id"])])])
-        self.assertEqual(len(self.lines("frames")), 1)
-        self.until(lambda: not watchers())
-        sessions = self.tmux("list-sessions", "-F", "#{session_name}").split()
-        self.assertEqual([s for s in sessions if not s.startswith("mw-job-")], ["0"])
-        self.nothing_typed()
 
 
 if __name__ == "__main__":

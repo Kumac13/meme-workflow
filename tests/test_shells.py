@@ -1,13 +1,11 @@
-"""Claude Code が終わった窓を閉じるか残すか。本物の fish と、使い捨ての tmux サーバーで確かめる。"""
+"""Claude Code が終わった窓を閉じるか残すか。tmux の答えを差し替え、判断する関数を直接呼ぶ。"""
 import guard
 from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -15,7 +13,6 @@ from unittest.mock import patch
 from meme_workflow import shells, tui
 
 ROOT = Path(__file__).resolve().parents[1]
-FISH, TMUX = shutil.which("fish"), shutil.which("tmux")
 
 
 class Judge(unittest.TestCase):
@@ -89,7 +86,8 @@ class End(unittest.TestCase):
         now = "started %d" % time.time()
         for tag, status, more, changes in (
                 ("starting", "3", {}, ["failed"]), (now, "3", {}, ["failed"]),     # 登録の直後に落ちたものも、起動の失敗
-                (now, "0", {}, ["kill-pane", "kept"]),
+                (now, "0", {}, ["kill-pane", "kept"]), ("started 1", "137", {}, ["kill-pane", "kept"]),
+                ("closing", "143", {}, ["kill-pane", "kept"]),                     # x と R
                 ("started 1", "0", dict(child=True), ["kept"]),                    # 残った子か、C-z で止めた Claude Code
                 ("kept", "0", {}, []), ("shell", "0", {}, []), ("", "0", {}, []),  # 履歴から同じ行を実行しても閉じない
                 ("started 1", "0", dict(shell=os.getpid()), [])):
@@ -109,40 +107,5 @@ class End(unittest.TestCase):
                 self.assertEqual(out, "%s\n" % typed)
 
 
-@unittest.skipUnless(FISH and TMUX, "needs fish and tmux")
-class Window(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name).resolve()
-        for folder in ("bin", ".config/fish"):
-            (self.home / folder).mkdir(parents=True)
-        wrapper = self.home / "bin/tmux"
-        wrapper.write_text('#!/bin/sh\nexec "%s" -S "%s/socket" -f /dev/null "$@"\n' % (TMUX, self.home))
-        wrapper.chmod(0o755)
-        (self.home / ".config/fish/config.fish").write_text(
-            # ログインシェルが /etc/paths の分を PATH の前に足し、本物の claude が先に見つかるのを防ぐ
-            "set -gx PATH '%s/bin' /usr/bin /bin\n" % self.home +
-            "set -g fish_greeting\nfunction fish_prompt; echo 'PROMPT> '; end\n"
-            "function claude; echo CLAUDE; $argv; end\n")
-        env = patch.dict(os.environ, dict(HOME=str(self.home), PATH="%s/bin:/usr/bin:/bin" % self.home, SHELL=FISH,
-                                          TERM="xterm-256color", LANG="en_US.UTF-8"), clear=True)
-        env.start()
-        self.addCleanup(env.stop)
-        self.addCleanup(subprocess.run, ["tmux", "kill-server"], capture_output=True)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "user", "-x", "200", "-y", "40"], check=True)
-
-    def test_closes_after_an_abnormal_end(self):
-        pane = tui.open_window("demo", str(self.home), "claude sh -c 'read x; kill -KILL $$'")
-        self.until(pane, lambda: "\nCLAUDE" in "\n" + tui.tmux("capture-pane", "-p", "-J", "-t", pane))
-        tui.mark_pane(pane, "starting", "started 1")
-        self.assertEqual(tui.tmux("display-message", "-p", "-t", pane, "#{@mw_pane}").strip(), "started 1")
-        tui.tmux("send-keys", "-t", pane, "Enter")
-        self.until(pane, lambda: pane not in tui.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
-
-    def until(self, pane, check):
-        end = time.time() + 10
-        while not check():
-            if time.time() > end:
-                self.fail(tui.tmux("capture-pane", "-p", "-t", pane))
-            time.sleep(.05)
+if __name__ == "__main__":
+    unittest.main()

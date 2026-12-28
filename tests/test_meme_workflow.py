@@ -1586,17 +1586,11 @@ class ContextViewTest(unittest.TestCase):
 class HandoffTest(Base):
     """f(fork)と R(rotate)で起動する claude のコマンドと、最初の発言。"""
 
-    def run_sh(self, command):
-        """コマンドをシェルに通したときの引数の並び(`claude` を、引数を1行ずつ出すスクリプトに置き換えて確かめる)。"""
-        bin_dir = self.home / "bin"
-        bin_dir.mkdir(exist_ok=True)
-        fake = bin_dir / "claude"
-        fake.write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n', encoding="utf-8")
-        fake.chmod(0o755)
-        out = subprocess.run(["sh", "-c", command], capture_output=True, text=True,
-                             env=dict(os.environ, PATH="%s:/usr/bin:/bin" % bin_dir))
-        self.assertEqual((out.returncode, out.stderr), (0, ""))
-        return out.stdout.splitlines()
+    def arguments(self, command):
+        """組み立てた文字列の、`claude` より後の引数の並び。文字列は実行しない。"""
+        guide, name, *args = shlex.split(command)
+        self.assertEqual((guide, name), ("MEME_WORKFLOW_GUIDE=" + data.guide_env()["MEME_WORKFLOW_GUIDE"], "claude"))
+        return args
 
     def test_prompt_points_at_the_note(self):
         self.note(LIVE)
@@ -1644,16 +1638,14 @@ class HandoffTest(Base):
 
     def test_command_quotes_prompt_safely(self):
         project = data.Project("p", "/w/p", ["/w/other dir"], default_model="fable")
-        # 引用符・空白・シェルが解釈する記号を含む文。壊れていれば、印のファイル marker ができる
-        marker = self.home / "marker"
-        prompt = "Note /w/it's \"here\" $(touch %s) `touch %s` ; touch %s & を読む\t(task: #1)" % (
-            marker, marker, marker)
+        # 引用符・空白・シェルが解釈する記号を含む文。' で囲まれていれば、シェルは中を解釈しない
+        prompt = "Note /w/it's \"here\" $(touch x) `touch x` ; touch x & を読む\t(task: #1)"
         command = data.claude_command(project, "/w/p", model="opus", prompt=prompt)
         self.assertNotIn("\n", command)
-        self.assertEqual(self.run_sh(command), [prompt, *data.guide_args(), "--model", "opus", "--add-dir", "/w/other dir"])
-        self.assertFalse(marker.exists())
+        self.assertIn(" claude " + shlex.quote(prompt) + " ", command)
+        self.assertEqual(self.arguments(command), [prompt, *data.guide_args(), "--model", "opus", "--add-dir", "/w/other dir"])
         # prompt はオプションより前(--add-dir は後ろの引数をいくつでもディレクトリとして取る)
-        self.assertEqual(self.run_sh(data.claude_command(project, "/w/p", model="", prompt="続き")),
+        self.assertEqual(self.arguments(data.claude_command(project, "/w/p", model="", prompt="続き")),
                          ["続き", *data.guide_args(), "--add-dir", "/w/other dir"])
         # 実際の引き継ぎの文(Note のパスに空白や引用符があっても壊れない)
         from unittest import mock
@@ -1662,7 +1654,7 @@ class HandoffTest(Base):
             row = data.Row(session_id=LIVE, state="idle", task="1099", has_note=True)
             text = data.handoff_prompt(row, "fork")
             self.assertIn(str(odd / "session-notes" / (LIVE + ".md")), text)
-            self.assertEqual(self.run_sh(data.claude_command(None, "", prompt=text)), [text, *data.guide_args()])
+            self.assertEqual(self.arguments(data.claude_command(None, "", prompt=text)), [text, *data.guide_args()])
 
     def test_command_model(self):
         fable = data.Project("p", "/w/p", default_model="fable")

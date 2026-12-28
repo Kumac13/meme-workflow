@@ -1,4 +1,4 @@
-"""session handoff: 指示文の保存、起動の行、二重起動の防止、起動しなかったとき。tmux は隔離したものだけを使う。"""
+"""session handoff: 指示文の保存、起動の行、二重起動の防止、起動しなかったとき。tmux は偽物を使う。"""
 import guard
 import argparse
 from contextlib import closing
@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -231,7 +230,7 @@ class Handoff(unittest.TestCase):
         (self.home / "codex/thread-writer-locks" / (new + ".lock")).touch()
         shown = iter(["zsh|", "codex|~", "codex|%s... | Working" % new[:29]])
         with patch.object(codex_threads, "tmux", side_effect=lambda *a: next(shown) if "%7" in a else ""), \
-                patch.object(handoffs, "ended", return_value=""):
+                patch.object(handoffs, "ended", return_value=""), patch.object(handoffs.time, "sleep"):
             result = self.handoff(model="gpt-6.2-sol", **self.calling(codex))
             again = self.handoff(model="gpt-6.2-sol", **self.calling(codex))
         self.assertEqual({k: result[k] for k in ("session_id", "state", "project", "cwd", "source_session")},
@@ -292,38 +291,23 @@ class Handoff(unittest.TestCase):
             screen.reload()
             self.assertEqual(screen.target_pane(), "%2")       # 見ていた行が無くなれば、残った行
 
-    @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
     def test_claude_that_does_not_start(self):
-        """本物の tmux とシェルで。claude がすぐ終わる、窓が消える。いま居る窓は動かない。"""
-        (self.bin / "tmux").unlink()
-        (self.bin / "tmux").symlink_to(self.tmux_path)
-        os.environ.update(TMUX_TMPDIR=str(self.home), SHELL="/bin/sh", TERM="xterm-256color", LANG="en_US.UTF-8")
-        (self.home / ".profile").write_text("PATH='%s':/usr/bin:/bin\n" % self.bin + "claude() { echo LOGIN-EXPIRED; }\n")
-        subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "mw-demo", "-x", "200", "-y", "40"], check=True)
-        self.addCleanup(subprocess.run, ["tmux", "kill-server"], capture_output=True)
+        """claude がすぐ終わってシェルに戻った、窓が消えた。"""
+        self.starts, killed = False, []
 
-        def windows():
-            return sessions.tmux("list-panes", "-s", "-t", "=mw-demo", "-F", "#{pane_id} #{window_active}")
-        before = windows()
-        real, seen = tui.open_window, []
-
-        def opened(*args):
-            seen.append(real(*args))
-            self.assertIn(before.strip(), windows())           # 新しい窓へ移らない
-            if gone:
-                sessions.tmux("kill-pane", "-t", seen[-1])
-            return seen[-1]
-        self.open_window = opened
-        with patch.object(sessions, "START_GRACE", 2):
+        def tmux(*args):
+            if args[0] == "kill-pane":
+                killed.append(args[-1])
+            return {"display-message": "" if gone else "%7 70\n", "capture-pane": "$ claude\nLOGIN-EXPIRED\n"}.get(args[0], "")
+        with patch.object(sessions, "START_GRACE", 0), patch.object(sessions, "tmux", tmux), \
+                patch.object(handoffs.providers, "output", return_value="70"):
             gone = False
             self.fails("launch_failed", "LOGIN-EXPIRED")
-            self.assertEqual(windows(), before)                # シェルだけの窓を残さない
+            self.assertEqual(killed, ["%7"])                   # シェルだけの窓を残さない
             self.fails("launch_failed", "Use a new request ID")
             gone = True
             self.fails("launch_failed", "The window closed", request="r2")
-        self.assertEqual((len(seen), [r["state"] for r in self.rows()]), (2, ["failed"] * 2))
-
-    tmux_path = shutil.which("tmux")
+        self.assertEqual((len(self.opened), [r["state"] for r in self.rows()]), (2, ["failed"] * 2))
 
 
 if __name__ == "__main__":

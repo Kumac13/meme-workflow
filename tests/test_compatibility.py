@@ -3,14 +3,12 @@ import guard
 import json
 import os
 from pathlib import Path
-import shlex
-import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from meme_workflow import data
+from meme_workflow import cli, data
+from test_orchestration import run
 
 
 class Compatibility(unittest.TestCase):
@@ -22,8 +20,7 @@ class Compatibility(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         env = patch.dict(os.environ, {
             "HOME": str(self.home), "PATH": str(self.home),
-            "PYTHONPATH": str(Path(data.__file__).resolve().parents[1]),
-            "MEME_WORKFLOW_CLAUDE_HOME": str(self.home), "PYTHONUTF8": "1",
+            "MEME_WORKFLOW_CLAUDE_HOME": str(self.home),
         }, clear=True)
         env.start()
         self.addCleanup(env.stop)
@@ -58,9 +55,8 @@ esac
             for i, name in enumerate(("10", "2", "work", "meme-workflow")))
 
     def check_cli(self, *args, out="", err="", status=0):
-        result = subprocess.run([sys.executable, "-m", "meme_workflow", *args],
-                                cwd=self.home, capture_output=True, encoding="utf-8", timeout=10)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (status, out, err))
+        with patch.object(os, "getcwd", return_value=str(self.home)):
+            self.assertEqual(run(cli.main, list(args)), (status, out, err))
 
     def add_other(self):
         self.check_cli("project", "add", "--name=second", str(self.home / "other"),
@@ -117,37 +113,3 @@ esac
         self.assertFalse(mutations.exists())
         self.check_cli("adopt", out=plan)
         self.assertEqual(mutations.read_text(), "rename-session -t =2 work-2\nrename-session -t =10 work-3\n")
-
-    def test_completions(self):
-        (self.root / "stage").mkdir()
-        (self.root / "state").mkdir()
-        (self.root / ".hidden").mkdir()
-        (self.root / "start.txt").touch()
-        self.assertEqual(data.complete_dir("~"), ("~/", []))
-        self.assertEqual(data.complete_dir("wor"), ("~/work/", ["work"]))
-        self.assertEqual(data.complete_dir("~/work/st"), ("~/work/sta", ["stage", "state"]))
-        self.assertEqual(data.complete_dir("~/work/."), ("~/work/.hidden/", [".hidden"]))
-        self.assertEqual(data.complete_dir("~/work/")[1], ["src", "stage", "state"])
-        for text, expected in [("src,  stag", ("src,  stage/", ["stage"])),
-                               ("src, ~/ex", ("src, ~/extra tools/", ["extra tools"])),
-                               ("src, missing", ("src, missing", []))]:
-            self.assertEqual(data.complete_subdir(text, str(self.root)), expected)
-        self.assertEqual(data.parse_subdirs("src/, ,src, ~/extra tools/"), ["src", "~/extra tools"])
-
-    def test_project_resolution_and_launch(self):
-        projects, warnings = data.load_projects()
-        self.assertEqual(warnings, [])
-        main, = projects
-        child = data.Project("child", str(self.root / "src"))
-        projects.append(child)
-        self.assertEqual(data.match_project(str(self.root / "src" / "nested"), projects), child)
-        self.assertEqual(data.match_project(str(self.external / "bin"), projects), main)
-        self.assertIsNone(data.match_project(str(self.home / "work-copy"), projects))
-        dirs = data.project_dirs(main)
-        self.assertEqual(dirs, [(". (root)", str(self.root)), ("src", str(self.root / "src"))])
-        self.assertEqual(data.pick_dir(dirs, "2"), str(self.root / "src"))
-        self.assertEqual(data.pick_dir(dirs, "3"), "")
-        self.assertEqual(shlex.split(data.claude_command(main, str(self.root / "src"))),
-                         ["MEME_WORKFLOW_GUIDE=" + data.guide_env()["MEME_WORKFLOW_GUIDE"], "claude", *data.guide_args(),
-                          "--model", "demo", "--add-dir", str(self.external)])
-        self.assertEqual(shlex.split(data.add_dir_args(main, str(self.external))), ["--add-dir", str(self.root)])

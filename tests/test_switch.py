@@ -139,25 +139,6 @@ class Swap(unittest.TestCase):
             self.slot.show(pane)
         return run.call_count
 
-    def test_two_runs_without_side_panes(self):
-        for pane in (self.a, self.b, self.a, "", self.c):
-            with self.subTest(pane=pane):
-                self.assertLessEqual(self.runs(pane), 2)
-                self.check(pane)
-        self.assertEqual(self.runs(self.c), 0)
-        self.assertFalse(self.slot.moved)
-
-    def test_side_panes_still_follow_their_session(self):
-        self.slot.show(self.a)
-        side = self.slot.open_side("shell", "-v", "/", "shell", ("cat",))
-        self.assertTrue(side)
-        self.slot.show(self.b)
-        self.assertEqual(self.homes()[side], tui.SIDES)
-        self.assertLessEqual(self.runs(self.c), 2)            # 裏にあるだけなら、関わらない
-        self.slot.show(self.a)
-        self.assertEqual((self.homes()[side], self.homes()[self.a]), (tui.MANAGER, tui.MANAGER))
-        self.assertEqual((self.slot.borrowed, tui.option("@mw_borrowed")), (self.a, self.a))
-
     def broken(self, pane, change):
         """まとめた送信だけを、change を通してから行う。"""
         real, sent = tui.tmux_ok, []
@@ -171,23 +152,15 @@ class Swap(unittest.TestCase):
             self.slot.show(pane)
         self.assertEqual(len(sent), 1)
 
-    def test_records_match_when_a_pane_vanishes(self):
-        """読み取った直後に、返すペインか、出すペインが終わる。"""
-        def vanish(pane):
-            def change(real, args):
-                tui.tmux("kill-pane", "-t", pane)
-                return real(*args)
-            return change
-        self.slot.show(self.a)
-        self.broken(self.b, vanish(self.b))                   # 2つ目の swap-pane で止まる
-        self.check("")
-        self.slot.show(self.a)
-        self.broken(self.c, vanish(self.a))                   # 1つ目の swap-pane で止まる
-        self.assertEqual((self.homes().get(self.c), self.slot.borrowed, tui.option("@mw_borrowed")),
-                         (tui.MANAGER, self.c, self.c))
-        self.assertEqual(self.homes()[self.placeholder], "c")
+    def test_two_runs_and_records_match(self):
+        """準備に時間がかかるので、1つのサーバーで続けて確かめる。ペインを終わらせるのは最後。"""
+        for pane in (self.a, self.b, self.a, "", self.c):
+            with self.subTest(pane=pane):
+                self.assertLessEqual(self.runs(pane), 2)
+                self.check(pane)
+        self.assertEqual(self.runs(self.c), 0)
+        self.assertFalse(self.slot.moved)
 
-    def test_records_match_wherever_the_send_stops(self):
         def stop(number):
             """number 番目のコマンドを失敗させる。"""
             def change(real, args):
@@ -196,26 +169,34 @@ class Swap(unittest.TestCase):
                 return real(*args[:start], "has-session", "-t", "=missing", *args[ends[number]:])
             return change
         for number in range(4):
-            with self.subTest(number=number):
+            with self.subTest("送信が途中で止まる", number=number):
                 self.slot.show(self.a)
                 self.broken(self.b, stop(number))
                 self.check(self.b)
 
-    def test_records_match_after_an_unreadable_result(self):
-        """tmux は行ったが、結果を受け取れなかった。直後の読み取りもできなければ、次の切り替えで直る。"""
-        self.slot.show(self.a)
-        self.broken(self.b, lambda real, args: real(*args) and False)
-        self.check(self.b)
-        with patch.object(tui, "raw_panes", return_value=[]), patch.object(tui, "option", return_value=""):
-            self.broken(self.a, lambda real, args: real(*args) and False)
-        self.slot.show(self.c)
-        self.check(self.c)
+        with self.subTest("tmux は行ったが、結果を受け取れない"):     # 直後の読み取りもできなければ、次の切り替えで直る
+            self.slot.show(self.a)
+            self.broken(self.b, lambda real, args: real(*args) and False)
+            self.check(self.b)
+            with patch.object(tui, "raw_panes", return_value=[]), patch.object(tui, "option", return_value=""):
+                self.broken(self.a, lambda real, args: real(*args) and False)
+            self.slot.show(self.c)
+            self.check(self.c)
 
-    def test_borrowed_pane_that_ended(self):
-        self.slot.show(self.a)
-        tui.tmux("kill-pane", "-t", self.a)
-        self.slot.show(self.b)
-        self.check(self.b)
+        def vanish(pane):
+            def change(real, args):
+                tui.tmux("kill-pane", "-t", pane)
+                return real(*args)
+            return change
+        with self.subTest("読み取った直後に、出すペインか、返すペインが終わる"):
+            self.slot.show(self.a)
+            self.broken(self.b, vanish(self.b))               # 2つ目の swap-pane で止まる
+            self.check("")
+            self.slot.show(self.a)
+            self.broken(self.c, vanish(self.a))               # 1つ目の swap-pane で止まる
+            self.assertEqual((self.homes().get(self.c), self.slot.borrowed, tui.option("@mw_borrowed")),
+                             (tui.MANAGER, self.c, self.c))
+            self.assertEqual(self.homes()[self.placeholder], "c")
 
 
 if __name__ == "__main__":

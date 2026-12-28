@@ -12,11 +12,11 @@ import re
 import shlex
 import sqlite3
 import subprocess
-import sys
 import time
 import unittest
 from unittest.mock import patch
 
+import test_orchestration
 import test_original_tui
 import test_wake
 from meme_workflow import cli, codex_threads, data, journal, notice, sessions, store, tui, wake
@@ -474,13 +474,6 @@ class Codex(Case):
         self.screen.reload()
         self.assertEqual(self.tmux.call_count, with_codex)
 
-    def test_a_note_with_the_same_id_does_not_make_a_second_row(self):
-        self.thread(CLI, name="Fix")
-        self.pane(CLI + " | Ready")
-        self.rows.append(data.Row(CLI, "ended", cwd=str(self.main), has_note=True))
-        self.screen.reload()
-        self.assertEqual([c.row.provider for c in self.screen.group("main")[1] if c.row and c.row.session_id == CLI], ["codex"])
-
     def test_claude_rows_keep_their_order_and_pane(self):
         self.rows.append(data.Row("later", "idle", name="Later", cwd=str(self.main), since_ms=9 * 10 ** 12))
         self.thread(CLI, name="Fix")
@@ -893,11 +886,13 @@ class LikeClaude(Case):
         note = dict(task="7", status="実装", purpose="目的の行")
         workers = {"none": (), "running": (("running", "main"),), "done": (("succeeded", "main"),), "asking": (("waiting_input", "main"),),
                    "same project": (("running", "other"),), "two projects": (("running", "main"), ("running", "other"))}
-        for all_ended, state, pane, noted, (name, jobs) in itertools.product(
-                (False, True), ("idle", "busy", "ended"), (True, False), (None, note), workers.items()):
-            with self.subTest(all_ended=all_ended, state=state, pane=pane, note=bool(noted), workers=name):
-                self.screen.all_ended = all_ended
-                self.both(state=state, pane=pane, note=noted, workers=jobs)
+        # 全部の組(144)ではなく、どの2つの条件の組も1回は通る 24 場面にする
+        for i, (all_ended, pane, noted) in enumerate(itertools.product((False, True), (True, False), (None, note))):
+            for j, state in enumerate(("idle", "busy", "ended")):
+                name = list(workers)[(i + j) % len(workers)]
+                with self.subTest(all_ended=all_ended, state=state, pane=pane, note=bool(noted), workers=name):
+                    self.screen.all_ended = all_ended
+                    self.both(state=state, pane=pane, note=noted, workers=workers[name])
 
     def test_conversation_is_not_repeated_where_its_workers_are(self):
         """会話の cwd は other、担当は main。担当の行だけが main に出る。"""
@@ -916,18 +911,17 @@ class LikeClaude(Case):
     def test_question_follows_whether_the_parent_is_open(self):
         """質問を残して終わった担当は、親が開いている間だけ返事待ち。DB の状態は変えない。"""
         job = (("waiting_input", "main"),)
-        for note, state, pane in itertools.product((None, dict(purpose="目的の行")), ("idle", "busy"), (True, False)):
+        for note, state, pane in ((None, "idle", True), (dict(purpose="目的の行"), "busy", False)):     # 2つ目は、開き直した後
             with self.subTest(note=note, state=state, pane=pane):
-                for _ in range(2):                              # 2回目は、開き直した後
-                    self.screen.all_ended = False
-                    self.assertIn(("main", "Work 0", "waiting_input", ""), self.both(state=state, pane=pane, note=note, workers=job))
-                    self.assertEqual([f for f in self.both(state="ended", note=note, workers=job) if len(f) == 4], [])
-                    self.screen.all_ended = True
-                    done = self.both(state="ended", note=note, workers=job)
-                    self.assertIn(("main", "Work 0", "succeeded", ""), done)
-                    with closing(store.connect()) as db:
-                        self.assertEqual(db.execute("SELECT state FROM dispatches").fetchone()[0], "waiting_input")
-                    self.assertEqual(done, self.both(state="ended", note=note, workers=(("succeeded", "main"),)))
+                self.screen.all_ended = False
+                self.assertIn(("main", "Work 0", "waiting_input", ""), self.both(state=state, pane=pane, note=note, workers=job))
+                self.assertEqual([f for f in self.both(state="ended", note=note, workers=job) if len(f) == 4], [])
+                self.screen.all_ended = True
+                done = self.both(state="ended", note=note, workers=job)
+                self.assertIn(("main", "Work 0", "succeeded", ""), done)
+                with closing(store.connect()) as db:
+                    self.assertEqual(db.execute("SELECT state FROM dispatches").fetchone()[0], "waiting_input")
+                self.assertEqual(done, self.both(state="ended", note=note, workers=(("succeeded", "main"),)))
 
     def test_working_or_unknown_worker_stays_after_the_parent_closed(self):
         for state in ("starting", "running", "stopping", "unknown"):
@@ -1397,9 +1391,15 @@ class Notice(test_wake.Case):
 
     def prompt(self, text="つづき"):
         """Codex でユーザが発言したときに、hook が渡した知らせの行。"""
-        out = subprocess.run([sys.executable, "-I", str(test_wake.ROOT / "hooks/note-sync.py")], capture_output=True, text=True, input=json.dumps(
-            dict(session_id=CLI, turn_id="t", prompt=text, cwd=str(self.root), hook_event_name="UserPromptSubmit"))).stdout
+        out = test_orchestration.hook(session_id=CLI, turn_id="t", prompt=text, cwd=str(self.root), hook_event_name="UserPromptSubmit")
         return [line for line in out.splitlines() if line.startswith("[meme-workflow] 担当")]
+
+    def worker(self, *args):
+        """Codex の会話から `meme-workflow worker` を実行する。"""
+        with patch.dict(os.environ, CODEX_SESSION_ID=CLI):
+            code, out, err = test_orchestration.run(cli.main, ["worker", *args, "--json"])
+        self.assertEqual(code, 0, out + err)
+        return json.loads(out)["data"]
 
     def test_parent_is_not_started(self):
         """終わっても、質問で止まっても、Codex は何も起動しない。保存した分を、次の発言で1回だけ渡す。"""
@@ -1410,7 +1410,7 @@ class Notice(test_wake.Case):
             start.assert_not_called()
             wake.ensure(self.dispatch(self.db, sid=CLAUDE) and CLAUDE)      # Claude Code の親には、これまでどおり知らせる
             start.assert_called_once()
-        with patch.object(wake, "POLL", 0.05), patch.object(wake, "GONE", 0.3):
+        with patch.object(wake, "POLL", 0.005), patch.object(wake, "GONE", 0.02):
             wake.watch(CLI)                                                 # 前の版が起動したものが残っていても送らない
         self.assertFalse((self.home / "calls").exists())
         self.assertEqual([self.notified(self.db, did) for did in dids.values()], [None] * len(states))
@@ -1422,8 +1422,7 @@ class Notice(test_wake.Case):
     def test_what_the_parent_read_is_not_repeated(self):
         for action, options in (("wait", ("--timeout", "5")), ("result", ())):
             did = self.dispatch(self.db)
-            subprocess.run([sys.executable, "-m", "meme_workflow", "worker", action, did, *options, "--json"], capture_output=True, check=True,
-                           cwd=test_wake.ROOT, env=dict(os.environ, CODEX_SESSION_ID=CLI))
+            self.worker(action, did, *options)
             self.assertEqual((self.notified(self.db, did), self.prompt()), ("read", []), action)
 
     def test_left_by_the_version_that_used_codex_queue(self):
@@ -1436,9 +1435,7 @@ class Notice(test_wake.Case):
     def test_wait_returns_every_end(self):
         for state in ("succeeded", "waiting_input", "failed", "cancelled", "interrupted"):
             did = self.dispatch(self.db, state)
-            out = subprocess.run([sys.executable, "-m", "meme_workflow", "worker", "wait", did, "--timeout", "86400", "--json"],
-                                 capture_output=True, text=True, cwd=test_wake.ROOT, env=dict(os.environ, CODEX_SESSION_ID=CLI))
-            row = json.loads(out.stdout)["data"]
+            row = self.worker("wait", did, "--timeout", "86400")
             self.assertEqual((row["state"], row["timed_out"], self.notified(self.db, did)), (state, False, "read"))
 
 

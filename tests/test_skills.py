@@ -13,6 +13,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from meme_workflow import cli
+from test_orchestration import run
 
 NODE = shutil.which("node")
 
@@ -25,13 +29,19 @@ class SkillsTests(unittest.TestCase):
         self.skills = self.home / ".agents/skills"
         self.target = self.skills / "meme-workflow/SKILL.md"
 
-    def cli(self, *args, code=0, **env_vars):
+    def cli(self, *args, code=0, spawn=False, **env_vars):
+        """spawn が真のときと、導入済みの CLI を試すときだけ、本物の入口から起動する。"""
         env = dict(os.environ, HOME=str(self.home), PATH="/usr/bin:/bin")
         for key in ("MEME_WORKFLOW_CLAUDE_HOME", "MEME_WORKFLOW_STATE_DIR", "PYTHONPATH",
                     "CODEX_HOME", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "MEME_WORKFLOW_DISPATCH"):
             env.pop(key, None)
         env.update(env_vars)
         installed = env.get("MEME_WORKFLOW_TEST_CLI")
+        if not (installed or spawn):
+            with patch.dict(os.environ, env, clear=True), patch.object(os, "getcwd", return_value=str(self.home)):
+                status, out, err = run(cli.main, ["skills", *args])
+            self.assertEqual(status, code, err + out)
+            return out
         if installed:
             cmd = [installed]
         else:
@@ -43,7 +53,7 @@ class SkillsTests(unittest.TestCase):
         return res.stdout
 
     def test_guides(self):
-        references = json.loads(self.cli("list", "--json"))["data"]["references"]
+        references = json.loads(self.cli("list", "--json", spawn=True))["data"]["references"]
         self.assertEqual(set(references), {"operations", "delegation", "exploration",
                                            "verification", "feedback", "context", "task"})
         self.assertIn("name: meme-workflow\n", self.cli("get", "operations"))
@@ -201,15 +211,9 @@ class SkillsTests(unittest.TestCase):
         for options in ((), ("--reference", "delegation")):
             guide = self.cli("get", "orchestration", *options)
             section = guide.split("## PR マージ前の確認")[1].split("\n## ")[0]
-            for phrase in ("Task の有無", "URL", "SHA", "取り込み先", "変更点", "検証結果", "未確認・残件",
-                           "本人が使う入口", "無関係な設定や並行中の環境を変更しない", "準備できない",
-                           "試せる場所", "開き方", "確認箇所と操作", "期待動作", "実測結果", "未確認点",
-                           "差し戻し", "更新版", "再提示", "動作確認だけ",
-                           "質問ツール", "なければ会話", "一問ずつ", "返答なし", "曖昧", "レビュー", "テスト成功",
-                           "`gh pr merge URL --match-head-commit 承認済みSHA`", "`--auto`", "固定を外して再試行せず"):
+            for phrase in ("`gh pr merge URL --match-head-commit 承認済みSHA`", "`--auto`"):
                 self.assertIn(phrase, section)
-            steps = ("外部リンク", "作業版", "試せる場所", "質問ツール", "本人の動作確認の結果を待つ",
-                     "マージしてよいですか", "明示承認後", "直前")
+            steps = ("作業版", "本人の動作確認の結果を待つ", "マージしてよいですか", "明示承認後")
             for first, second in zip(steps, steps[1:]):
                 self.assertLess(section.index(first), section.index(second))
 

@@ -57,17 +57,8 @@ class Checkouts(unittest.TestCase):
             db.execute("INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,history_seq,state,parent_session) "
                        "VALUES(?,?,'c',?,'d','p',0,'succeeded','sid')", (n, worker, n))
 
-    def test_titles(self):
-        tree = self.tree("fix-agg")
-        (self.repo / "sub").mkdir()
-        for folder, title in ((self.repo, "tig   repo (main)"), (self.repo / "sub", "tig   repo (main)"),
-                              (tree, "tig   repo / wt:fix-agg (fix-agg)"), (self.home, "tig   ~")):
-            self.assertEqual(checkouts.title("tig", str(folder), checkouts.find(str(folder))), title)
-        self.git(tree, "checkout", "-q", "--detach")
-        head = self.git(tree, "rev-parse", "--short", "HEAD")
-        self.assertEqual(checkouts.title("vim", str(tree), checkouts.find(str(tree))), "vim   repo / wt:fix-agg (%s)" % head)
-
-    def test_latest_needs_a_reason(self):
+    def test_latest_and_titles(self):
+        """準備に時間がかかるので、1つのリポジトリで続けて確かめる。"""
         self.assertEqual(checkouts.latest("sid"), "")            # 記録がまだ無い
         self.assertFalse(store.state_dir().exists())             # 見るだけでは作らない
         tree = self.tree("fix")
@@ -82,11 +73,10 @@ class Checkouts(unittest.TestCase):
         self.dispatch(tree, state="running")
         self.assertEqual(checkouts.latest("sid"), str(tree))
 
-    def test_latest_follows_the_last_dispatch(self):
         for name in ("one", "two", "gone", "other", "clean"):
-            (self.tree(name) / "new").write_text("x")
+            (self.tree(name) / "draft").write_text("x")
         trees = self.repo / ".claude/worktrees"
-        (trees / "clean/new").unlink()
+        (trees / "clean/draft").unlink()
         (trees / "two/sub").mkdir()
         self.dispatch(trees / "two/sub", state="running")        # 下のフォルダで動いた担当
         self.dispatch(trees / "one")
@@ -98,13 +88,21 @@ class Checkouts(unittest.TestCase):
         self.git(self.repo, "worktree", "remove", "--force", str(trees / "gone"))
         self.dispatch(trees / "other", sid="another")            # 別の会話
         self.dispatch(trees / "clean")                           # 取り込み前のものが無い
-        (self.repo / "new").write_text("x")
+        (self.repo / "draft").write_text("x")
         self.dispatch(self.repo)                                 # 本体は worktree ではない
         self.dispatch(self.home)                                 # git 管理外
         self.assertEqual(checkouts.latest("sid"), str(trees / "one"))
-        (trees / "two/new").unlink()
+        (trees / "two/draft").unlink()
         self.dispatch(trees / "two")                             # きれいでも、下のフォルダで担当が動いている
         self.assertEqual(checkouts.latest("sid"), str(trees / "two"))
+
+        (self.repo / "sub").mkdir()
+        for folder, title in ((self.repo, "tig   repo (main)"), (self.repo / "sub", "tig   repo (main)"),
+                              (tree, "tig   repo / wt:fix (fix)"), (self.home, "tig   ~")):
+            self.assertEqual(checkouts.title("tig", str(folder), checkouts.find(str(folder))), title)
+        self.git(tree, "checkout", "-q", "--detach")
+        head = self.git(tree, "rev-parse", "--short", "HEAD")
+        self.assertEqual(checkouts.title("vim", str(tree), checkouts.find(str(tree))), "vim   repo / wt:fix (%s)" % head)
 
     def test_changed_files(self):
         for name in ("edited", "deleted", "old"):

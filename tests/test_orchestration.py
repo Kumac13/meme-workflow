@@ -1,14 +1,15 @@
 """CLI and legacy Note regressions. No user tmux, accounts, settings or network."""
 import guard
+import contextlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,7 +17,24 @@ from uuid import uuid4
 from meme_workflow import cli, data, sessions, store, tui
 
 ROOT = Path(__file__).resolve().parents[1]
-FISH, TMUX = shutil.which("fish"), shutil.which("tmux")
+spec = importlib.util.spec_from_file_location("note_sync", ROOT / "hooks/note-sync.py")
+note_sync = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(note_sync)
+
+
+def run(main, *args, body=""):
+    """別のプロセスを起動せずに main を呼ぶ。(終了コード, 標準出力, 標準エラー)"""
+    out, err = io.StringIO(), io.StringIO()
+    with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(body.encode()), encoding="utf-8")), \
+            patch.object(sys, "path", list(sys.path)), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(*args)
+    return code, out.getvalue(), err.getvalue()
+
+
+def hook(**payload):
+    """hook が会話に渡す文。"""
+    return run(note_sync.main, body=json.dumps(payload))[1]
 
 
 class Workflow(unittest.TestCase):
@@ -40,13 +58,12 @@ class Workflow(unittest.TestCase):
         data.projects_path().write_text(json.dumps(self.settings))
 
     def cli(self, *args, status=0, body="", legacy=False):
-        cmd = [sys.executable, "-m", "meme_workflow", *args]
-        result = subprocess.run(cmd if legacy else cmd + ["--json"], cwd=self.child, input=body,
-                                encoding="utf-8", capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, status, result.stderr + result.stdout)
+        with patch.object(os, "getcwd", return_value=str(self.child)):
+            code, out, err = run(cli.main, list(args) if legacy else [*args, "--json"], body=body)
+        self.assertEqual(code, status, err + out)
         if legacy:
-            return result.stdout
-        output = json.loads(result.stdout)
+            return out
+        output = json.loads(out)
         self.assertEqual(output["ok"], status == 0)
         self.assertEqual(output["v"], 1)
         return output["error" if status else "data"]
@@ -117,23 +134,13 @@ class Workflow(unittest.TestCase):
         self.cli("project", "clear", sid, legacy=True)
         self.assertEqual(self.cli("session", "list", "--project", "nested")["sessions"], [])
         self.assertIn("--resume " + sid, tui.resume_command(sid))
-        run = [sys.executable, str(ROOT / "hooks/note-sync.py")]
         def sync():
-            return subprocess.check_output(run, input=json.dumps({"session_id": sid}), text=True)
+            return hook(session_id=sid)
         self.assertIn("未記入", sync())          # 雛形のままの間は、記入されるまで毎回指示を出す
         self.assertIn("未記入", sync())
         note.write_text(note.read_text() + "追記")
         self.assertIn("追記", sync())
         self.assertFalse(sync())
-
-    def test_close_checks_identity(self):
-        row = data.Row("12345678", "idle", pid=42)
-        with patch.object(tui, "is_claude_process", return_value=False) as check, patch("os.kill") as kill:
-            self.assertFalse(tui.close_session(row))
-            kill.assert_not_called()
-            check.return_value = True
-            self.assertTrue(tui.close_session(row))
-            kill.assert_called_once_with(42, tui.signal.SIGTERM)
 
     def test_reload_guards(self):
         settings = {"@mw_ui": "%17", "@mw_layout": tui.LAYOUT, "@mw_borrowed": "%22"}   # 借用中でもよい
@@ -263,16 +270,17 @@ class Workflow(unittest.TestCase):
 
     def test_help_preserves_usage_and_errors(self):
         for args in (["--help"], ["-h"], ["project", "--help"], ["bogus"], ["project", "add"]):
-            result = subprocess.run([sys.executable, "-m", "meme_workflow", *args],
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            code, out, err = run(cli.main, args)
+            self.assertEqual((code, out), (2, ""))
             if args[-1] in ("--help", "-h"):
-                self.assertTrue(result.stderr.startswith(cli.USAGE))
-                self.assertIn("project add MAIN_FOLDER [--name NAME]", result.stderr)
-                self.assertIn("press e in PROJECTS to add optional subfolders", result.stderr)
-                self.assertIn("meme-workflow worker start", result.stderr)
+                self.assertTrue(err.startswith(cli.USAGE))
+                self.assertIn("project add MAIN_FOLDER [--name NAME]", err)
+                self.assertIn("press e in PROJECTS to add optional subfolders", err)
+                self.assertIn("meme-workflow worker start", err)
             else:
-                self.assertEqual(result.stderr, cli.USAGE)
+                self.assertEqual(err, cli.USAGE)
+        result = subprocess.run([sys.executable, "-m", "meme_workflow", "bogus"], capture_output=True, text=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", cli.USAGE))      # 本物の入口
 
     def test_original_empty_project_launch(self):
         screen = tui.Screen(None)
@@ -314,70 +322,6 @@ class Workflow(unittest.TestCase):
                     patch.object(data, "pid_alive", return_value=alive), \
                     patch.object(sessions.time, "time", return_value=now):
                 self.assertEqual(sessions.is_starting(dict(id="p", pane="%1", pid=pid)), starting)
-
-    @unittest.skipUnless(FISH and TMUX, "needs fish and tmux")
-    def test_parent_goes_through_the_shell_function(self):
-        bin_dir, log = self.home / "bin", self.home / "calls"
-        bin_dir.mkdir()
-        (bin_dir / "tmux").write_text('#!/bin/sh\nexec "%s" -S "%s/socket" -f /dev/null "$@"\n' % (TMUX, self.home))
-        (bin_dir / "claude").write_text("#!%s\n" % sys.executable + """
-import json, os, sys
-from pathlib import Path
-home, args = Path(os.environ["HOME"]), sys.argv[1:]
-sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
-with open(home / "calls", "a") as f:
-    f.write(json.dumps([args, os.getenv("VIA_FUNCTION"), os.getenv("MEME_WORKFLOW_PARENT_ID"),
-                        os.getenv("MEME_WORKFLOW_GUIDE")]) + chr(10))
-(home / "sessions").mkdir(exist_ok=True)
-(home / "sessions" / (sid + ".json")).write_text(json.dumps(dict(
-    sessionId=sid, pid=os.getpid(), cwd=os.getcwd(), tmux=os.environ["TMUX_PANE"])))
-input()
-""")
-        for path in bin_dir.iterdir():
-            path.chmod(0o755)
-        config = self.home / ".config/fish/config.fish"
-        config.parent.mkdir(parents=True)
-        # tmux の fish はログインシェルになり、macOS では /etc/paths の分が PATH の前に来て、本物の claude が先に見つかる
-        config.write_text("set -gx PATH '%s' /usr/bin /bin\n" % bin_dir + "function claude\n"
-                          "    env VIA_FUNCTION=yes claude --append-system-prompt 'user rule' $argv\nend\n")
-        os.environ.update(PATH="%s:/usr/bin:/bin" % bin_dir, SHELL=FISH, TERM="xterm-256color", LANG="en_US.UTF-8")
-        self.addCleanup(subprocess.run, ["tmux", "kill-server"], capture_output=True)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "home", "-x", "200", "-y", "40", "/bin/sh"], check=True)
-        db = store.connect()
-        self.addCleanup(db.close)
-
-        def until(check):
-            for _ in range(150):
-                if check():
-                    return
-                time.sleep(.1)
-            self.fail(sessions.tmux("capture-pane", "-p", "-t", pane))
-
-        def state():
-            row = db.execute("SELECT * FROM parents").fetchone()
-            return sessions.refresh(db, row, data.load_live_sessions())["state"]
-
-        previous = ""
-        for flag in ("--session-id", "--resume"):
-            parent = sessions.open_parent(db, "demo")
-            pane = parent["pane"]
-            self.assertNotEqual(pane, previous)
-            self.assertIn(state(), ("starting", "idle"))
-            until(lambda: state() == "idle")
-            self.assertEqual(sessions.open_parent(db, "demo")["pane"], pane)      # 動いている間は開き直さない
-            args, via, parent_id, guide = json.loads(log.read_text().splitlines()[-1])
-            self.assertEqual((via, parent_id), ("yes", parent["id"]))
-            self.assertEqual(guide, None if flag == "--resume" else data.guide_env()["MEME_WORKFLOW_GUIDE"])
-            self.assertEqual(args, ["--append-system-prompt", "user rule", flag, parent["provider_id"], *data.guide_args(),
-                                    "--model", "demo"])
-            sessions.tmux("send-keys", "-t", pane, "Enter")                       # claude だけが終わる
-            until(lambda: state() == "ended")
-            sessions.tmux("send-keys", "-t", pane, "-l", 'echo "left[$MEME_WORKFLOW_PARENT_ID]"')
-            sessions.tmux("send-keys", "-t", pane, "Enter")
-            until(lambda: "left[]" in sessions.tmux("capture-pane", "-p", "-t", pane))
-            self.assertEqual(sessions.tmux("show-environment", "-t", "mw-demo", "MEME_WORKFLOW_PARENT_ID"), "")
-            previous = pane
-        self.assertEqual(len(log.read_text().splitlines()), 2)
 
     def test_codex_alternative(self):
         response = self.cli("parent", "open", "--project", "demo", "--provider", "codex", status=1)

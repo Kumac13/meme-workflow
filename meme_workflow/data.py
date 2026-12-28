@@ -1697,7 +1697,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         return task.project if task.project in children else OTHER
 
     def places(row, pane):
-        """稼働中の会話の行を出す Project。"""
+        """会話の行を出す Project。"""
         if row.provider != "codex":
             return [row_group(row)]
         names = {task_group(t) for t in tasks.values() if t.parent == row.session_id} | set(row.projects) & set(children)
@@ -1738,14 +1738,18 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         plain_blocks.append([Item("pane", ("pane", p.pane_id), group=name, project=by_name.get(name),
                                   pane=p, label=subdir_label(p.path, by_name.get(name)))])
 
-    ended = {}
+    ended, count = {}, Counter()
     for r in rows:                               # 終了済みは build_rows が新しい順に並べている
         if r.state != "ended":
             continue
+        if r.provider == "codex":                # 担当の親の行なので、件数に数えず、省かない
+            for name in places(r, None):
+                ended.setdefault(name, []).append(block(session_item(r, name), r.subagents))
+            continue
         name = row_group(r)
-        ended.setdefault(name, [])
-        if all_ended or len(ended[name]) < RECENT_ENDED:
-            ended[name].append(block(session_item(r, name), r.subagents))
+        count[name] += 1
+        if all_ended or count[name] <= RECENT_ENDED:
+            ended.setdefault(name, []).append(block(session_item(r, name), r.subagents))
 
     under = {}                                   # (Project, 会話の ID) → その下に並べる担当
     for name in children:
@@ -1821,7 +1825,7 @@ def right_segments(row, now=None, room=None) -> list:
     state = state_text(row.shown_state, since)
 
     def build(compact):
-        context = "" if row.state == "ended" else context_tag(row, compact)
+        context = "" if row.state == "ended" and row.provider != "codex" else context_tag(row, compact)
         return [(t, k) for t, k in ((tags, "tags"), (context, "context"), (state, "state")) if t]
 
     parts = build(False)
@@ -1982,10 +1986,10 @@ def note_body(text: str) -> str:
 
 def context_label(row) -> str:
     """NOTE の区切り線に出す、本体モデルとコンテキスト量(fable 214k)。Codex の会話では Codex。どちらも無ければ空。"""
+    if row is not None and row.provider == "codex":
+        return "Codex"
     if row is None or row.state == "ended":
         return ""
-    if row.provider == "codex":
-        return "Codex"
     return " ".join(t for t in (row.model, format_tokens(row.context_tokens)) if t)
 
 

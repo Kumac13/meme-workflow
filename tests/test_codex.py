@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import curses
+import itertools
 import json
 import os
 import sqlite3
@@ -16,6 +17,7 @@ import test_wake
 from meme_workflow import codex_threads, data, journal, sessions, store, tui, wake
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
+OUTPUT = codex_threads.output      # setUp で偽物に替える前のもの
 REFUSED = "Not a Claude Code session"
 DESKTOP = "/Applications/Some App.app/Contents/Resources/codex-cli/codex -c features.x=true app-server --analytics-default-enabled"
 TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
@@ -31,17 +33,22 @@ class Case(unittest.TestCase):
         self.codex = self.home / "codex"
         self.codex.mkdir()
         self.replace(codex_threads, "_links", new={})
-        self.replace(codex_threads, "_locks", new=(float("-inf"), ({}, set(), set(), set())))
+        self.replace(codex_threads, "_locks", new=(float("-inf"), None, True))
+        self.replace(codex_threads, "_closed", new=set())
         self.output = self.replace(codex_threads, "output", side_effect=self.answer)
         self.clock = self.replace(codex_threads.time, "monotonic", return_value=1000)
         self.held = {}          # pid → (端末, 開いているロックの ID)。lsof と ps の偽の答え
+        self.broken = False     # lsof が失敗する
         self.thread(PAST, name="Past")
         self.thread(CHILD, name="Review by guardian", source='{"subagent":{"other":"guardian"}}', kind="guardian_review")
 
-    def answer(self, command, *args):
+    def answer(self, command, *args, strict=False):
         if command == "ps":
             return "".join("%5s %s\n" % (pid, tty) for pid, (tty, _) in self.held.items())
         self.assertIn(str(self.codex / "thread-writer-locks"), args)
+        self.assertTrue(strict)
+        if self.broken:
+            return None
         return "".join("p%s\n" % pid + "".join("f5\nn/x/%s.lock\n" % sid for sid in ids) for pid, (_, ids) in self.held.items())
 
     def later(self):
@@ -214,6 +221,8 @@ class Codex(Case):
         self.thread(APP, name="Desktop chat", cwd="Documents/Codex/x", originator="Codex Desktop",
                     turns=["inProgress", "completed"])          # 古い inProgress は見ない
         self.delegate(("%7", "running", APP, "Fix the list", False), ("%8", "succeeded", APP, "Old work", False))
+        self.lock(APP)
+        self.held = {"91": ("?? " + DESKTOP, [APP])}
         item = self.only()
         self.assertEqual((item.group, item.pane, item.row.state, item.row.shown_state), ("main", None, "idle", "waiting"))
         rows = self.listed()
@@ -221,9 +230,105 @@ class Codex(Case):
         self.assertTrue(rows[at + 1].startswith("   └ Fix the list"), rows)
         self.assertFalse(any("Past" in row or "guardian" in row or "Old work" in row for row in rows), rows)
         self.set_state("%7", "succeeded")
-        self.assertEqual(self.items(), [])                      # 担当が一覧から消えれば、親も消える
+        self.held = {}
+        self.later()
+        self.assertEqual(self.items(), [])                      # 閉じていて、担当が一覧から消えれば、親も消える
         self.screen.all_ended = True
-        self.assertEqual(self.only().row.shown_state, "idle")
+        self.assertEqual(self.only().row.shown_state, "ended")
+
+    def test_closed_parent_is_ended_with_its_question(self):
+        """担当の質問が残っている間、閉じた親は ended で残る。発言の途中で強制終了しても同じ。"""
+        self.delegate(("%7", "waiting_input", CLI, "Ask", False))
+        for turn, file, originator in itertools.product(("completed", "inProgress"), (True, False), ("codex-tui", "Codex Desktop")):
+            with self.subTest(turn=turn, file=file, originator=originator):
+                for path in self.codex.glob("*.sqlite"):
+                    path.unlink()
+                self.thread(CLI, name="Fix", originator=originator, turns=[turn])
+                self.lock(CLI)
+                self.held = {"50": ("?? " + DESKTOP if originator == "Codex Desktop" else "ttys09 codex", [CLI])}
+                self.later()
+                self.assertEqual(self.only().row.shown_state, "idle" if turn == "completed" else "busy")   # 開いている
+                self.held = {}
+                if not file:
+                    (self.codex / "thread-writer-locks" / (CLI + ".lock")).unlink()
+                self.later()
+                self.assertEqual(self.only().row.shown_state, "ended")
+                rows = self.listed()
+                at = next(i for i, row in enumerate(rows) if row.startswith("   Fix "))
+                self.assertRegex(rows[at], r"Codex  ended *$")
+                self.assertRegex(rows[at + 1], r"^   └ Ask +waiting_input$")
+                self.held = {"50": ("ttys09 codex", [CLI])}     # また開いた
+                self.lock(CLI)
+                self.later()
+                self.assertNotEqual(self.only().row.shown_state, "ended")
+
+    def test_closed_parent_is_not_in_the_summary(self):
+        self.thread(CLI, name="Fix", turns=["inProgress"])
+        self.delegate(("%7", "waiting_input", CLI, "Ask", False))
+        self.lock(CLI)
+        self.held = {"50": ("ttys09 codex", [CLI])}
+        self.items()
+        both = data.project_summary(self.screen.group("main")[1])[0]
+        self.held = {}
+        self.later()
+        self.items()
+        text, row = data.project_summary(self.screen.group("main")[1])
+        self.assertTrue(both.startswith("+1 "), both)
+        self.assertFalse(text.startswith("+"), text)
+        self.assertEqual(row.session_id, self.sid)
+
+    def test_closed_parents_are_listed_besides_the_recent_ended(self):
+        """閉じた親は、終了した Claude Code のセッションの件数に入らず、担当のある Project に出る。"""
+        self.rows += [data.Row("done%d" % n, "ended", name="Done %d" % n, cwd=str(self.main), since_ms=9 * 10 ** 12 - n)
+                      for n in range(data.RECENT_ENDED + 1)]
+        self.thread(CLI, name="Fix", cwd="other", turns=["completed"])
+        self.delegate(("%7", "waiting_input", CLI, "Ask", False))
+        self.assertEqual(self.only().group, "main")
+        self.assertEqual([c.row.title for c in self.screen.group("main")[1] if c.kind == "session" and c.row.state == "ended"],
+                         ["Done 0", "Done 1", "Done 2", "Fix"])
+
+    def test_failed_look_keeps_what_was_shown(self):
+        self.lock(CLI)
+        self.lock(APP)
+        self.thread(CLI, name="Cli", turns=["inProgress"])
+        self.thread(APP, name="App", originator="Codex Desktop", turns=["completed"])
+        self.delegate(("%7", "waiting_input", CLI, "Ask", False), ("%8", "waiting_input", APP, "Ask", False))
+
+        def shown():
+            self.later()
+            return {i.row.session_id: i.row.shown_state for i in self.items()}
+
+        self.broken = True                                      # 一度も調べられていない
+        self.assertEqual(shown(), {CLI: "busy", APP: "idle"})
+        self.broken, self.held = False, {"91": ("?? " + DESKTOP, [APP])}
+        self.assertEqual(shown(), {CLI: "ended", APP: "idle"})
+        self.broken, self.held = True, {}
+        for _ in range(2):
+            self.assertEqual(shown(), {CLI: "ended", APP: "idle"})
+        self.set_state("%8", "succeeded")                       # 担当が終わっても、開いていた親は残る
+        self.assertEqual(shown(), {CLI: "ended", APP: "idle"})
+        self.broken = False
+        self.assertEqual(shown(), {CLI: "ended"})
+
+    def test_failed_look_keeps_subagents(self):
+        self.thread(CLI, name="Fix")
+        self.pane(CLI + " | Ready")
+        self.spawn(1, CLI, "/root/work")
+        self.assertEqual(self.subs(), [("└ work", "running")])
+        self.broken = True
+        self.later()
+        self.assertEqual(self.subs(), [("└ work", "running")])
+
+    def test_failure_is_told_from_nothing_open(self):
+        done = subprocess.CompletedProcess
+        with patch.object(codex_threads.subprocess, "run") as run:
+            for result, plain, strict in ((done([], 1, "", ""), "", ""), (done([], 0, "p1\n", ""), "p1\n", "p1\n"),
+                                          (done([], 1, "p1\n", ""), "p1\n", "p1\n"),       # 見られないプロセスがある
+                                          (done([], 1, "", "lsof: illegal option"), "", None), (done([], -9, "p1\n", ""), "p1\n", None),
+                                          (subprocess.TimeoutExpired("lsof", 5), "", None), (FileNotFoundError(), "", None)):
+                with self.subTest(result):
+                    run.side_effect = [result, result]
+                    self.assertEqual((OUTPUT("lsof"), OUTPUT("lsof", strict=True)), (plain, strict))
 
     def test_parent_stays_while_it_is_open(self):
         self.thread(APP, name="Chat", cwd="Documents/Codex/x", originator="Codex Desktop", turns=["completed"])

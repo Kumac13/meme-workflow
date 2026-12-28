@@ -83,18 +83,22 @@ def displayed(text: str, shown: str) -> bool:
     return shown == text or (shown.endswith("...") and len(text) > len(shown) - 3 and text.startswith(shown[:-3].rstrip()))
 
 
-def lock_owners() -> tuple:
+def lock_owners():
     """会話のロックを開いているもの。
 
     (端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合, ロックはあるが誰も開いていない ID の集合,
      Codex Desktop が開いている ID の集合)
     単独で動く Codex はペインのプロセスが、デーモンを使うものはデーモンだけが開いている。
     Desktop では、アプリの中の codex が app-server として開いている。端末の無い codex exec などと区別する。
+    調べられなければ None。
     """
     files = {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}
+    found = output(shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-w", "-a", "-c", "codex", "-Fpn",
+                   "+d", str((home() / "thread-writer-locks").resolve()), strict=True)
+    if found is None:
+        return None
     held, pid = {}, ""
-    for line in output(shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-w", "-a", "-c", "codex", "-Fpn",
-                       "+d", str((home() / "thread-writer-locks").resolve())).splitlines():
+    for line in found.splitlines():
         if line.startswith("p"):
             pid = line[1:]
         elif line.startswith("n") and line.endswith(".lock"):
@@ -114,24 +118,32 @@ def lock_owners() -> tuple:
             set().union(*(held.get(owner, ()) for owner in apps - {daemon})))
 
 
-def output(*args) -> str:
-    try:        # lsof は、見られないプロセスがあるだけで 1 を返す
-        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=5).stdout
+def output(*args, strict: bool = False):
+    """コマンドの出力。動かせないか時間切れなら空。strict が真なら、失敗したときは空ではなく None。"""
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None if strict else ""
+    # lsof は、開いているものが無いときも、見られないプロセスがあるときも、失敗と同じ 1 を返す。失敗なら理由だけが出る
+    if strict and (done.returncode not in (0, 1) or (done.stderr.strip() and not done.stdout)):
+        return None
+    return done.stdout
 
 
 LOOK_EVERY = 5          # ロックを調べる間隔の下限(秒)
 _links = {}             # ペイン ID → (名前と場所の合う会話の ID, そのうち、そのペインにある会話)
-_locks = (float("-inf"), ({}, set(), set(), set()))     # 最後に調べた時刻と、その lock_owners()
+_locks = (float("-inf"), None, True)    # 最後に調べた時刻、最後に分かった lock_owners()、最後に調べられたか
+_closed = set()         # 調べられた最後のときに、閉じていた会話の ID
 
 
 def look() -> bool:
-    """会話のロックを調べ直したか。続けては調べない。"""
+    """会話のロックを調べ直したか。続けては調べない。調べられなければ、前の答えを残す。"""
     global _locks
     if time.monotonic() - _locks[0] < LOOK_EVERY:
         return False
-    _locks = time.monotonic(), lock_owners()
+    owners = lock_owners()
+    nobody = {}, set(), {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}, set()
+    _locks = time.monotonic(), owners or _locks[1] or nobody, owners is not None
     return True
 
 
@@ -141,7 +153,8 @@ def locked(sid: str) -> bool:
 
 def shared(sid: str) -> bool:
     """会話を、いま共有のデーモンが開いているか。"""
-    return locked(sid) and sid in lock_owners()[1]
+    owners = lock_owners() if locked(sid) else None
+    return owners is not None and sid in owners[1]
 
 
 def in_desktop(sid: str) -> bool:
@@ -154,9 +167,21 @@ def in_desktop(sid: str) -> bool:
 
 def opened(ids: set) -> set:
     """ロックのある会話 ids のうち、CLI か Desktop かデーモンがいま開いているもの。最後に調べた後にできたロックは、開いているとみなす。"""
-    if ids:
-        look()
+    if not ids:
+        return set()
+    look()
     return ids - _locks[1][2]
+
+
+def closed(ids: set) -> set:
+    """ペインの無い会話 ids のうち、誰も開いていないもの。調べられなければ、前に閉じていたものだけ。"""
+    global _closed
+    files = {sid for sid in ids if locked(sid)}
+    gone = ids - opened(files)
+    if files and not _locks[2]:
+        return ids - files | files & _closed
+    _closed = gone
+    return gone
 
 
 def link(guesses: dict, threads: list) -> dict:
@@ -295,8 +320,9 @@ def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list
         live = opened({t[0] for t in children if working(turns.get(t[0])) and locked(t[0])})
         for sid in asking([sid for sid, (_, state) in at.items() if state == APPROVAL and turns.get(sid, ("",))[0] == "inProgress"]):
             at[sid] = at[sid][0], "busy"            # 題は承認待ちと同じだが、作業は続いている
+        gone = closed({t[0] for t in people if t[0] not in at})
         rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False), subagents_of(t[0], children, turns, live),
-                           *at.get(t[0], (None, ""))) for t in people]
+                           *at.get(t[0], (None, "ended" if t[0] in gone else ""))) for t in people]
         for row in rows:
             row.projects = past.get(row.session_id, ()) if row.session_id in stay else ()
     except (OSError, sqlite3.Error, ValueError, TypeError):
@@ -312,6 +338,6 @@ def thread_row(thread, turn, delegating: bool, subagents: list, pane, state: str
     status, started, completed = turn or ("", None, None)
     state = state or ("busy" if status == "inProgress" else "idle")
     since = started if state == "busy" else completed
-    return Row(sid, "busy" if state == "busy" else "idle", name=title_of(thread), cwd=str(cwd),
+    return Row(sid, state if state in ("busy", "ended") else "idle", name=title_of(thread), cwd=str(cwd),
                pane=pane.pane_id if pane is not None else "", since_ms=int(since * 1000 if since else recency or 0),
                subagents=subagents, waiting=state == "idle" and delegating, provider="codex", desktop=originator == "Codex Desktop")

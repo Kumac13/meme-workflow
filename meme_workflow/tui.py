@@ -2300,7 +2300,7 @@ class Screen:
         elif row.desktop and pane is None and ch in ("x", "r"):
             self.message = "Not a Codex CLI session"        # 会話を持っているのはアプリで、閉じるとほかの会話も止まる
         elif ch in ("\n", "\r", "i") or ch == curses.KEY_ENTER:
-            if row.state == "ended":
+            if row.state == "ended" and row.provider != "codex":
                 self.message = "Session has ended. Press r to resume"
             elif pane is None and row.desktop:
                 if not open_desktop(row.session_id):
@@ -2310,7 +2310,7 @@ class Screen:
             else:
                 self.enter_pane(pane.pane_id)
         elif ch == "x":
-            if row.state == "ended":
+            if row.state == "ended" and row.provider != "codex":
                 self.message = "Session has already ended"
             elif row.provider == "codex" and pane is None:
                 self.message = "This session is not in a tmux pane"

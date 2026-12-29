@@ -13,7 +13,8 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from .data import SUBAGENT_SILENCE, Row, Subagent
+from . import data
+from .data import SUBAGENT_SILENCE, Row, Subagent, Transcript
 from .shells import tmux
 
 STATE_DB, HISTORY_DB = "state_5.sqlite", "thread_history_1.sqlite"
@@ -40,8 +41,19 @@ def read_title(title: str):
 
 
 def query(name: str, sql: str, values) -> list:
-    with closing(sqlite3.connect((home() / name).absolute().as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
-        return db.execute(sql, list(values)).fetchall()
+    path = (home() / name).absolute()
+
+    def read(mode):
+        with closing(sqlite3.connect(path.as_uri() + mode, uri=True, timeout=0.3)) as db:
+            return db.execute(sql, list(values)).fetchall()
+
+    try:
+        return read("?mode=ro")
+    except sqlite3.OperationalError as exc:
+        # Codex が DB を閉じると -wal が消え、mode=ro では開けない。そのときは中身が全部このファイルにあるので、そのまま読む
+        if "unable to open" not in str(exc) or Path(str(path) + "-wal").exists():
+            raise
+        return read("?mode=ro&immutable=1")
 
 
 def exists(thread_id: str) -> bool:
@@ -50,6 +62,13 @@ def exists(thread_id: str) -> bool:
         return bool(query(STATE_DB, "SELECT 1 FROM threads WHERE id=?", (thread_id,)))
     except (OSError, sqlite3.Error, ValueError):
         return False
+
+
+def in_pane(pane: str) -> str:
+    """ペインで動いている Codex の会話の ID。Codex が居ないか、まだ題に出ていなければ空。"""
+    command, _, title = tmux("display-message", "-p", "-t", pane, "#{pane_current_command}|#{pane_title}").partition("|")
+    found = read_title(title) if command == "codex" else None
+    return full_id(found[0]) if found else ""
 
 
 def full_id(prefix: str) -> str:
@@ -83,25 +102,31 @@ def displayed(text: str, shown: str) -> bool:
     return shown == text or (shown.endswith("...") and len(text) > len(shown) - 3 and text.startswith(shown[:-3].rstrip()))
 
 
-def lock_owners() -> tuple:
+def lock_owners():
     """会話のロックを開いているもの。
 
     (端末 → 会話の ID の集合, 共有のデーモンが開いている ID の集合, ロックはあるが誰も開いていない ID の集合,
-     Codex Desktop が開いている ID の集合)
+     Codex Desktop が開いている ID の集合, 会話の ID → それだけを開いている CLI の pid)
     単独で動く Codex はペインのプロセスが、デーモンを使うものはデーモンだけが開いている。
     Desktop では、アプリの中の codex が app-server として開いている。端末の無い codex exec などと区別する。
+    調べられなければ None。
     """
     files = {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}
+    found = output(shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-w", "-a", "-c", "codex", "-Fpn",
+                   "+d", str((home() / "thread-writer-locks").resolve()), strict=True)
+    if found is None:
+        return None
     held, pid = {}, ""
-    for line in output(shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-w", "-a", "-c", "codex", "-Fpn",
-                       "+d", str((home() / "thread-writer-locks").resolve())).splitlines():
+    for line in found.splitlines():
         if line.startswith("p"):
             pid = line[1:]
         elif line.startswith("n") and line.endswith(".lock"):
             held.setdefault(pid, set()).add(Path(line[1:]).stem)
-    terminals, apps = {}, set()
+    terminals, apps, servers = {}, set(), set()
     for line in output("ps", "-ww", "-o", "pid=,tty=,args=", "-p", ",".join(held)).splitlines() if held else ():
         owner, tty, *command = line.split()
+        if "app-server" in command and "exec" not in command[:command.index("app-server")]:
+            servers.add(owner)          # Desktop とデーモン。1つのプロセスが、いくつもの会話を持つ
         if "?" not in tty:
             terminals.setdefault("/dev/" + tty, set()).update(held.get(owner, ()))
         elif "app-server" in command and ".app/Contents/Resources/" in " ".join(command[:command.index("app-server")]):
@@ -111,27 +136,36 @@ def lock_owners() -> tuple:
     except (OSError, ValueError, KeyError, TypeError):
         daemon = ""
     return (terminals, held.get(daemon, set()), files.difference(*held.values()),
-            set().union(*(held.get(owner, ()) for owner in apps - {daemon})))
+            set().union(*(held.get(owner, ()) for owner in apps - {daemon})),
+            {sid: int(owner) for owner, ids in held.items() if owner not in servers | {daemon} for sid in ids})
 
 
-def output(*args) -> str:
-    try:        # lsof は、見られないプロセスがあるだけで 1 を返す
-        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=5).stdout
+def output(*args, strict: bool = False):
+    """コマンドの出力。動かせないか時間切れなら空。strict が真なら、失敗したときは空ではなく None。"""
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None if strict else ""
+    # lsof は、開いているものが無いときも、見られないプロセスがあるときも、失敗と同じ 1 を返す。失敗なら理由だけが出る
+    if strict and (done.returncode not in (0, 1) or (done.stderr.strip() and not done.stdout)):
+        return None
+    return done.stdout
 
 
 LOOK_EVERY = 5          # ロックを調べる間隔の下限(秒)
 _links = {}             # ペイン ID → (名前と場所の合う会話の ID, そのうち、そのペインにある会話)
-_locks = (float("-inf"), ({}, set(), set(), set()))     # 最後に調べた時刻と、その lock_owners()
+_locks = (float("-inf"), None, True)    # 最後に調べた時刻、最後に分かった lock_owners()、最後に調べられたか
+_closed = set()         # 調べられた最後のときに、閉じていた会話の ID
 
 
 def look() -> bool:
-    """会話のロックを調べ直したか。続けては調べない。"""
+    """会話のロックを調べ直したか。続けては調べない。調べられなければ、前の答えを残す。"""
     global _locks
     if time.monotonic() - _locks[0] < LOOK_EVERY:
         return False
-    _locks = time.monotonic(), lock_owners()
+    owners = lock_owners()
+    nobody = {}, set(), {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}, set(), {}
+    _locks = time.monotonic(), owners or _locks[1] or nobody, owners is not None
     return True
 
 
@@ -141,7 +175,14 @@ def locked(sid: str) -> bool:
 
 def shared(sid: str) -> bool:
     """会話を、いま共有のデーモンが開いているか。"""
-    return locked(sid) and sid in lock_owners()[1]
+    owners = lock_owners() if locked(sid) else None
+    return owners is not None and sid in owners[1]
+
+
+def owner(sid: str) -> int:
+    """会話を開いている CLI の pid。Desktop か共有のデーモンが開いているとき、誰も開いていないときは 0。"""
+    owners = lock_owners() if locked(sid) else None
+    return owners[4].get(sid, 0) if owners is not None else 0
 
 
 def in_desktop(sid: str) -> bool:
@@ -154,9 +195,21 @@ def in_desktop(sid: str) -> bool:
 
 def opened(ids: set) -> set:
     """ロックのある会話 ids のうち、CLI か Desktop かデーモンがいま開いているもの。最後に調べた後にできたロックは、開いているとみなす。"""
-    if ids:
-        look()
+    if not ids:
+        return set()
+    look()
     return ids - _locks[1][2]
+
+
+def closed(ids: set) -> set:
+    """ペインの無い会話 ids のうち、誰も開いていないもの。調べられなければ、前に閉じていたものだけ。"""
+    global _closed
+    files = ids & {path.stem for path in (home() / "thread-writer-locks").glob("*.lock")}
+    gone = ids - opened(files)
+    if files and not _locks[2]:
+        return ids - files | files & _closed
+    _closed = gone
+    return gone
 
 
 def link(guesses: dict, threads: list) -> dict:
@@ -197,27 +250,24 @@ def title_of(thread) -> str:
 SPAWNED = '{"subagent":{"thread_spawn":{"parent_thread_id":"'       # サブエージェントの会話の source の先頭。親の会話の ID が続く
 
 
-def read_threads(prefixes=(), ids=(), places=(), parents=()) -> list:
-    """ID の先頭が prefixes のどれか、ID が ids のどれか、cwd が places のどれかの会話と、parents のどれか(ID の先頭でもよい)が
-    起動したサブエージェント。自動審査などの子も含む。
-    """
-    where = (["id>=? AND id<?"] * len(prefixes) + ["id=?"] * len(ids) + ["archived=0 AND cwd=?"] * len(places)
-             + ["source>=? AND source<?"] * len(parents))
+def read_threads(prefixes=()) -> list:
+    """ユーザの会話すべてと、そのサブエージェント。ID の先頭が prefixes のどれかなら、自動審査などの子も含む。"""
     # g は、ID に使われるどの文字よりも後ろ。title は最初の発言の全文なので、題に使う分だけ読む
-    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator,updated_at_ms "
-                           "FROM threads WHERE " + " OR ".join(where),
-                 [v for prefix in prefixes for v in (prefix, prefix + "g")] + list(ids) + list(places)
-                 + [v for parent in parents for v in (SPAWNED + parent, SPAWNED + parent + "g")])
+    return query(STATE_DB, "SELECT id,name,substr(title,1,200),cwd,recency_at_ms,source,thread_source,originator,updated_at_ms,archived,"
+                           "model,rollout_path "
+                           "FROM threads WHERE coalesce(thread_source,'user')='user' OR source>=? AND source<?"
+                 + " OR id>=? AND id<?" * len(prefixes),
+                 [SPAWNED, SPAWNED + "g"] + [v for prefix in prefixes for v in (prefix, prefix + "g")])
 
 
-def subagents_of(sid: str, threads: list, turns: dict, live) -> list:
-    """会話 sid が直接起動したサブエージェント。古い順。終わったとみなす決まりは data.load_subagents と同じ。
+def subagents_of(threads: list, turns: dict, live) -> list:
+    """会話が直接起動したサブエージェント threads の行。古い順。終わったとみなす決まりは data.load_subagents と同じ。
 
     Codex の親子の記録(thread_spawn_edges)の status は、終わっても open のままなので、最新の発言で決める。
     強制終了では inProgress が残る。動いている間は親の Codex が子のロックを開いているので、live(ID の集合)に無ければ終わっている。
     """
     found = []
-    for t in sorted(t for t in threads if str(t[5]).startswith(SPAWNED + sid)):
+    for t in sorted(threads):
         path = str(json.loads(t[5])["subagent"]["thread_spawn"].get("agent_path") or "")
         moved = (t[8] or 0) / 1000
         found.append(Subagent(path.rpartition("/")[2] or t[0][:8], "", mtime=moved, finished=(
@@ -255,15 +305,16 @@ def read_turns(ids) -> dict:
         ON t.thread_id=m.thread_id AND t.rollout_ordinal=m.last""" % ",".join("?" * len(ids)), ids)}
 
 
-def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list:
-    """一覧に出す Codex の会話の行。題に ID の出ているペインの会話、題から1つに決まるペインの会話と、担当を起動した会話。
+def load(panes: list, delegating=(), noted=(), all_ended: bool = False) -> tuple:
+    """(Codex の会話の行, DB にある Codex の会話の ID の集合, そのうち閉じているものの集合)。DB を読めなければ、どれも空。
 
-    parents:   一覧に出ている担当を起動した会話の ID → その担当が動いているか。Codex の会話でない ID は無視する。
-    past:      担当を起動したことのある会話の ID → 担当のある Project の名前。担当がすべて終わっても、開いている間は出す。
-    all_ended: 真なら、past の閉じた会話も出す。
+    Claude Code のセッションと同じく、開いている会話は、ペインや担当や Note が無くても出す。閉じた会話は、Note があるものを ended で出す。
+    Codex でしまった(archived)会話は、閉じていれば出さない。
+
+    delegating: 起動した担当が動いている会話の ID。
+    noted:      Note のある会話の ID。
+    all_ended:  真なら、閉じた会話のサブエージェントも読む。
     """
-    past = past or {}
-    near = {sid for sid in past if locked(sid)}
     shown, guesses = {}, {}
     for pane in panes:
         # 強制終了した Codex の題は、シェルに戻っても、ほかのプログラムを動かしても、ペインに残る
@@ -274,44 +325,102 @@ def load(panes: list, parents: dict, past=None, all_ended: bool = False) -> list
             shown.setdefault(found[0], (pane, found[1]))
         elif read_default_title(pane.title):
             guesses[pane.pane_id] = (pane, *read_default_title(pane.title))
-    ids = set(parents) | (set(past) if all_ended else near)
-    if not shown and not ids and not guesses:
-        return []
     try:
-        threads = read_threads(list(shown), sorted(ids), sorted({pane.path for pane, *_ in guesses.values()}),
-                               list(shown) + sorted(ids))
+        threads = read_threads(list(shown))
         people = [t for t in threads if (t[6] or "user") == "user" and not str(t[5]).startswith('{"subagent"')]
         at = {t[0]: place for t in people for prefix, place in shown.items() if t[0].startswith(prefix)}
-        linked = link(guesses, [t for t in people if t[0] not in at])
-        for pane_id, sid in linked.items():
+        for pane_id, sid in link(guesses, [t for t in people if t[0] not in at and not t[9]]).items():
             at[sid] = guesses[pane_id][0], guesses[pane_id][3]
-        children = [t for t in threads if str(t[5]).startswith(SPAWNED)]
-        if set(linked.values()) - ids:              # ID が分かったのは今なので、まだ読んでいない
-            children = list({t[0]: t for t in children + read_threads(parents=sorted(set(linked.values()) - ids))}.values())
-        stay = set(past) if all_ended else set(at) | opened({t[0] for t in people if t[0] in near and t[0] not in at})
-        people = [t for t in people if t[0] in at or t[0] in parents or t[0] in stay]
-        children = [t for t in children if any(t[5].startswith(SPAWNED + p[0]) for p in people)]
-        turns = read_turns([t[0] for t in people + children])
-        live = opened({t[0] for t in children if working(turns.get(t[0])) and locked(t[0])})
+        ids = {t[0] for t in people}
+        gone = closed(ids - set(at))
+        people = [t for t in people if t[0] not in gone or t[0] in noted and not t[9]]
+        # サブエージェントを出す会話。閉じた会話のものは、終わったものとして all_ended のときだけ出る
+        owners = {t[0] for t in people if all_ended or t[0] not in gone}
+        children = {}
+        for t in threads:
+            if str(t[5]).startswith(SPAWNED):
+                children.setdefault(t[5][len(SPAWNED):].partition('"')[0], []).append(t)
+        children = {sid: found for sid, found in children.items() if sid in owners}
+        below = [t[0] for found in children.values() for t in found]
+        turns = read_turns([t[0] for t in people if t[0] not in gone] + below)
+        live = opened({sid for sid in below if working(turns.get(sid)) and locked(sid)})
         for sid in asking([sid for sid, (_, state) in at.items() if state == APPROVAL and turns.get(sid, ("",))[0] == "inProgress"]):
             at[sid] = at[sid][0], "busy"            # 題は承認待ちと同じだが、作業は続いている
-        rows = [thread_row(t, turns.get(t[0]), parents.get(t[0], False), subagents_of(t[0], children, turns, live),
-                           *at.get(t[0], (None, ""))) for t in people]
-        for row in rows:
-            row.projects = past.get(row.session_id, ()) if row.session_id in stay else ()
+        rows = [thread_row(t, turns.get(t[0]), t[0] in delegating, subagents_of(children.get(t[0], []), turns, live),
+                           *at.get(t[0], (None, "ended" if t[0] in gone else ""))) for t in people]
     except (OSError, sqlite3.Error, ValueError, TypeError):
+        return [], set(), set()
+    # 最初の発言をするまで、会話は DB に無い。ID の残りは、ロックのファイルの名前から分かる
+    return rows + [Row(full_id(prefix) or prefix, "busy" if state == "busy" else "idle", cwd=pane.path, pane=pane.pane_id,
+                       provider="codex")
+                   for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)], ids, gone
+
+
+PATCH = re.compile(r"\*\*\* Begin Patch.*?(?:\*\*\* End Patch|\Z)", re.S)
+PATCHED = re.compile(r"\*\*\* (?:Add File|Update File|Delete File|Move to): ([^\n\\]+)")
+
+
+def rollout_line(raw: bytes) -> Transcript:
+    """Codex の会話記録の1行にある、コンテキスト量と、道具の入力にある worktree。モデルは DB にあるので読まない。
+
+    input_tokens は、キャッシュから読んだ分を含む。
+    """
+    out = Transcript()
+    if b'"token_count"' not in raw and not (b".claude/worktrees/" in raw and b"_call" in raw):
+        return out
+    try:
+        payload = json.loads(raw)["payload"]
+        if payload["type"] == "token_count":
+            out.context_tokens = int(payload["info"]["last_token_usage"]["input_tokens"])
+        elif payload["type"] in ("function_call", "custom_tool_call"):
+            # patch の本文は見ない(書いている文に出てくるパスは、触っている場所ではない)。書き換えるファイルの名前だけ残す
+            out.worktree = data._worktree_in(PATCH.sub(lambda m: " ".join(PATCHED.findall(m.group())),
+                                                       payload.get("arguments") or payload.get("input") or ""))
+    except (ValueError, KeyError, TypeError):
+        pass
+    return out
+
+
+def models() -> list:
+    """f / R で選べるモデル。Codex が保存している一覧にあるもののうち、系統(sol など)ごとに一番上のもの。読めなければ空。"""
+    first = {}
+    try:
+        found = json.loads((home() / "models_cache.json").read_text(encoding="utf-8"))["models"]
+        for m in sorted(found, key=lambda m: m["priority"]):
+            if m["visibility"] == "list":
+                first.setdefault(data.model_short(m["slug"]), m["slug"])
+    except (OSError, ValueError, KeyError, TypeError):
         return []
-    # 最初の発言をするまで、会話は DB に無い
-    return rows + [Row(prefix, "busy" if state == "busy" else "idle", cwd=pane.path, pane=pane.pane_id, provider="codex")
-                   for prefix, (pane, state) in shown.items() if not any(t[0].startswith(prefix) for t in threads)]
+    return list(first.values())[:8]
+
+
+def is_ours(sid: str, ids=()) -> bool:
+    """Codex の会話の ID か。ids は load の答え。
+
+    Codex の ID は UUID の版が 7 で、Claude Code は 4。発言の無かった会話や、DB を読めないときの会話も、形で分かる。
+    古い Codex の会話には版が 4 のものもあるので、DB にある ID も見る。
+    """
+    return sid[14:15] == "7" or sid in ids
+
+
+def transcript_path(sid: str) -> str:
+    """会話記録のパス。分からなければ空。"""
+    try:
+        found = query(STATE_DB, "SELECT rollout_path FROM threads WHERE id=?", (sid,))
+    except (OSError, sqlite3.Error, ValueError):
+        return ""
+    return found[0][0] if found and os.path.isfile(found[0][0]) else ""
 
 
 def thread_row(thread, turn, delegating: bool, subagents: list, pane, state: str) -> Row:
-    sid, _, _, cwd, recency, _, _, originator, _ = thread
+    sid, _, _, cwd, recency, _, _, originator, _, _, model, rollout = thread
     delegating = delegating or any(not a.finished for a in subagents)
     status, started, completed = turn or ("", None, None)
     state = state or ("busy" if status == "inProgress" else "idle")
     since = started if state == "busy" else completed
-    return Row(sid, "busy" if state == "busy" else "idle", name=title_of(thread), cwd=str(cwd),
+    info = data.load_transcript(sid, rollout or "", rollout_line) if state != "ended" else Transcript()
+    return Row(sid, state if state in ("busy", "ended") else "idle", name=title_of(thread), cwd=str(cwd),
+               model=data.model_short(model) if state != "ended" else "", context_tokens=info.context_tokens,
+               worktree=data.worktree_label(info.worktree, str(cwd)),
                pane=pane.pane_id if pane is not None else "", since_ms=int(since * 1000 if since else recency or 0),
                subagents=subagents, waiting=state == "idle" and delegating, provider="codex", desktop=originator == "Codex Desktop")

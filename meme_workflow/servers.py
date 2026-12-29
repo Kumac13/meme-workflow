@@ -272,7 +272,15 @@ def launch(db, server) -> None:
         respawn(db, server)
 
 
+def check_folder(folder) -> None:
+    """server は worktree では動かさない。"""
+    refusal = data.server_refusal(folder)
+    if refusal:
+        raise Error("invalid", refusal)
+
+
 def respawn(db, server) -> None:
+    check_folder(server.folder)
     if not os.path.isdir(server.folder):
         raise Error("invalid", 'Directory of "%s" not found: %s' % (server.title, server.folder))
     alive = leftover(server.pane)
@@ -398,6 +406,8 @@ def explained(action):
 def end(db, action, server, fd) -> None:
     """server を止める(stop)か、起動し直す(restart)。hold の中で呼ぶ。"""
     again = action == "restart"
+    if again:
+        check_folder(server.folder)      # 止めた後で断ると、止まったままになる
     alive = server.state != "stopped"
     if alive or not again:
         remember(db, server, again)      # 途中で居なくなっても、頼まれたことが残るよう、先に覚える
@@ -469,7 +479,8 @@ def take_said() -> list:
 
 def add(db, args):
     folder = str(data.Path(args.cwd).expanduser().resolve()) if args.cwd else ""
-    store.project(db, args.project)          # 無い名前なら、ここで not_found
+    project = store.project(db, args.project)          # 無い名前なら、ここで not_found
+    check_folder(folder or project["root"])
     data.add_server(args.project, args.name, args.run, folder, args.port)
     return find(db, "%s/%s" % (args.project, args.name))
 

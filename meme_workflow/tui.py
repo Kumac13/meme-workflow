@@ -23,13 +23,14 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import checkouts, codex_threads, data, handoffs, servers, sessions, shells, store, wake, workers
+from . import checkouts, codex_threads, data, handoffs, servers, sessions, shells, store, wake, watch, workers, worktrees
 from .providers import codex
 
 MANAGER = "meme-workflow"
@@ -1928,6 +1929,18 @@ class Screen:
         self.enter_pane(pane)
         return pane
 
+    def bring_back(self, cwd: str) -> bool:
+        """cwd が片付けた worktree の中なら、変更ごと戻す。戻せなければ、理由を出して偽。"""
+        if not cwd or os.path.isdir(cwd) or not (store.state_dir() / "workflow.db").is_file():
+            return True
+        try:
+            with closing(store.connect()) as db:
+                worktrees.bring_back(db, cwd)
+        except (store.Error, sqlite3.Error, OSError) as exc:
+            self.message = str(exc)
+            return False
+        return True
+
     # --- 作業途中の分岐(f: fork)と文脈の入れ替え(R: rotate) ---
 
     def start_handoff(self, item, mode: str) -> None:
@@ -1986,10 +1999,13 @@ class Screen:
         subdirs のある Project でも、ディレクトリは選ばせない(元のセッションの cwd を使う)。
         rotate は、先に元のセッションを閉じる(Note は残る)。閉じられなければ起動しない。
         """
-        cwd = data.handoff_cwd(row, project)
+        if not self.bring_back(row.cwd):
+            return
+        cwd, sid = data.handoff_cwd(row, project), str(uuid.uuid4())
         if not os.path.isdir(cwd):
             self.message = "Directory not found: %s" % data.short_path(cwd)
             return
+        tracked = (store.state_dir() / "workflow.db").is_file()     # DB が無ければ、担当の worktree も無い
         if row.provider == "codex":
             command = codex_command(project, cwd, model=model, prompt=data.handoff_prompt(
                 row, mode, codex_threads.transcript_path(row.session_id)))
@@ -1998,7 +2014,8 @@ class Screen:
                 self.message = 'Codex keeps working on "%s" after closing. Not rotated' % data.clip(row.title, 30)
                 return
         else:
-            command = data.claude_command(project, cwd, model=model, prompt=data.handoff_prompt(row, mode))
+            command = data.claude_command(project, cwd, model=model, prompt=data.handoff_prompt(row, mode),
+                                          session_id=sid if tracked else "")
         if mode == "rotate":
             if not close_session(row):
                 self.message = 'Could not close "%s". Not rotated' % data.clip(row.title, 40)
@@ -2012,6 +2029,12 @@ class Screen:
         pane = self.launch(group, cwd, command, *(["Codex"] if row.provider == "codex" else []))
         if not pane:
             return
+        if tracked:
+            try:
+                with closing(store.connect()) as db:
+                    handoffs.follow(db, row.session_id, sid, cwd, pane, row.provider == "codex")
+            except (store.Error, sqlite3.Error, OSError) as exc:
+                self.message = "Could not record the handoff: %s" % exc
         home = data.match_project(cwd, self.projects)
         if group != data.OTHER and (home.name if home is not None else data.OTHER) != group:
             self.pending[pane] = group      # cwd だけでは同じ Project に入らない。起動したら Note の project: に書く
@@ -2394,6 +2417,8 @@ class Screen:
         elif ch == "r":
             if row.state != "ended" and not adrift:
                 self.message = "Only ended sessions can be resumed"
+            elif not self.bring_back(row.cwd):
+                pass
             elif not row.cwd or not os.path.isdir(row.cwd):
                 self.message = "Could not find the directory of this session"
             elif row.provider == "codex":
@@ -2542,6 +2567,7 @@ def _main(stdscr):
     atexit.register(screen.slot.restore)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
+    watch.start()
     screen.run()
 
 

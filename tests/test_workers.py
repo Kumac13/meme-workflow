@@ -65,7 +65,9 @@ else:
 '''
 
 
-TESTING = ("\n- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。\n")
+TESTING = ("\n- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。\n"
+           "- worktree でサーバーを起動しない(確認用も、コマンドの直接実行も同じ)。サーバーを使う確認は本体の checkout で行う。"
+           "本体で確かめられなければ、起動せずに理由を報告する。\n")
 # 親は報告だけで判断するので、担当の mode で出せる証拠を求める
 REPORT = "\n- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: 結論と根拠(ファイルと行、該当箇所の抜粋)、"
 CHANGES = "commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)、"
@@ -87,6 +89,12 @@ class Safety(unittest.TestCase):
             self.assertFalse(providers.probe("claude")["modes"])
             self.assertFalse(providers.probe("codex")["modes"])
             self.assertFalse(providers.probe("codex")["resume"])
+
+    def test_preamble_forbids_servers_in_worktrees(self):
+        from meme_workflow import runner
+        for mode in ("read-only", "inspect", "edit"):
+            row = dict(id="d", mode=mode, task=None, provider="claude")
+            self.assertEqual("worktree でサーバーを起動しない" in runner.preamble(row, "題"), mode != "read-only", mode)
 
 
 @unittest.skipUnless(shutil.which("tmux"), "requires tmux")

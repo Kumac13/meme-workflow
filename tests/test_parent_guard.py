@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -87,7 +88,12 @@ class Guard(Original):
         """rules が承認を出す書き方には触れず、rules をすり抜ける書き方だけを断る。"""
         approved = ["gh pr merge 1", "git push --force origin x", "git push origin --delete x", "git push origin main", "git reset --hard", "git stash drop",
                     "git checkout -- x", "git restore -- x", "git clean -fd", "git merge --ff-only x"]
-        for command in approved + ["git push -u origin x", "git commit -m 'a\n\n--force'", "git -C . commit -m x", "git restore --staged x"]:
+        approved += [form for _, forms in parent_guard._FORMS for form in forms]        # 断るときに案内する形
+        rules = parent_guard.rules_of(RULES)
+        for command in approved + ["git reset --hard 'HEAD~1'", "git stash drop 'stash@{0}'"]:
+            self.assertTrue(parent_guard.plain(command) and parent_guard.decided(shlex.split(command), rules, "prompt"), command)
+        for command in approved + ["git push -u origin x", "git commit -m 'a\n\n--force'", "git -C . commit -m x", "git restore --staged x",
+                                   'git checkout "$b"', "git fetch && git checkout new", "gh api -X DELETE repos/o/r/issues/comments/1", "git push --tags"]:
             with self.subTest(command):
                 self.assertIsNone(self.codex(command))
         for command in ["git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
@@ -101,6 +107,23 @@ class Guard(Original):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             parent_guard.main(["--codex", "/missing"])                  # rules が無ければ、承認は出ない
         self.assertEqual(json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_codex_follows_the_folder_a_command_moves_to(self):
+        main = self.home / "main"
+        subprocess.run(["git", "-C", str(self.root), "worktree", "add", "-q", str(main), "main"], check=True, capture_output=True)
+        for command in ["cd M && git push", "cd M; git push origin HEAD", "cd M && git rebase topic", "cd M && git pull --ff-only . topic", "pushd M && git push",
+                        "(cd M && git push)", "bash -c 'cd M && git push'", "env -C M git push", "if true; then cd M; fi; git push", "f() { cd M; }; f; git push",
+                        'cd "$d" && git push', "cd - && git merge topic", 'git checkout "$b" && git push', "git checkout main && cd src && git push"]:
+            with self.subTest(command):
+                self.assertTrue(self.codex(command.replace("M", str(main))))
+        for command in ["(cd M && git status) && git push", "cd M && git push origin topic", "cd M && git pull --ff-only", 'cd "$d" && git rebase origin/main',
+                        "cd src && git push", 'cd "$d" && git checkout topic']:
+            with self.subTest(command):
+                self.assertIsNone(self.codex(command.replace("M", str(main))))
+        topic, self.root = self.root, main
+        for command, refused in (("cd T && git push", False), ("cd T | cat; git push", True), ("(cd T); git push", True), ("false || cd T; git push", True)):
+            with self.subTest(command):
+                self.assertEqual(bool(self.codex(command.replace("T", str(topic)))), refused)
 
     def test_other_commands_search_and_edits_are_refused(self):
         self.each("deny", [

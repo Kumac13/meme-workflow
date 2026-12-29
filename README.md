@@ -48,7 +48,7 @@ meme-workflow skills install --agent both --codex-parent
 ```
 
 [Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、Codex フォルダか両ファイルのシンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。
-同時に、承認の規則 `$CODEX_HOME/rules/meme-workflow.rules` と、その抜けを塞ぐ hook `$CODEX_HOME/hooks/meme-workflow-guard.py` を置く。**hook は、[登録と信頼](#codex-の-hook-の登録)を自分で行うまで動かない。** ほかの rules と hook のファイルには触れない。この2つを手で直していれば競合として止める。同名の skill が複数見えても CLI の同梱手順を読む。
+承認の規則も使うので、導入は2段階になる。1回目は hook のファイル `$CODEX_HOME/hooks/meme-workflow-guard.py` だけを置く。**[登録と信頼](#codex-の-hook-の登録)を自分で行ってから、同じコマンドをもう一度実行すると**、規則 `$CODEX_HOME/rules/meme-workflow.rules` が入る。規則だけが先に働くと、確認が抜けるため。残りの手順は、導入の出力の `next` に出る。ほかの rules と hook のファイルには触れない。この2つを手で直していれば競合として止める。同名の skill が複数見えても CLI の同梱手順を読む。
 
 導入後に始める新しいセッションで有効になる。管理画面の p・n、通常の CLI 起動、Desktop に共通。開いている会話には注入しない。そのまま続ける場合は親に「最初に `meme-workflow skills get orchestration --current-project` を読んで進めて」と伝える。登録外の場所や担当ではこのコマンドは空を返す。雑談や会話だけで答えられる質問では呼ばない。projects.json が壊れていればエラーで知らせる。登録済みの場所で空なら projects.json と作業ディレクトリ、コマンドが見つからなければ親から見える PATH を確認する。
 
@@ -141,13 +141,13 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 - 閲覧と検索を止める仕組みは Codex に無い。指示だけで守る
 - Desktop、手で起動した会話、共有のデーモンが持つ会話の再開には、起動時の引数が渡らないので効かない
 
-`skills install --codex-parent` は、[codex_parent.rules](meme_workflow/codex_parent.rules) を `$CODEX_HOME/rules/meme-workflow.rules` に置く。**規則は、親だけでなく Codex のすべての会話と担当に効く。**
+`skills install --codex-parent` は、[hook の登録と信頼](#codex-の-hook-の登録)が済んでいれば、[codex_parent.rules](meme_workflow/codex_parent.rules) を `$CODEX_HOME/rules/meme-workflow.rules` に置く。**規則は、親だけでなく Codex のすべての会話と担当に効く。**
 
 | 規則 | 対象 |
 |---|---|
 | `prompt`(承認を求める) | `gh pr merge`、`git merge --ff-only`、`git push origin main`(`master`、`HEAD:main`、`HEAD:master`、`-u` 付きも) |
 | | `git push` と `git push origin` に続く `--force` / `-f` / `--force-with-lease` / `--delete` / `-d`。`git push` に続く `--mirror` / `--prune` / `--all` |
-| | `git reset --hard`、`git restore --` / `.`、`git clean -f`、`git checkout --` / `.` / `-f`、`git stash drop` / `clear`、`git worktree remove --force` |
+| | `git reset --hard`、`git restore --` / `.`、`git clean -f`、`git checkout --` / `.` / `-f`、`git stash drop` / `clear`、`git worktree remove --force`、`git submodule update --force` |
 | | `git update-ref`、`git reflog expire` / `delete`、`git gc --prune=now`、`gh repo sync` / `delete`、`gh release delete` など |
 | `allow`(サンドボックスの外で、承認なしに動かす) | `meme-workflow` |
 | | `git` の `add` / `commit` / `fetch` / `push` / `rebase` / `stash` / `status` / `diff` / `log` / `show`、`git worktree add` / `list`、`git pull --ff-only`、`git restore --staged` |
@@ -161,9 +161,13 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 規則は前方一致なので、`git push origin 名前 --force` は `git push` の `allow` に一致し、承認なしで動く。hook は、許可が要る操作のうち承認が出ない書き方(`git push origin +名前`、`git -C . reset --hard`、`gh api` での merge など)を断り、承認が出る形を返す。`allow` に一致する `git rebase --exec` や `git diff --output` のように、サンドボックスの外で別のコマンドを動かしたりファイルを書いたりするものも断る。ほかのコマンドには何もしない。
 
-**規則だけを入れて hook を動かさないと、確認が抜ける。** 導入したら続けて登録する。
+- 場所は、`cd`、`pushd`、サブシェル、`bash -c`、`env -C` まで追う。移動先を決められないとき(`cd "$D"`、`cd -` など)は、main に入りうる `push`、`merge`、`rebase` などだけを断り、作業フォルダ(`workdir`)で指定する形を案内する
+- 変数を含む `git checkout "$b"` と、コメントやラベルを消す `gh api -X DELETE` は断らず、ふだんの承認に任せる。`DELETE` で断るのは、ref、ブランチ、リポジトリごとの削除だけ
 
-1. `~/.codex/hooks.json` の `hooks` に足す(`PreToolUse` が既にあれば、その配列に足す)。
+**規則だけを入れて hook を動かさないと、確認が抜ける。** 次の順で導入する。
+
+1. `meme-workflow skills install --agent codex --codex-parent` を実行する。hook のファイルが置かれ、規則はまだ入らない(ファイルより先に登録すると、Codex のシェルのコマンドがすべて止まる)。
+2. `~/.codex/hooks.json` の `hooks` に足す(`PreToolUse` が既にあれば、その配列に足す)。
 
    ```json
    "PreToolUse": [
@@ -172,10 +176,13 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
    ]
    ```
 
-2. 新しく開いた Codex の `/hooks`(Desktop では設定の Hooks)で確認して信頼する。
-3. `git push origin x --delete` を実行させ、`[meme-workflow] リモートのブランチの削除。…` と断られることを確かめる。
+3. 新しく開いた Codex の `/hooks`(Desktop では設定の Hooks)で確認して信頼する。
+4. `git push origin no-such-branch --delete` を実行させ、`[meme-workflow] リモートのブランチの削除。…` と断られることを確かめる。hook が働いていなくても、無いブランチなので何も消えない。
+5. 1 のコマンドをもう一度実行する。登録と信頼の記録があれば、規則が入る。5 までは、許可が要る操作はどの書き方でも断られる。
 
-meme-workflow を更新して `skills install` をやり直したとき、登録の行は変わらないので、信頼し直さなくてよい。やめるときは、登録を外してから2つのファイルを消す(ファイルだけを消すと、Codex のシェルのコマンドがすべて止まる)。
+登録を外したり、信頼を取り消したりして規則だけが残ると、`meme-workflow doctor` の `skills` に `"action": "unguarded"` と、することが出る。見るのは設定の記録だけで、実際に断るかは 4 で確かめる。
+
+meme-workflow を更新して `skills install` をやり直したとき、登録の行は変わらないので、信頼し直さなくてよい。やめるときは、規則のファイルを消し、登録を外し、最後に hook のファイルを消す(登録が残ったまま hook のファイルを消すと、Codex のシェルのコマンドがすべて止まる)。
 
 ### PR の手順
 

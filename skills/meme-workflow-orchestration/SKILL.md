@@ -26,9 +26,9 @@ Codex の親は、下の「Codex の親のシェル」の書き方を使う。�
 
 承認なしで動くのは、決まった語で始まる単純なコマンドだけ。heredoc、リダイレクト、変数、`$(…)`、ループ、`git -C`、`gh -R` を含むと、そのたびにユーザの承認が要る。
 
-- 場所は、`git -C` でなく `exec_command` の `workdir` で指定する
+- 場所は、`cd` や `git -C` でなく `exec_command` の `workdir` で指定する
 - 文は、改行を含めて引数に単一引用符で渡す: `worker start` / `worker send` / `session handoff` は `--prompt '依頼'`、`note write` と `context append` は `--text '本文'`(`--prompt-file -`、`--file -`、`--stdin` の代わり)、`git commit -m '件名' -m '本文'`、`gh pr create --title '題' --body '本文'`。文の中の `'` は `'"'"'` と書く
-- 許可が要る操作は、承認が出る書き方だけを使う。オプションを先に書く: `git push --force origin 名前`、`git push origin --delete 名前`、`git restore -- パス`、`git merge --ff-only 名前`。違う書き方は hook が断り、使う形を返す
+- 許可が要る操作は、承認が出る書き方だけを使う。オプションを先に書く: `git push --force origin 名前`、`git push origin --delete 名前`、`git restore -- パス`、`git merge --ff-only 名前`。`~ ^ { }` を含む値は引用符で囲む: `git reset --hard 'HEAD~1'`、`git stash drop 'stash@{0}'`。違う書き方は hook が断り、使う形を返す
 
 ### 許可が要る操作
 

@@ -43,7 +43,7 @@ class Denied(Exception):
 
 class Command:
     def __init__(self):
-        self.words, self.stdin = [], None
+        self.words, self.stdin, self.after = [], None, ""        # after は、後ろに続く区切り(&& や ; など)
 
 
 HEREDOC = "長い文は引用符付きの heredoc で標準入力に渡す(例: git commit -F - <<'EOF'、gh pr create --body-file - <<'EOF')。"
@@ -179,6 +179,11 @@ def loose(text, nested=False):
 
     引数の中の文字列は、sh -c と eval に渡すもののほかは読まない(検索やメッセージの文を、コマンドと間違えない)。
     """
+    return [item for step in steps(text, nested) if step not in ("(", ")") for item in unwrap(step[0].words, step[0].stdin, step[1])]
+
+
+def steps(text, nested):
+    """動く順の (コマンド, 前置きの無い形か)。サブシェルと $( ) の出入りには "(" と ")" を入れる。"""
     found, size = [], len(text)
 
     def run(i, closer):
@@ -193,11 +198,18 @@ def loose(text, nested=False):
                     current.stdin = "".join(word)
                 word = target = None
 
-        def end_command():
+        def end_command(after=""):
             nonlocal current
             end_word()
+            current.after = after
             found.append((current, closer is None and not nested))       # 標準入力は、この後の heredoc で入る
             current = Command()
+
+        def within(i, closer):
+            found.append("(")
+            i = run(i, closer)
+            found.append(")")
+            return i
 
         while i < size:
             c, following = text[i], text[i + 1:i + 2]
@@ -221,17 +233,17 @@ def loose(text, nested=False):
                         i += 2
                     elif text.startswith("$(", i) or text[i] == "`":
                         word.append("$")
-                        i = run(i + 2, ")") if text[i] == "$" else run(i + 1, "`")
+                        i = within(i + 2, ")") if text[i] == "$" else within(i + 1, "`")
                     else:
                         word.append(text[i])
                         i += 1
                 i += 1
             elif text.startswith(("$(", "<(", ">("), i) or c == "`":
                 word = (word or []) + ["$"]
-                i = run(i + 1, "`") if c == "`" else run(i + 2, ")")
+                i = within(i + 1, "`") if c == "`" else within(i + 2, ")")
             elif c in "()":                     # ( … ) と、case の )
-                end_command()
-                i = run(i + 1, ")") if c == "(" else i + 1
+                end_command(c)
+                i = within(i + 1, ")") if c == "(" else i + 1
             elif c == "#" and word is None:
                 close = text.find("\n", i)
                 i = size if close < 0 else close
@@ -251,8 +263,9 @@ def loose(text, nested=False):
                 else:
                     target = "text" if op == "<<<" else "file"
             elif c in ";&|\n":
-                end_command()
-                i += 1
+                op = re.match(r"&&|\|\||.", text[i:], re.S).group()
+                end_command(op)
+                i += len(op)
                 while c == "\n" and waiting:
                     name, strip, owner = waiting.pop(0)
                     body = []
@@ -272,7 +285,7 @@ def loose(text, nested=False):
         return i
 
     run(0, None)
-    return [item for command, top in found for item in unwrap(command.words, command.stdin, top)]
+    return found
 
 
 _KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time"}
@@ -280,8 +293,8 @@ _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "sudo", "env", "nice", "xargs", "timeout", "gtimeout", "caffeinate", "setsid", "find"}
 
 
-def unwrap(words, stdin, bare_form):
-    """前置きや、別のシェルに渡す文の中から、git と gh を取り出す。"""
+def unwrap(words, stdin, bare_form, inner=lambda text, shell: loose(text, True)):
+    """前置きや、別のシェルに渡す文の中から、git と gh を取り出す。文は inner(文, 別のシェルか) で読む。"""
     while words and (words[0] in _KEYWORDS or re.match(r"[A-Za-z_]\w*=", words[0])):
         words, bare_form = words[1:], False
     if words and os.path.basename(words[0]) in _WRAPPERS:
@@ -291,10 +304,10 @@ def unwrap(words, stdin, bare_form):
     if name in ("git", "gh"):
         return [([name, *words[1:]], stdin, bare_form and name == words[0])]
     if name == "eval":
-        return loose(" ".join(words[1:]), True)
+        return inner(" ".join(words[1:]), False)
     if name in _SHELLS:
         at = next((i for i, w in enumerate(words) if re.fullmatch(r"-[A-Za-z]*c", w)), None)
-        return loose((words[at + 1:] or [""])[0] if at else stdin or "", True)
+        return inner((words[at + 1:] or [""])[0] if at else stdin or "", True)
     return []
 
 
@@ -1056,17 +1069,18 @@ def judge(payload):
 # Codex の hook は ask を受け付けず、返すとそのまま実行される。必ず deny を使う。
 
 RULES = Path(__file__).resolve().parent.parent / "rules" / "meme-workflow.rules"      # skills install が、2つを並べて置く
-_GITHUB = "merge は gh pr merge URL --match-head-commit SHA --merge、ブランチの削除は git push origin --delete ブランチ"
-_FORMS = (("GitHub 上の merge", _GITHUB), ("強制 push", "git push --force origin ブランチ"), ("リモートのブランチの削除", "git push origin --delete ブランチ"),
-          ("すべてのブランチ", "git push --all origin"), ("まとめての push", "git push origin ブランチ"),
-          ("main への直接 push", "git push origin main"), ("push(", "git push origin ブランチ"),
-          ("git reset", "git reset --hard コミット"), ("git clean", "git clean -f"), ("git restore", "git restore -- パス"),
-          ("stash", "git stash drop 番号"), ("git checkout", "git checkout -- パス"), ("git switch", "git checkout -f ブランチ"),
-          ("gh pr checkout", "git checkout -f ブランチ"), ("worktree", "git worktree remove --force パス"),
-          ("main に別のブランチ", "git merge --ff-only 名前(main の checkout で)"),
-          ("書き換え", "git update-ref refs/heads/名前 コミット"), ("記録", "git reflog expire、git gc --prune=now"),
-          ("PR の merge", "gh pr merge URL --match-head-commit SHA --merge"), ("gh repo sync", "gh repo sync"),
-          ("GitHub 上の削除", "gh release delete 名前(-R は後ろに書く)"))
+_GITHUB = ("gh pr merge URL --match-head-commit SHA --merge", "git push origin --delete ブランチ", "git push --force origin ブランチ")
+# (理由に含まれる語, 案内する形)。どれも、そのまま打てば hook を通り、rules の prompt に一致する(試験で全部を確かめる)
+_FORMS = (("GitHub 上の merge", _GITHUB), ("強制 push", ["git push --force origin ブランチ"]),
+          ("リモートのブランチの削除", ["git push origin --delete ブランチ"]), ("すべてのブランチ", ["git push --all origin"]),
+          ("main への直接 push", ["git push origin main"]), ("git reset", ["git reset --hard コミット"]), ("git clean", ["git clean -f"]),
+          ("git restore", ["git restore -- パス"]), ("stash", ["git stash drop 番号"]), ("git checkout", ["git checkout -- パス", "git checkout -f ブランチ"]),
+          ("git switch", ["git checkout -f ブランチ"]), ("gh pr checkout", ["git checkout -f ブランチ"]),
+          ("git submodule", ["git submodule update --force", "git submodule deinit --force パス"]),
+          ("worktree", ["git worktree remove --force パス"]), ("main に別のブランチ", ["git merge --ff-only ブランチ"]),
+          ("書き換え", ["git update-ref refs/heads/ブランチ コミット"]), ("記録", ["git reflog expire --all", "git reflog delete 'HEAD@{番号}'", "git gc --prune=now"]),
+          ("PR の merge", ["gh pr merge URL --match-head-commit SHA --merge"]), ("gh repo sync", ["gh repo sync"]))
+QUOTES = "HEAD~1 や stash@{0} のように ~ ^ { } を含む値は、'HEAD~1' と引用符で囲む。"
 
 
 def rules_of(path):
@@ -1090,18 +1104,178 @@ def plain(text):
     return bool(re.fullmatch(r"[\w\s./:@%+,=;|&-]*", rest)) and not re.search(r"(?<!&)&(?!&)|(?:^|\s)=", rest)
 
 
+UNKNOWN = "/dev/null"                           # 決められない場所。git は動かないので、ブランチは None になる
+_BLOCKS = dict.fromkeys("if while until for case select {".split(), 1)
+_BLOCKS.update(dict.fromkeys("fi done esac }".split(), -1))
+
+
+class Walk(Place):
+    """cd などを追って、git が動きうる場所をすべて覚える。here のどれか1つでも main なら、main とみなす。"""
+
+    def __init__(self, cwd, cdpath=False):
+        super().__init__(cwd)
+        self.here, self.skipped = {cwd}, set()  # skipped は、&& の途中の cd が動かなかったときの場所
+        self.link, self.depth, self.outer, self.tops, self.cdpath = "", 0, [], {}, cdpath
+
+    def top(self, folder):
+        """同じ作業ツリーの中なら、どのフォルダからでも、移ったブランチを見つけられるようにする。"""
+        if folder not in self.tops:
+            self.tops[folder] = self.ask(folder, "rev-parse", "--show-toplevel") or folder
+        return self.tops[folder]
+
+    def branch(self, folder):
+        return super().branch(self.top(folder))
+
+    def move(self, folder, sub, args):
+        top = self.top(folder)
+        super().move(top, sub, args)
+        # 変数で渡した名前は、main かもしれない。-b と -c は新しく作るので、main ではない
+        if "$" in (self.moved.get(top) or "") and not created(args, "bc", "--create", "--orphan")[0]:
+            self.moved[top] = None
+
+    def enter(self):
+        self.outer.append((self.here, self.skipped, self.link, self.depth))
+        self.here, self.skipped, self.link, self.depth = set(self.here), set(self.skipped), "", 0
+
+    def leave(self):
+        self.here, self.skipped, _, self.depth = self.outer.pop()
+        self.link = ")"
+
+    def target(self, folder, words):
+        """cd の移動先。変数、cd -、popd などは決められない。"""
+        args = [w for w in words[1:] if not re.fullmatch(r"-[LPe]+|--", w)]
+        name = os.path.expanduser(args[0] if args else "~")
+        if words[0] == "popd" or len(args) > 1 or (words[0] == "pushd" and not args) or re.search(r"[$*?\[{]|^[-+~]", name) or \
+                (not os.path.isabs(name) and (folder == UNKNOWN or self.cdpath)):
+            return UNKNOWN
+        path = os.path.join(folder, name)
+        return os.path.realpath(path) if "-P" in words else os.path.normpath(path)
+
+    def follow(self, words, after):
+        """1つのコマンドが終わった後の場所。cd が動かないこともありうるなら、元の場所も残す。"""
+        if not words and self.link in ("&&", "||", "|") and after in ("\n", "("):
+            return                              # && の後の改行は、続き
+        while words and (words[0] in _KEYWORDS or words[0] in _BLOCKS):
+            self.depth, words = max(0, self.depth + _BLOCKS.get(words[0], 0)), words[1:]
+        while words and (words[0] in ("command", "builtin") or re.match(r"[A-Za-z_]\w*=", words[0])):
+            words = words[1:]
+        if words and words[0] in ("cd", "chdir", "pushd", "popd"):
+            targets = {self.target(folder, words) for folder in self.here}
+            if self.link in ("||", "|") or after in ("|", "&"):
+                self.here = self.here | targets
+            else:
+                if self.link == "&&" or self.depth or not all(map(os.path.isdir, targets)):
+                    self.skipped = self.skipped | self.here
+                self.here = targets
+        if after != "&&":
+            self.here, self.skipped = self.here | self.skipped, set()
+        self.link = after
+
+
+def walk(text, place, nested=False):
+    """loose と同じものを1つずつ返す。返した時点で、place.here はそのコマンドが動く場所になっている。"""
+    def inner(text, shell):
+        if shell:
+            place.enter()
+        yield from walk(text, place, True)
+        if shell:
+            place.leave()
+
+    for step in steps(text, nested):
+        if step == "(":
+            place.enter()
+        elif step == ")":
+            place.leave()
+        else:
+            command, bare_form = step
+            words, here = command.words, place.here
+            if any(re.match(r"GIT_(DIR|WORK_TREE)=", w) for w in words):
+                place.here = here = {UNKNOWN}
+            names = [os.path.basename(w) for w in words]
+            stop = next((i for i, name in enumerate(names) if name in _SHELLS | {"git", "gh"}), 0)
+            folder = "env" in names[:stop] and created(words[names.index("env") + 1:stop], "C", "--chdir")[1]
+            if folder:
+                place.here = {place.target(old, ["cd", folder]) for old in here}
+            yield from unwrap(words, command.stdin, bare_form, inner)
+            if folder:
+                place.here = here
+            place.follow(words, command.after)
+
+
+def unsure_reset(words, place):
+    """場所を決められず、パスかコミットかも決められない名前に reset するか。"""
+    folder, sub, args, _ = git_parts(words, place) if words[0] == "git" else ("", "", [], None)
+    names = positional(options(args))
+    return ENTERS % sub if sub == "reset" and len(names) == 1 and place.branch(folder) is None and not place.inside(folder, names[0]) else None
+
+
+def left_to_codex(words, stdin, place, reason, rules):
+    """Claude の親では確認を出すが、Codex では断らず、ふだんの承認に任せるもの。断ると、動かす道が無くなる。"""
+    if words[0] == "git":
+        folder, sub, args, _ = git_parts(words, place)
+        if sub == "push":                       # 試すだけの push と、タグだけの push
+            return has(args, "--dry-run") or short(args, "n", "o") or (
+                has(args, "--tags") and reason.startswith(("push(", "main への")) and len(positional(args, ("-o", "--push-option"))) < 2)
+        if sub != "checkout" or has(args, "--force", "--patch", "--pathspec-from-file") or short(args, "fp", "bB") or created(args, "B")[0]:
+            return False
+        names, paths = positional(options(args), ("--conflict",)), args[len(options(args)) + 1:]
+        if has(args, "--ours", "--theirs"):     # 衝突の解決。衝突していないファイルでは、変更を捨てる
+            return all(os.path.isfile(os.path.join(folder, n)) and place.ask(folder, "ls-files", "-u", "--", n) for n in names + paths)
+        # 変数と、そこに無い名前(この前の fetch や clone で届くブランチなど)は、パスと言い切れない
+        return len(names) == 1 and not paths and ("$" in names[0] or not (
+            re.search(r"[*?\[{]|^:", names[0]) or os.path.lexists(os.path.join(folder, names[0]))))
+    if words[1:2] == ["api"] or "api" in gh_words(words[1:])[:1]:
+        call = api_call(words[1:])
+        if call["endpoint"] == "graphql":
+            found = _MERGES.findall(graphql_text(call, stdin) or "")
+            return bool(found) and not any(re.match(r"(?!delete)|delete(Ref|Branch|Repository)", name) for name in found)
+        # DELETE は、ref とブランチ(リポジトリごとの削除を含む)だけを断る。コメントやラベルの削除は止めない
+        return call["method"] == "DELETE" and not re.search(
+            r"/git/refs(/|$)|/branches/|^repos/[^/]+/[^/]+$|/(merge|merges|merge-async|merge-upstream|merge-queue)(/|$)", call["endpoint"])
+    return bool(rules) and reason.startswith("GitHub 上の削除") and not decided(["gh", *gh_words(words[1:])], rules, "prompt")
+
+
+def advice(words, place, reason, rules):
+    """断った後に、何を打てばよいか。"""
+    if not rules:
+        return ("承認の規則(rules/meme-workflow.rules)が入っていないので、ユーザの承認が出ない。この操作はせず、"
+                "meme-workflow の README の「Codex の hook の登録」の続きをユーザに頼む。")
+    endpoint = api_call(words[1:])["endpoint"] if words[0] == "gh" and "api" in words else ""
+    where = "場所は -C や cd でなく作業フォルダ(workdir)で指定し、リダイレクト・heredoc・変数を使わない。" + ("-R は最後に書く。" if words[0] == "gh" else QUOTES)
+    if reason.startswith(("push(", "main に別の")) and place.branch(git_parts(words, place)[0]) is None:
+        return "動かす場所のブランチを確かめられない。cd も -C も使わず、作業フォルダ(workdir)を指定して、同じ git のコマンドだけを実行する。"
+    if reason.startswith(("push(", "まとめての")):
+        return "行き先のブランチを名前で書く: git push origin ブランチ。" + where
+    if reason.startswith("中身を"):
+        return "本文をファイルでなく引数で渡す: gh api graphql -f query='…'。"
+    if "/branches/" in endpoint:
+        return "ブランチの保護の設定を消す操作には、承認の出る形が無い。ユーザに GitHub の画面で行ってもらう。"
+    forms = next((forms for key, forms in _FORMS if key in reason), None)
+    if re.fullmatch(r"repos/[^/]+/[^/]+", endpoint):
+        forms = ["gh repo delete リポジトリ"]
+    return "この書き方では、ユーザの承認が出ない。次の形で、1つだけを実行する: %s。%s" % (
+        " / ".join(forms or ["gh %s 名前" % " ".join(gh_words(words[1:])[:2])]), where)
+
+
 def judge_codex(payload, rules):
     """断る理由。無ければ None(Codex の rules と承認に任せる)。"""
     text = (payload.get("tool_input") or {}).get("command")
     if payload.get("tool_name") != "Bash" or not isinstance(text, str):
         return None
-    place, readable = Place(str(payload.get("cwd") or os.getcwd())), plain(text)
-    for words, stdin, bare_form in loose(text):
-        matched, reason = readable and bare_form, asks(words, stdin, place)
-        if reason and not (matched and decided(words, rules, "prompt")):
-            form = next((form for key, form in _FORMS if key in reason), _GITHUB)
-            return ("%s。この書き方では、ユーザの承認が出ない。次の形で、1つだけを実行する: %s。"
-                    "場所は -C や cd でなく作業フォルダ(workdir)で指定し、リダイレクト・heredoc・変数を使わない。" % (reason, form))
+    place, readable = Walk(str(payload.get("cwd") or os.getcwd()), "CDPATH" in text), plain(text)
+    for words, stdin, bare_form in walk(text, place):
+        matched = readable and bare_form
+        prompts = matched and decided(words, rules, "prompt")
+        moved, after = dict(place.moved), {}
+        for folder in sorted(place.here):
+            place.cwd, place.moved = folder, dict(moved)
+            if any(w.partition("=")[0] == "--git-dir" for w in words[1:]):
+                place.cwd = UNKNOWN
+            reason = asks(words, stdin, place) or unsure_reset(words, place)
+            after.update((k, v) for k, v in place.moved.items() if k not in moved or moved[k] != v)
+            if reason and not prompts and not left_to_codex(words, stdin, place, reason, rules):
+                return "%s。%s" % (reason, advice(words, place, reason, rules))
+        place.moved = {**moved, **after}
         if matched and words[0] == "git" and decided(words, rules, "allow"):
             _, sub, args, _ = git_parts(words, place)
             if has(args, "--upload-pack", "--receive-pack", "--exec") or (sub == "rebase" and short(args, "x", "sXC")) or \

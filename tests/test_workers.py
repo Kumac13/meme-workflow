@@ -23,6 +23,13 @@ def ready(name):
     return dict(path="/" + name, version="test", modes=list(providers.ADAPTERS[name].REQUIRED), resume=True)
 
 
+class Safety(unittest.TestCase):
+    def test_preamble_forbids_servers_in_worktrees(self):
+        for mode in ("read-only", "inspect", "edit"):
+            row = dict(id="d", mode=mode, task=None, provider="claude")
+            self.assertEqual("worktree でサーバーを起動しない" in runner.preamble(row, "題"), mode != "read-only", mode)
+
+
 class WorkerRules(unittest.TestCase):
     """tmux も担当も起動せず、worker コマンドの中身を同じプロセスで呼ぶ。"""
     def setUp(self):

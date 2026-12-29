@@ -46,6 +46,8 @@ def preamble(row, title):
         lines.append("- " + adapter.TOOL_HINTS[row["mode"]])
     if row["mode"] != "read-only":                             # コマンドを実行できる mode
         lines.append("- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。")
+        lines.append("- worktree でサーバーを起動しない(確認用も、コマンドの直接実行も同じ)。サーバーを使う確認は本体の checkout で行う。"
+                     "本体で確かめられなければ、起動せずに理由を報告する。")
     if can_report:
         lines += [
             "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",

@@ -508,6 +508,18 @@ class HandoffKeysTest(Base):
                                                       prompt=data.handoff_prompt(row, "rotate")))
         self.assertEqual((s.inner["hr"], s.slot.borrowed, s.level), (("pane", "%77"), "%77", self.tui.PANE))
 
+    def test_rotate_records_which_session_it_continues(self):
+        """元のセッションの worktree を、入れ替えた後も使っているものとして数えるため。"""
+        from meme_workflow import store
+        db = store.connect()
+        self.addCleanup(db.close)
+        s, row = self.screen, self.live()
+        s.key_session("R", self.item(row))
+        s.handle_modeler("1")
+        saved, = db.execute("SELECT id,source,pane,thread FROM handoffs").fetchall()
+        self.assertEqual(tuple(saved)[1:], (LIVE, "%77", None))
+        self.assertIn("--session-id " + saved["id"], self.opened()[0][3])
+
     def test_rotate_cancel_and_failures(self):
         s, row = self.screen, self.live()
         s.key_session("R", self.item(row))

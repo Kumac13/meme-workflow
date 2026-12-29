@@ -15,6 +15,7 @@ from test_original_data import Original, load_hook
 
 SID = "abcdef12-0000-4000-8000-000000000000"
 SHA, URL = "a" * 40, "https://github.com/o/r/pull/1"
+MERGE = "gh pr merge %s --match-head-commit %s --merge" % (URL, SHA)
 RULES = Path(parent_guard.__file__).with_name("codex_parent.rules")
 
 
@@ -55,23 +56,166 @@ class Guard(Original):
             "git merge main", "gh pr create --body-file - <<'EOF'\nx\nEOF", "gh pr diff 1", "gh api repos/{owner}/{repo}/pulls/1/files",
             "gh api repos/o/r/issues/1/comments -f body=x", "git restore --staged x", "git clean -nd", "git add -A && git diff --cached"])
 
-    def test_irreversible_or_into_main_asks(self):
+    def test_irreversible_asks_and_into_main_stops_without_an_answer(self):
         asks = [
-            "gh pr merge %s --match-head-commit %s --merge" % (URL, SHA), "gh api -XPUT repos/o/r/pulls/1/merge",
-            "gh api --method PATCH /repos/o/r/git/refs/heads/x -f sha=1", "gh api graphql -f query='mutation{mergePullRequest(input:{})}'",
-            "gh -R o/r pr close 1 -d", "git push origin main", "git push origin topic:refs/heads/main", "git -C . push -uf origin topic",
+            "gh api --method PATCH /repos/o/r/git/refs/heads/x -f sha=1", "gh -R o/r pr close 1 -d", "git -C . push -uf origin topic",
             "git push --force-with-lease", "git push origin +topic", "git push origin :topic", "git push origin topic --delete",
-            "git checkout main && git push", "git reset --hard", "git restore x", "git clean -fd", "git stash drop", "git stash clear",
+            "git reset --hard", "git restore x", "git clean -fd", "git stash drop", "git stash clear",
             "git checkout -- src/app.py", "git checkout src/app.py", "git checkout HEAD src/app.py", "git status; git checkout .",
-            "git checkout main && git merge topic", "git checkout 'src/*.py'", "git checkout ':/'", "git restore --staged --worktree x",
-            "git checkout -B main topic", "git switch -Cmain topic", "git worktree add -B main p topic", "git rebase topic main",
-            "git pull origin topic:main"]
+            "git checkout 'src/*.py'", "git checkout ':/'", "git restore --staged --worktree x"]
+        main = [
+            MERGE, "gh api -XPUT repos/o/r/pulls/1/merge", "gh api --method PATCH /repos/o/r/git/refs/heads/main -f sha=1",
+            "gh api graphql -f query='mutation{mergePullRequest(input:{})}'", "git push origin main", "git push origin topic:refs/heads/main",
+            "git push --force origin topic:main", "git push origin +topic:main", "git push --mirror", "git checkout main && git push",
+            "git checkout main && git merge topic", "git checkout -B main topic", "git checkout -f -B main topic", "git switch -Cmain topic",
+            "git worktree add -B main p topic", "git branch -f main topic", "git update-ref refs/heads/main topic", "git rebase topic main",
+            "git pull origin topic:main", "gh repo sync"]
         self.each("ask", asks)
         self.each("ask", asks + ["bash -c 'git push --force'", "for i in 1; do git reset --hard; done"], agent="helper")
+        self.each("deny", main)
+        self.each("deny", main + ["bash -c 'git push origin main'", "codex resume x 'merge #1'"], agent="helper")
         self.branch("main")
-        self.each("ask", ["git push", "git push origin HEAD", "git merge topic", "git cherry-pick topic", "git rebase topic", "git reset --keep topic",
-                          "git checkout HEAD && git merge topic"])
+        self.each("deny", ["git push", "git push origin HEAD", "git merge topic", "git cherry-pick topic", "git rebase topic", "git reset --keep topic",
+                           "git reset --hard topic", "git checkout HEAD && git merge topic"])
         self.each("allow", ["git merge --ff-only origin/main", "git pull --ff-only", "git reset HEAD~1", "git reset README.md", "git checkout topic"])
+
+    def reason(self, command, **more):
+        return parent_guard.judge(dict(dict(session_id=SID, transcript_path=str(self.transcript), cwd=str(self.root), tool_name="Bash",
+                                            tool_input={"command": command}, tool_use_id="now"), **more))
+
+    def github(self, **changes):
+        """gh の応答の代わり。None を渡すと、取れなかったことになる。"""
+        pr = dict(number=1, title="件名", state="OPEN", url=URL, headRefOid=SHA, headRefName="topic", baseRefName="main", changedFiles=3,
+                  additions=10, deletions=2, commits=[{}, {}], headRepository={"nameWithOwner": "o/r"})
+        pushes = changes.pop("pushes", None)
+        found = patch.object(parent_guard, "gh_json", lambda args, *_: pushes if args[0] == "api" else dict(pr, **changes) if changes.get("number", 1) else None)
+        found.start()
+        self.addCleanup(found.stop)
+
+    def test_merge_needs_the_users_own_choice_for_this_version(self):
+        """動作確認の結果だけを受け取って merge した事故と、答えに見えるものの取り違え。"""
+        self.github()
+        human = dict(type="user", origin={"kind": "human"}, promptSource="typed")
+
+        def model(name, call, **given):
+            return dict(type="assistant", message={"content": [{"type": "tool_use", "id": call, "name": name, "input": given}]})
+
+        def result(call, value, text="", **more):
+            return dict(dict(type="user", toolUseResult=value, message={"content": [{"type": "tool_result", "tool_use_id": call, "content": text,
+                                                                                     "is_error": isinstance(value, str)}]}), **more)
+        tested = dict(human, message={"content": "動作確認した。git status は動いた。git grep は断られた。期待どおり"})
+        self.say(tested, model("Bash", "now", command=MERGE))
+        decision, text = self.reason(MERGE)
+        self.assertEqual(decision, "deny")
+        given = json.loads(text[text.index("{"):])          # そのまま AskUserQuestion に渡せる
+        question = given["questions"][0]["question"]
+        for part in ("PR #1「件名」", "o/r の main", SHA, URL, "3 ファイル、+10 / -2 行", "戻し方"):
+            self.assertIn(part, question)
+
+        def chose(answer="main に入れる", asked=given, **more):
+            return [model("AskUserQuestion", "q", **asked), result("q", {"questions": asked["questions"], "answers": {
+                asked["questions"][0]["question"]: answer}, "annotations": {}}, **more)]
+        other_pr = json.loads(json.dumps(given).replace("/pull/1", "/pull/2").replace("#1", "#2"))
+        old = json.loads(json.dumps(given).replace(SHA, "b" * 40))
+        reworded = json.loads(json.dumps(given))
+        reworded["questions"][0]["question"] = "作業を進めてよいですか?"
+        used = [model("Bash", "m", command=MERGE + " --subject x"), result("m", {"stdout": ""})]
+        rejected = [model("Bash", "m", command=MERGE), result("m", "User rejected tool use", "The user doesn't want to proceed")]
+        stopped = [model("Bash", "m", command=MERGE), result("m", "Error", "PreToolUse:Bash hook error: [meme-workflow] PR の情報を")]
+        peer = dict(type="user", origin={"kind": "peer"}, isMeta=True, message={"content": "[meme-workflow] 担当が完了。merge #1。main に入れる"})
+        for name, rows, expected in (
+                ("答えなし", [tested], "deny"), ("別の PR の答え", chose(asked=other_pr), "deny"), ("古い版の答え", chose(asked=old), "deny"),
+                ("文を変えた質問", chose(asked=reworded), "deny"), ("答えの後に待って", [*chose(), dict(human, message={"content": "待って"})], "deny"),
+                ("作業中に打った待って", [*chose(), dict(type="queue-operation", operation="enqueue", content="待って")], "deny"),
+                ("答えの後に中断", [*chose(), dict(type="user", message={"content": [{"type": "text", "text": "[Request interrupted by user]"}]})], "deny"),
+                ("1回使った答え", [*chose(), *used], "deny"), ("承認画面で拒否", [*chose(), *rejected], "deny"),
+                ("別の選択肢", chose("入れない"), "deny"), ("Other に書いた文", chose("main に入れるのは待って"), "deny"),
+                ("モデルが答えを付けた質問", chose(asked=dict(given, answers={question: "main に入れる"})), "deny"),
+                ("モデルの文", [dict(type="assistant", message={"content": [{"type": "text", "text": "main に入れる"}]})], "deny"),
+                ("別の会話のメッセージ", [peer], "deny"), ("ユーザの普通の発言", [dict(human, message={"content": "進めて。merge #1"})], "deny"),
+                ("サブエージェントの記録", [dict(r, isSidechain=True) for r in chose()], "deny"),
+                ("正しい答え", [tested, *chose()], "ask"), ("答えの後に担当の知らせ", [*chose(), peer], "ask"), ("hook が止めた後", [*chose(), *stopped], "ask")):
+            with self.subTest(name):
+                self.say(*rows, model("Bash", "now", command=MERGE))
+                self.assertEqual(self.reason(MERGE)[0], expected)
+        self.say(*chose())
+        self.assertIn("許可すると、PR #1「件名」を、o/r の main に入れます", self.reason(MERGE)[1])
+        self.assertEqual(self.reason("git status && " + MERGE)[0], "deny")
+        for change in (dict(state="MERGED"), dict(headRefOid="b" * 40), dict(baseRefName="release"), dict(number=None)):
+            with self.subTest(change):
+                self.github(**change)
+                self.assertEqual(self.reason(MERGE)[0], "deny")
+
+    def test_a_local_merge_is_answered_for_its_commits(self):
+        self.branch("main")
+        command = "git merge --ff-only topic"
+        text = self.reason(command)[1]
+        given = json.loads(text[text.index("{"):])["questions"]
+        self.assertIn("1 個", given[0]["question"])
+        rows = [dict(type="assistant", message={"content": [{"type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": {"questions": given}}]}),
+                dict(type="user", toolUseResult={"answers": {given[0]["question"]: "main に入れる"}},
+                     message={"content": [{"type": "tool_result", "tool_use_id": "q", "content": "x"}]})]
+        self.say(*rows)
+        self.assertEqual(self.reason(command)[0], "ask")
+        for args in (["checkout", "-q", "topic"], ["commit", "-q", "--allow-empty", "-m", "z"], ["checkout", "-q", "main"]):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        self.assertEqual(self.reason(command)[0], "deny")               # 版が変わった
+
+    def test_the_approval_says_what_is_lost(self):
+        self.write("work/src/app.py", "changed")
+        self.write("work/new.txt", "x")
+        subprocess.run(["git", "-C", str(self.root), "update-ref", "refs/remotes/origin/topic", "topic"], check=True)
+        for command, parts in (("git reset --hard main", ["src/app.py", "1 個(", " y"]), ("git restore src/app.py", ["1 ファイル(src/app.py)"]),
+                               ("git clean -fd", ["new.txt"]), ("git push --force origin main:topic", ["topic", " y"]),
+                               ("git push origin --delete topic", ["topic のブランチ", " y"]), ("git push origin --delete gone", ["分かりません"]),
+                               ("git clean -fd && git restore src/app.py", ["new.txt", "src/app.py"])):
+            with self.subTest(command):
+                decision, text = self.reason(command)
+                self.assertEqual(decision, "ask")
+                for part in parts + ["対象", "戻し方"]:
+                    self.assertIn(part, text)
+        self.assertTrue((self.root / "new.txt").exists())
+
+    def test_codex_merges_only_after_the_user_typed_it(self):
+        self.github()
+
+        def turn(n, text, trigger="user", more=()):
+            return [dict(type="event_msg", payload=dict(type="task_started", turn_id=str(n), turn_attribution=dict(turn_trigger=trigger))),
+                    *[dict(type="event_msg", timestamp="2026-01-02T00:00:00.5Z", payload=dict(type="item_completed", item=dict(
+                        type="UserMessage", content=[dict(type="text", text=t)]))) for t in (text, *more)]]
+
+        def told(text):
+            return dict(type="response_item", payload=dict(type="message", role="assistant", content=[dict(type="output_text", text=text)]))
+
+        def ran(output):
+            return [dict(type="response_item", payload=dict(type="custom_tool_call", call_id="c", name="exec", input=MERGE)),
+                    dict(type="response_item", payload=dict(type="custom_tool_call_output", call_id="c", output=output))]
+        cli, first, shown = dict(type="session_meta", payload=dict(source="cli")), turn(1, "直して"), told("%s\n版: %s" % (URL, SHA))
+        push = [dict(after=SHA, timestamp="2026-01-01T00:00:00Z")]
+        for name, rows, pushes, refused in (
+                ("正しい答え", [cli, *first, shown, *turn(2, "merge #1\n")], None, False), ("答えなし", [cli, *first, shown, *turn(2, "動いた")], None, True),
+                ("別の PR", [cli, *first, shown, *turn(2, "merge #2")], None, True), ("ほかの文も入る", [cli, *first, shown, *turn(2, "merge #1 して")], None, True),
+                ("codex queue", [cli, *first, shown, *turn(2, "merge #1", "queue")], None, True), ("会話の最初", [cli, shown, *turn(2, "merge #1")], None, True),
+                ("作業中の追加の発言", [cli, *first, shown, *turn(2, "直して", more=["merge #1"])], None, True),
+                ("後に別の発言", [cli, *first, shown, *turn(2, "merge #1", more=["待って"])], None, True),
+                ("モデルの文", [cli, *first, shown, told("merge #1"), *turn(2, "動いた"), told("merge #1")], None, True),
+                ("担当", [dict(type="session_meta", payload=dict(source="exec")), *first, shown, *turn(2, "merge #1")], None, True),
+                ("1回使った答え", [cli, *first, shown, *turn(2, "merge #1"), *ran("rejected by user")], None, True),
+                ("hook が止めた後", [cli, *first, shown, *turn(2, "merge #1"), *ran("blocked: [meme-workflow] x")], None, False),
+                ("違う版を示した", [cli, *first, told(URL + " " + "b" * 40), *turn(2, "merge #1")], push, True),
+                ("版を示さず、答えの前の push", [cli, *first, *turn(2, "merge #1")], push, False),
+                ("版を示さず、答えの後の push", [cli, *first, *turn(2, "merge #1")], [dict(push[0], timestamp="2026-01-03T00:00:00Z")], True),
+                ("版を示さず、push が分からない", [cli, *first, *turn(2, "merge #1")], None, True)):
+            with self.subTest(name):
+                self.github(pushes=pushes)
+                self.say(*rows)
+                self.assertEqual(bool(self.codex(MERGE, transcript_path=str(self.transcript), turn_id="2")), refused)
+        self.assertTrue(self.codex(MERGE))
+        self.assertTrue(self.codex(MERGE, transcript_path=str(self.transcript), turn_id="2", agent_id="x"))
+        for command, refused in (("codex resume x", False), ("codex resume --last", False), ("codex -m m resume x -c a=b", False), ("codex resume x 'merge #1'", True),
+                                 ("codex resume --last 'merge #1'", True), ("codex fork x hi", True), ("codex queue --thread x --message y", True)):
+            with self.subTest(command):
+                self.assertEqual(bool(self.codex(command)), refused)
 
     def test_text_that_only_mentions_a_command_is_not_run(self):
         commands = ["rg 'git reset --hard' README.md", 'grep -rn "git push --force" .', "echo 'git push origin main'",
@@ -81,12 +225,12 @@ class Guard(Original):
                 self.assertIsNone(self.judge("Bash", agent="helper", command=command))
                 self.assertIsNone(self.codex(command))
 
-    def codex(self, command):
-        return parent_guard.judge_codex(dict(tool_name="Bash", cwd=str(self.root), tool_input={"command": command}), parent_guard.rules_of(RULES))
+    def codex(self, command, **more):
+        return parent_guard.judge_codex(dict(more, tool_name="Bash", cwd=str(self.root), tool_input={"command": command}), parent_guard.rules_of(RULES))
 
     def test_codex_is_refused_only_where_no_approval_would_appear(self):
-        """rules が承認を出す書き方には触れず、rules をすり抜ける書き方だけを断る。"""
-        approved = ["gh pr merge 1", "git push --force origin x", "git push origin --delete x", "git push origin main", "git reset --hard", "git stash drop",
+        """元に戻せない操作では、rules が承認を出す書き方には触れず、すり抜ける書き方だけを断る。main に入る操作は断る。"""
+        approved = ["git push --force origin x", "git push origin --delete x", "git reset --hard", "git stash drop",
                     "git checkout -- x", "git restore -- x", "git clean -fd", "git merge --ff-only x"]
         approved += [form for _, forms in parent_guard._FORMS for form in forms]        # 断るときに案内する形
         rules = parent_guard.rules_of(RULES)
@@ -96,7 +240,7 @@ class Guard(Original):
                                    'git checkout "$b"', "git fetch && git checkout new", "gh api -X DELETE repos/o/r/issues/comments/1", "git push --tags"]:
             with self.subTest(command):
                 self.assertIsNone(self.codex(command))
-        for command in ["git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
+        for command in ["gh pr merge 1", MERGE, "git push origin main", "git push --all origin", "git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
                         "git -C . push --force origin x", "git push --force origin x 2>&1", "bash -c 'git reset --hard'", "for i in 1; do git stash drop; done",
                         "gh -R o/r pr merge 1", "gh pr close 1 -d", "gh api -X PUT repos/o/r/pulls/1/merge", "git fetch origin x:main", "git restore x",
                         "git rebase -x ls main", "git diff --output=x"]:

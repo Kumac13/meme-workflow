@@ -160,15 +160,16 @@ class Workflow(unittest.TestCase):
 
     def test_parent_line_is_typed_into_a_shell(self):
         from meme_workflow.providers import claude
-        os.environ["MEME_WORKFLOW_CLAUDE_HOME"] = "/a b"
+        os.environ["MEME_WORKFLOW_CLAUDE_HOME"] = home = str(self.home / "a b")
         guide = " ".join(shlex.quote(a) for a in data.guide_args())
         mark = "MEME_WORKFLOW_GUIDE=%s " % data.guide_env()["MEME_WORKFLOW_GUIDE"]
         for resume, flag in ((False, "--session-id"), (True, "--resume")):
             line = sessions.parent_line("pid", claude.parent_argv("sid", "fable", resume, ["/x y"]), resume)
             # 再開では引数の指示が会話に届かないので、渡したという印は付けない(hook が渡す)
-            self.assertEqual(line, "MEME_WORKFLOW_PARENT_ID=pid %sMEME_WORKFLOW_CLAUDE_HOME='/a b' "
+            self.assertEqual(line, "MEME_WORKFLOW_PARENT_ID=pid %sMEME_WORKFLOW_CLAUDE_HOME='%s' "
                                    "claude %s sid %s --model fable --add-dir '/x y'" % (
-                                       "" if resume else mark, flag, guide))
-        del os.environ["MEME_WORKFLOW_CLAUDE_HOME"]
+                                       "" if resume else mark, home, flag, guide))
+        os.environ["MEME_WORKFLOW_CLAUDE_HOME"] = str(self.home)
         self.assertEqual(sessions.parent_line("pid", claude.parent_argv("sid", "", False, [])),
-                         "MEME_WORKFLOW_PARENT_ID=pid %sclaude --session-id sid %s" % (mark, guide))
+                         "MEME_WORKFLOW_PARENT_ID=pid %sMEME_WORKFLOW_CLAUDE_HOME=%s claude --session-id sid %s" % (
+                             mark, self.home, " ".join(shlex.quote(a) for a in data.guide_args())))

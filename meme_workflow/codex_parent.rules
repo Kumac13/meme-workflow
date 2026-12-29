@@ -1,0 +1,32 @@
+# Codex のすべての会話と担当に効く。照合は前方一致で、forbidden > prompt > allow の順に優先する。
+# 書き方を変えたもの(git push origin 名前 --force、git -C . push -f など)には一致しない。
+# それらは hooks/meme-workflow-guard.py(PreToolUse の hook)が断り、下の prompt に一致する書き方を案内する。
+# そのため、hook が働いていないと、allow に続けて書いた --force などが承認なしで動く。skills install は、hook の登録と信頼が済むまで、
+# このファイルを置かない。
+
+# 元に戻せない操作と main に入る操作は、承認を求める。
+prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt", justification="PR の merge")
+prefix_rule(pattern=["git", "push", ["--force", "-f", "--force-with-lease", "--delete", "-d", "--mirror", "--prune", "--all"]], decision="prompt", justification="強制 push、リモートのブランチの削除、main を含む push")
+prefix_rule(pattern=["git", "push", "origin", ["--force", "-f", "--force-with-lease", "--delete", "-d", "main", "master", "HEAD:main", "HEAD:master"]], decision="prompt", justification="強制 push、リモートのブランチの削除、main への直接 push")
+prefix_rule(pattern=["git", "push", ["-u", "--set-upstream"], "origin", ["main", "master", "HEAD:main", "HEAD:master"]], decision="prompt", justification="main への直接 push")
+prefix_rule(pattern=["git", "merge", "--ff-only"], decision="prompt", justification="手元の main への取り込み")
+prefix_rule(pattern=["git", "reset", "--hard"], decision="prompt", justification="作業中の変更を捨てる")
+prefix_rule(pattern=["git", "restore", ["--", ".", "--worktree", "-W", "--source", "-s", "--patch", "-p"]], decision="prompt", justification="作業中の変更を捨てる")
+prefix_rule(pattern=["git", "clean", ["-f", "-ff", "-fd", "-df", "-ffd", "-fx", "-fX", "-fdx", "-fdX", "-ffdx", "-xdf", "-dfx", "-d", "-x", "-X", "--force"]], decision="prompt", justification="追跡していないファイルを捨てる")
+prefix_rule(pattern=["git", "checkout", ["--", ".", "-f", "--force"]], decision="prompt", justification="作業中の変更を捨てる")
+prefix_rule(pattern=["git", "stash", ["drop", "clear"]], decision="prompt", justification="stash の削除")
+prefix_rule(pattern=["git", "worktree", "remove", ["--force", "-f"]], decision="prompt", justification="worktree の変更ごとの削除")
+prefix_rule(pattern=["git", "submodule", ["update", "deinit"], ["--force", "-f"]], decision="prompt", justification="作業中の変更を捨てる")
+prefix_rule(pattern=["git", "update-ref"], decision="prompt", justification="ブランチの指す先の書き換え")
+prefix_rule(pattern=["git", "reflog", ["expire", "delete"]], decision="prompt", justification="戻すための記録の削除")
+prefix_rule(pattern=["git", "gc", ["--prune=now", "--prune=all"]], decision="prompt", justification="戻すための記録の削除")
+prefix_rule(pattern=["gh", "repo", ["sync", "delete"]], decision="prompt", justification="GitHub 上の上書きと削除")
+prefix_rule(pattern=["gh", ["release", "issue", "label", "run", "cache", "secret", "variable", "gist"], "delete"], decision="prompt", justification="GitHub 上の削除")
+
+# 親の判断で行う操作は、サンドボックスの外で、承認なしに動かす。
+prefix_rule(pattern=["meme-workflow"], decision="allow", justification="meme-workflow の操作")
+prefix_rule(pattern=["git", ["add", "commit", "fetch", "push", "rebase", "stash", "status", "diff", "log", "show"]], decision="allow", justification="元に戻せる git の操作")
+prefix_rule(pattern=["git", "worktree", ["add", "list"]], decision="allow", justification="worktree の作成")
+prefix_rule(pattern=["git", "pull", "--ff-only"], decision="allow", justification="本体への取り込み")
+prefix_rule(pattern=["git", "restore", "--staged"], decision="allow", justification="add の取り消し")
+prefix_rule(pattern=["gh", "pr", ["create", "edit", "view", "list", "diff", "checks", "status"]], decision="allow", justification="PR の作成と確認")

@@ -48,7 +48,7 @@ class TaskDispatch(unittest.TestCase):
         body.update(fields)
         with patch.object(sys, "stdin", Mock(buffer=io.BytesIO(json.dumps(body).encode()))):
             return journal.contexts(self.db, argparse.Namespace(
-                action="append", id=context, kind="verification", speaker=speaker, source=source, version=None,
+                action="append", text=None, id=context, kind="verification", speaker=speaker, source=source, version=None,
                 supersedes=supersedes))["entry_id"]
 
     def test_task_gate_and_resumed_prompt(self):
@@ -74,8 +74,23 @@ class TaskDispatch(unittest.TestCase):
             self.db.execute("UPDATE workers SET provider_id='conversation' WHERE id=?", (worker,))
             self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (row["id"],))
 
+    def test_parent_records_its_own_readback(self):
+        parsed = lambda key, entry: self.parser.parse_args([
+            "worker", "start", "--context", self.task, "--cwd", str(self.home), "--provider", "codex", "--mode", "edit",
+            "--prompt-file", "-", "--request-id", key, "--task-next", "7", "--task-report", entry])
+        with patch.dict(os.environ, CLAUDE_CODE_SESSION_ID="abcdef12"):
+            entry = self.report(speaker="parent", source=None)
+        with self.assertRaisesRegex(store.Error, "source"):
+            workers.reserve(self.db, parsed("other", entry), "work", "12345678")
+        with patch.object(sys, "stdin", Mock(buffer=io.BytesIO("動いた".encode()))):         # 動作確認の記録は、照合を妨げない
+            journal.contexts(self.db, argparse.Namespace(action="append", text=None, id=self.task, kind="verification", speaker="parent",
+                                                         source=None, version=None, supersedes=None))
+        self.assertEqual(workers.reserve(self.db, parsed("own", entry), "work", "abcdef12")[0]["task"], 7)
+
     def test_instructions_by_mode(self):
         # 権限の確認を無効にする引数は使わない
+        for mode in ("inspect", "edit"):
+            self.assertIn("Bash(gh pr merge *)", providers.claude.command(mode, None, None))        # merge は親だけが行う
         for mode, tools, permission in (("inspect", "Read,Glob,Grep,Bash", "auto"), ("edit", "Read,Glob,Grep,Edit,Write,Bash", "auto"),
                                         ("task", "Read,Glob,Grep,Bash", "dontAsk")):
             argv = providers.claude.command(mode, None, None)

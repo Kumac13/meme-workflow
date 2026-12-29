@@ -96,6 +96,7 @@ class Guard(Original):
                         "git rebase -x ls main", "git diff --output=x"]:
             with self.subTest(command):
                 self.assertTrue(self.codex(command))
+        self.assertIn("git push origin --delete", self.codex("gh api -X DELETE repos/o/r/git/refs/heads/x"))      # 案内する形
         with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(tool_name="Bash", tool_input={"command": "git push -f"})))), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             parent_guard.main(["--codex", "/missing"])                  # rules が無ければ、承認は出ない

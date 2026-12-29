@@ -1056,7 +1056,8 @@ def judge(payload):
 # Codex の hook は ask を受け付けず、返すとそのまま実行される。必ず deny を使う。
 
 RULES = Path(__file__).resolve().parent.parent / "rules" / "meme-workflow.rules"      # skills install が、2つを並べて置く
-_FORMS = (("強制 push", "git push --force origin ブランチ"), ("リモートのブランチの削除", "git push origin --delete ブランチ"),
+_GITHUB = "merge は gh pr merge URL --match-head-commit SHA --merge、ブランチの削除は git push origin --delete ブランチ"
+_FORMS = (("GitHub 上の merge", _GITHUB), ("強制 push", "git push --force origin ブランチ"), ("リモートのブランチの削除", "git push origin --delete ブランチ"),
           ("すべてのブランチ", "git push --all origin"), ("まとめての push", "git push origin ブランチ"),
           ("main への直接 push", "git push origin main"), ("push(", "git push origin ブランチ"),
           ("git reset", "git reset --hard コミット"), ("git clean", "git clean -f"), ("git restore", "git restore -- パス"),
@@ -1066,7 +1067,6 @@ _FORMS = (("強制 push", "git push --force origin ブランチ"), ("リモー�
           ("書き換え", "git update-ref refs/heads/名前 コミット"), ("記録", "git reflog expire、git gc --prune=now"),
           ("PR の merge", "gh pr merge URL --match-head-commit SHA --merge"), ("gh repo sync", "gh repo sync"),
           ("GitHub 上の削除", "gh release delete 名前(-R は後ろに書く)"))
-_GITHUB = "merge は gh pr merge URL --match-head-commit SHA --merge、ブランチの削除は git push origin --delete ブランチ"
 
 
 def rules_of(path):

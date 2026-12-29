@@ -1,7 +1,8 @@
-"""担当が終わったことを、親の会話に知らせる。
+"""担当が終わったことと、直してほしい衝突(conflicts.py)を、親の会話に知らせる。
 
 `python -m meme_workflow.wake <親のセッション ID>` を、親ごとに1つだけ裏で動かす(窓は作らない)。
 モデルは呼ばない。伝えるものが無くなるか、親がいなくなるか、LIMIT を過ぎたら終わる。
+一覧が動いていなければ、裏の処理(watch.py)も受け持ち、見届けるものが無くなるまで残る。
 知らせは、Claude Code が会話ごとに開いている socket に、別の会話からのメッセージとして送る。親の入力欄には何も書かない。
 socket は受領を返さない。親が読むと UserPromptSubmit の hook(hooks/note-sync.py)が動き、伝えたことを記録する。
 送れなかった分は、次の発言のときに同じ hook が渡す。
@@ -47,7 +48,7 @@ def address(session_id):
 
 def mark(db, row, value):
     """notified を、読んだときの値から value に変える。ほかで伝わっていたり、状態が変わっていたりすれば False。"""
-    return db.execute("UPDATE dispatches SET notified=? WHERE id=? AND state=? AND notified IS ?",
+    return db.execute("UPDATE %s SET notified=? WHERE id=? AND state=? AND notified IS ?" % notice.table(row["state"]),
                       (value, row["id"], row["state"], row["notified"])).rowcount == 1
 
 
@@ -58,12 +59,12 @@ def transcript_size(session_id):
         return 0                    # 最初の発言の前は、会話記録が無い
 
 
-def accepted(session_id, dispatch, start):
+def accepted(session_id, sign, start):
     """会話記録の start バイト目より後に、この知らせの受付(queue-operation の enqueue)があるか。"""
     try:
         with open(data.transcript_path(session_id), "rb") as f:
             f.seek(start)
-            return any(b'"queue-operation"' in line and b'"enqueue"' in line and dispatch.encode() in line for line in f)
+            return any(b'"queue-operation"' in line and b'"enqueue"' in line and sign.encode() in line for line in f)
     except OSError:
         return False
 
@@ -80,11 +81,11 @@ def send(db, session_id):
         except OSError:
             return                  # 会話が閉じている
         start, lines = transcript_size(session_id), []
-        for row in db.execute(notice.SELECT, (session_id,)).fetchall():
+        for row in notice.rows(db, session_id):
             told = notice.parse(row["notified"])
             # 送る前に印を付ける。途中で落ちても、二重には送らない
             if told.untold and told.sent < notice.SENDS and mark(db, row, notice.posted(told.sent + 1, start, path)):
-                lines.append(notice.message(row["title"], row["state"], row["id"]))
+                lines.append(notice.message(row["title"], row["state"], row["id"], row["fixing"]))
         if not lines:
             return
         try:
@@ -102,14 +103,14 @@ def follow(db, session_id, path, since):
     since は、受付の印を待ち始めた時刻(notified の値ごと)。
     """
     ready = False
-    for row in db.execute(notice.SELECT, (session_id,)).fetchall():
+    for row in notice.rows(db, session_id):
         told = notice.parse(row["notified"])
         if told.untold:
             ready = ready or told.sent < notice.SENDS
         elif told.path != path:
             mark(db, row, notice.lost(told.sent))       # 読まれる前に会話が閉じると、受付の後でも失われる
         elif not told.accepted:
-            if accepted(session_id, row["id"], told.start):
+            if accepted(session_id, notice.sign(row["state"], row["id"]), told.start):
                 mark(db, row, notice.queued(told.sent, path))
             elif time.monotonic() - since.setdefault((row["id"], row["notified"]), time.monotonic()) > ACCEPT:
                 mark(db, row, notice.lost(told.sent))
@@ -119,10 +120,17 @@ def follow(db, session_id, path, since):
 # ---------- 待つ処理 ----------
 
 def remaining(db, session_id):
-    """まだ動いているか、伝えていない担当の Project。unknown は後で終わることがあるので、伝えた後も待つ。"""
-    return [r[0] for r in db.execute("""SELECT DISTINCT w.project_id FROM dispatches d JOIN workers w ON w.id=d.worker_id
+    """まだ動いているか、伝えていない担当の Project。unknown は後で終わることがあるので、伝えた後も待つ。
+
+    伝えていない衝突は、直すブランチの担当の Project で数える。
+    """
+    lost = notice.lost(notice.SENDS)
+    return [r[0] for r in db.execute("""SELECT w.project_id FROM dispatches d JOIN workers w ON w.id=d.worker_id
         WHERE d.parent_session=? AND (d.state IN ('starting','running','stopping','unknown')
-              OR (""" + notice.UNREAD + " AND d.notified IS NOT ?))", (session_id, notice.lost(notice.SENDS)))]
+              OR (""" + notice.UNREAD + """ AND d.notified IS NOT ?))
+        UNION SELECT w.project_id FROM conflict_notices n JOIN dispatches d ON d.id=n.dispatch_id JOIN workers w ON w.id=d.worker_id
+        WHERE n.session=? AND n.state='conflict' AND """ + notice.UNREAD.replace("notified", "n.notified") + """
+              AND n.notified IS NOT ?""", (session_id, lost, session_id, lost))]
 
 
 def acquire(session_id, seconds=10):
@@ -206,4 +214,7 @@ def caller(explicit=None):
 
 
 if __name__ == "__main__":
+    from . import watch as background
+    keeper = background.start()     # 一覧が無い間、衝突と worktree の片付けを代わりに受け持つ
     watch(sys.argv[1])
+    background.linger(keeper)

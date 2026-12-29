@@ -216,9 +216,15 @@ def keep_project(row, session_id):
             pass                # 表示だけのこと。セッションは動いている
 
 
+def follow(db, source, sid, cwd, pane, codex) -> None:
+    """f / R で始めたセッションが、どのセッションから引き継いだかを残す。元のセッションが使う worktree を、使っている間は消さないため。"""
+    db.execute("""INSERT INTO handoffs(id,request_id,digest,title,project,cwd,source,pane,state,launched,thread)
+                  VALUES(?,?,'','','',?,?,?,'started',?,?)""", (sid, sid, cwd, source, pane, time.time(), "" if codex else None))
+
+
 def titles(db) -> dict:
     """引き継ぎで起動したセッションの ID → 題"""
-    return {r["thread"] or r["id"]: r["title"] for r in db.execute("SELECT id,thread,title FROM handoffs")}
+    return {r["thread"] or r["id"]: r["title"] for r in db.execute("SELECT id,thread,title FROM handoffs WHERE title<>''")}
 
 
 def name_rows(db, rows):

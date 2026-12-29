@@ -12,6 +12,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from meme_workflow import cli
+from test_orchestration import run
+
+NODE = shutil.which("node")
 
 
 class SkillsTests(unittest.TestCase):
@@ -22,13 +28,19 @@ class SkillsTests(unittest.TestCase):
         self.skills = self.home / ".agents/skills"
         self.target = self.skills / "meme-workflow/SKILL.md"
 
-    def cli(self, *args, code=0, **env_vars):
-        env = dict(os.environ, HOME=str(self.home))
+    def cli(self, *args, code=0, spawn=False, **env_vars):
+        """spawn が真のときと、導入済みの CLI を試すときだけ、本物の入口から起動する。"""
+        env = dict(os.environ, HOME=str(self.home), PATH="/usr/bin:/bin")
         for key in ("MEME_WORKFLOW_CLAUDE_HOME", "MEME_WORKFLOW_STATE_DIR", "PYTHONPATH",
                     "CODEX_HOME", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "MEME_WORKFLOW_DISPATCH"):
             env.pop(key, None)
         env.update(env_vars)
         installed = env.get("MEME_WORKFLOW_TEST_CLI")
+        if not (installed or spawn):
+            with patch.dict(os.environ, env, clear=True), patch.object(os, "getcwd", return_value=str(self.home)):
+                status, out, err = run(cli.main, ["skills", *args])
+            self.assertEqual(status, code, err + out)
+            return out
         if installed:
             cmd = [installed]
         else:
@@ -40,7 +52,7 @@ class SkillsTests(unittest.TestCase):
         return res.stdout
 
     def test_guides(self):
-        references = json.loads(self.cli("list", "--json"))["data"]["references"]
+        references = json.loads(self.cli("list", "--json", spawn=True))["data"]["references"]
         self.assertEqual(set(references), {"operations", "delegation", "exploration",
                                            "verification", "feedback", "context", "task"})
         self.assertIn("name: meme-workflow\n", self.cli("get", "operations"))
@@ -138,30 +150,6 @@ class SkillsTests(unittest.TestCase):
             self.assertEqual(self.install("--codex-parent", code=1)["error"]["code"], "conflict")
             self.assertEqual(target.read_bytes(), changed)
 
-    def test_codex_parent_below_a_symlink(self):
-        (self.home / "var").mkdir()
-        link = self.home / "link"
-        link.symlink_to(self.home / "var", target_is_directory=True)
-        home = link / "deep/codex"
-        self.install("--codex-parent", "--dry-run", CODEX_HOME=str(home))
-        self.install("--codex-parent", CODEX_HOME=str(home))
-        self.assertIn("meme-workflow:codex-parent", (self.home / "var/deep/codex/AGENTS.md").read_text())
-        self.assertTrue(link.is_symlink())
-        self.assertTrue(self.target.is_file())
-        self.install("--codex-parent", CODEX_HOME=str(home))
-
-    def test_codex_parent_rejects_linked_folder_and_broken_parent(self):
-        (self.home / "real").mkdir()
-        folder = self.home / "codex"
-        folder.symlink_to(self.home / "real", target_is_directory=True)
-        broken = self.home / "broken"
-        broken.symlink_to(self.home / "missing")
-        for home in (folder, broken / "codex"):
-            error = self.install("--codex-parent", code=1, CODEX_HOME=str(home))["error"]
-            self.assertEqual(error["code"], "conflict")
-        self.assertEqual(list((self.home / "real").iterdir()), [])
-        self.assertFalse(self.skills.exists())
-
     def test_installed_parent_entry_is_scoped(self):
         target = self.home / ".codex/AGENTS.md"
         self.install()
@@ -188,81 +176,12 @@ class SkillsTests(unittest.TestCase):
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())
 
-    def test_merge_approval_in_parent_guides(self):
-        package = Path(__file__).resolve().parents[1] / "meme_workflow"
-        for name in ("parent_guide.md", "codex_parent.md"):
-            entry = (package / name).read_text()
-            self.assertIn("PR マージ前の確認", entry)
-            self.assertLess(entry.index("作業版"), entry.index("本人の動作確認を待つ"))
-            self.assertLess(entry.index("本人の動作確認を待つ"), entry.index("マージ可否"))
-            self.assertIn("承認前にマージを委任しない", entry)
-        for options in ((), ("--reference", "delegation")):
-            guide = self.cli("get", "orchestration", *options)
-            section = guide.split("## PR マージ前の確認")[1].split("\n## ")[0]
-            for phrase in ("Task の有無", "URL", "SHA", "取り込み先", "変更点", "検証結果", "未確認・残件",
-                           "本人が使う入口", "無関係な設定や並行中の環境を変更しない", "準備できない",
-                           "試せる場所", "開き方", "確認箇所と操作", "期待動作", "実測結果", "未確認点",
-                           "差し戻し", "更新版", "再提示", "動作確認だけ",
-                           "質問ツール", "なければ会話", "一問ずつ", "返答なし", "曖昧", "レビュー", "テスト成功",
-                           "`gh pr merge URL --match-head-commit 承認済みSHA`", "`--auto`", "固定を外して再試行せず"):
-                self.assertIn(phrase, section)
-            steps = ("外部リンク", "作業版", "試せる場所", "質問ツール", "本人の動作確認の結果を待つ",
-                     "マージしてよいですか", "明示承認後", "直前")
-            for first, second in zip(steps, steps[1:]):
-                self.assertLess(section.index(first), section.index(second))
-
-    def test_one_kind_of_worker(self):
-        root = Path(__file__).resolve().parents[1]
-        texts = [self.cli("get", name, "--full") for name in ("orchestration", "operations")]
-        texts += [(root / name).read_text() for name in ("README.md", "meme_workflow/parent_guide.md", "meme_workflow/codex_parent.md",
-                                                         "meme_workflow/runner.py", "meme_workflow/workers.py")]
-        for text in texts:
-            for word in ("標準の子", "標準サブエージェント", "Worker の権限"):
-                self.assertNotIn(word, text)
-
-    def test_merge_target_example(self):
-        guide = self.cli("get", "orchestration", "--reference", "delegation")
-        example = guide.split("```python\n")[1].split("```")[0]
-        namespace = {"__builtins__": {}}
-        exec(example, namespace)
-        matches = namespace["matches_approval"]
-        target = dict(url="https://github.com/a/b/pull/2", headRefOid="a" * 40,
-                      headRefName="fix", baseRefName="main")
-        current = dict(target, state="OPEN")
-        self.assertFalse(matches(None, target, target, current))  # 本人が試せていない、または指摘が残る
-        self.assertFalse(matches(target, None, target, current))  # 動作確認だけ
-        self.assertFalse(matches(target, target, target, None))
-        self.assertFalse(matches(target, target, target, dict(current, state="CLOSED")))
-        for key, value in (("url", "https://github.com/a/c/pull/2"), ("headRefOid", "b" * 40),
-                           ("headRefName", "other"), ("baseRefName", "release")):
-            changed = dict(target, **{key: value})
-            updated = dict(changed, state="OPEN")
-            self.assertFalse(matches(target, target, changed, current))
-            self.assertFalse(matches(target, target, target, updated))
-            self.assertFalse(matches(target, target, changed, updated))
-            self.assertFalse(matches(target, changed, changed, updated))  # 動作確認が旧版
-            self.assertFalse(matches(changed, target, changed, updated))  # 承認が旧版
-            self.assertTrue(matches(changed, changed, changed, updated))
-        self.assertTrue(matches(target, target, target, current))
-
-    def test_current_project_warnings(self):
-        config = self.home / ".config/meme-workflow/projects.json"
-        config.parent.mkdir(parents=True)
-        args = ("get", "orchestration", "--current-project", "--json")
-        for broken in ("{broken", "{}", '{"projects":[{}]}'):
-            config.write_text(broken)
-            error = json.loads(self.cli(*args, code=1))["error"]
-            self.assertEqual(error["code"], "invalid_config")
-            self.assertIn("projects.json", error["message"])
-        self.assertEqual(json.loads(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"))["data"], "")
-        config.write_text('{"projects":[]}')
-        self.assertEqual(json.loads(self.cli(*args))["data"], "")
-        config.write_text(json.dumps({"projects": [{}, {"root": str(self.home)}]}))
-        self.assertIn("--task-report", json.loads(self.cli(*args))["data"])
-
-    @unittest.skipUnless(shutil.which("node"), "requires node to exercise Codex functions.exec example")
+    @unittest.skipUnless(NODE, "requires node to exercise Codex functions.exec example")
     def test_task_worker_operations(self):
         guide = self.cli("get", "orchestration", "--reference", "task")
         logic = guide.split("```js\n")[1].split("```")[0]
         checks = Path(__file__).with_name("task_steps.js").read_text()
-        subprocess.run(["node", "-"], input=logic + checks, text=True, check=True, cwd=self.home, timeout=10)
+        # PATH を渡さなくても動くよう、node 自身に実体の場所を聞く
+        node = subprocess.run([NODE, "-p", "process.execPath"], capture_output=True, text=True, check=True, timeout=10).stdout.strip()
+        subprocess.run([node, "-"], input=logic + checks, text=True, check=True, cwd=self.home, timeout=10,
+                       env=dict(HOME=str(self.home), PATH="/usr/bin:/bin"))

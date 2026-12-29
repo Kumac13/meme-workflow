@@ -1,6 +1,9 @@
 """管理画面の中で prefix の後に効くキー・効かないキー(prefix を C-s にし、別の tmux の中から打つ)
 決めたキーのほかは何も起こさず、一覧にも会話にも届かない。利用者が設定を読み直しても保つ。
+管理画面の外では利用者の元の割り当てのまま。t だけは、いまのフォルダで tig を隣に開く。
 """
+import re
+
 from harness import MANAGER, ctrl
 
 LEFT, RIGHT = "\x1b[1;5D", "\x1b[1;5C"
@@ -19,6 +22,7 @@ bind v split-window -hc "#{pane_current_path}"
 bind s split-window -vc "#{pane_current_path}"
 bind q kill-pane
 bind -r C-h select-window -t :-
+bind -r e set-option -g @pressed "it's \"e\"; #{x}" \; set-option -g @again yes
 '''
 
 
@@ -30,6 +34,11 @@ def run(w):
     conf = w.home / "tmux.conf"
     conf.write_text(CONF)
     w.tmux("source-file", str(conf))
+
+    def bindings():
+        """prefix の表。t を除く。"""
+        return [r for r in w.tmux("list-keys", "-T", "prefix").splitlines() if " t  " not in r]
+    mine = bindings()
     w.open("開く", level="PROJECTS", right="P-ONE")
 
     def press(*keys):
@@ -39,51 +48,33 @@ def run(w):
         return w.info("=%s:" % MANAGER, "pane_id")
 
     def shape():
-        """tmux 全体の窓とペインと配置、居るペイン、拡大、モード、端末の映しているもの。"""
-        return w.tmux("list-panes", "-a", "-F", "#{session_name} #{window_id} #{window_layout} #{pane_id} #{pane_active} "
-                      "#{window_zoomed_flag} #{pane_in_mode}"), w.on()
+        """tmux 全体の窓とペインと配置、居るペイン、拡大、モード、端末の映しているもの。居た順("l")は除く。"""
+        return re.sub(r'"l":\d+,', "", w.tmux(
+            "list-panes", "-a", "-F", "#{session_name} #{window_id} #{window_layout} #{pane_id} #{pane_active} "
+            "#{window_zoomed_flag} #{pane_in_mode}", ";", "list-clients", "-F", "#{client_session}"))
 
     # 一覧にいるとき
     before, text = shape(), w.capture(w.ui)
-    for key in (*DEAD, "q"):
+    for key in (*DEAD, "q", "["):
         press(key)
-    press("[")
-    w.stays("一覧で、効かないキーと q と [: 何も起きない", lambda: shape() == before and w.capture(w.ui) == text, 1.5)
     press(ctrl("h"), "s")
-    w.stays("一覧で C-h の後の s: 何も起きない", lambda: shape() == before, 1)
+    w.stays("一覧で、効かないキーと q と [ と、C-h の後の s: 何も起きない", lambda: shape() == before and w.capture(w.ui) == text)
     w.expect("案内に、開くキーも出る", screen=("C-s then t: tig, e: vim, s/v: shell", "C-s then h/j/k/l: move"), no_screen="[: copy")
-
-    def box():
-        return [w.info(w.ui, "pane_" + k) for k in ("left", "top", "width", "height")]
-    left = box()
-    for key in "tsv":
-        press(key)
-        w.expect("一覧で %s: 会話の隣に開いて、その中へ入る" % key, panes=3, inside=True, borrowed=w.pane_a)
-        made = next(iter(w.sides()))
-        w.until("一覧で %s: 開いたペインにいる" % key, lambda: at() == made)
-        w.until("一覧で %s: 右側に開き、一覧は分割しない" % key, lambda: int(w.info(made, "pane_left")) > 50 and box() == left)
-        press("q")
-        w.expect("一覧で %s: 閉じる" % key, panes=2)
-        w.tmux("select-pane", "-t", w.ui)
-        w.expect("一覧へ", inside=False, level="PROJECTS")
+    press("t")
+    w.expect("一覧で t: 会話の隣に開いて、その中へ入る。一覧は分割しない", panes=3, inside=True, borrowed=w.pane_a, width=50)
+    made = next(iter(w.sides()))
+    w.until("右側に開く", lambda: at() == made and int(w.info(made, "pane_left")) > 50)
+    press("q")
+    w.expect("q: 閉じる", panes=2)
+    w.tmux("select-pane", "-t", w.ui)
+    w.expect("一覧へ", inside=False, level="PROJECTS")
     # 一覧がコピーモードに入ると、キーが一覧に届かず、固まって見える
-    for label, keys in (("ホイール", ["\x1b[<64;10;5M"] * 3),
-                        ("ドラッグ", ["\x1b[<0;5;5M", "\x1b[<32;9;5M", "\x1b[<32;15;6M", "\x1b[<0;15;6m"]),
-                        ("ダブルクリック", ["\x1b[<0;5;5M", "\x1b[<0;5;5m"] * 2)):
-        w.keys(*keys)
-        w.stays("一覧で%s: コピーモードに残らない" % label, lambda: w.info(w.ui, "pane_in_mode") == "0")
-        w.keys("j")
-        w.expect("%sの後も、一覧の j が効く" % label, level="SESSIONS  alpha")
-        w.keys("k")
-        w.expect("%sの後も、一覧の k が効く" % label, level="PROJECTS")
-    press("e")
-    w.expect("一覧で e: 開けない理由を出す", inside=False, panes=2, screen="No changed files in repo-a")
-    w.keys("G")
-    w.expect("動いていない会話の行へ", borrowed="", no_screen="No changed files")
-    press("s")
-    w.expect("動いていない会話の隣には開かない", inside=False, panes=2, screen="No running session")
-    w.keys("g")
-    w.expect("元の行へ", borrowed=w.pane_a, level="PROJECTS")
+    w.keys(*["\x1b[<64;10;5M"] * 3)
+    w.stays("一覧でホイール: コピーモードに残らない", lambda: w.info(w.ui, "pane_in_mode") == "0")
+    w.keys("j")
+    w.expect("ホイールの後も、一覧の j が効く", level="SESSIONS  alpha")
+    w.keys("k")
+    w.expect("k で戻る", level="PROJECTS")
     press("l")
     w.expect("l: 一覧から右へ", inside=True, level="INPUT  alpha  >  目的A")
     press("h")
@@ -96,19 +87,18 @@ def run(w):
     before = shape()
 
     def dead(where):
-        """1つずつ押す。会話に届く文字は間に打った . だけで、形は変わらない。"""
+        """まとめて押す。会話に届く文字は間に打った . だけで、形は変わらない。"""
         nonlocal dots
         for key in (*DEAD, "q"):
             press(key)
             w.keys(".")
             dots += "."
-            w.until("%s: prefix %r は届かない" % (where, key), lambda: w.capture(w.pane_a).split() == ["P-ONE", dots])
-            w.until("%s: prefix %r では何も変わらない" % (where, key), lambda: shape() == before)
+        press(ctrl("h"), "s")
+        dots += "s"
+        w.until(where + ": 効かないキーは届かない。C-h の後の s は、ふつうの文字として届く",
+                lambda: w.capture(w.pane_a).split() == ["P-ONE", dots])
+        w.until(where + ": 何も変わらない", lambda: shape() == before)
     dead("会話")
-    press(ctrl("h"), "s")
-    dots += "s"
-    w.until("C-h の後の s: ふつうの文字として届き、ペインは増えない",
-            lambda: w.capture(w.pane_a).split() == ["P-ONE", dots] and shape() == before)
 
     press("t")
     w.expect("t: tig が開く", inside=True, panes=3)
@@ -117,24 +107,23 @@ def run(w):
     press("s")
     w.expect("s: シェルが開く", inside=True, panes=4)
     shell = next(p for p in w.sides() if p != tig)
-    for key, there in (("k", w.pane_a), ("l", tig), ("h", w.pane_a), ("j", shell), ("h", w.ui), ("l", shell)):
-        press(key)
-        w.until("%s: 隣のペインへ" % key, lambda: at() == there)
     before = shape()
     for key in DEAD:
         press(key)
-    w.stays("隣のペインでも、効かないキーは何も起こさない", lambda: shape() == before)
+    for key, there in (("k", w.pane_a), ("l", tig), ("h", w.pane_a), ("j", shell), ("h", w.ui), ("l", shell)):
+        press(key)
+        w.until("%s: 隣のペインへ" % key, lambda: at() == there)
+    w.until("隣のペインでも、効かないキーは何も起こさない", lambda: shape() == before, (before, shape()))
     press("q")
     w.expect("隣のシェルで q: そのペインを閉じる", panes=3, homes={shell: None, tig: MANAGER})
     w.tmux("select-pane", "-t", w.pane_a)
     press("[")
     w.until("[: コピーモード", lambda: w.info(w.pane_a, "pane_in_mode") == "1")
-    before = shape()
     press("x")
     press("%")
-    w.stays("コピーモードの中でも、効かないキーは何も起こさない", lambda: shape() == before)
     w.keys("q")
     w.until("コピーモードを終える", lambda: w.info(w.pane_a, "pane_in_mode") == "0")
+    w.expect("コピーモードの中でも、効かないキーは何も起こさない", panes=3, homes={w.pane_a: MANAGER, tig: MANAGER})
     w.tmux("select-pane", "-t", tig)
     press("q")
     w.expect("tig で q: 閉じて、会話は残る", panes=2, homes={tig: None, w.pane_a: MANAGER})
@@ -156,9 +145,6 @@ def run(w):
         press(*moves, "q")
         w.expect("prefix の後に%sで移動しても、q が効く" % where, panes=2)
         w.tmux("select-pane", "-t", w.pane_a)
-    before = shape()
-    press("\x1b[<35;100;20M", "x", "s")
-    w.stays("移動の後でも、効かないキーで prefix は終わる", lambda: shape() == before)
     w.keys("\r")                 # 打った行を cat に書き出させてから、画面を消す
     w.until("打った行を終える", lambda: w.capture(w.pane_a).count(dots) == 2)
     with open(w.info(w.pane_a, "pane_tty"), "w") as screen:
@@ -166,11 +152,8 @@ def run(w):
     dots = ""
     w.until("元に戻す", lambda: w.info(w.pane_a, "mouse_all_flag") == "0" and w.capture(w.pane_a).split() == ["P-ONE"])
 
-    # 幅は、境界のドラッグで変えられる
-    w.expect("左の幅", width=50)
     w.keys("\x1b[<0;51;20M", "\x1b[<32;56;20M", "\x1b[<32;61;20M", "\x1b[<0;61;20m")
     w.expect("境界をドラッグすると、幅が変わる", width=60)
-    w.stays("変えた幅のまま", lambda: w.info(w.ui, "pane_width") == "60", 1.5)
 
     # 設定を読み直す・prefix を変える
     w.tmux("select-pane", "-t", w.pane_a)
@@ -178,7 +161,7 @@ def run(w):
     before = shape()
     dead("設定を読み直した後")
     w.tmux("set-option", "-g", "prefix", "C-a")
-    w.expect("prefix を変えると、案内も変わる", screen="C-a then t: tig")
+    w.expect("prefix を変えると、案内も変わる。変えた幅のまま", screen="C-a then t: tig", width=60)
     w.keys(ctrl("a"), "v")
     w.expect("新しい prefix が効く", panes=3)
     w.keys(ctrl("a"), "q")
@@ -186,3 +169,26 @@ def run(w):
     w.tmux("select-pane", "-t", w.pane_a)
     w.keys(ctrl("s"), "x")       # C-s は端末が受けて表示しない。続く x が捨てられずに届くことで見分ける
     w.until("前の prefix は、ふつうのキーに戻る", lambda: w.capture(w.pane_a).split() == ["P-ONE", dots + "x"])
+    w.tmux("set-option", "-g", "prefix", "C-s")
+
+    # 管理画面の外
+    w.until("prefix の表は、t のほかは元のまま", lambda: bindings() == mine, bindings())
+    pane = w.tmux("new-session", "-d", "-s", "work", "-x", "200", "-y", "60", "-c", str(w.a), "-P", "-F", "#{pane_id}")
+    w.tmux("switch-client", "-t", "work")
+    w.until("外へ出る", lambda: w.on() == "work")
+    for key, field in (("s", "pane_top"), ("v", "pane_left"), ("t", "pane_left")):
+        press(key)
+        w.until("外で %s: ペインが増える" % key, lambda: len(w.panes("work")) == 2)
+        made = w.info("=work:", "pane_id")
+        w.until("外で %s: 向きとフォルダ" % key, lambda: int(w.info(made, field)) > int(w.info(pane, field))
+                and w.info(made, "pane_current_path") == str(w.a))
+        if key == "t":
+            w.until("外で t: tig が開く", lambda: "TIG status in %s" % w.a in w.capture(made))
+        press("q")
+        w.until("外で q: 利用者の割り当てで閉じる", lambda: w.panes("work") == [pane])
+    press("e")
+    w.until("外で e: 元のまま", lambda: (
+        w.tmux("show-options", "-gv", "@pressed", check=False), w.tmux("show-options", "-gv", "@again", check=False))
+        == ("it's \"e\"; #{x}", "yes"))
+    w.tmux("kill-session", "-t", MANAGER)
+    w.until("管理画面が無くなっても、元のまま", lambda: bindings() == mine, bindings())

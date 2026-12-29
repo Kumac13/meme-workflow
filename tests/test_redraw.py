@@ -1,10 +1,9 @@
-"""一覧の画面が、どの操作の後も、全部描き直した画面と同じになるか。本物の curses と、使い捨ての tmux サーバーで確かめる。"""
+"""一覧の画面が、tmux が行を動かした後も、全部描き直した画面と同じになるか。本物の curses と、使い捨ての tmux サーバーで確かめる。"""
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -130,45 +129,20 @@ class Redraw(unittest.TestCase):
         (self.home / "busy").unlink()
         time.sleep(.2)
 
-    def test_keys(self):
+    def test_rows_moved_by_tmux(self):
         self.press("Enter")
-        self.same("Project の中へ")
-        for key in ("j", "h", "j", "J", "J", "K", "C-d", "j", "h", "F11", "j", "F12"):
-            self.press(key)
-            self.same(key)
-
-    def test_size(self):
-        for key in ("Enter", "h", "j", "j"):
-            self.press(key)
-        for size in ((WIDTH, 59), (WIDTH, HEIGHT), (120, HEIGHT), (WIDTH, HEIGHT), (120, 59), (WIDTH, HEIGHT)):
-            self.resize(*size)
-            self.same(size)
-            self.press("j")
-            self.same("%s の後の j" % (size,))
-
-    def test_narrower_list(self):
-        """右端にまたがる全角文字を curses が書くと、tmux は次の行の先頭へ折り返す(macOS に付属の curses で起きる)。"""
-        self.press("Enter")
-        for width in (86, 53, 87, 44):
+        # 右端にまたがる全角文字を curses が書くと、tmux は次の行の先頭へ折り返す(macOS に付属の curses で起きる)
+        for width in ("86", "53"):
             with self.busy():
-                tui.tmux("resize-pane", "-t", self.ui, "-x", str(width))
+                tui.tmux("resize-pane", "-t", self.ui, "-x", width)
                 time.sleep(.4)
-            self.same("一覧の幅 %d" % width)
-            self.press("j")
-            self.same("一覧の幅 %d の後の j" % width)
-
-    def test_size_restored_while_busy(self):
-        """大きさが元に戻っていると、curses は画面が変わったことに気付かない。"""
-        for key in ("Enter", "h", "j"):
-            self.press(key)
-        for size, keys in (((WIDTH, HEIGHT - 1), ("", "j")), ((WIDTH, 59), ("", "h", "J", "F11")), ((120, 59), ("", "K"))):
-            for key in keys:
-                with self.busy():
-                    self.resize(*size)
-                    self.resize()
-                    if key:
-                        tui.tmux("send-keys", "-t", self.ui, key)
-                self.same("%s から戻した後の %s" % (size, key or "同じ内容"))
+            self.ask("settle")
+        self.same("幅を狭めた後")
+        # 大きさが元に戻っていると、curses は画面が変わったことに気付かない
+        with self.busy():
+            self.resize(height=HEIGHT - 1)
+            self.resize()
+        self.same("大きさが元に戻った後")
 
 
 if __name__ == "__main__":

@@ -953,11 +953,28 @@ PARENT_GUIDE = Path(__file__).resolve().parent / "parent_guide.md"
 
 
 def guide_args() -> list:
-    """対話セッションに、親として動く指示を起動時に渡す引数。
+    """対話セッションに、親として動く指示と、親の権限(parent_guard.py)を起動時に渡す引数。
 
     --append-system-prompt は利用者のシェルの claude 関数が使っていることがあり、重ねると片方が消える。-file 版は両方届く。
+    --settings は再開では引き継がれないので、開くたびに渡す。
     """
-    return ["--append-system-prompt-file", str(PARENT_GUIDE)] if PARENT_GUIDE.is_file() else []
+    return ["--append-system-prompt-file", str(PARENT_GUIDE), "--settings", str(parent_settings())] if PARENT_GUIDE.is_file() else []
+
+
+def parent_settings() -> Path:
+    """親にだけ渡す設定のファイル。起動の行が長くなると打ち込む途中で切れるので、行には入れない。
+
+    名前に中身のハッシュを入れる。別の版の meme-workflow が、開いている親の設定を書き換えないようにするため。
+    """
+    from . import parent_guard, store
+    text = json.dumps(parent_guard.settings(), ensure_ascii=False, indent=1)
+    path = store.state_dir() / ("parent-settings-%s.json" % hashlib.sha256(text.encode("utf-8")).hexdigest()[:12])
+    if not path.is_file():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        draft = path.with_name("%s.%d" % (path.name, os.getpid()))
+        draft.write_text(text, encoding="utf-8")
+        os.replace(draft, path)
+    return path
 
 
 def guide_env() -> dict:

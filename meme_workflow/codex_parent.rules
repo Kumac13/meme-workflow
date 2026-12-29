@@ -1,0 +1,13 @@
+# 元に戻せない操作と main に入る操作は、承認を求める。Codex のすべての会話に効く。
+# 前方一致なので、書き方を変えたもの(git -C . push、git push origin 名前 --force、gh api)には一致しない。
+prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt", justification="PR の merge")
+prefix_rule(pattern=["git", "push", ["--force", "-f", "--force-with-lease", "--delete", "-d", "--mirror", "--prune", "--all"]], decision="prompt", justification="強制 push、リモートのブランチの削除、main を含む push")
+prefix_rule(pattern=["git", "push", "origin", ["--force", "-f", "--force-with-lease", "--delete", "-d", "main", "master", "HEAD:main", "HEAD:master"]], decision="prompt", justification="強制 push、リモートのブランチの削除、main への直接 push")
+prefix_rule(pattern=["git", "push", ["-u", "--set-upstream"], "origin", ["main", "master", "HEAD:main", "HEAD:master"]], decision="prompt", justification="main への直接 push")
+prefix_rule(pattern=["git", "reset", "--hard"], decision="prompt", justification="作業中の変更を捨てる")
+prefix_rule(pattern=["git", ["restore", "clean"]], decision="prompt", justification="作業中の変更やファイルを捨てる")
+prefix_rule(pattern=["git", "checkout", ["--", ".", "-f", "--force"]], decision="prompt", justification="作業中の変更を捨てる")
+prefix_rule(pattern=["git", "stash", ["drop", "clear"]], decision="prompt", justification="stash の削除")
+
+# Note と担当の操作。状態の保存先がサンドボックスの外にあるので、外で動かす。
+prefix_rule(pattern=["meme-workflow"], decision="allow", justification="meme-workflow の操作")

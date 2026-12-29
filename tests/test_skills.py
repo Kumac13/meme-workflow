@@ -108,6 +108,10 @@ class SkillsTests(unittest.TestCase):
         target.chmod(0o640)
         config = home / "config.toml"
         config.write_text('developer_instructions="personal"')
+        rules = home / "rules/meme-workflow.rules"
+        other = home / "rules/default.rules"
+        other.parent.mkdir()
+        other.write_text("personal")
         args = ("install", "--agent", "codex", "--json")
         env = dict(CODEX_HOME=str(home))
         self.cli(*args, **env)
@@ -123,6 +127,13 @@ class SkillsTests(unittest.TestCase):
         ino = target.stat().st_ino
         self.cli(*args, "--codex-parent", **env)
         self.assertEqual(target.stat().st_ino, ino)
+        self.assertEqual(sorted(p.name for p in rules.parent.iterdir()), ["default.rules", "meme-workflow.rules"])
+        self.assertEqual(other.read_text(), "personal")         # ほかの rules には触れない
+        written = rules.read_bytes()
+        rules.write_bytes(written + b"edited")
+        self.assertEqual(json.loads(self.cli(*args, "--codex-parent", code=1, **env))["error"]["code"], "conflict")
+        self.assertEqual(rules.read_bytes(), written + b"edited")
+        rules.write_bytes(written)
         marker = b"<!-- meme-workflow:codex-parent"
         previous = marker + b" sha256=" + hashlib.sha256(b"old\n").hexdigest().encode()
         target.write_bytes(original.split(marker)[0] + previous + b" -->\nold\n" + marker + b":end -->\n\nafter")
@@ -171,7 +182,7 @@ class SkillsTests(unittest.TestCase):
             self.assertLess(guide.index("update_task"), guide.index("## 担当に渡す"))
             self.assertIn("--reference task", guide)
             self.assertIn("--task-next N", guide)
-            self.assertIn("--mode task", guide)
+            self.assertIn("--speaker parent", guide)
         self.assertEqual(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"), "")
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())

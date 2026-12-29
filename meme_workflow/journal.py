@@ -108,13 +108,17 @@ def contexts(db, args):
     if args.supersedes is not None and not db.execute(
             "SELECT 1 FROM entries WHERE context_id=? AND id=?", (cid, args.supersedes)).fetchone():
         raise ValueError("Correction must refer to an entry in the same context")
+    source = args.source
+    if args.speaker == "parent" and not source:
+        from . import wake
+        source = wake.caller()          # 親が自分で確かめた記録
     eid = str(uuid4())
     with db:
         db.execute("BEGIN IMMEDIATE")
         seq = db.execute("""INSERT INTO entries
             (id,context_id,author,speaker,kind,body,source,version,supersedes)
             VALUES(?,?,'ai',?,?,?,?,?,?)""", (eid, cid, args.speaker or "ai", args.kind,
-                                               body, args.source, args.version, args.supersedes)).lastrowid
+                                               body, source, args.version, args.supersedes)).lastrowid
         db.execute("UPDATE contexts SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (cid,))
     return dict(id=eid, entry_id=eid, seq=seq, context_id=cid)
 

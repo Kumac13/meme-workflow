@@ -809,7 +809,7 @@ def codex_command(project, cwd: str = "", thread_id: str = "", prompt: str = "",
     if thread_id and codex_threads.shared(thread_id):
         return shlex.join(["codex", "resume", thread_id])
     model = model or ("" if thread_id else codex_default(project))
-    name, *options = codex.parent_argv(thread_id, model, data.add_dirs(project, cwd))
+    name, *options = codex.parent_argv(thread_id, model)
     return shlex.join([name, *([prompt] if prompt else []), *options])
 
 

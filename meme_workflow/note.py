@@ -1,0 +1,118 @@
+"""セッションの Note を CLI から読み書きする。
+
+session-notes/.state/<セッション ID> は、その会話に最後に渡した Note の SHA-256(hooks/note-sync.py と共用)。
+いまの Note がこれと違えば、渡した後にユーザが書き換えている。その場合は上書きしない。
+書いた後は印を最新にするので、自分で書いた Note が次の発言で送り返されない。
+"""
+import contextlib
+import fcntl
+import hashlib
+import os
+
+from . import data, wake, workers
+from .skills_cli import replace
+from .store import Error
+
+
+def register(groups):
+    actions = groups.add_parser("note").add_subparsers(dest="action", required=True)
+    actions.add_parser("show").add_argument("--session", help="read another session's note")
+    for action in ("write", "set"):
+        p = actions.add_parser(action)
+        if action == "write":
+            p.add_argument("--file", required=True, help="new body without the --- fields; - reads standard input")
+        p.add_argument("--task", help="meme-gtd Task number; empty to clear")
+        p.add_argument("--status", choices=[*data.STATUSES, ""])
+        p.add_argument("--worktree", help="worktree name or path; empty to clear")
+
+
+def state(session_id):
+    return data.notes_dir() / ".state" / session_id
+
+
+def read(path):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise Error("not_found", "No note at %s" % path) from None
+    return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def remember(session_id, digest):
+    path = state(session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(digest, encoding="utf-8")
+
+
+@contextlib.contextmanager
+def lock(session_id):
+    """同じ会話が同時に2つ書いて、片方が消えないようにする。"""
+    path = state(session_id + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def fields(args):
+    """指定された項目だけ。空の文字列は、その項目を空にする。"""
+    found = {key: value.strip() for key in ("task", "status", "worktree")
+             for value in [getattr(args, key)] if value is not None}
+    if found.get("task") and not (found["task"].isdigit() and int(found["task"])):
+        raise ValueError("--task must be a positive number, or empty to clear it")
+    if any("\n" in value for value in found.values()):
+        raise ValueError("Note fields must be one line")
+    return found
+
+
+def body_of(text):
+    """本文を body に替えられるように、冒頭の項目と本文に分ける。"""
+    lines = text.splitlines(keepends=True)
+    if lines and lines[0].strip() == "---":
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if end is not None:
+            return "".join(lines[:end + 1]), "".join(lines[end + 1:])
+    return "", text
+
+
+def handle(args):
+    own = wake.caller()
+    if args.action == "show":
+        session_id = args.session or own
+        if not session_id or not data.SESSION_ID_RE.match(session_id):
+            raise ValueError("Pass --session SESSION_ID")
+        path = data.note_path(session_id)
+        text, digest = read(path)
+        if session_id == own and not workers.delegated():
+            remember(own, digest)
+        return dict(session_id=session_id, path=str(path), text=text)
+
+    if workers.delegated():
+        raise Error("forbidden", "Workers do not write notes. Report to the parent instead")
+    if not own:
+        raise Error("not_found", "Run this from the session that owns the note")
+    changes = fields(args)
+    body = workers.read_body(args.file) if args.action == "write" else None
+    if body is not None and body.lstrip().startswith("---"):
+        raise ValueError("Pass the body only. Set the fields with --task, --status and --worktree")
+    if body is None and not changes:
+        raise ValueError("Pass at least one of --task, --status and --worktree")
+    with lock(own):
+        path = data.ensure_note(own, os.getcwd())
+        before, digest = read(path)
+        try:
+            seen = state(own).read_text(encoding="utf-8").strip()
+        except OSError:
+            seen = ""
+        # 一度も渡していなくても、雛形のままなら失うものは無い
+        if digest != seen and any(line.strip() and not line.startswith("#") for line in body_of(before)[1].splitlines()):
+            raise Error("conflict", "The note changed after you last read it, probably by the user. Nothing was written. "
+                        "Read it with `meme-workflow note show`, keep those edits, and write again")
+        text = before if body is None else body_of(before)[0] + body.rstrip("\n") + "\n"
+        for key, value in changes.items():
+            text = data.note_set_field(text, key, value)
+        if text != before:
+            target = path.resolve()
+            replace(target, text.encode("utf-8"), target.stat().st_mode & 0o777)
+        remember(own, hashlib.sha256(text.encode("utf-8")).hexdigest())
+    return dict(session_id=own, path=str(path), changed=text != before)

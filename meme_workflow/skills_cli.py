@@ -28,7 +28,7 @@ def register(groups):
                      help="only return parent instructions in a registered project")
     install = actions.add_parser("install", allow_abbrev=False)
     install.add_argument("--codex-parent", action="store_true",
-                         help="also install the parent entry in CODEX_HOME/AGENTS.md")
+                         help="also install the parent entry in CODEX_HOME/AGENTS.md and approval rules in CODEX_HOME/rules")
     install.add_argument("--agent", required=True, choices=[*AGENTS, "both"])
     install.add_argument("--dry-run", action="store_true")
 
@@ -126,6 +126,23 @@ def codex_parent():
     return dict(agent="codex", skill="codex-parent", path=str(path), action=action), mode, after
 
 
+def codex_rules():
+    """承認の規則。ほかの rules には触れず、専用の1ファイルだけを持つ。"""
+    path = codex_threads.home().absolute() / "rules" / "meme-workflow.rules"
+    rules = (PACKAGE / "codex_parent.rules").read_bytes()
+    start = b"# meme-workflow:codex-parent sha256="
+    after = start + digest(rules).encode() + b"\n" + rules
+    if path.is_symlink() or path.parent.is_symlink() or (path.parent.exists() and not path.parent.is_dir()):
+        raise Error("conflict", "Check symlinks in " + str(path.parent))
+    raw = path.read_bytes() if path.exists() else None
+    if raw is not None:
+        head, _, old = raw.partition(b"\n")
+        if head != start + digest(old).encode():
+            raise Error("conflict", "Preserving edited or unmanaged rules in " + str(path))
+    action = "create" if raw is None else "unchanged" if raw == after else "update"
+    return dict(agent="codex", skill="codex-rules", path=str(path), action=action), None, after
+
+
 def handle(args):
     if args.action == "list":
         return dict(skills=SKILLS, references=GUIDES)
@@ -151,7 +168,7 @@ def handle(args):
 
     if args.codex_parent and args.agent == "claude":
         raise ValueError("--codex-parent requires --agent codex or both")
-    parent = codex_parent() if args.codex_parent else None
+    owned = [(make, make()) for make in ((codex_parent, codex_rules) if args.codex_parent else ())]
     items = list(plan(args.agent))
     conflicts = [item["path"] for item in items if item["action"] == "conflict"]
     if conflicts:
@@ -166,13 +183,13 @@ def handle(args):
             content = entry(item["skill"])
             replace(directory / "SKILL.md", content)
             replace(directory / ".meme-workflow.sha256", digest(content).encode())
-    if parent:
-        item, mode, after = parent
+    for make, planned in owned:
+        item, mode, after = planned
         items.append(item)
         if not args.dry_run and item["action"] != "unchanged":
             path = Path(item["path"])
             path.parent.mkdir(parents=True, exist_ok=True)
-            if codex_parent() != parent:
-                raise Error("conflict", "Codex instructions changed during installation")
+            if make() != planned:
+                raise Error("conflict", "Codex files changed during installation")
             replace(path, after, mode)
     return dict(dry_run=args.dry_run, skills=items)

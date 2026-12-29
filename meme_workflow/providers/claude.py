@@ -28,6 +28,7 @@ TOOL_HINTS = {
     "task": "Bash で動かせるのは `meme-workflow skills get`、`meme-workflow report`、`meme-workflow ask`、`gh pr view` だけ。",
 }
 _REPORTING = ["Bash(meme-workflow report *)", "Bash(meme-workflow ask *)"]
+_NO_MERGE = "Bash(gh pr merge *)"       # merge は、ユーザの許可を得た親だけが行う
 
 
 def parent_argv(session_id, model, resume, extra_dirs):
@@ -75,7 +76,7 @@ def command(mode, model, resume, connection=()):
                      "--allowedTools", *("mcp__%s__%s" % (gtd.SERVER, tool) for tool in gtd.TOOLS),
                      "Bash(meme-workflow skills get *)", "Bash(gh pr view *)", *_REPORTING])
     else:
-        args.extend(["--disallowedTools", "mcp__*"])
+        args.extend(["--disallowedTools", "mcp__*", _NO_MERGE])
     if mode == "read-only":
         args.extend(["--restricted", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"])
     elif mode != "task":

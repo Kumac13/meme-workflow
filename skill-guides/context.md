@@ -8,4 +8,4 @@
 
 親が必要な区切りで summary に現在の問い、判断の根拠、未検証点、関連する試行や成果物をまとめる。Note は、担当の報告と照らせるよう、目的、やらないこと、いまの状況、指摘の項目に絞る。結果を議論に反映してから `events ack --context ID --through N` を使う。親の交代、担当の終了、話題の区切りから Issue の完了を推定しない。
 
-対象の meme-gtd Task ごとに `context create --project NAME --title 題 --task NUMBER` で話題を分ける。再開と引き継ぎでは、話題 ID と task、Task の担当が再読した状態、PR の完全な URL とリンク確認、merge の証拠と残件を渡す。番号の食い違いは更新前に解決し、再開時の実際の状態は Task の担当に再照合させる。
+対象の meme-gtd Task ごとに `context create --project NAME --title 題 --task NUMBER` で話題を分ける。再開と引き継ぎでは、話題 ID と task、再読した状態、PR の完全な URL とリンク確認、merge の証拠と残件を渡す。番号の食い違いは更新前に解決し、再開時は実際の状態を読み直す。

@@ -11,6 +11,18 @@ REQUIRED = {
 REPORTS = ()
 # ファイルの読み書きもシェルで行う製品なので、道具の使い分けは案内しない
 TOOL_HINTS = {}
+# ペインの題に会話の ID と状態を出す。codex_threads.read_title が読む
+TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
+
+
+def parent_argv(session_id, model, extra_dirs):
+    """対話の Codex CLI。session_id があれば、その会話を再開する。"""
+    args = ["codex", *(["resume", session_id] if session_id else []), "-c", TITLE]
+    if model:
+        args.extend(["--model", model])
+    for path in extra_dirs:
+        args.extend(["--add-dir", str(path)])
+    return args
 
 
 def command(mode, model, resume):

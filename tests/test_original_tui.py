@@ -140,7 +140,7 @@ class OriginalScreen(unittest.TestCase):
         self.replace(tui.sessions, "dashboard", return_value=(
             {pane: dict(role="worker", project="other", state=state, provider=provider, id=pane, title=provider,
                         dispatch_id="d", context_id="c", cwd="/")
-             for pane, state, provider in (("%4", "running", "codex"), ("%5", "waiting_input", "claude"))}, {}, {}))
+             for pane, state, provider in (("%4", "running", "codex"), ("%5", "waiting_input", "claude"))}, {}, {}, set()))
         store.connect().close()
         self.screen.plain = True
         self.press()
@@ -581,24 +581,24 @@ class OriginalScreen(unittest.TestCase):
         self.assertIn("project: renamed", data.note_path(self.sid).read_text())
 
     def test_picker_cancel_and_provider_arguments(self):
-        self.assertIn("Dir:", self.press("n"))
+        self.assertIn("Dir:", self.press("n", "1"))
         self.press("9", "s", "\x1b")
         self.launch.assert_not_called()
         self.press("s", "2")                                # 素の s は、何もしない
         self.launch.assert_not_called()
         self.assertIsNone(self.screen.picker)
-        self.press("n", "2")
+        self.press("n", "1", "2")
         self.assertEqual(self.launch.call_args.args[:2], ("main", str(self.main / "src")))
-        self.press("n", "1")
+        self.press("n", "\n", "1")
         self.assertEqual(shlex.split(self.launch.call_args.args[-1]),
                          ["MEME_WORKFLOW_GUIDE=" + data.guide_env()["MEME_WORKFLOW_GUIDE"], "claude", *data.guide_args(),
                           "--model", "demo", "--add-dir", str(self.home / "shared repo")])
-        self.press("G", "k", "n")
+        self.press("G", "k", "n", "\n")
         self.launch.assert_called_with("other", str(self.home / "other"), data.claude_command(None))
 
     def test_unregistered_home_and_new_from_other(self):
         self.config.unlink()
-        self.press("n")
+        self.press("n", "\n")
         self.launch.assert_called_once_with(data.OTHER, str(self.home), data.claude_command(None))
         self.assertIn("~/main_", self.press("\n", "N"))
 
@@ -746,15 +746,14 @@ class OriginalScreen(unittest.TestCase):
                            "VALUES(?,'c','p','/',?,?,'read-only')", (str(i), provider, sid))
         self.screen.all_ended = True
         self.screen.reload()
-        self.assertEqual([r.session_id for r in self.screen.rows],
-                         [self.sid, "0000****-000000000004"])
+        self.assertEqual([r.session_id for r in self.screen.rows], [self.sid])     # Codex の担当も同じ
         shown = [c.row.session_id for c in self.screen.group("main")[1] if c.row]
-        self.assertEqual(shown, [self.sid, "0000****-000000000004"])
+        self.assertEqual(shown, [self.sid])
 
     def test_finished_workers_are_hidden_until_all_ended(self):
         store.connect().close()
         worker = dict(role="worker", project="main", state="running", id="w", title="Job")
-        self.replace(tui.sessions, "dashboard", return_value=({"%2": worker}, {}, {}))
+        self.replace(tui.sessions, "dashboard", return_value=({"%2": worker}, {}, {}, set()))
         for state, always in (("starting", True), ("running", True), ("stopping", True), ("unknown", True),
                               ("waiting_input", True), ("succeeded", False), ("failed", False),
                               ("cancelled", False), ("interrupted", False)):

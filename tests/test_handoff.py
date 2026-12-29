@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from meme_workflow import cli, data, handoffs, sessions, store, tui, workers
+from meme_workflow import cli, codex_threads, data, handoffs, sessions, store, tui, workers
 
 CALLER = str(uuid4())
 PROMPT = "目的: it's \"壊れない\" $(touch marker) `x` \\ ;\n\n# 事実\n" + "長い文。" * 3000 + "\n最後の行\n"
@@ -44,10 +44,10 @@ class Handoff(unittest.TestCase):
         (self.home / "sessions" / (sid + ".json")).write_text(json.dumps(
             dict(dict(sessionId=sid, pid=os.getpid(), cwd=str(cwd), name="呼んだ側", status="idle"), **more)))
 
-    def open_window(self, group, cwd, command=""):
+    def open_window(self, group, cwd, command="", product=""):
         """tui.open_window の代わり。starts が真なら、すぐにセッションとして登録する。"""
         self.opened.append((group, cwd, command))
-        if self.starts:
+        if self.starts and not product:
             words = shlex.split(command)
             self.live(words[words.index("--session-id") + 1], cwd)
         return "%7"
@@ -219,6 +219,34 @@ class Handoff(unittest.TestCase):
             result = self.handoff(request="g")              # セッションの外から
         self.assertEqual((self.opened[-1][:2], result["source_session"]), (("demo", str(self.root)), None))
         self.assertIn("元のセッションは分からない", Path(result["prompt_file"]).read_text())
+
+    def test_called_from_codex(self):
+        """Codex の会話から呼ぶと Codex で始める。ID は起動してから分かる。Claude Code と同じ形で答える。"""
+        codex, new = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b"))
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        self.fails("unavailable", "Executable not found: codex", **self.calling(codex))
+        (self.bin / "codex").symlink_to("/usr/bin/true")
+        (self.home / "codex/thread-writer-locks").mkdir(parents=True)
+        (self.home / "codex/thread-writer-locks" / (new + ".lock")).touch()
+        shown = iter(["zsh|", "codex|~", "codex|%s... | Working" % new[:29]])
+        with patch.object(codex_threads, "tmux", side_effect=lambda *a: next(shown) if "%7" in a else ""), \
+                patch.object(handoffs, "ended", return_value=""):
+            result = self.handoff(model="gpt-6.2-sol", **self.calling(codex))
+            again = self.handoff(model="gpt-6.2-sol", **self.calling(codex))
+        self.assertEqual({k: result[k] for k in ("session_id", "state", "project", "cwd", "source_session")},
+                         dict(session_id=new, state="started", project="(other)", cwd=str(self.other), source_session=codex))
+        self.assertEqual((again, len(self.opened)), (result, 1))
+        self.assertIn(codex, Path(result["prompt_file"]).read_text())
+        name, prompt, *options = shlex.split(self.opened[0][2])
+        self.assertEqual((name, prompt), ("codex", "引き継ぎ: %s を読んで、そこに書かれた依頼を始めてください" % result["prompt_file"]))
+        self.assertEqual(options[-2:], ["--model", "gpt-6.2-sol"])
+        with closing(store.connect()) as db:
+            self.assertEqual(handoffs.titles(db), {new: "集計の直し"})
+
+    def calling(self, sid):
+        """Codex の会話 sid から呼ぶ。場所は other。"""
+        os.environ.update(CODEX_SESSION_ID=sid, CODEX_THREAD_ID=sid)
+        return dict(cwd=str(self.other))
 
     def listed(self):
         rows = data.build_rows()

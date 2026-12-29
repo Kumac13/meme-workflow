@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""セッションの Note(session-notes/<session_id>.md)を Claude と同期する hook。
+"""セッションの Note(session-notes/<session_id>.md)を Claude や Codex と同期する hook。
 
+Claude Code と Codex(CLI と Desktop)の両方で同じものを使う。標準入力の項目の名前は同じ。
 UserPromptSubmit と PostToolUse の両方に登録する。標準入力の JSON の hook_event_name で動きを分ける。
 
 UserPromptSubmit(ユーザの発言のたび):
@@ -9,13 +10,13 @@ UserPromptSubmit(ユーザの発言のたび):
 - Note が未記入     : 記入の指示を出す(記入されるまで毎回)
 - Note が変わっていた: 全文を出す(人間が外から書き換えたとき)
 - 変わっていない    : 何も出さない
-PostToolUse(Write / Edit / MultiEdit の後。Bash を matcher に足してもよい):
-- Claude が自分の Note を書き換えたら、何も出さずに、渡し済みの印(.state/<session_id>)だけを最新にする。
-    これで、Claude が自分で書いた Note が次の発言で送り返されない。
+PostToolUse(Write / Edit / MultiEdit の後。Codex では apply_patch の後。Bash を matcher に足してもよい):
+- Claude か Codex が自分の Note を書き換えたら、何も出さずに、渡し済みの印(.state/<session_id>)だけを最新にする。
+    これで、自分で書いた Note が次の発言で送り返されない。
 
 Worker(環境変数 MEME_WORKFLOW_DISPATCH のある実行)では何もしない。Note を作らず、指示も出さない。
 
-標準出力は Claude のコンテクストに入る。出す文は短く保つ。
+標準出力は Claude や Codex のコンテクストに入る。出す文は短く保つ。
 """
 import hashlib
 import json
@@ -110,7 +111,7 @@ def touches_note(payload: dict, note: Path) -> bool:
     """この tool の呼び出しが、このセッション自身の Note を書き換えるものか。
 
     Write / Edit / MultiEdit は tool_input.file_path で判定する。
-    Bash(matcher に入れたとき)は、コマンドに Note のファイル名(<session_id>.md)が出てくるかで判定する。
+    Bash(matcher に入れたとき)と Codex の apply_patch は、コマンドに Note のファイル名(<session_id>.md)が出てくるかで判定する。
     Note を触っていない呼び出しでは印を動かさない(Claude の作業中に人間が外から書き換えた分を、
     次の発言で渡せなくなるため)。
     """
@@ -134,6 +135,11 @@ def post_tool_use(payload: dict, note: Path, seen: Path) -> None:
         remember(seen, digest_of(text))
 
 
+def from_codex(payload: dict) -> bool:
+    """Codex から呼ばれたか。Codex は、どの hook にも turn_id を渡す。Claude Code には無い。"""
+    return "turn_id" in payload
+
+
 def user_prompt_submit(payload: dict, note: Path, seen: Path) -> None:
     text = read_text(note)
     if text is None:
@@ -154,7 +160,8 @@ def user_prompt_submit(payload: dict, note: Path, seen: Path) -> None:
     if is_unfilled(text):
         # 雛形のまま。記入されるまで毎回この指示を出す
         print("このセッションの Note: %s (雛形のみ・未記入)\n"
-              "依頼に取りかかる前に、このファイルを Edit で記入する。\n%s" % (note, GUIDE))
+              "依頼に取りかかる前に、このファイルを %s で記入する。\n%s" % (
+                  note, "apply_patch" if from_codex(payload) else "Edit", GUIDE))
         remember(seen, digest_of(text))
         return
     digest = digest_of(text)
@@ -220,7 +227,7 @@ def parent_guide(payload: dict, told: Path) -> None:
 
 
 def pending_notices(payload: dict, sid: str) -> None:
-    """入力欄から伝えられなかった担当の知らせを渡す(親が tmux の外にいた、入力途中が続いた、閉じていた)。
+    """担当の知らせを扱う。この発言が送られてきた知らせなら、伝わったことを記録する。送れなかった分は、ここで渡す。
 
     発言を待たせないよう、DB が無い・壊れている・使用中のときは何も出さない。次の発言でまた試す。
     """
@@ -235,7 +242,8 @@ def pending_notices(payload: dict, sid: str) -> None:
     from meme_workflow import notice
     db = sqlite3.connect(str(path), isolation_level=None, timeout=0.3)
     try:
-        text = notice.take(db, sid, str(payload.get("prompt") or ""))
+        text = notice.take(db, sid, str(payload.get("prompt") or ""), "" if from_codex(payload)
+                           else os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") or "")
     finally:
         db.close()
     if text:
@@ -269,7 +277,8 @@ def main() -> int:
     if event == "PostToolUse" or (not event and "tool_name" in payload):
         post_tool_use(payload, note, seen)
     else:
-        quietly(parent_guide, payload, notes / ".state" / (sid + ".parent"))
+        if not from_codex(payload):     # Codex には Claude Code 用の指示を渡さない
+            quietly(parent_guide, payload, notes / ".state" / (sid + ".parent"))
         quietly(pending_notices, payload, sid)
         user_prompt_submit(payload, note, seen)
     return 0

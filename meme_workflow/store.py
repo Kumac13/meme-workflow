@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS parents(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects,
     provider_id TEXT UNIQUE NOT NULL, context_id TEXT REFERENCES contexts,
     cwd TEXT NOT NULL, model TEXT, pane TEXT, pid INTEGER,
-    selected INTEGER NOT NULL, state TEXT NOT NULL);
+    selected INTEGER NOT NULL, state TEXT NOT NULL, provider TEXT);
 CREATE TABLE IF NOT EXISTS events(
     id INTEGER PRIMARY KEY AUTOINCREMENT, context_id TEXT NOT NULL REFERENCES contexts,
     dispatch_id TEXT REFERENCES dispatches(id), kind TEXT NOT NULL, body TEXT NOT NULL,
@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS inbox ON events(context_id,id);
 
 
 def connect():
-    from . import handoffs, servers, workers
+    from . import conflicts, handoffs, servers, workers, worktrees
     folder = state_dir()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = folder / "workflow.db"
@@ -65,9 +65,11 @@ def connect():
     if not version:
         db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + workers.SCHEMA +
                          "\nPRAGMA user_version=1; COMMIT;")
-    workers.migrate(db)
     db.execute(handoffs.SCHEMA)      # 前の版が作った DB にも、この表だけを足す
+    workers.migrate(db)
     db.execute(servers.SCHEMA)
+    for schema in (worktrees.SCHEMA, *conflicts.SCHEMAS):
+        db.execute(schema)
     return db
 
 

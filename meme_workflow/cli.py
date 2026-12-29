@@ -30,7 +30,7 @@ Additional commands (use --json for machine-readable output):
   meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID
                               start a new session on the instructions in FILE
   meme-workflow worker start | list | result | wait | send | stop
-  meme-workflow server add NAME --project PROJECT [--cwd DIR] -- COMMAND...
+  meme-workflow server add NAME --project PROJECT [--cwd DIR] [--port N] -- COMMAND...
                               register a server; it is not started
   meme-workflow server list
   meme-workflow server start | stop | restart | logs | remove PROJECT/NAME
@@ -108,11 +108,14 @@ def project_assign(args: list, clear: bool = False) -> int:
         sys.stderr.write(USAGE)
         return 2
     session_id, name = args[0], (None if clear else args[1])
+    from .tui import Slot, arrange, list_panes
     projects, warnings = data.load_projects()
     for w in warnings:
         sys.stderr.write("meme-workflow: %s\n" % w)
     # 稼働中か Note のあるセッションなら、その cwd を使う(新しく作る Note の cwd: と、cwd だけで足りるかの判定)
-    cwd = next((r.cwd for r in data.build_rows() if r.session_id == session_id), "")
+    rows = data.build_rows()
+    listed = arrange(list(rows), list_panes(Slot()), projects)[1]       # Codex の会話も入る
+    cwd = next(("" if r.launched else r.cwd for r in listed + rows if r.session_id == session_id), "")
     try:
         written = data.assign_project(session_id, name, projects, cwd)
     except ValueError as e:

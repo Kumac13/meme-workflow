@@ -19,7 +19,7 @@ def run(w):
                 lambda: w.homes()[w.placeholder] == "aa" and "mw-alpha" not in w.sessions())
 
     def new(number):
-        w.keys("n", "1")
+        w.keys("n", "1", "1")
         pane = w.launched("%d 回目の起動" % number, number)["pane"]
         w.expect("起動して、右の中にいる", inside=True, borrowed=pane, list="started %d" % number,
                  right="CLAUDE-READY %d" % number)
@@ -53,7 +53,7 @@ def run(w):
     gone("異常終了", fresh)
 
     (w.home / "fail").touch()
-    w.keys("n", "1")
+    w.keys("n", "1", "1")
     pane = w.launched("起動に失敗する", 5)["pane"]
     w.expect("エラーが右に出て、その中にいる", inside=True, borrowed=pane, right=("LAUNCH-ERROR", "This shell stays open"))
     w.stays("起動に失敗した窓は閉じない", lambda: w.option("@mw_borrowed") == pane, 1.5)

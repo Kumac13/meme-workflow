@@ -1,4 +1,4 @@
-"""Managed Claude parents, Worker panes and standalone Claude sessions."""
+"""Managed Claude and Codex parents, Worker panes and standalone Claude sessions."""
 import os
 import shlex
 import shutil
@@ -6,7 +6,8 @@ import subprocess
 import time
 import uuid
 
-from . import data, providers, wake, workers
+from . import codex_threads, data, providers, wake, workers
+from .shells import SHELLS
 from .store import Error, project
 
 
@@ -32,8 +33,9 @@ def parent_line(parent_id, argv, resume=False) -> str:
     """親を起動するためにシェルへ打ち込む 1 行。
 
     環境変数は行の前置きで渡す。tmux の -e だと、その窓やセッションで後から開くシェルまでこの親に結び付く。
+    Codex には親としての指示を引数で渡さないので、渡したという印も付けない。
     """
-    env = {"MEME_WORKFLOW_PARENT_ID": parent_id, **({} if resume else data.guide_env())}
+    env = {"MEME_WORKFLOW_PARENT_ID": parent_id, **({} if resume or argv[0] == "codex" else data.guide_env())}
     for key in ("MEME_WORKFLOW_CLAUDE_HOME", "MEME_WORKFLOW_STATE_DIR"):
         if os.getenv(key):
             env[key] = os.environ[key]
@@ -59,7 +61,41 @@ def is_starting(parent) -> bool:
     return providers.output("ps", "-o", "tpgid=", "-p", shell) != shell
 
 
+def refresh_codex(db, parent):
+    """Codex の親の、いまの状態。ペインの題から読む。
+
+    会話の ID は Codex が決めるので、題に出るまで provider_id には親の id を入れておき、返す値では None にする。
+    中で会話を切り替えたときは、いま出ている会話に付いていく。
+    """
+    row = dict(parent, role="parent")
+    mark, _, rest = (tmux("display-message", "-p", "-t", row["pane"], "#{@mw_parent}|#{pane_current_command}|#{pane_title}")
+                     if row["pane"] else "").rstrip("\n").partition("|")
+    command, _, title = rest.partition("|")
+    found = codex_threads.read_title(title)
+    running = command.lstrip("-") not in SHELLS
+    thread = ""
+    if mark == row["id"] and found and running:
+        thread = row["provider_id"] if row["provider_id"].startswith(found[0]) else codex_threads.full_id(found[0])
+    if thread:
+        row.update(state="busy" if found[1] == "busy" else "idle", provider_id=thread)
+    elif mark == row["id"] and (running or not (found and found[1])) and is_starting(row):
+        row.update(state="starting")
+    else:                       # 終わった Codex の題は、シェルに戻った後も残る
+        row.update(state="ended", pane=None)
+    if thread and thread != parent["provider_id"]:      # 会話の ID が分かった。Claude Code の親と同じ Note を用意する
+        try:
+            data.note_context(thread, row["context_id"], row["cwd"])
+        except (OSError, ValueError):
+            pass                # 次の発言のときに hook が作る
+    if any(row[k] != parent[k] for k in ("state", "pane", "provider_id")):
+        db.execute("UPDATE OR IGNORE parents SET state=?,pane=?,provider_id=? WHERE id=? AND selected=?",
+                   (row["state"], row["pane"], row["provider_id"], row["id"], row["selected"]))
+    return dict(row, provider_id=None) if row["provider_id"] == row["id"] else row
+
+
 def refresh(db, parent, live):
+    if parent["provider"] == "codex":
+        return refresh_codex(db, parent)
     row = dict(parent, role="parent", provider="claude")
     registered = live.get(row["provider_id"])
     pane = row["pane"]
@@ -78,7 +114,6 @@ def refresh(db, parent, live):
 
 def open_parent(db, name, context_id=None, new=False, provider=None, model=None, parent_id=None):
     from . import tui      # tui がこのファイルを import しているので、ここで読む
-    from .providers.claude import parent_argv
 
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -86,27 +121,32 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
         pid = p["id"]
         config = p["orchestrator"]
         default = config.get("provider", "claude")
-        if (provider or default) != "claude":
-            raise Error("unavailable", "Open the orchestration skill in Codex Desktop and run project current")
         if context_id is not None and not db.execute(
                 "SELECT 1 FROM contexts WHERE id=? AND project_id=?", (context_id, pid)).fetchone():
             raise ValueError("Context must belong to the selected project")
+        caller = db.execute("SELECT coalesce(provider,'claude') FROM parents WHERE id=?", (parent_id,)).fetchone()
+        if caller and provider and caller[0] != provider:
+            parent_id = None            # 別の製品を指定して呼んだ。呼んだ親ではなく、その製品の親を開く
+        # 選んだ親を開くときは、その親の製品のまま。それ以外は、使う製品の親だけから選ぶ
+        wanted = provider or (None if parent_id else default)
         old = None if new else db.execute("""SELECT * FROM parents WHERE project_id=?
-                AND (? IS NULL OR id=?) ORDER BY selected DESC LIMIT 1""",
-                                         (pid, parent_id, parent_id)).fetchone()
+                AND (? IS NULL OR id=?) AND (? IS NULL OR coalesce(provider,'claude')=?) ORDER BY selected DESC LIMIT 1""",
+                                         (pid, parent_id, parent_id, wanted, wanted)).fetchone()
         if parent_id and not old:
             raise Error("not_found", "Unknown parent")
+        name_of = (old["provider"] or "claude") if old else wanted or default
+        if name_of not in providers.ADAPTERS:
+            raise Error("invalid", "Invalid provider")
         if old:
             row = refresh(db, old, data.load_live_sessions())
             context_id = context_id or row["context_id"]
         else:
-            row = dict(id=str(uuid.uuid4()), provider_id=str(uuid.uuid4()), cwd=p["root"],
-                       model=config.get("model", "") if default == "claude" else "",
+            row = dict(id=str(uuid.uuid4()), provider_id=str(uuid.uuid4()) if name_of == "claude" else None, cwd=p["root"],
+                       model=config.get("model", "") if default == name_of else "",
                        pane=None, pid=None, state="starting")
-        sid = row["provider_id"]
         if not row["pane"]:
-            if not shutil.which("claude"):
-                raise Error("unavailable", "Claude Code executable not found")
+            if not shutil.which(name_of):
+                raise Error("unavailable", ("Codex CLI" if name_of == "codex" else "Claude Code") + " executable not found")
             if row["cwd"] != p["root"] or not os.path.isdir(p["root"]):
                 raise Error("unavailable", "Project root changed or missing. Check settings or use --new")
             row["model"] = model or row["model"]
@@ -114,28 +154,34 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
                 raise ValueError("Invalid model")
             # Relative subdirs must not grant access outside the root through a link.
             cfg = data.Project(name, p["root"], [s for s in p["subdirs"] if s.startswith(("/", "~"))])
-            argv = parent_argv(sid, row["model"], bool(old), data.outer_dirs(cfg))
+            product = []
+            if name_of == "codex":
+                product = ["Codex"]
+                if row["provider_id"] and not codex_threads.exists(row["provider_id"]):
+                    row["provider_id"] = None       # 一度も発言していない会話は再開できない。新しく始める
+                argv = providers.codex.parent_argv(row["provider_id"], row["model"], data.outer_dirs(cfg))
+            else:
+                argv = providers.claude.parent_argv(row["provider_id"], row["model"], bool(old), data.outer_dirs(cfg))
             # n と同じく利用者のシェルに打ち込む。シェルの claude 関数(認証や利用者の指示を足すもの)を通すため
-            pane = tui.open_window(name, p["root"], parent_line(row["id"], argv, bool(old)))
+            pane = tui.open_window(name, p["root"], parent_line(row["id"], argv, bool(old)), *product)
             if not pane:
                 raise Error("unavailable", "Could not open a tmux pane")
             tmux_ok("set-option", "-p", "-t", pane, "@mw_parent", row["id"])
             tmux_ok("set-option", "-p", "-t", pane, "@mw_parent_at", str(int(time.time())))
             row.update(pane=pane, state="starting")
-        row.update(role="parent", provider="claude", project_id=pid,
+        row.update(role="parent", provider=name_of, project_id=pid,
                    context_id=context_id, selected=time.time_ns())
-        db.execute("""INSERT INTO parents(id,project_id,provider_id,context_id,cwd,model,pane,pid,selected,state)
-            VALUES(:id,:project_id,:provider_id,:context_id,:cwd,:model,:pane,:pid,:selected,:state)
+        db.execute("""INSERT INTO parents(id,project_id,provider_id,context_id,cwd,model,pane,pid,selected,state,provider)
+            VALUES(:id,:project_id,:provider_id,:context_id,:cwd,:model,:pane,:pid,:selected,:state,:provider)
             ON CONFLICT(id) DO UPDATE SET context_id=excluded.context_id, model=excluded.model,
-              pane=excluded.pane, pid=excluded.pid, selected=excluded.selected,state=excluded.state""", row)
-    if old:
+              pane=excluded.pane, pid=excluded.pid, selected=excluded.selected,state=excluded.state,
+              provider_id=excluded.provider_id""", dict(row, provider_id=row["provider_id"] or row["id"]))
+    sid = row["provider_id"]
+    if not sid:
+        return row                  # Codex の会話の ID はまだ決まっていない。分かったときに refresh_codex が Note を作る
+    if old and name_of != "codex":
         wake.ensure(sid)            # 閉じている間に動いていた担当の分
-    note = data.ensure_note(sid, row["cwd"])
-    if context_id:
-        text = note.read_text(encoding="utf-8")
-        updated = data.note_set_field(text, "context_id", context_id)
-        if updated != text:
-            note.write_text(updated, encoding="utf-8")
+    data.note_context(sid, context_id, row["cwd"])
     return row
 
 
@@ -143,6 +189,14 @@ def managed(db, pid, live):
     parents = [refresh(db, p, live) for p in db.execute(
         "SELECT * FROM parents WHERE project_id=? ORDER BY selected DESC", (pid,)).fetchall()]
     return parents + [dict(w, role="worker") for w in workers.sessions(db, pid)]
+
+
+def conversations():
+    """Claude Code と Codex の会話の行。一覧の表示に要るもの(担当など)は付けない。"""
+    from . import tui      # tui がこのファイルを import しているので、ここで読む
+    rows = data.build_rows()
+    found, ids, _ = codex_threads.load(tui.list_panes(tui.Slot()), noted={r.session_id for r in rows if r.has_note})
+    return data.add_codex(rows, found, lambda sid: codex_threads.is_ours(sid, ids))
 
 
 def list_sessions(db, name=None):
@@ -156,19 +210,26 @@ def list_sessions(db, name=None):
             known.add(row.get("provider_id"))
             if not name or p.name == name:
                 result.append(row)
-    for row in data.build_rows():
+    past = launchers(db, projects)
+    for row in conversations():
         if row.session_id in known:
             continue
-        p = next((p for p in projects if p.name == row.project), None) or data.match_project(row.cwd, projects)
+        if row.desktop and data.is_placeless(row.cwd, projects):
+            row.launched = past.get(row.session_id, "")
+        p = (next((p for p in projects if p.name == row.project), None)
+             or next((p for p in projects if p.name == row.launched), None) or data.match_project(row.cwd, projects))
         if not name or (p and p.name == name):
-            result.append(dict(id=row.session_id, role="session", provider="claude",
-                               provider_id=row.session_id, state=row.state, pane=row.pane, pid=row.pid,
+            pid = codex_threads.owner(row.session_id) if row.provider == "codex" and row.state != "ended" else row.pid
+            result.append(dict(id=row.session_id, role="session", provider=row.provider,
+                               provider_id=row.session_id, state=row.state, pane=row.pane, pid=pid,
                                cwd=row.cwd, project_id=project(db, p.name)["id"] if p else None))
     return result
 
 
 def handle(db, args):
     if args.command == "parent":
+        if workers.delegated():
+            raise Error("forbidden", "Workers cannot open a parent")
         caller = os.getenv("MEME_WORKFLOW_PARENT_ID") if args.context and not args.new else None
         return open_parent(db, args.project, args.context, args.new, args.provider, args.model, caller)
     if args.action == "handoff":
@@ -181,6 +242,17 @@ def handle(db, args):
         if item["id"] == args.id:
             return item
     raise Error("not_found", "Unknown session")
+
+
+def launchers(db, projects) -> dict:
+    """担当を起動したことのある会話の ID → 最後に起動した担当のある Project の名前。Claude Code の会話も含む。"""
+    names, found = {p.root: p.name for p in projects}, {}
+    for sid, root in db.execute("""SELECT d.parent_session,p.root FROM dispatches d
+            JOIN workers w ON d.worker_id=w.id JOIN projects p ON w.project_id=p.id
+            WHERE d.parent_session IS NOT NULL ORDER BY d.rowid"""):
+        if root in names:
+            found[sid] = names[root]
+    return found
 
 
 def dashboard(db, projects, rows):
@@ -219,11 +291,12 @@ def dashboard(db, projects, rows):
                 by_pane[item["pane"]] = item
     for row in rows:
         parent = parents.get(row.session_id)
-        if parent and parent["pane"]:
+        # rows にある Codex の会話は、Note だけの行。稼働は codex_threads.load が作る行で分かる
+        if parent and parent["pane"] and parent["provider"] != "codex":
             row.pane = parent["pane"]
             row.project = parent["project"]
             row.state = parent["state"]
         # 承認や質問の画面(waiting)は、ユーザの返事が要るので含めない
         row.waiting = (row.session_id in delegating
                        and live.get(row.session_id, {}).get("status") in wake.WAITING)
-    return by_pane, parents, counts
+    return by_pane, parents, counts, delegating

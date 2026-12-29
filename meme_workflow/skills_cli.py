@@ -2,12 +2,15 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
+import sys
 import tempfile
 
+from . import codex_threads, data, workers
 from .store import Error
 
 SKILLS = {"operations": "meme-workflow", "orchestration": "meme-workflow-orchestration"}
-GUIDES = ("operations", "delegation", "exploration", "verification", "feedback", "context")
+GUIDES = ("operations", "delegation", "exploration", "verification", "feedback", "context", "task")
 AGENTS = {"claude": ".claude", "codex": ".agents"}
 PACKAGE = Path(__file__).resolve().parent
 # The editable package imports this module from the checkout.
@@ -21,7 +24,11 @@ def register(groups):
     get.add_argument("name", choices=SKILLS)
     get.add_argument("--full", action="store_true")
     get.add_argument("--reference", choices=GUIDES)
-    install = actions.add_parser("install")
+    get.add_argument("--current-project", action="store_true",
+                     help="only return parent instructions in a registered project")
+    install = actions.add_parser("install", allow_abbrev=False)
+    install.add_argument("--codex-parent", action="store_true",
+                         help="also install the parent entry in CODEX_HOME/AGENTS.md")
     install.add_argument("--agent", required=True, choices=[*AGENTS, "both"])
     install.add_argument("--dry-run", action="store_true")
 
@@ -72,20 +79,69 @@ def status():
     return list(plan())
 
 
-def replace(path, content):
+def replace(path, content, mode=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         try:
             tmp.write(content)
             tmp.close()
+            if mode is not None:
+                os.chmod(tmp.name, mode)
             os.replace(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
+
+
+def codex_parent():
+    """Only own the marked block. Do not shadow or follow another instructions file."""
+    home = codex_threads.home().absolute()
+    path = home / "AGENTS.md"
+    override = home / "AGENTS.override.md"
+    marker = b"<!-- meme-workflow:codex-parent"
+    start, end = marker + b" sha256=", marker + b":end -->"
+    guide = (PACKAGE / "codex_parent.md").read_bytes()
+    block = start + digest(guide).encode() + b" -->\n" + guide + end
+    # Linked parents such as /tmp or /home are fine unless broken; mkdir would fail after skill writes.
+    if (any(p.is_symlink() for p in (home, path, override))
+            or any(p.is_symlink() and not p.exists() for p in home.parents)
+            or (home.exists() and not home.is_dir())
+            or (path.exists() and not path.is_file())
+            or (override.exists() and (not override.is_file() or override.read_bytes().strip()))):
+        raise Error("conflict", "Check Codex instructions and symlinks in " + str(home))
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+    raw = path.read_bytes() if mode is not None else b""
+    if marker in raw:
+        prefix, _, rest = raw.partition(start)
+        stamp, _, rest = rest.partition(b" -->\n")
+        old, found, suffix = rest.partition(end)
+        if raw.count(marker) != 2 or not found or stamp != digest(old).encode():
+            raise Error("conflict", "Preserving edited or duplicate parent instructions in " + str(path))
+        after = prefix + block + suffix
+        action = "unchanged" if raw == after else "update"
+    else:
+        if b"\x00" in raw or b"meme-workflow skills get orchestration" in raw:
+            raise Error("conflict", "Check existing instructions in " + str(path))
+        raw.decode("utf-8")
+        action = "create" if mode is None else "update"
+        after = raw + (b"\n\n" if raw else b"") + block + b"\n"
+    return dict(agent="codex", skill="codex-parent", path=str(path), action=action), mode, after
 
 
 def handle(args):
     if args.action == "list":
         return dict(skills=SKILLS, references=GUIDES)
     if args.action == "get":
+        if args.current_project:
+            if args.name != "orchestration" or args.reference:
+                raise ValueError("--current-project requires the orchestration entry")
+            if workers.delegated():
+                return ""
+            projects, warnings = data.load_projects()
+            if warnings and not projects:
+                raise Error("invalid_config", " ".join(warnings))
+            for warning in warnings:
+                print("meme-workflow:", warning, file=sys.stderr)
+            if not data.match_project(os.getcwd(), projects):
+                return ""
         texts = [entry(SKILLS[args.name]).decode()]
         if args.reference:
             texts.clear()
@@ -93,6 +149,9 @@ def handle(args):
             texts.append((BUNDLE / "skill-guides" / (name + ".md")).read_text(encoding="utf-8"))
         return "\n".join(texts)
 
+    if args.codex_parent and args.agent == "claude":
+        raise ValueError("--codex-parent requires --agent codex or both")
+    parent = codex_parent() if args.codex_parent else None
     items = list(plan(args.agent))
     conflicts = [item["path"] for item in items if item["action"] == "conflict"]
     if conflicts:
@@ -107,4 +166,13 @@ def handle(args):
             content = entry(item["skill"])
             replace(directory / "SKILL.md", content)
             replace(directory / ".meme-workflow.sha256", digest(content).encode())
+    if parent:
+        item, mode, after = parent
+        items.append(item)
+        if not args.dry_run and item["action"] != "unchanged":
+            path = Path(item["path"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if codex_parent() != parent:
+                raise Error("conflict", "Codex instructions changed during installation")
+            replace(path, after, mode)
     return dict(dry_run=args.dry_run, skills=items)

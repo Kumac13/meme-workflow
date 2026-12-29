@@ -40,6 +40,7 @@ def register(groups):
     add.add_argument("name")
     add.add_argument("--project", required=True)
     add.add_argument("--cwd", help="default: the main folder of the project")
+    add.add_argument("--port", type=int, help="port number to show in the list")
     commands.add_parser("list")
     for action in ("stop", "restart", "logs", "remove"):
         commands.add_parser(action).add_argument("server", metavar="PROJECT/NAME")
@@ -133,7 +134,7 @@ def find(db, title):
 def public(server) -> dict:
     since = datetime.fromtimestamp(server.since_ms / 1000, timezone.utc) if server.since_ms else None
     return dict(server=server.title, project=server.project, name=server.name, command=server.command,
-                cwd=server.folder, state=server.state, exit_code=server.exit_code,
+                cwd=server.folder, port=server.port, state=server.state, exit_code=server.exit_code,
                 since=since and since.strftime("%Y-%m-%d %H:%M:%S"), keep_running=server.keep_running,
                 pane=server.pane or None, pid=server.pid or None if server.state != "stopped" else None)
 
@@ -271,7 +272,15 @@ def launch(db, server) -> None:
         respawn(db, server)
 
 
+def check_folder(folder) -> None:
+    """server は worktree では動かさない。"""
+    refusal = data.server_refusal(folder)
+    if refusal:
+        raise Error("invalid", refusal)
+
+
 def respawn(db, server) -> None:
+    check_folder(server.folder)
     if not os.path.isdir(server.folder):
         raise Error("invalid", 'Directory of "%s" not found: %s' % (server.title, server.folder))
     alive = leftover(server.pane)
@@ -397,6 +406,8 @@ def explained(action):
 def end(db, action, server, fd) -> None:
     """server を止める(stop)か、起動し直す(restart)。hold の中で呼ぶ。"""
     again = action == "restart"
+    if again:
+        check_folder(server.folder)      # 止めた後で断ると、止まったままになる
     alive = server.state != "stopped"
     if alive or not again:
         remember(db, server, again)      # 途中で居なくなっても、頼まれたことが残るよう、先に覚える
@@ -468,8 +479,9 @@ def take_said() -> list:
 
 def add(db, args):
     folder = str(data.Path(args.cwd).expanduser().resolve()) if args.cwd else ""
-    store.project(db, args.project)          # 無い名前なら、ここで not_found
-    data.add_server(args.project, args.name, args.run, folder)
+    project = store.project(db, args.project)          # 無い名前なら、ここで not_found
+    check_folder(folder or project["root"])
+    data.add_server(args.project, args.name, args.run, folder, args.port)
     return find(db, "%s/%s" % (args.project, args.name))
 
 

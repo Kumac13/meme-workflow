@@ -11,11 +11,13 @@ def run(w):
     hold.touch()
     w.open("開く", level="PROJECTS", right="P-ONE")
     w.keys("j", "n")
+    w.expect("n: 起動するものを選ばせる", screen=("[1] Claude Code (default)", "[2] Codex"))
+    w.keys("1")
     w.expect("n: サブフォルダがあれば、起動する場所を選ばせる", screen=("[1] . (root)", "[2] sub1"))
     w.keys(ESC)
     w.expect("Esc: 取り消し", screen="Cancelled")
     w.until("取り消したら、窓は作らない", lambda: "mw-alpha" not in w.sessions())
-    w.keys("n", "2")
+    w.keys("n", ENTER, "2")
     got = w.launched("2: シェルが起動の行を受け取る", 1)
     first = got["pane"]
     w.until("既定のモデルを付けて、選んだフォルダで起動する",
@@ -31,7 +33,7 @@ def run(w):
     w.note_file(got["sid"]).write_text("---\ntask: 7\nstatus: 検討\n---\n# 目的\n目的B\nNOTE-BODY-B\n")
     w.expect("Note ができると、その Note に切り替わる", note="NOTE-BODY-B", rule="NOTE  #7  検討")
 
-    w.keys("n", "1")
+    w.keys("n", "1", "1")
     got = w.launched("1: もう1つ起動する", 2)
     second = got["pane"]
     w.expect("既にある mw-alpha に窓を足し、メインフォルダで開く。前の窓の Note は出ない", inside=True, borrowed=second,
@@ -48,8 +50,8 @@ def run(w):
 
     w.keys("q", ctrl("j"))
     w.expect("q、C-j: beta の Project の行", level="PROJECTS", right="P-BB")
-    w.keys("n")
-    got = w.launched("n: サブフォルダが無ければ、選ばせずに起動する", 3)
+    w.keys("n", ENTER)
+    got = w.launched("n: サブフォルダが無ければ、場所は選ばせずに起動する", 3)
     third = got["pane"]
     w.until("既定のモデルが無ければ、--model を付けない",
             lambda: "--model" not in got["args"] and got["cwd"] == str(w.b), got)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import glob
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -156,6 +157,16 @@ def set_note_project(session_id: str, project_name=None, cwd: str = "") -> Path:
     return path
 
 
+def note_context(session_id: str, context_id, cwd: str = "") -> None:
+    """親の Note を雛形から作り、話題の ID を `context_id:` に書く。話題が無ければ、Note を作るだけ。"""
+    note = ensure_note(session_id, cwd)
+    if context_id:
+        text = note.read_text(encoding="utf-8")
+        updated = note_set_field(text, "context_id", context_id)
+        if updated != text:
+            note.write_text(updated, encoding="utf-8")
+
+
 def ensure_note(session_id: str, cwd: str = "") -> Path:
     """Note が無ければ雛形から作る。cwd が分かっていれば、作るときに `cwd:` を入れる。既にある Note は変えない。"""
     path = note_path(session_id)
@@ -193,6 +204,12 @@ def load_live_sessions() -> dict:
         if prev is None or (d.get("updatedAt") or 0) >= (prev.get("updatedAt") or 0):
             live[sid] = d
     return live
+
+
+def known_closed(session_id: str) -> bool:
+    """稼働中の一覧に無い Claude Code のセッションが、閉じているか。一覧を読めないか、セッションの記録が無ければ、分からないので偽。"""
+    return os.access(claude_home() / "sessions", os.R_OK | os.X_OK) and bool(
+        transcript_path(session_id) or (notes_dir() / (session_id + ".md")).is_file())
 
 
 @dataclass
@@ -349,13 +366,16 @@ class Transcript:
 
 
 def model_short(model: str) -> str:
-    """モデル名の短い表示。claude-fable-5-2 → fable、claude-opus-5-5 → opus。分からなければ空。"""
+    """モデル名の短い表示。claude-fable-5-2 → fable、claude-opus-5-5 → opus、gpt-6.2-sol → sol。分からなければ空。
+
+    系統の名前が無い Codex のモデル(gpt-5.5)は、そのまま返す。
+    """
     text = str(model or "").lower()
     for name in MODEL_FAMILIES:
         if name in text:
             return name
-    m = re.match(r"claude-([a-z]+)", text)
-    return m.group(1) if m else ""
+    m = re.match(r"claude-([a-z]+)|gpt-[\d.]+(?:-([a-z]+))?", text)
+    return (m.group(1) or m.group(2) or m.group()) if m else ""
 
 
 _TRANSCRIPT_PATHS = {}
@@ -445,54 +465,51 @@ def _message_worktree(raw: bytes, message: dict) -> str:
     return ""
 
 
-def scan_transcript(path: str, size: int) -> Transcript:
+def claude_line(raw: bytes) -> Transcript:
+    """Claude Code の会話記録の1行にあるもの。本体の assistant の行でなければ、すべて空。"""
+    message = _assistant_message(raw)
+    if message is None:
+        return Transcript()
+    model = message.get("model")
+    return Transcript(model if isinstance(model, str) and model_short(model) else "", _usage_tokens(message.get("usage")),
+                      _message_worktree(raw, message))
+
+
+def scan_transcript(path: str, size: int, read=claude_line) -> Transcript:
     """会話記録の末尾から逆順に見て、直近の assistant の model / usage と、tool_use の入力にある worktree を取る。
 
     先頭からは読まない。末尾 TAIL_BYTES に usage が無ければ(大きな tool の結果が続いたとき)、
     TAIL_BYTES_MAX まで読む範囲を広げる。サブエージェントの行(isSidechain)は数えない。
+    read は、1行から読む関数(Codex の会話では codex_threads.rollout_line)。
     """
-    out = Transcript()
     limit = TAIL_BYTES
     while True:
         out = Transcript()
-        got_model = False
         for raw in reversed(read_tail_lines(path, size, limit)):
-            message = _assistant_message(raw)
-            if message is None:
-                continue
-            if not got_model and isinstance(message.get("model"), str) and model_short(message["model"]):
-                out.model, got_model = message["model"], True
-            if not out.context_tokens:
-                out.context_tokens = _usage_tokens(message.get("usage"))
-            if not out.worktree:
-                out.worktree = _message_worktree(raw, message)
-            if got_model and out.context_tokens and out.worktree:
+            line = read(raw)
+            out.model = out.model or line.model
+            out.context_tokens = out.context_tokens or line.context_tokens
+            out.worktree = out.worktree or line.worktree
+            if out.model and out.context_tokens and out.worktree:
                 break
         if out.context_tokens or limit >= size or limit >= TAIL_BYTES_MAX:
             return out
         limit = min(TAIL_BYTES_MAX, limit * 4)
 
 
-def find_worktree(path: str, size: int, limit: int) -> str:
+def find_worktree(path: str, size: int, limit: int, read=claude_line) -> str:
     """会話記録の末尾 limit バイトを逆順に見て、一番新しい worktree を返す。無ければ空。
 
-    パスを含む assistant の行だけを JSON として読む(ほかの行は中身を見ない)。
+    パスを含む行だけを読む(ほかの行は中身を見ない)。
     """
-    for raw in reversed(read_tail_lines(path, size, limit)):
-        if b".claude/worktrees/" not in raw:
-            continue
-        message = _assistant_message(raw)
-        if message is not None:
-            found = _message_worktree(raw, message)
-            if found:
-                return found
-    return ""
+    return next(filter(None, (read(raw).worktree for raw in reversed(read_tail_lines(path, size, limit))
+                              if b".claude/worktrees/" in raw)), "")
 
 
 _TRANSCRIPT_CACHE = {}        # 会話記録のパス → ((mtime, size), Transcript)
 
 
-def load_transcript(session_id: str) -> Transcript:
+def load_transcript(session_id: str, path=None, read=claude_line) -> Transcript:
     """セッションの会話記録から Transcript を作る。(パス, mtime, 大きさ) が前と同じなら、読まずに前の結果を返す。
 
     worktree は、読んだ範囲にある一番新しいものを使う(別の worktree に移れば、そちらに変わる)。
@@ -500,8 +517,9 @@ def load_transcript(session_id: str) -> Transcript:
 - その会話記録を初めて読むとき: 1回だけ、末尾 TAIL_BYTES_MAX まで広げて探す
         (実際の会話記録は tool の結果や添付で1行が大きく、TAIL_BYTES には数ターン分しか入らない)
 - 2回目から: 前に見つけたものを引き継ぐ
+    path は会話記録のパス。None なら Claude Code の記録から探す。
     """
-    path = transcript_path(session_id)
+    path = transcript_path(session_id) if path is None else path
     if not path:
         return Transcript()
     try:
@@ -513,12 +531,12 @@ def load_transcript(session_id: str) -> Transcript:
     if cached is not None and cached[0] == stamp:
         return cached[1]
     try:
-        info = scan_transcript(path, st.st_size)
+        info = scan_transcript(path, st.st_size, read)
         if not info.worktree:
             if cached is not None:
                 info.worktree = cached[1].worktree
             elif st.st_size > TAIL_BYTES:
-                info.worktree = find_worktree(path, st.st_size, TAIL_BYTES_MAX)
+                info.worktree = find_worktree(path, st.st_size, TAIL_BYTES_MAX, read)
     except OSError:
         return cached[1] if cached is not None else Transcript()
     _TRANSCRIPT_CACHE[path] = (stamp, info)
@@ -632,6 +650,7 @@ class Server:
     command: list                               # プログラムと引数
     folder: str                                 # 動かすフォルダの絶対パス
     id: str = ""                                # 動いているペイン(@mw_server)との対応に使う。手で書いた登録では、起動するか直すまで空
+    port: object = None                         # 一覧に出すポート番号。登録に無ければ None。実際の待ち受けは調べない
     cwd: str = ""                               # 登録に書いてあるフォルダ。空ならメインフォルダ
     state: str = "stopped"                      # running / stopping(終わるのを待っている)/ stopped
     exit_code: object = None                    # 自分から終わったときの終了コード。ほかは None
@@ -723,7 +742,49 @@ def load_projects(path=None):
     return projects, warnings
 
 
+def common_dir(checkout):
+    """checkout がリンク worktree なら、本体の側の git の置き場。違えば None。
+
+    リンク worktree の .git は、本体の側の置き場を指すファイルで、その置き場に commondir がある。
+    """
+    try:
+        text = (Path(checkout) / ".git").read_text(encoding="utf-8", errors="replace")
+        folder = Path(checkout) / text.partition("gitdir:")[2].strip()
+        return Path(os.path.realpath(folder / (folder / "commondir").read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        return None
+
+
+def main_checkout(checkout) -> str:
+    """checkout がリンク worktree なら、本体の checkout のパス。違えば空。"""
+    common = common_dir(checkout)
+    return "" if common is None else str(common.parent if common.name == ".git" else common)
+
+
+def is_bare(common) -> bool:
+    """git の置き場 common が bare で、本体の checkout が無いか。"""
+    for name in ("config", "config.worktree"):      # extensions.worktreeConfig を使うと、後のほうに書かれる
+        try:
+            if re.search(r"^\s*bare\s*=\s*true\s*$", (common / name).read_text(encoding="utf-8", errors="replace"), re.M | re.I):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def server_refusal(folder: str) -> str:
+    """folder で server を動かせない理由。リンク worktree の中でなければ空。本体の checkout が無い構成でも、断らない。"""
+    path = Path(os.path.realpath(folder))
+    top = next((p for p in (path, *path.parents) if common_dir(p)), None)
+    main = main_checkout(top) if top and not is_bare(common_dir(top)) else ""
+    return main and "Servers do not run in a worktree (%s). Use the main checkout: %s" % (folder, main)
+
+
 SERVER_NAME = re.compile(r"(?!-)[\w.-]+")
+
+
+def valid_port(port) -> bool:
+    return type(port) is int and 1 <= port <= 65535
 
 
 def read_servers(project: str, root: str, entries, ids: set):
@@ -742,7 +803,15 @@ def read_servers(project: str, root: str, entries, ids: set):
         else:
             id = e["id"] if isinstance(e.get("id"), str) and e["id"] not in ids else ""
             ids.add(id)
-            servers.append(Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id, cwd or ""))
+            port = e.get("port")
+            if port is not None and not valid_port(port):      # 表示だけのものなので、server は飛ばさない
+                warnings.append('projects.json: port of server "%s/%s" is not 1-65535, ignored' % (project, name))
+                port = None
+            server = Server(project, name, command, resolve_subdir(root, cwd) if cwd else root, id, port, cwd or "")
+            refusal = server_refusal(server.folder)
+            if refusal:      # 起動は servers が断る。動いているものを止めたり、登録を消したりできるよう、行は残す
+                warnings.append('projects.json: server "%s": %s' % (server.title, refusal))
+            servers.append(server)
     return servers, warnings
 
 
@@ -799,6 +868,19 @@ def match_project(cwd: str, projects):
             if _inside(path, base) and len(base) > best_len:
                 best, best_len = p, len(base)
     return best
+
+
+DESKTOP_DIRS = "~/Documents/Codex"      # Codex Desktop が、フォルダを選ばずに始めた会話ごとに、作業ディレクトリを作る場所
+
+
+def is_placeless(cwd: str, projects) -> bool:
+    """Codex Desktop の会話の cwd から、Project が決まらないか。
+
+    Desktop が作った作業ディレクトリは、ユーザの選んだ場所ではない。ホームを Project にしていると必ずそこに入るが、決まったとはみなさない。
+    """
+    found = match_project(cwd, projects)
+    made = normalize_dir(DESKTOP_DIRS)
+    return found is None or (_inside(normalize_dir(cwd), made) and found is match_project(os.path.dirname(made), projects))
 
 
 def subdir_label(cwd: str, project) -> str:
@@ -926,27 +1008,46 @@ def claude_command(project, cwd: str = "", model=None, prompt: str = "", session
             + (" --model " + shlex.quote(model) if model else "") + add_dir_args(project, cwd, skip))
 
 
+PRODUCTS = (("claude", "Claude Code"), ("codex", "Codex"))     # n で起動できるもの
+
+
+def product_parts(default: str) -> list:
+    """起動するものを選ぶ案内。例: ["[1] Claude Code (default)", "[2] Codex"]"""
+    return ["[%d] %s%s" % (i + 1, label, " (default)" if name == default else "") for i, (name, label) in enumerate(PRODUCTS)]
+
+
+def pick_product(default: str, ch) -> str:
+    """押されたキーに当たるもの。Enter は default。当たらなければ空。"""
+    if ch in ("\n", "\r"):
+        return default
+    return next((name for i, (name, _) in enumerate(PRODUCTS) if ch == str(i + 1)), "")
+
+
 MODEL_CHOICES = ("fable", "opus", "sonnet")     # f / R で選べるモデル。[1] は Project の既定
 
 
-def model_parts(project) -> list:
-    """モデルを選ぶ案内。例: ["[1] default (fable)", "[2] fable", "[3] opus", "[4] sonnet"]"""
-    default = project.default_model if project is not None else ""
-    return ["[1] default (%s)" % (default or "claude default")] + [
-        "[%d] %s" % (i + 2, name) for i, name in enumerate(MODEL_CHOICES)]
+def model_parts(project, codex=None) -> list:
+    """モデルを選ぶ案内。例: ["[1] default (fable)", "[2] fable", "[3] opus", "[4] sonnet"]
+
+    codex は、Codex の会話のときの (既定のモデル, 選べるモデルの並び)。
+    """
+    default, names = codex or (project.default_model if project is not None else "", MODEL_CHOICES)
+    return ["[1] default (%s)" % (default or ("codex default" if codex else "claude default"))] + [
+        "[%d] %s" % (i + 2, name) for i, name in enumerate(names)]
 
 
-def pick_model(project, ch):
+def pick_model(project, ch, codex=None):
     """押されたキーに当たるモデル。(当たったか, --model に渡す値。空なら付けない)。
 
     1 か Enter は Project の既定(default_model。無ければ Claude Code の既定)。2〜 は MODEL_CHOICES。
     """
     if not isinstance(ch, str) or len(ch) != 1:
         return False, ""
+    default, names = codex or (project.default_model if project is not None else "", MODEL_CHOICES)
     if ch in "1\n\r":
-        return True, project.default_model if project is not None else ""
-    if ch.isdigit() and 2 <= int(ch) <= len(MODEL_CHOICES) + 1:
-        return True, MODEL_CHOICES[int(ch) - 2]
+        return True, default
+    if ch.isdigit() and 2 <= int(ch) <= len(names) + 1:
+        return True, names[int(ch) - 2]
     return False, ""
 
 
@@ -960,11 +1061,12 @@ def handoff_cwd(row, project) -> str:
     return project.root if project is not None else os.path.expanduser("~")
 
 
-def handoff_prompt(row, mode: str) -> str:
+def handoff_prompt(row, mode: str, transcript=None) -> str:
     """f(fork)/ R(rotate)で起動する新しいセッションに、最初の発言として渡す1行の文。
 
     Note の中身は埋め込まず、Note のファイルを読ませる(コマンドラインが長くならず、改行や引用符で壊れない)。
     Note が無いセッションでは、分かっていること(会話記録のパス・cwd・worktree)だけを渡す。
+    transcript は会話記録のパス。None なら Claude Code の記録から探す。
     """
     sid = row.session_id
     facts = []
@@ -982,7 +1084,7 @@ def handoff_prompt(row, mode: str) -> str:
     else:
         if row.cwd:
             facts.append("cwd: " + row.cwd)
-        transcript = transcript_path(sid)
+        transcript = transcript_path(sid) if transcript is None else transcript
         body = "前セッションに Note は無い。"
         if transcript:
             body += "必要なときだけ、会話記録 %s の末尾を参照する(全文は読まない)。" % transcript
@@ -1212,19 +1314,21 @@ def check_server_name(name: str) -> None:
         raise ValueError('"%s" cannot be used as a server name; use letters, digits, ".", "_" and "-"' % name)
 
 
-def add_server(project: str, name: str, command: list, cwd: str = "") -> None:
+def add_server(project: str, name: str, command: list, cwd: str = "", port=None) -> None:
     """projects.json の Project に server を足す。cwd が空ならメインフォルダで動かす。足せないときは ValueError。"""
     check_server_name(name)
     if not command:
         raise ValueError("put the command after --")
     if cwd and not os.path.isdir(cwd):
         raise ValueError("not a directory: %s" % cwd)
+    if port is not None and not valid_port(port):
+        raise ValueError("port must be 1-65535")
 
     def change(servers):
         if named(servers, name):
             raise ValueError('a server named "%s/%s" already exists' % (project, name))
         return servers + [dict(id=str(uuid.uuid4()), name=name, command=list(command),
-                               **({"cwd": short_path(cwd)} if cwd else {}))]
+                               **({"cwd": short_path(cwd)} if cwd else {}), **({"port": port} if port else {}))]
     edit_servers((project, change))
 
 
@@ -1395,6 +1499,9 @@ class Row:
     worktree: str = ""    # 触っている worktree の短い表示。Note の `worktree:`、無ければ会話記録から
     talked: bool = True   # 利用者の発言がある。claude rc が用意しただけの会話では偽
     waiting: bool = False # 発言待ちで、自分が起動したサブエージェントか Worker(sessions.dashboard が入れる)が動いている
+    provider: str = "claude"  # claude / codex。codex の行は codex_threads.load が作る
+    desktop: bool = False # Codex Desktop の会話
+    launched: str = ""    # cwd から Project の決まらない Codex Desktop の会話が、最後に担当を起動した Project(tui.arrange が入れる)
 
     @property
     def shown_state(self) -> str:
@@ -1466,14 +1573,29 @@ def build_rows(ended_subagents: bool = False) -> list:
             if meta.get("worktree"):                     # Note に書かれていれば、会話記録より優先する
                 row.worktree = worktree_label(meta["worktree"], row.cwd)
 
-    # 返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)
-    order = {"idle": 0, "busy": 1, "ended": 2}
-    rows.sort(key=lambda r: (
-        order[r.state],
-        -r.since_ms if r.state == "ended" else r.since_ms,
-        r.session_id,
-    ))
+    rows.sort(key=row_order)
     return rows
+
+
+def row_order(row):
+    """返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)"""
+    return ({"idle": 0, "busy": 1, "ended": 2}[row.state],
+            -row.since_ms if row.state == "ended" else row.since_ms, row.session_id)
+
+
+def add_codex(rows: list, found: list, is_codex) -> list:
+    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。is_codex は、ID が Codex の会話のものか。"""
+    # Codex の会話の Note は、終了した Claude Code のセッションとして rows に入っている。Note から読んだものを会話の行に移す
+    notes = {r.session_id: r for r in rows if r.state == "ended" and is_codex(r.session_id)}
+    for row in found:
+        note = notes.get(row.session_id)
+        if note is not None:
+            for name in ("has_note", "note_text", "task", "status", "project", "purpose"):
+                setattr(row, name, getattr(note, name))
+            row.worktree = note.worktree or row.worktree     # Note に書かれていれば、会話記録より優先する
+            if row.state == "ended":
+                row.since_ms = note.since_ms
+    return list(heapq.merge([r for r in rows if r.session_id not in notes], sorted(found, key=row_order), key=row_order))
 
 
 # ---------- 表示用 ----------
@@ -1597,7 +1719,7 @@ def parse_panes(text: str) -> list:
 
 @dataclass
 class Item:
-    """一覧の1行。kind は project / session(Claude Code)/ pane(Claude Code の無いペイン)/ sub(担当)/ server。
+    """一覧の1行。kind は project / session(Claude Code か Codex)/ pane(Claude Code の無いペイン)/ sub(担当)/ server。
 
     sub は、親が何を任せているかを見せるだけの行。選べず、ペインも持たない。
 
@@ -1611,7 +1733,7 @@ class Item:
     group: str = ""          # 入っている Project の名前。どれにも入らなければ OTHER
     project: object = None   # Project。OTHER では None
     pane: object = None      # TmuxPane。右に借りられるのは、これがある行だけ
-    row: object = None       # Row(Claude Code のセッション)
+    row: object = None       # Row(Claude Code か Codex のセッション)
     sub: object = None       # Task(Worker)か Subagent
     server: object = None    # Server
     tree: str = ""           # 起動したセッションの下に並べるときの枝(「├ 」か「└ 」)
@@ -1678,6 +1800,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     Project の中の並びは、稼働中のセッション → 親が並びに居ない担当 → Claude Code の無いペイン → 終了済み(新しい順)。
     親が居る担当は、親のすぐ下に枝を付けて、1階層で並べる。担当が使ったサブエージェントは出さない。
     同じペインに会話が2つ以上あれば、発言のないものは出さない(drop_silent)。
+    Codex の会話も同じ。ただし cwd から Project の決まらない Codex Desktop の会話は、最後に担当を起動した Project に入れる。
 
     keep       : {ペイン ID: Project 名}。Claude Code が無くても、その Project の行として出すペイン
                  (管理画面で作ったばかりの窓。claude が起動するまでの間も選んだままにするため)
@@ -1704,7 +1827,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         # 登録に無い名前なら cwd で決め、その名前を row.project_warning に残す(画面で知らせるため)
         known = row.project in by_name
         row.project_warning = "" if known or not row.project else row.project
-        return row.project if known else group_of(row.cwd)
+        return row.project if known else row.launched if row.launched in by_name else group_of(row.cwd)
 
     sharing = Counter(r.pane for r in rows if r.state != "ended")      # ペイン ID → そこに居る稼働中の会話の数
 
@@ -1714,13 +1837,16 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         return Item("session", key, group=name, project=by_name.get(name), pane=pane, row=row,
                     label=subdir_label(row.cwd, by_name.get(name)))
 
+    def task_group(task):
+        return task.project if task.project in children else OTHER
+
     def block(item, subagents):
         """[行, そのサブエージェントの行, …]"""
         owner = item.row.session_id if item.row is not None else item.key[1]
         shown = [s for s in subagents if all_ended or not s.finished]
         return [item] + [Item("sub", ("sub", owner, j), group=item.group, sub=s) for j, s in enumerate(shown)]
 
-    claude_panes = set()
+    session_panes = set()
     working = {}                                 # Worker のペイン ID → そこで動いている会話
     for r in rows:
         if r.state == "ended":
@@ -1728,16 +1854,16 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
         if r.pane in tasks:
             working[r.pane] = r
             continue
-        name = row_group(r)
         pane = by_id.get(r.pane)
         if pane is not None:
-            claude_panes.add(pane.pane_id)
+            session_panes.add(pane.pane_id)
+        name = row_group(r)
         children[name].append(block(session_item(r, name, pane), r.subagents))
 
     served = {s.pane for s in servers or ()}
     plain_blocks = []
     for p in sorted(panes, key=lambda p: (natural_key(p.session), p.window, p.index)):
-        if p.pane_id in claude_panes or p.pane_id in tasks or p.pane_id in served:
+        if p.pane_id in session_panes or p.pane_id in tasks or p.pane_id in served:
             continue
         name = keep.get(p.pane_id)
         if name is None:
@@ -1762,7 +1888,7 @@ def build_items(panes: list, rows: list, projects=(), keep=None,
     for name in children:
         under.update({(name, b[0].row.session_id): [] for b in children[name] + ended.get(name, [])})
     for pane_id, task in tasks.items():
-        name = task.project if task.project in children else OTHER
+        name = task_group(task)
         under.get((name, task.parent), children[name]).append(
             [Item("sub", ("sub", pane_id), group=name, sub=task, row=working.get(pane_id))])
     for made in plain_blocks:
@@ -1860,7 +1986,10 @@ def item_parts(item: Item, now=None, room=None):
     if item.kind == "server":
         s = item.server
         state = s.state if s.exit_code is None else "%s (exit %d)" % (s.state, s.exit_code)
-        return s.title, state_text(state, elapsed(s.since_ms, now))
+        right = state_text(state, elapsed(s.since_ms, now))
+        with_port = ":%s  %s" % (s.port, right)
+        # 収まらないときは、ポートのほうを省いて、状態と経過を残す
+        return s.title, with_port if s.port and (room is None or text_width(with_port) <= room) else right
     row = item.row
     where = ("[%s] " % item.label) if item.label else ""
     if row is None:

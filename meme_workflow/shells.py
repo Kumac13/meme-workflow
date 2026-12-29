@@ -116,7 +116,7 @@ def close_sides(pane: str) -> None:
             tmux("kill-pane", "-t", side)
 
 
-def main(status: str) -> None:
+def main(status: str, product: str = "Claude Code") -> None:
     pane = os.environ.get("TMUX_PANE", "")
     shell, _, tag = tmux("display-message", "-p", "-t", pane, "#{pane_pid} #{@mw_pane}").partition(" ")
     step, _, at = tag.partition(" ")
@@ -124,8 +124,8 @@ def main(status: str) -> None:
         return
     if step == "starting" or (step == "started" and status != "0" and time.time() - int(at) < EARLY):
         tmux("set-option", "-p", "-t", pane, "@mw_pane", "failed")
-        print("\nmeme-workflow: Claude Code ended before its start was confirmed. "
-              "This shell stays open so that you can read the output. Type exit to close it.")
+        print("\nmeme-workflow: %s ended before its start was confirmed. "
+              "This shell stays open so that you can read the output. Type exit to close it." % product)
         return
     if settled(int(shell)) and keep_clients(pane):
         close_sides(pane)
@@ -135,6 +135,6 @@ def main(status: str) -> None:
 
 if __name__ == "__main__":
     try:
-        main("".join(sys.argv[1:]))
+        main("".join(sys.argv[1:2]), *sys.argv[2:3])
     except KeyboardInterrupt:
         pass

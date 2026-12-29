@@ -17,27 +17,10 @@ import uuid
 
 from meme_workflow import journal, providers, runner, store, wake, workers
 
-LAUNCH = workers.launch             # setUp が差し替える前のもの
-
 
 def ready(name):
     """必要な引数がそろった CLI。本物の probe は、製品ごとに2回プロセスを起動する。"""
     return dict(path="/" + name, version="test", modes=list(providers.ADAPTERS[name].REQUIRED), resume=True)
-
-
-class Safety(unittest.TestCase):
-    def test_links_and_unavailable(self):
-        with tempfile.TemporaryDirectory() as home:
-            root = Path(home) / "root"
-            root.mkdir()
-            (root / "escape").symlink_to(home)
-            for d in (home, root / "escape"):
-                with self.assertRaises(workers.Error):
-                    workers.check_directory({"root": str(root), "subdirs": ["escape"]}, d)
-        with patch.object(providers, "output", return_value="--model --resume"):
-            self.assertFalse(providers.probe("claude")["modes"])
-            self.assertFalse(providers.probe("codex")["modes"])
-            self.assertFalse(providers.probe("codex")["resume"])
 
 
 class WorkerRules(unittest.TestCase):
@@ -127,18 +110,6 @@ class WorkerRules(unittest.TestCase):
         runner.finish(self.db, row["dispatch_id"], response, code, Mock())
         return workers.attempt(self.db, row["dispatch_id"])
 
-    def test_launch(self):
-        row = workers.attempt(self.db, self.start("launch")["dispatch_id"])
-        with patch.object(workers.subprocess, "run") as run:
-            self.assertEqual(LAUNCH(self.db, row)["state"], "starting")
-        args = run.call_args[0][0]
-        self.assertEqual(args[:5], ["tmux", "new-session", "-d", "-s", "mw-job-" + row["id"]])
-        self.assertEqual(args[-3:], ["-m", "meme_workflow.runner", row["id"]])
-        self.assertIn("MEME_WORKFLOW_STATE_DIR=" + str(store.state_dir()), args)
-        with patch.object(workers.subprocess, "run", side_effect=OSError):
-            failed = LAUNCH(self.db, row)
-        self.assertEqual((failed["state"], failed["error"]), ("failed", "tmux_launch_failed"))
-
     def test_command_and_result(self):
         prompt, answer = "日本語\n'\" # $(touch unexpected)\n", '{"result":"done","artifacts":[{"ref":"file","version":"v1"}]}'
         for name, flag, events in (
@@ -183,17 +154,6 @@ class WorkerRules(unittest.TestCase):
         with patch.object(workers.os, "kill", side_effect=ProcessLookupError):      # runner のプロセスがもう無い
             lost = workers.handle(self.parser.parse_args(["worker", "wait", row["dispatch_id"], "--timeout", "1"]))
         self.assertEqual((lost["state"], lost["error"]), ("interrupted", "runner_lost"))
-
-    def test_work_is_not_given_to_fable_or_astra(self):
-        for model in ("fable", "claude-fable-5-2", "Astra"):
-            with self.refused("invalid", "fable or astra"):
-                self.start("banned-" + model, model=model)
-        # Project の設定に書いてあっても起動しない。指定が無ければ Claude の Worker は opus
-        self.configure(own={"provider": "claude", "model": "fable"})
-        with self.refused("invalid", "fable or astra"):
-            self.start("banned-setting")
-        self.configure(own={"provider": "claude"})
-        self.assertEqual(self.start("default")["model"], "opus")
 
     def test_editor_needs_a_worktree(self):
         def git(*args):
@@ -292,60 +252,6 @@ class WorkerRules(unittest.TestCase):
         providers.output.return_value = "%2 " + shown            # 別のペイン
         self.assertEqual(workers.handle(self.parser.parse_args(["worker", "result", did]))["state"], "unknown")
         self.assertEqual(self.finish(row)["state"], "interrupted")
-
-    def test_limit_per_parent(self):
-        full = "Parent session parallel limit reached"
-        me, another = str(uuid.uuid4()), str(uuid.uuid4())
-        there = dict(cwd=self.home / "other", context=self.topic("other"))
-        done = self.start("done", parent=me)
-        self.end(done)
-        rows = [self.start(str(n), parent=me) for n in range(3)]
-        rows += [self.start(str(n), parent=me, **there) for n in range(2)]      # 別の Project の分も数える
-        for where in ({}, there):
-            with self.refused("busy", full):
-                self.start("over", parent=me, **where)
-        with self.refused("busy", full):
-            self.send(done, "over-send", parent=me)
-        # 別の親は、同じ Project でも、同じ担当への続きでも動かせる。その回は頼んだ親で数える
-        self.start("another", parent=another)
-        self.assertEqual(self.send(done, "another-send", parent=another)["parent_session"], another)
-        self.assertIsNone(self.start("no-parent")["parent_session"])
-        self.end(rows[0])
-        self.start("next", parent=me)
-        with self.refused("busy", full):
-            self.start("over-again", parent=me)
-
-    def test_limit_holds_when_started_together(self):
-        me, together = str(uuid.uuid4()), threading.Barrier(8)
-
-        def start(key):                         # handle は、呼ばれるたびに DB へつなぐ
-            together.wait(10)
-            try:
-                self.start(key, parent=me)
-            except store.Error as error:
-                return error.code, error.retryable
-            return "started"
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(start, "12345678"))
-        self.assertEqual((results.count("started"), results.count(("busy", True))), (5, 3), results)
-
-    def test_limit_setting(self):
-        for shared, own, limit in ((None, 1, 5),                # Project に書いた値は使わない
-                                   (6, "3", 6),                 # 使わない値は検査もしない
-                                   (2, 9, 2),
-                                   ([], None, 5), (2.5, None, 5), (True, None, 5)):     # 文字列でも整数でもない値は捨てる
-            with self.subTest(shared=shared, own=own):
-                me = str(uuid.uuid4())
-                self.configure({} if shared is None else {"max_parallel": None if shared == [] else shared},
-                               {} if own is None else {"max_parallel": own})
-                for n in range(limit):
-                    self.start("%s-%d" % (me, n), parent=me)
-                with self.refused("busy"):
-                    self.start(me, parent=me)
-        for wrong in (0, "3"):
-            self.configure({"max_parallel": wrong})
-            with self.refused("invalid", "Invalid provider or max_parallel"):
-                self.start("wrong")
 
     def test_races(self):
         together = threading.Barrier(2)

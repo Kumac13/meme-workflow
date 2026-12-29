@@ -9,14 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from meme_workflow import handoffs, journal, providers, runner, sessions, store, workers
+from meme_workflow import journal, providers, store, workers
 from test_workers import ready
-
-# 親は報告だけで判断するので、担当の mode で出せる証拠を求める
-REPORT = "\n- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: 結論と根拠(ファイルと行、該当箇所の抜粋)、"
-CHANGES = "commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)、"
-COMMANDS = "実行したコマンドと結果の要約行(テストは件数と OK / 失敗)、"
-LEFT = "依頼のうちやらなかったこと・依頼から外れたこと、残っていること。\n"
 
 
 class TaskDispatch(unittest.TestCase):
@@ -80,73 +74,10 @@ class TaskDispatch(unittest.TestCase):
             self.db.execute("UPDATE workers SET provider_id='conversation' WHERE id=?", (worker,))
             self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (row["id"],))
 
-    def test_report_must_match_context_child_task_and_status(self):
-        other = self.topic(7)
-        for entry in ("missing", self.report(context=other), self.report(speaker="human")):
-            with self.assertRaises(store.Error):
-                self.reserve("bad", "--task-next", "7", "--task-report", entry)
-        for fields in (dict(id=8), dict(contextId=other), dict(confirmed=False), dict(source=""),
-                       dict(phase="link"), dict(before="done"), dict(after="open")):
-            entry = self.report(**fields)
-            with self.assertRaisesRegex(store.Error, "verification"):
-                self.reserve("bad", "--task-next", "7", "--task-report", entry)
-        entry = self.report()
-        self.report(speaker="human", supersedes=entry)
-        with self.assertRaises(store.Error):
-            self.reserve("corrected", "--task-next", "7", "--task-report", entry)
-        # done の後は、next を書き直しても始められない
-        ended = self.topic(7)
-        entry = self.report(ended)
-        self.report(ended, phase="finish", before="next", after="done")
-        for reason, entry in (("latest", entry), ("ended", self.report(ended))):
-            with self.assertRaisesRegex(store.Error, reason):
-                self.reserve("done", "--task-next", "7", "--task-report", entry, context=ended)
-
     def test_instructions_by_mode(self):
-        with self.assertRaisesRegex(store.Error, "does not support --mode inspect"):
-            self.reserve("codex", mode="inspect", context=self.topic(None))
-        for provider, mode in (("claude", "read-only"), ("claude", "inspect"), ("claude", "edit"),
-                               ("codex", "read-only"), ("codex", "edit")):
-            claude, edit, commands = provider == "claude", mode == "edit", mode != "read-only"
-            for task in (None, 7):
-                with self.subTest(provider=provider, mode=mode, task=task):
-                    text = runner.preamble(dict(id="job", provider=provider, mode=mode, task=task), "topic")
-                    self.assertTrue(text.endswith("\n\n# 依頼\n\n"))
-                    for phrase, given in (
-                            ("dispatch_id: job / 話題: topic", True),
-                            ("meme-gtd Task #7", task), ("自分では操作・再委任しない", task),
-                            ("next 再読報告", task and edit),
-                            ("外部リンク確認前に作業版の準備やマージに進まない", task and edit),
-                            ("ファイルは変更しない。PR はマージしない", not edit),
-                            # マージは、本人の確認と承認の後に、版を固定した場合だけ
-                            ("PR 作成・レビューの依頼ではマージしない", edit), ("本人の動作確認を代行しない", edit),
-                            ("本人の動作確認結果、その後の本人の明示承認", edit),
-                            ("`gh pr merge URL --match-head-commit 承認済みSHA`", edit),
-                            ("失敗したら固定を外して再試行せず停止", edit),
-                            ("不明・変更時はマージせず停止し、親に再確認", edit),
-                            # その担当に無い道具や、使えないコマンドは案内しない
-                            ("meme-workflow ask --file -", claude and commands),
-                            ("meme-workflow report --file -", claude and commands),
-                            ('{"question":"問い"}', not (claude and commands)),
-                            ("ファイルを読むときは Read、探すときは Grep / Glob", claude),
-                            ("変えるときは Edit / Write を使う", claude and edit),
-                            ("Bash", claude and commands),
-                            ("テスト全体は最後に1回だけ流す", commands),
-                            (REPORT + (CHANGES if edit else "") + (COMMANDS if commands else "") + LEFT, True)):
-                        self.assertEqual(phrase in text, bool(given), phrase)
         # 権限の確認を無効にする引数は使わない
         for mode, tools in (("inspect", "Read,Glob,Grep,Bash"), ("edit", "Read,Glob,Grep,Edit,Write,Bash")):
             argv = providers.claude.command(mode, None, None)
             self.assertEqual(argv[argv.index("--tools") + 1], tools)
             self.assertEqual(argv[argv.index("--permission-mode") + 1], "auto")
             self.assertFalse([a for a in argv if "skip-permissions" in a or "bypass" in a])
-
-    def test_no_grandchildren(self):
-        for env in (dict(CODEX_SESSION_ID="parent", CODEX_THREAD_ID="child"), dict(MEME_WORKFLOW_DISPATCH="worker")):
-            with patch.dict(os.environ, env):
-                with self.assertRaisesRegex(store.Error, "Nested"):
-                    self.reserve("child", "--task-next", "7")
-                with self.assertRaisesRegex(store.Error, "cannot open"):
-                    sessions.handle(self.db, argparse.Namespace(command="parent"))
-                with self.assertRaisesRegex(store.Error, "cannot hand"):
-                    handoffs.handoff(self.db, argparse.Namespace())

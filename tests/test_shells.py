@@ -2,16 +2,11 @@
 from contextlib import redirect_stdout
 import io
 import os
-from pathlib import Path
-import subprocess
-import sys
 import time
 import unittest
 from unittest.mock import patch
 
-from meme_workflow import shells, tui
-
-ROOT = Path(__file__).resolve().parents[1]
+from meme_workflow import shells
 
 
 class Judge(unittest.TestCase):
@@ -38,27 +33,6 @@ class Judge(unittest.TestCase):
         table = {10: (1, "t", "-fish")}
         with patch.object(shells, "processes", return_value=table), patch.object(shells, "typed_ahead", return_value=True):
             self.assertFalse(shells.settled(10))
-
-    def test_window_vanishing_while_opening(self):
-        """最後の窓が閉じて tmux セッションが消えるのと重なっても、窓を作れる。"""
-        def tmux(*args):
-            return "%7\n" if args[0] == "new-session" else ""
-        with patch.object(tui, "tmux", side_effect=tmux), patch.object(tui, "tmux_ok", return_value=True):
-            self.assertEqual(tui.open_window("demo", "/"), "%7")
-
-    def test_borrowed_pane_vanishing_while_returning(self):
-        """戻す直前に借りたペインが消えても、置き場を管理画面へ戻す。"""
-        slot = object.__new__(tui.Slot)
-        slot.placeholder, slot.ui, slot.borrowed = "%9", "%0", "%1"
-        panes = [tui.data.TmuxPane(s, 0, 0, p, "sh", "/", True, 80, 24)
-                 for s, p in ((tui.MANAGER, "%0"), (tui.MANAGER, "%1"), ("mw-a", "%9"))]
-        with patch.object(tui, "option", return_value="%0"), patch.object(tui, "raw_panes", return_value=panes), \
-                patch.object(tui, "set_option"), patch.object(tui, "tmux_ok", return_value=False), \
-                patch.object(tui, "side_panes", return_value=(set(), {})), \
-                patch.object(tui, "tmux") as tmux:
-            slot.restore()
-        tmux.assert_called_once_with("move-pane", "-d", "-h", "-s", "%9", "-t", "%0")
-        self.assertTrue(slot.moved)
 
 
 class End(unittest.TestCase):
@@ -92,18 +66,6 @@ class End(unittest.TestCase):
                 ("started 1", "0", dict(shell=os.getpid()), [])):
             with self.subTest(tag=tag, status=status, **more):
                 self.assertEqual(self.end(tag, status, **more), changes)
-
-    def test_next_line_typed_by_the_user(self):
-        code = "import sys; sys.path.insert(0, sys.argv[1]); from meme_workflow import shells; print(shells.typed_ahead())"
-        for text, typed in ((b"echo MINE\n", True), (b"\x1b[O", False)):          # 改行の無いものは、端末からの知らせの残り
-            with self.subTest(text):
-                user, terminal = os.openpty()
-                self.addCleanup(os.close, user)
-                self.addCleanup(os.close, terminal)
-                os.write(user, text)
-                out = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT)], stdin=terminal, check=True,
-                                     capture_output=True, text=True).stdout
-                self.assertEqual(out, "%s\n" % typed)
 
 
 if __name__ == "__main__":

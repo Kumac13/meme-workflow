@@ -958,13 +958,13 @@ Claude Code セッションが動いているかは、`~/.claude/sessions/` に�
 
 ## テスト
 
-原本の挙動を検証する `test_compatibility.py`、`test_original_tui.py`、壊れた設定や読めないファイルの扱いと Note の hook を検証する `test_original_data.py`、追加機能の試験をまとめて実行する。テストには一時ディレクトリ、偽の CLI、隔離した tmux サーバーを使う。Node.js があれば Task 手順の実行例も偽の MCP で試す。
+壊れると、データを失うか、日常の操作が止まるものだけを確かめる。テストには一時ディレクトリと、隔離した tmux サーバーを使う。Node.js があれば Task 手順の実行例も偽の MCP で試す。
 
 リポジトリのルートから実行する場合
 
 ```sh
 python3 -m unittest discover -s tests                          # 単体テスト
-python3 -m unittest discover -s tests -p test_project_form.py  # 1ファイルだけ
+python3 -m unittest discover -s tests -p test_servers.py       # 1ファイルだけ
 bash tests/e2e.sh                                              # 通しテスト(全部を1本ずつ)
 ```
 

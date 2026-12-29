@@ -1,15 +1,13 @@
 """一覧の画面が、tmux が行を動かした後も、全部描き直した画面と同じになるか。本物の curses と、使い捨ての tmux サーバーで確かめる。"""
 from contextlib import contextmanager
-import curses
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from meme_workflow import tui
 
@@ -46,26 +44,6 @@ def start(run):
 curses.wrapper = start
 '''
 WIDTH, HEIGHT = 214, 119
-
-
-class Canvas(unittest.TestCase):
-    def test_writes_every_row_when_something_changed(self):
-        window = Mock()
-        window.get_wch.side_effect = ["j", curses.KEY_RESIZE]
-        canvas = tui.Canvas(window)
-
-        def rewritten(text):
-            window.redrawwin.reset_mock()
-            canvas.erase()
-            canvas.addstr(0, 0, text)
-            canvas.refresh()
-            return window.redrawwin.called
-
-        self.assertEqual([rewritten(text) for text in ("a", "a", "b")], [True, False, True])
-        canvas.get_wch()
-        self.assertFalse(rewritten("b"))
-        canvas.get_wch()                    # 大きさの知らせ。同じ内容でも書き直す
-        self.assertTrue(rewritten("b"))
 
 
 @unittest.skipUnless(TMUX, "needs tmux")

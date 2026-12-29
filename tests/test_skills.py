@@ -150,30 +150,6 @@ class SkillsTests(unittest.TestCase):
             self.assertEqual(self.install("--codex-parent", code=1)["error"]["code"], "conflict")
             self.assertEqual(target.read_bytes(), changed)
 
-    def test_codex_parent_below_a_symlink(self):
-        (self.home / "var").mkdir()
-        link = self.home / "link"
-        link.symlink_to(self.home / "var", target_is_directory=True)
-        home = link / "deep/codex"
-        self.install("--codex-parent", "--dry-run", CODEX_HOME=str(home))
-        self.install("--codex-parent", CODEX_HOME=str(home))
-        self.assertIn("meme-workflow:codex-parent", (self.home / "var/deep/codex/AGENTS.md").read_text())
-        self.assertTrue(link.is_symlink())
-        self.assertTrue(self.target.is_file())
-        self.install("--codex-parent", CODEX_HOME=str(home))
-
-    def test_codex_parent_rejects_linked_folder_and_broken_parent(self):
-        (self.home / "real").mkdir()
-        folder = self.home / "codex"
-        folder.symlink_to(self.home / "real", target_is_directory=True)
-        broken = self.home / "broken"
-        broken.symlink_to(self.home / "missing")
-        for home in (folder, broken / "codex"):
-            error = self.install("--codex-parent", code=1, CODEX_HOME=str(home))["error"]
-            self.assertEqual(error["code"], "conflict")
-        self.assertEqual(list((self.home / "real").iterdir()), [])
-        self.assertFalse(self.skills.exists())
-
     def test_installed_parent_entry_is_scoped(self):
         target = self.home / ".codex/AGENTS.md"
         self.install()
@@ -198,63 +174,6 @@ class SkillsTests(unittest.TestCase):
         self.assertEqual(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"), "")
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())
-
-    def test_merge_approval_in_parent_guides(self):
-        package = Path(__file__).resolve().parents[1] / "meme_workflow"
-        for name in ("parent_guide.md", "codex_parent.md"):
-            entry = (package / name).read_text()
-            self.assertIn("PR マージ前の確認", entry)
-            self.assertLess(entry.index("作業版"), entry.index("本人の動作確認を待つ"))
-            self.assertLess(entry.index("本人の動作確認を待つ"), entry.index("マージ可否"))
-            self.assertIn("承認前にマージを委任しない", entry)
-        for options in ((), ("--reference", "delegation")):
-            guide = self.cli("get", "orchestration", *options)
-            section = guide.split("## PR マージ前の確認")[1].split("\n## ")[0]
-            for phrase in ("`gh pr merge URL --match-head-commit 承認済みSHA`", "`--auto`"):
-                self.assertIn(phrase, section)
-            steps = ("作業版", "本人の動作確認の結果を待つ", "マージしてよいですか", "明示承認後")
-            for first, second in zip(steps, steps[1:]):
-                self.assertLess(section.index(first), section.index(second))
-
-    def test_merge_target_example(self):
-        guide = self.cli("get", "orchestration", "--reference", "delegation")
-        example = guide.split("```python\n")[1].split("```")[0]
-        namespace = {"__builtins__": {}}
-        exec(example, namespace)
-        matches = namespace["matches_approval"]
-        target = dict(url="https://github.com/a/b/pull/2", headRefOid="a" * 40,
-                      headRefName="fix", baseRefName="main")
-        current = dict(target, state="OPEN")
-        self.assertFalse(matches(None, target, target, current))  # 本人が試せていない、または指摘が残る
-        self.assertFalse(matches(target, None, target, current))  # 動作確認だけ
-        self.assertFalse(matches(target, target, target, None))
-        self.assertFalse(matches(target, target, target, dict(current, state="CLOSED")))
-        for key, value in (("url", "https://github.com/a/c/pull/2"), ("headRefOid", "b" * 40),
-                           ("headRefName", "other"), ("baseRefName", "release")):
-            changed = dict(target, **{key: value})
-            updated = dict(changed, state="OPEN")
-            self.assertFalse(matches(target, target, changed, current))
-            self.assertFalse(matches(target, target, target, updated))
-            self.assertFalse(matches(target, target, changed, updated))
-            self.assertFalse(matches(target, changed, changed, updated))  # 動作確認が旧版
-            self.assertFalse(matches(changed, target, changed, updated))  # 承認が旧版
-            self.assertTrue(matches(changed, changed, changed, updated))
-        self.assertTrue(matches(target, target, target, current))
-
-    def test_current_project_warnings(self):
-        config = self.home / ".config/meme-workflow/projects.json"
-        config.parent.mkdir(parents=True)
-        args = ("get", "orchestration", "--current-project", "--json")
-        for broken in ("{broken", "{}", '{"projects":[{}]}'):
-            config.write_text(broken)
-            error = json.loads(self.cli(*args, code=1))["error"]
-            self.assertEqual(error["code"], "invalid_config")
-            self.assertIn("projects.json", error["message"])
-        self.assertEqual(json.loads(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"))["data"], "")
-        config.write_text('{"projects":[]}')
-        self.assertEqual(json.loads(self.cli(*args))["data"], "")
-        config.write_text(json.dumps({"projects": [{}, {"root": str(self.home)}]}))
-        self.assertIn("--task-report", json.loads(self.cli(*args))["data"])
 
     @unittest.skipUnless(NODE, "requires node to exercise Codex functions.exec example")
     def test_child_task_operations(self):

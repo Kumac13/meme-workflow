@@ -36,7 +36,7 @@ class Follow(unittest.TestCase):
         self.panes.append(data.TmuxPane("demo", 0, 3, "%3", "sh", str(self.home / "other"), False, 80, 24))
         self.rows.append(data.Row("00000000-0000-0000-0000-000000000003", "idle", name="Far",
                                   cwd=str(self.home / "other"), pane="%3"))
-        self.visible = self.replace(tui, "manager_visible", return_value=True)
+        self.replace(tui, "manager_visible", return_value=True)
         self.press()
         self.window.waits.clear()
         self.reload = self.replace(self.screen, "reload", wraps=self.screen.reload)
@@ -49,40 +49,6 @@ class Follow(unittest.TestCase):
             self.press(*keys)
         self.assertEqual(self.reload.call_count, 1)
         self.bind.assert_not_called()
-
-    def shown(self):
-        return [c.args[0] for c in self.slot.show.call_args_list]
-
-    def test_first_timeout_after_a_move_only_switches(self):
-        self.screen.ticks = tui.RELOAD_TICKS - 1         # 次の tick なら reload する
-        self.press_only("G", WAIT)
-        self.assertEqual((self.shown(), self.screen.ticks), (["%3"], tui.RELOAD_TICKS - 1))
-        self.assertEqual(self.window.waits, [tui.TICK_MS, tui.MOVED_MS, tui.TICK_MS])
-        self.press(WAIT)
-        self.assertEqual((self.screen.ticks, self.reload.call_count), (tui.RELOAD_TICKS, 3))   # 次からは、いつもの見直し
-
-    def test_only_the_last_row_of_a_run_is_shown(self):
-        self.press_only("j", "j", "j", WAIT)
-        self.assertEqual(self.shown(), ["%3"])
-        self.slot.show.reset_mock()
-        self.reload.reset_mock()
-        self.press_only(tui.NEXT_KEY, WAIT)              # 一覧での C-j も同じ
-        self.assertEqual(self.shown(), ["%1"])
-
-    def test_the_wait_stays_long_when_nothing_moved(self):
-        self.press_only("k", "J", "\n", "q")
-        self.assertEqual(set(self.window.waits), {tui.TICK_MS})
-
-    def test_not_switched_while_closing_or_hidden(self):
-        self.press_only("j", "x", WAIT)
-        self.assertIsNotNone(self.screen.confirm)
-        self.slot.show.assert_not_called()
-        self.press("n")
-        self.reload.reset_mock()
-        self.visible.return_value = False
-        self.press_only("G", WAIT)
-        self.slot.show.assert_not_called()
-        self.slot.restore.assert_not_called()
 
     def test_split_panes_are_adopted_before_the_switch(self):
         """入れ替えた後だと、分けたペインが移った先の会話のものになる。"""

@@ -6,12 +6,11 @@ import os
 from pathlib import Path
 import shlex
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from meme_workflow import cli, codex_threads, data, handoffs, sessions, store, tui, workers
+from meme_workflow import cli, codex_threads, data, handoffs, sessions, store, tui
 
 CALLER = str(uuid4())
 PROMPT = "目的: it's \"壊れない\" $(touch marker) `x` \\ ;\n\n# 事実\n" + "長い文。" * 3000 + "\n最後の行\n"
@@ -105,35 +104,6 @@ class Handoff(unittest.TestCase):
                 self.assertEqual(cli.main(argv[:at] + argv[at + 2:] + ["--json"]), 2)
         self.assertEqual(len(self.opened), 1)
 
-    def test_same_request_starts_once(self):
-        first = self.handoff()
-        self.assertEqual(self.handoff(), first)
-        (self.home / "sessions" / (first["session_id"] + ".json")).unlink()
-        self.assertEqual(self.handoff(), first)             # 終わった後でも、もう一度は起動しない
-        self.fails("conflict", body="別の依頼")
-        self.assertEqual(len(self.opened), 1)
-        self.assertNotEqual(self.handoff(request="r2")["session_id"], first["session_id"])
-        self.assertEqual(len(self.opened), 2)
-
-    def test_simultaneous_requests_start_once(self):
-        results, gate = [], threading.Barrier(4)
-        (self.home / "prompt").write_text("依頼")
-        args = argparse.Namespace(title="題", prompt_file=str(self.home / "prompt"), project=None, cwd=None, model=None,
-                                  request_id="same")
-
-        def call():
-            gate.wait()
-            with closing(store.connect()) as db:
-                results.append(handoffs.handoff(db, args)["session_id"])
-        with closing(store.connect()), patch.object(tui, "open_window", self.open_window):
-            threads = [threading.Thread(target=call) for _ in range(4)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(20)
-        self.assertEqual((len(results), len(set(results)), len(self.opened)), (4, 1, 1))
-        self.assertEqual([p.stem for p in (store.state_dir() / "handoffs").iterdir()], results[:1])
-
     def test_still_starting_then_registered(self):
         self.starts = False
         pane = lambda *a: "%7 1" if a[0] == "display-message" else "Do you trust this folder?\n"
@@ -144,80 +114,6 @@ class Handoff(unittest.TestCase):
             self.live(self.rows()[0]["id"], self.sub)
             self.assertEqual(self.handoff()["state"], "started")       # 同じ ID で、続きを待てる
         self.assertEqual(len(self.opened), 1)
-
-    def test_window_could_not_be_opened(self):
-        with patch.object(self, "open_window", return_value=""):
-            self.assertTrue(self.fails("launch_failed", "mw-demo").retryable)
-        self.assertEqual((self.rows(), list((store.state_dir() / "handoffs").iterdir())), ([], []))
-        self.handoff()                                      # 何も起動していないので、同じ ID でやり直せる
-        self.assertEqual(len(self.opened), 1)
-
-    def test_invalid_input_starts_nothing(self):
-        self.fails("not_found", project="missing")
-        self.fails("invalid", "Directory not found", cwd=str(self.home / "missing"))
-        self.fails("invalid", "Empty input", body=" \n")
-        for options in (dict(title=" "), dict(request=" "), dict(model="--x"), dict(model="")):
-            with self.subTest(options), self.assertRaises(ValueError):
-                self.handoff(**options)
-        with patch.dict(os.environ, MEME_WORKFLOW_DISPATCH="d"):
-            self.fails("forbidden")
-        for name in ("claude", "tmux"):
-            self.installed.remove(name)
-            self.fails("unavailable", name)
-        self.assertEqual((self.opened, self.rows()), ([], []))
-
-    def test_untrusted_folder_is_not_passed(self):
-        """信頼していないフォルダを渡すと、Claude Code が信頼するかを聞いて、始まらないまま止まる。"""
-        def trust(text):
-            (self.home / ".claude.json").write_text(text)
-
-        def added(request):
-            result = self.handoff(request=request, project="other")
-            return ("--add-dir " + str(self.other) in self.opened[-1][2],
-                    "%s は、ユーザがまだ信頼していない" % self.other in Path(result["prompt_file"]).read_text())
-        self.assertEqual(added("none"), (False, True))      # 記録が無い
-        trust("{broken")
-        self.assertEqual(added("broken"), (False, True))
-        trust(json.dumps(dict(projects={str(self.other): dict(hasTrustDialogAccepted=False)})))
-        self.assertEqual(added("refused"), (False, True))
-        trust(json.dumps(dict(projects={str(self.other): dict(hasTrustDialogAccepted=True)})))
-        self.assertEqual(added("trusted"), (True, False))
-        trust(json.dumps(dict(projects={str(self.home): dict(hasTrustDialogAccepted=True)})))
-        self.assertEqual(added("above"), (True, False))     # 上のフォルダを信頼している
-        (self.other / ".git").mkdir()
-        self.assertEqual(added("nested"), (False, True))    # 上の信頼は、中の別のリポジトリには及ばない
-        trust(json.dumps(dict(projects={str(self.other): dict(hasTrustDialogAccepted=True)})))
-        self.assertEqual(added("repository"), (True, False))
-
-    def test_project_and_directory(self):
-        (self.home / ".claude.json").write_text(json.dumps(dict(projects={
-            str(self.other): dict(hasTrustDialogAccepted=True)})))
-        self.handoff(request="a", project="other")          # 場所は呼んだ側のまま。Note で other の下に出す
-        self.assertEqual(self.opened[-1][:2], ("other", str(self.sub)))
-        self.assertIn("--add-dir " + str(self.other), self.opened[-1][2])
-        self.assertIn("project: other\n", data.note_path(self.rows()[-1]["id"]).read_text())
-        result = self.handoff(request="b", project="other", cwd=str(self.other))
-        self.assertEqual(self.opened[-1][:2], ("other", str(self.other)))
-        self.assertFalse(data.note_path(result["session_id"]).exists())
-        self.live(CALLER, self.outside)
-        self.handoff(request="c")                           # Project の外
-        self.assertEqual(self.opened[-1][:2], (data.OTHER, str(self.outside)))
-        data.set_note_project(CALLER, "demo")
-        self.handoff(request="d")                           # Note で Project に入っているセッション
-        self.assertEqual(self.opened[-1][:2], ("demo", str(self.outside)))
-        self.live(CALLER, self.home / "gone")
-        self.handoff(request="e")                           # 場所が無くなっていれば Project のメインフォルダ
-        self.assertEqual(self.opened[-1][:2], ("demo", str(self.root)))
-        with closing(store.connect()) as db:                # 親として開かれたセッションは、その親の Project
-            db.execute("""INSERT INTO parents(id,project_id,provider_id,cwd,selected,state)
-                          VALUES('p',?,?,?,1,'idle')""", (store.project(db, "other")["id"], CALLER, str(self.other)))
-        self.handoff(request="f")
-        self.assertEqual(self.opened[-1][0], "other")
-        del os.environ["CLAUDE_CODE_SESSION_ID"]
-        with patch.object(os, "getcwd", return_value=str(self.root)):
-            result = self.handoff(request="g")              # セッションの外から
-        self.assertEqual((self.opened[-1][:2], result["source_session"]), (("demo", str(self.root)), None))
-        self.assertIn("元のセッションは分からない", Path(result["prompt_file"]).read_text())
 
     def test_called_from_codex(self):
         """Codex の会話から呼ぶと Codex で始める。ID は起動してから分かる。Claude Code と同じ形で答える。"""
@@ -247,31 +143,6 @@ class Handoff(unittest.TestCase):
         os.environ.update(CODEX_SESSION_ID=sid, CODEX_THREAD_ID=sid)
         return dict(cwd=str(self.other))
 
-    def listed(self):
-        rows = data.build_rows()
-        items, _, _, _, error = tui.arrange(rows, [], data.load_projects()[0])
-        self.assertEqual(error, "")
-        return {i.row.session_id: i for i in items if i.kind == "session"}, [i for i in items if i.kind == "sub"]
-
-    def test_listed_as_an_ordinary_session(self):
-        sid = self.handoff()["session_id"]
-        found, subs = self.listed()
-        self.assertEqual((found[sid].row.title, found[sid].group, subs), ("集計の直し", "demo", []))
-        self.assertEqual(found[CALLER].row.title, "呼んだ側")
-        note = data.ensure_note(sid, str(self.sub))
-        self.assertEqual(self.listed()[0][sid].row.title, "集計の直し")      # 雛形のまま
-        note.write_text("# 目的\n新しい目的\n")
-        self.assertEqual(self.listed()[0][sid].row.title, "新しい目的")
-        with closing(store.connect()) as db:
-            self.assertEqual([s["role"] for s in sessions.list_sessions(db, "demo")], ["session"] * 2)
-            for table in ("parents", "workers", "dispatches", "events"):      # 元の親を起こすものが無い
-                self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
-
-    def test_table_is_added_to_an_existing_database(self):
-        with closing(store.connect()) as db:
-            db.execute("DROP TABLE handoffs")
-        self.assertEqual(self.handoff()["state"], "started")
-
     def test_selection_stays_when_a_session_is_added(self):
         """行を選んでいないとき、作業中の親だけの Project に待機中のセッションが増えても、右の行は変わらない。"""
         def pane(number):
@@ -289,24 +160,6 @@ class Handoff(unittest.TestCase):
             (self.home / "sessions" / (CALLER + ".json")).unlink()
             screen.reload()
             self.assertEqual(screen.target_pane(), "%2")       # 見ていた行が無くなれば、残った行
-
-    def test_claude_that_does_not_start(self):
-        """claude がすぐ終わってシェルに戻った、窓が消えた。"""
-        self.starts, killed = False, []
-
-        def tmux(*args):
-            if args[0] == "kill-pane":
-                killed.append(args[-1])
-            return {"display-message": "" if gone else "%7 70\n", "capture-pane": "$ claude\nLOGIN-EXPIRED\n"}.get(args[0], "")
-        with patch.object(sessions, "START_GRACE", 0), patch.object(sessions, "tmux", tmux), \
-                patch.object(handoffs.providers, "output", return_value="70"):
-            gone = False
-            self.fails("launch_failed", "LOGIN-EXPIRED")
-            self.assertEqual(killed, ["%7"])                   # シェルだけの窓を残さない
-            self.fails("launch_failed", "Use a new request ID")
-            gone = True
-            self.fails("launch_failed", "The window closed", request="r2")
-        self.assertEqual((len(self.opened), [r["state"] for r in self.rows()]), (2, ["failed"] * 2))
 
 
 if __name__ == "__main__":

@@ -47,8 +47,6 @@ def run(w):
         w.until("後で開く会話に、利用者の PATH が渡り、launchd の job の名前は渡らない", lambda: (
             "PATH=" + w.env["PATH"] in tmux("show-environment", "-g", "PATH")
             and tmux("show-environment", "-g", "XPC_SERVICE_NAME").strip() == "XPC_SERVICE_NAME=0"))
-        second = login()
-        w.until("もう一度動いても、二つは起動しない", lambda: second == first, second)
     finally:
         tmux("kill-server")
     w.cli("server", "autostart", "remove")

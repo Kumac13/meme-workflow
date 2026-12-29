@@ -997,14 +997,14 @@ Claude Code セッションが動いているかは、`~/.claude/sessions/` に�
 
 ## テスト
 
-原本の挙動を検証する `test_compatibility.py`、`test_original_data.py`、`test_original_tui.py` と、追加機能の試験をまとめて実行する。テストには一時ディレクトリ、偽の CLI、隔離した tmux サーバーを使う。Node.js があれば Task 手順の実行例も偽の MCP で試す。
+壊れると、データを失うか、日常の操作が止まるものだけを確かめる。テストには一時ディレクトリと、隔離した tmux サーバーを使う。Node.js があれば Task 手順の実行例も偽の MCP で試す。
 
 リポジトリのルートから実行する場合
 
 ```sh
 python3 -m unittest discover -s tests                          # 単体テスト
-python3 -m unittest discover -s tests -p test_project_form.py  # 1ファイルだけ
-bash tests/e2e.sh                                              # 通しテスト(全部を同時に)
+python3 -m unittest discover -s tests -p test_servers.py       # 1ファイルだけ
+bash tests/e2e.sh                                              # 通しテスト(全部を1本ずつ)
 ```
 
 通しテストには、本物の tmux と画面を通さないと確かめられない流れだけを置く。画面の出し分けや入力の検査は単体テストで確かめる。
@@ -1012,13 +1012,13 @@ bash tests/e2e.sh                                              # 通しテスト
 流れは `tests/e2e/flows/` に1本1ファイルで置く。ファイル名が名前になり、置くだけで集まる。先頭の docstring の1行目が `--list` に出る説明、`run(w)` が中身。
 
 ```sh
-bash tests/e2e.sh open launch     # 選んだものだけ
+bash tests/e2e.sh open edit       # 選んだものだけ
 bash tests/e2e.sh -v open         # 確認を1つずつ出す
 bash tests/e2e.sh --list          # 一覧
 ```
 
 通しテストは、`tests/e2e.sh` のあるチェックアウトのコードを動かす。導入済みの `meme-workflow` は使わない。
-1本ごとに一時フォルダ、HOME、tmux サーバー、状態の置き場を分け、`claude` は引数を記録する偽物にする。利用者の `~/.tmux.conf`、シェルの履歴、`~/.claude` は読み書きしない。
+1本ごとに一時フォルダ、HOME、tmux サーバー、状態の置き場を分ける。会話を始める操作はせず、会話の行は登録の記録と `cat` のペインで作る。利用者の `~/.tmux.conf`、シェルの履歴、`~/.claude` は読み書きしない。
 成功、失敗、中断のどれでも、作ったプロセスと一時フォルダを消す。失敗したときは、落ちた確認、期待した値と実際の値、全部のペインの画面を出す。
 
 どのディレクトリからでも実行できる。

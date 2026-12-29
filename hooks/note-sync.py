@@ -7,7 +7,7 @@ UserPromptSubmit と PostToolUse の両方に登録する。標準入力の JSON
 UserPromptSubmit(ユーザの発言のたび):
 - Note が無い       : cwd が分かれば雛形(cwd: 付き)を作り、パスと記入の指示を出す。
                         cwd が分からなければ、作成の指示を出す(作られるまで毎回)
-- Note が未記入     : 記入の指示を出す(記入されるまで毎回)
+- Note が未記入     : 記入の指示を出す(記入されるまで毎回)。人間が冒頭の項目だけを書いていれば、全文も出す
 - Note が変わっていた: 全文を出す(人間が外から書き換えたとき)
 - 変わっていない    : 何も出さない
 PostToolUse(Write / Edit / MultiEdit の後。Codex では apply_patch の後。Bash を matcher に足してもよい):
@@ -40,7 +40,7 @@ status:
 # 作成・記入の指示。1行目(Note のパスと状態)の下に続ける
 GUIDE = (
     "- `meme-workflow note write --task 番号 --status 段階 --file - <<'EOF'` の標準入力に、本文の全体を渡す"
-    "(Edit や apply_patch では書かない)。項目だけなら `meme-workflow note set`\n"
+    "(Codex では、承認にならない `--text '本文'` で渡す。Edit や apply_patch では書かない)。項目だけなら `meme-workflow note set`\n"
     "- 段階は 検討 / 計画 / 実装 / 修正。`--task` は meme-gtd の Task があるときだけ、`--worktree` は worktree で作業するときだけ付ける\n"
     "- 本文: `# 目的`(依頼から1〜3行)`# やらないこと` `# いまの状況`\n"
     "段階が変わったとき・指摘を受けたとき・区切りがついたときに、段階と `# いまの状況` を書き直す"
@@ -92,13 +92,19 @@ def template_for(cwd: str) -> str:
 
 
 def is_unfilled(text: str) -> bool:
-    """本文に、見出しと空行のほかに何も書かれていない(雛形のまま)。"""
+    """本文に、雛形の見出しと空行のほかに何も書かれていない。# で始まる行でも、雛形に無ければ人間が書いたもの。"""
     lines = text.splitlines()
     if lines and lines[0].strip() == "---":
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is not None:
             lines = lines[end + 1:]
-    return not any(l.strip() and not l.strip().startswith("#") for l in lines)
+    return not any(l.strip() and l.strip() not in NOTE_TEMPLATE.splitlines() for l in lines)
+
+
+def has_fields(text: str) -> bool:
+    """冒頭に、cwd: のほかの項目の値がある。"""
+    head = text.split("---")[1] if text.startswith("---") and text.count("---") > 1 else ""
+    return any(l.partition(":")[2].strip() and not l.startswith("cwd:") for l in head.splitlines())
 
 
 def same_file(a: str, b: Path, cwd: str = "") -> bool:
@@ -166,6 +172,8 @@ def user_prompt_submit(payload: dict, note: Path, seen: Path) -> None:
         # 雛形のまま。記入されるまで毎回この指示を出す
         print("このセッションの Note: %s (雛形のみ・未記入)\n"
               "依頼に取りかかる前に、次のコマンドで記入する。\n%s" % (note, GUIDE))
+        if has_fields(text) and (read_text(seen) or "").strip() != digest_of(text):
+            print("いまの内容:\n%s" % text)
         remember(seen, digest_of(text))
         return
     digest = digest_of(text)
@@ -174,7 +182,7 @@ def user_prompt_submit(payload: dict, note: Path, seen: Path) -> None:
         return
     print("このセッションの Note %s の現在の内容。ユーザが直接編集していることがある。この内容を正として扱う。"
           "段階が変わったとき、指摘を受けたとき、作業の区切りがついたときは、段階と `# いまの状況` を "
-          "`meme-workflow note write --status 段階 --file - <<'EOF'` で書き直す(本文の全体を渡す。20〜30 行以内の現在のスナップショットに保つ)。\n\n%s" % (note, text))
+          "`meme-workflow note write --status 段階 --file - <<'EOF'`(Codex では `--text '本文'`)で書き直す(本文の全体を渡す。20〜30 行以内の現在のスナップショットに保つ)。\n\n%s" % (note, text))
     remember(seen, digest)
 
 

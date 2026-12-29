@@ -965,16 +965,22 @@ def parent_settings() -> Path:
     """親にだけ渡す設定のファイル。起動の行が長くなると打ち込む途中で切れるので、行には入れない。
 
     名前に中身のハッシュを入れる。別の版の meme-workflow が、開いている親の設定を書き換えないようにするため。
+    hook も、その時点の写しを置いて指す。checkout の中のファイルを指すと、それが無いブランチに切り替えたときに、
+    開いている親の操作がすべて止まる。
     """
     from . import parent_guard, store
-    text = json.dumps(parent_guard.settings(), ensure_ascii=False, indent=1)
-    path = store.state_dir() / ("parent-settings-%s.json" % hashlib.sha256(text.encode("utf-8")).hexdigest()[:12])
-    if not path.is_file():
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        draft = path.with_name("%s.%d" % (path.name, os.getpid()))
-        draft.write_text(text, encoding="utf-8")
-        os.replace(draft, path)
-    return path
+
+    def keep(name, content):
+        path = store.state_dir() / (name % hashlib.sha256(content).hexdigest()[:12])
+        if not path.is_file() or path.read_bytes() != content:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            draft = path.with_name("%s.%d" % (path.name, os.getpid()))
+            draft.write_bytes(content)
+            os.replace(draft, path)
+        return path
+
+    guard = keep("parent-guard-%s.py", Path(parent_guard.__file__).read_bytes())
+    return keep("parent-settings-%s.json", json.dumps(parent_guard.settings(guard), ensure_ascii=False, indent=1).encode("utf-8"))
 
 
 def guide_env() -> dict:

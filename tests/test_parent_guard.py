@@ -14,6 +14,7 @@ from test_original_data import Original, load_hook
 
 SID = "abcdef12-0000-4000-8000-000000000000"
 SHA, URL = "a" * 40, "https://github.com/o/r/pull/1"
+RULES = Path(parent_guard.__file__).with_name("codex_parent.rules")
 
 
 class Guard(Original):
@@ -51,21 +52,54 @@ class Guard(Original):
             "git push", "git push origin HEAD", "git diff main 2>/dev/null", "git show HEAD:README.md", "git -C . stash push -m x",
             "git fetch origin && git rebase origin/main", "git worktree add -b x .claude/worktrees/x main", "git checkout main",
             "git merge main", "gh pr create --body-file - <<'EOF'\nx\nEOF", "gh pr diff 1", "gh api repos/{owner}/{repo}/pulls/1/files",
-            "gh api repos/o/r/issues/1/comments -f body=x"])
+            "gh api repos/o/r/issues/1/comments -f body=x", "git restore --staged x", "git clean -nd", "git add -A && git diff --cached"])
 
     def test_irreversible_or_into_main_asks(self):
         asks = [
-            "gh pr merge %s --match-head-commit %s" % (URL, SHA), "gh api -XPUT repos/o/r/pulls/1/merge",
+            "gh pr merge %s --match-head-commit %s --merge" % (URL, SHA), "gh api -XPUT repos/o/r/pulls/1/merge",
             "gh api --method PATCH /repos/o/r/git/refs/heads/x -f sha=1", "gh api graphql -f query='mutation{mergePullRequest(input:{})}'",
             "gh -R o/r pr close 1 -d", "git push origin main", "git push origin topic:refs/heads/main", "git -C . push -uf origin topic",
             "git push --force-with-lease", "git push origin +topic", "git push origin :topic", "git push origin topic --delete",
             "git checkout main && git push", "git reset --hard", "git restore x", "git clean -fd", "git stash drop", "git stash clear",
             "git checkout -- src/app.py", "git checkout src/app.py", "git checkout HEAD src/app.py", "git status; git checkout .",
-            "git checkout main && git merge topic"]
+            "git checkout main && git merge topic", "git checkout 'src/*.py'", "git checkout ':/'", "git restore --staged --worktree x",
+            "git checkout -B main topic", "git switch -Cmain topic", "git worktree add -B main p topic", "git rebase topic main",
+            "git pull origin topic:main"]
         self.each("ask", asks)
         self.each("ask", asks + ["bash -c 'git push --force'", "for i in 1; do git reset --hard; done"], agent="helper")
         self.branch("main")
-        self.each("ask", ["git push", "git push origin HEAD", "git merge topic"])
+        self.each("ask", ["git push", "git push origin HEAD", "git merge topic", "git cherry-pick topic", "git rebase topic", "git reset --keep topic",
+                          "git checkout HEAD && git merge topic"])
+        self.each("allow", ["git merge --ff-only origin/main", "git pull --ff-only", "git reset HEAD~1", "git reset README.md", "git checkout topic"])
+
+    def test_text_that_only_mentions_a_command_is_not_run(self):
+        commands = ["rg 'git reset --hard' README.md", 'grep -rn "git push --force" .', "echo 'git push origin main'",
+                    "git commit -m \"$(cat <<'EOF'\ngit push --force\nEOF\n)\""]
+        for command in commands:
+            with self.subTest(command):
+                self.assertIsNone(self.judge("Bash", agent="helper", command=command))
+                self.assertIsNone(self.codex(command))
+
+    def codex(self, command):
+        return parent_guard.judge_codex(dict(tool_name="Bash", cwd=str(self.root), tool_input={"command": command}), parent_guard.rules_of(RULES))
+
+    def test_codex_is_refused_only_where_no_approval_would_appear(self):
+        """rules が承認を出す書き方には触れず、rules をすり抜ける書き方だけを断る。"""
+        approved = ["gh pr merge 1", "git push --force origin x", "git push origin --delete x", "git push origin main", "git reset --hard", "git stash drop",
+                    "git checkout -- x", "git restore -- x", "git clean -fd", "git merge --ff-only x"]
+        for command in approved + ["git push -u origin x", "git commit -m 'a\n\n--force'", "git -C . commit -m x", "git restore --staged x"]:
+            with self.subTest(command):
+                self.assertIsNone(self.codex(command))
+        for command in ["git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
+                        "git -C . push --force origin x", "git push --force origin x 2>&1", "bash -c 'git reset --hard'", "for i in 1; do git stash drop; done",
+                        "gh -R o/r pr merge 1", "gh pr close 1 -d", "gh api -X PUT repos/o/r/pulls/1/merge", "git fetch origin x:main", "git restore x",
+                        "git rebase -x ls main", "git diff --output=x"]:
+            with self.subTest(command):
+                self.assertTrue(self.codex(command))
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(tool_name="Bash", tool_input={"command": "git push -f"})))), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            parent_guard.main(["--codex", "/missing"])                  # rules が無ければ、承認は出ない
+        self.assertEqual(json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_other_commands_search_and_edits_are_refused(self):
         self.each("deny", [
@@ -73,7 +107,7 @@ class Guard(Original):
             'git commit -m "$(cat x)"', "git status <<EOF\nx\nEOF", "bash -c 'git status'", "/tmp/git status", "GIT_DIR=x git status",
             "git -c alias.x='!ls' x", "git x", "git rebase -x ls main", "git config core.pager x", "git grep x", "git ls-files", "git log -Sx",
             "gh search code x", "git show HEAD:src", "git diff --no-index a b", "git diff --output=x", "git apply x", "git am x", "git rm x",
-            "gh api -X PUT repos/o/r/contents/README.md", "gh pr merge 1", "gh pr merge %s --auto --match-head-commit %s" % (URL, SHA)])
+            "gh api -X PUT repos/o/r/contents/README.md", "gh pr merge 1", "gh pr merge %s --auto --match-head-commit %s" % (URL, SHA), "gh pr merge %s --match-head-commit %s" % (URL, SHA)])
         for tool, given in (("Edit", {"file_path": "README.md"}), ("Write", {"file_path": str(data.note_path(SID))}), ("Grep", {}), ("Glob", {}),
                             ("Monitor", {"command": "tail -f x"})):
             self.assertEqual(self.judge(tool, **given), "deny", tool)
@@ -109,10 +143,12 @@ class Guard(Original):
         def ran(command, output):
             self.say(dict(type="assistant", message={"content": [{"type": "tool_use", "id": "1", "name": "Bash", "input": {"command": command}}]}),
                      dict(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "1", "content": output}]}))
-        ran("git diff --stat", " src/app.py | 2 +-")
-        opens(True)
-        ran("gh pr view 1", "src/app.py")
-        opens(False)
+        for command, expected in (("git diff --stat", True), ("git fetch origin && git diff --stat origin/main", True), ("git add -A && git status --short", True),
+                                  ("gh pr view 1 --json files", True), ("gh pr view 1", False), ("gh pr view 1 --json body,files", False),
+                                  ("git diff --stat; git show HEAD:README.md", False)):
+            ran(command, " src/app.py | 2 +-")
+            with self.subTest(command):
+                opens(expected)
         saved = self.write("t/tool-results/a.txt", "+++ b/src/app.py")
         ran("git diff", "<persisted-output>\nOutput too large. Full output saved to: %s\n\nPreview:\n" % saved)
         opens(True)
@@ -129,7 +165,11 @@ class Guard(Original):
                 self.assertEqual(parent_guard.main(), 0)
             self.assertEqual(json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"], "allow" if "git" in text else "deny")
         settings = json.loads(Path(data.guide_args()[-1]).read_text(encoding="utf-8"))
-        self.assertEqual(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block")
+        hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]
+        self.assertEqual(hook["onFailure"], "block")
+        # checkout の中を指すと、別のブランチに切り替えたときに、開いている親がすべて止まる
+        self.assertEqual(Path(hook["args"][-1]).parent, store.state_dir())
+        self.assertEqual(Path(hook["args"][-1]).read_bytes(), Path(parent_guard.__file__).read_bytes())
 
 
 class Note(Original):
@@ -166,6 +206,19 @@ class Note(Original):
         meta, body = data.parse_note(self.path.read_text(encoding="utf-8"))
         self.assertEqual((meta.get("task"), meta["status"], meta["worktree"]), (None, "修正", "fix"))
         self.assertIn("ユーザが足した", body)
+
+    def test_a_line_starting_with_a_hash_is_kept(self):
+        """雛形にユーザが1行だけ書いたとき。見出しのように見えても、項目だけでも、消さずに渡す。"""
+        for old, new in (("# 目的\n", "# 目的\n#2322 の続きを直す\n"), ("status:", "status: 計画")):
+            self.path.unlink(missing_ok=True)
+            self.prompt()
+            edited = self.path.read_text(encoding="utf-8").replace(old, new, 1)
+            self.path.write_text(edited, encoding="utf-8")
+            self.assertEqual(self.cli("write", "--text", "上書き", code=1)["error"]["code"], "conflict")
+            self.assertEqual(self.path.read_text(encoding="utf-8"), edited)
+            self.assertIn(new.strip().splitlines()[-1], self.prompt())
+        self.path.unlink()
+        self.cli("write", "--text", "# 目的\n一度も渡していない雛形には書ける")
 
     def test_workers_cannot_write(self):
         os.environ["MEME_WORKFLOW_DISPATCH"] = "d"

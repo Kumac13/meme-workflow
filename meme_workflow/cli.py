@@ -27,7 +27,7 @@ Additional commands (use --json for machine-readable output):
   meme-workflow parent open --project NAME [--context ID] [--new]
   meme-workflow context create | list | show | history | append
   meme-workflow note show [--session ID]
-  meme-workflow note write --file FILE | set  [--task N] [--status STATUS] [--worktree NAME]
+  meme-workflow note write --file FILE | --text TEXT, or set  [--task N] [--status STATUS] [--worktree NAME]
                               write this session's note; refused if it changed after you read it
   meme-workflow session list | show
   meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID

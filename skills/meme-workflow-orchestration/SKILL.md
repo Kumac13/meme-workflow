@@ -18,8 +18,17 @@ description: 「調べて」「実装して」「直して」「確認して」�
 それ以外は担当に渡す: コードの編集、検索(Grep、Glob、`git grep`、`git ls-files`、`gh search code` など)、テスト、集計、そのほかのシェルのコマンド。
 Claude Code の親では、範囲の外を hook が止め、理由に次の手を書く。別の書き方で通そうとしない。Codex の親では閲覧と検索を止める仕組みが無いので、自分で守る。
 シェルは 1 回に `meme-workflow`・`git`・`gh` だけを書く(`&&` や `|` でつないでよい)。場所は `git -C`、`gh -R` で指定する。長い文は引用符付きの heredoc で渡す(`git commit -F - <<'EOF'`、`gh pr create --body-file - <<'EOF'`)。変数、`$(…)`、ファイルへのリダイレクトは使えない。
+Codex の親は、下の「Codex の親のシェル」の書き方を使う。以下の例の heredoc と `git -C` も、その形に読み替える。
 ユーザに、`p`、担当の起動、コマンド、キー操作、「担当に任せて」の一言を求めない。
 担当は `meme-workflow worker start` で起動し、続きは同じ担当に `worker send` で頼む。調査と実装は、下の `--mode` で分ける。依頼には「あなたは担当。再委任禁止」と明記する。Claude では opus などを使い、fable と astra は使わない。
+
+### Codex の親のシェル
+
+承認なしで動くのは、決まった語で始まる単純なコマンドだけ。heredoc、リダイレクト、変数、`$(…)`、ループ、`git -C`、`gh -R` を含むと、そのたびにユーザの承認が要る。
+
+- 場所は、`git -C` でなく `exec_command` の `workdir` で指定する
+- 文は、改行を含めて引数に単一引用符で渡す: `worker start` / `worker send` / `session handoff` は `--prompt '依頼'`、`note write` と `context append` は `--text '本文'`(`--prompt-file -`、`--file -`、`--stdin` の代わり)、`git commit -m '件名' -m '本文'`、`gh pr create --title '題' --body '本文'`。文の中の `'` は `'"'"'` と書く
+- 許可が要る操作は、承認が出る書き方だけを使う。オプションを先に書く: `git push --force origin 名前`、`git push origin --delete 名前`、`git restore -- パス`、`git merge --ff-only 名前`。違う書き方は hook が断り、使う形を返す
 
 ### 許可が要る操作
 
@@ -32,11 +41,11 @@ Claude Code の親では、範囲の外を hook が止め、理由に次の手�
 Task の有無を問わず、新規・既存 PR とも次の順で進める。
 
 1. 担当が worktree で変更してテストし、報告する。
-2. 親が差分(`git -C worktree diff` など)と報告を Note と照らし、不足は同じ担当に差し戻す。
+2. 親が差分と報告を Note と照らし、不足は同じ担当に差し戻す。差分は `git -C worktree add -A` の後に `git -C worktree diff --cached` で読む(`git diff` だけでは、新しいファイルが出ない)。
 3. 親が commit・push・PR 作成を行い、Task があればリンクする。
 4. 担当に PR の URL・head SHA・取り込み先と許可範囲を渡し、本人が手元で試せる作業版の準備を頼む。無関係な設定や並行中の環境は変更させない。サーバーが要るものは本体の checkout で動かし、worktree では起動しない。準備できなければ理由を伝え、未確認のまま止める。
 5. 親は **試せる場所・開き方、版（PR の URL・head SHA）、確認箇所と操作、期待動作、担当の実測結果、未確認点** を短く示し、質問ツール（なければ会話）で「この作業版を試して、実際にどう動きましたか？」と尋ね、本人の結果を待つ。担当の検証やテスト成功で代えない。指摘は差し戻し、更新版で 4 からやり直す。
-6. 本人がその版で期待どおりの動作を確認した後だけ、merge に進む。`gh pr view URL --json url,state,headRefOid,headRefName,baseRefName` で、OPEN で、本人が確かめた版と取り込み先のままであることを確かめる。会話で **PR の完全な URL、head ブランチと完全な SHA、取り込み先、変更点、検証結果、未確認・残件** を示し、`gh pr merge URL --match-head-commit SHA` を PR ごとに実行する。確認画面での許可が承認になる。確認画面が出ない環境では「この PR のこの版をこの取り込み先にマージしてよいですか？」と尋ね、明示の承認を待ってから実行する。`--auto` や版を固定できない方法は使わない。断られたら止める。失敗や版の変更では固定を外さず、4 に戻る。本人がマージを禁じている場合はその範囲で止める。
+6. 本人がその版で期待どおりの動作を確認した後だけ、merge に進む。`gh pr view URL --json url,state,headRefOid,headRefName,baseRefName` で、OPEN で、本人が確かめた版と取り込み先のままであることを確かめる。会話で **PR の完全な URL、head ブランチと完全な SHA、取り込み先、変更点、検証結果、未確認・残件** を示し、`gh pr merge URL --match-head-commit SHA --merge` を PR ごとに実行する(方式が無いと失敗する。`--squash` か `--rebase` にするのは、依頼や Project の決まりがあるとき)。確認画面での許可が承認になる。確認画面が出ない環境では「この PR のこの版をこの取り込み先にマージしてよいですか？」と尋ね、明示の承認を待ってから実行する。`--auto` や版を固定できない方法は使わない。断られたら止める。失敗や版の変更では固定を外さず、4 に戻る。本人がマージを禁じている場合はその範囲で止める。
 7. 親が本体の checkout に取り込み(`git -C 本体 pull --ff-only`)、必要な反映・配布・検証を済ませ、Task を完了にする。
 
 ## Task と着手・PR・完了の順序
@@ -83,20 +92,17 @@ Task の閲覧と更新は親が自分で行う。操作の細部と確認結果
 
 担当が動いている間はターンを終えない。終えると、担当が終わっても次のユーザの発言まで気づけない。
 
-1. 待っている担当すべての DISPATCH_ID を並べ、次の1本を `exec_command`(`yield_time_ms` 1000)で始めて、背景の端末に残す。どれか1つが終わるか質問で止まると、その状態を出して終わる。1件ずつ順に待つと、先に終わったほかの担当に気づけない。
+1. 待っている担当すべての DISPATCH_ID を並べ、次の1本を `exec_command`(`yield_time_ms` 1000)で始めて、背景の端末に残す。どれか1つが終わるか質問で止まると、その状態を出して終わる。応答の `waiting` は、まだ結果を受け取っていない担当(同時に終わったものも入る)。
 
    ```sh
-   while :; do for d in DISPATCH_ID1 DISPATCH_ID2; do
-     r=$(meme-workflow worker wait "$d" --timeout 2 --json)
-     case $r in *'"timed_out": true'*) ;; *) printf '%s\n' "$r"; exit ;; esac
-   done; done
+   meme-workflow worker wait DISPATCH_ID1 DISPATCH_ID2 --timeout 86400 --json
    ```
 
-   `attempt to write a readonly database` で失敗したら、状態の保存先がサンドボックスの外にある。同じ1本を、サンドボックスの外で動かす承認(`sandbox_permissions` の `require_escalated`)を求めて始め直す。
+   `attempt to write a readonly database` で失敗したら、状態の保存先がサンドボックスの外にあり、承認なしで動かす rules が入っていない。同じ1本を、サンドボックスの外で動かす承認(`sandbox_permissions` の `require_escalated`)を求めて始め直す。
 
 2. その端末を `write_stdin`(`chars` は空、`yield_time_ms` 300000)で待つ。`exec` の JavaScript から呼ぶときは、1行目に `// @exec: {"yield_time_ms": 300000}` を付ける。まだ動いていれば、同じ長さで待ち直す。間隔を短くしない。
 3. 待っている間にユーザが話しかけたら、途中経過としてすぐ短く答え、同じターンのまま続けて `write_stdin` を呼んで待ちに戻る。答えだけを書いて終えるとターンが終わり、待ちが切れる。
-4. 出力の `state` が succeeded(完了)、waiting_input(質問)、failed(失敗)、cancelled(停止)、interrupted(中断)のどれでも、上の 4 に進む。まだ動いている担当があれば(差し戻しや回答でまた動いた担当を含む)、対応した後に残りの ID で 1 から待つ。ターンを終えるのは、全部が片付いてから。
+4. 出力の `state` が succeeded(完了)、waiting_input(質問)、failed(失敗)、cancelled(停止)、interrupted(中断)のどれでも、上の 4 に進む。まだ動いている担当があれば(差し戻しや回答でまた動いた担当を含む)、対応した後に残りの ID(`waiting`)で 1 から待つ。ターンを終えるのは、全部が片付いてから。
 
 ターンが途中で止まると、その後に終わった担当は、ユーザの次の発言と一緒に `[meme-workflow] 担当「題」が…` として1回だけ渡る(note-sync の hook を入れて信頼しているとき)。渡らなくても、次の発言のときに、任せた担当の `worker result` を先に読む。
 

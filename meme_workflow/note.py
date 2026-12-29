@@ -20,7 +20,7 @@ def register(groups):
     for action in ("write", "set"):
         p = actions.add_parser(action)
         if action == "write":
-            p.add_argument("--file", required=True, help="new body without the --- fields; - reads standard input")
+            workers.add_text(p, "--file", "--text", "new body without the --- fields")
         p.add_argument("--task", help="meme-gtd Task number; empty to clear")
         p.add_argument("--status", choices=[*data.STATUSES, ""])
         p.add_argument("--worktree", help="worktree name or path; empty to clear")
@@ -75,6 +75,15 @@ def body_of(text):
     return "", text
 
 
+def untouched(text):
+    """雛形のまま、誰も何も書いていない。項目か本文に1行でも足されていれば偽。"""
+    (head, body), (empty_head, empty_body) = body_of(text), body_of(data.NOTE_TEMPLATE)
+
+    def filled(part):
+        return [line.strip() for line in part.splitlines() if line.strip()]
+    return [line for line in filled(head) if not line.startswith("cwd:")] == filled(empty_head) and filled(body) == filled(empty_body)
+
+
 def handle(args):
     own = wake.caller()
     if args.action == "show":
@@ -92,7 +101,7 @@ def handle(args):
     if not own:
         raise Error("not_found", "Run this from the session that owns the note")
     changes = fields(args)
-    body = workers.read_body(args.file) if args.action == "write" else None
+    body = workers.read_body(args.file, args.text) if args.action == "write" else None
     if body is not None and body.lstrip().startswith("---"):
         raise ValueError("Pass the body only. Set the fields with --task, --status and --worktree")
     if body is None and not changes:
@@ -104,8 +113,7 @@ def handle(args):
             seen = state(own).read_text(encoding="utf-8").strip()
         except OSError:
             seen = ""
-        # 一度も渡していなくても、雛形のままなら失うものは無い
-        if digest != seen and any(line.strip() and not line.startswith("#") for line in body_of(before)[1].splitlines()):
+        if digest != seen and not untouched(before):        # 一度も渡していなくても、雛形のままなら失うものは無い
             raise Error("conflict", "The note changed after you last read it, probably by the user. Nothing was written. "
                         "Read it with `meme-workflow note show`, keep those edits, and write again")
         text = before if body is None else body_of(before)[0] + body.rstrip("\n") + "\n"

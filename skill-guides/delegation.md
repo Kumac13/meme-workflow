@@ -18,11 +18,11 @@ Task 付き edit の `worker start` と `worker send` では、その都度、�
 
 > PR【URL・head ブランチと完全な SHA・取り込み先】の作業版を、マージせず本人が手元で試せるようにしてください。許可範囲【…】だけで準備し、無関係な設定や並行中の環境を変更しないこと。サーバーが要るものは本体の checkout で動かし、worktree では起動しないこと。本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・版・具体的な確認箇所と操作・期待動作・実測結果・未確認点を返してください。準備できない場合は理由を返してください。
 
-準備できない、本人が試せない、結果が不明なら merge に進まない。動作確認の後に push されていれば、`--match-head-commit` を付けた merge を GitHub が拒否する。方式(`--merge` など)は依頼や Project の決まりに従って付ける。担当は merge しない(Claude Code の担当では `gh pr merge` を止めてある)。
+準備できない、本人が試せない、結果が不明なら merge に進まない。動作確認の後に push されていれば、`--match-head-commit` を付けた merge を GitHub が拒否する。方式は必ず付ける。`--merge` を使い、依頼や Project の決まりがあれば `--squash` か `--rebase` にする。担当は merge しない(Claude Code の担当では `gh pr merge` を止めてある)。
 
 ## 起動
 
-`worker start --context ID --cwd PATH --mode MODE --title 題 --prompt-file - --request-id KEY` の標準入力に依頼を渡す。PATH は Project 内の実パス。
+`worker start --context ID --cwd PATH --mode MODE --title 題 --prompt-file - --request-id KEY` の標準入力に依頼を渡す(Codex の親は `--prompt-file -` の代わりに `--prompt '依頼'`)。PATH は Project 内の実パス。
 題は、この回の作業を表す短い文(例: `再開に使う ID を調べる`)。一覧の行と知らせに出る。`worker send` でも、続きの作業に合わせて `--title` を付ける。無ければ依頼の最初の意味のある行から作る。
 
 | mode | できること | 使うとき |
@@ -49,7 +49,7 @@ worktree でサーバーを起動しない(確認用も、コマンドの直接�
 合わせ方は、push 前なら rebase、PR を出した後なら `git fetch origin` の後に `git merge origin/本体のブランチ`。push した後の rebase は強制 push が要るので、しない。
 
 1. 担当が worktree で本体のブランチに合わせ、衝突を直して、テスト全体を1回通し、結果を報告する。
-2. 親が報告と差分を Note と照らす。確かめ方は verification に従う。
+2. 親が報告と差分を Note と照らす。差分は `git -C worktree add -A` の後に `git -C worktree diff --cached` で読む(新しいファイルも出る)。確かめ方は verification に従う。
 3. ローカルだけで取り込む場合は親が本体で `git merge --ff-only 名前`(main に入るので、ユーザの許可が要る)。できなければ本体が進んでいるので、1 に戻る。PR の場合は「PR の手順」で取り込む。
 4. worktree は片付けない。使ったセッションが全部終わると、裏で自動で消える(担当の終了では消えない)。手で消さず、ユーザに知らせたり頼んだりしない。
    - 未コミット・未追跡の変更と `.env` などの無視ファイルは、保存してから消す。作り直せるもの(`.venv`、`node_modules`、キャッシュ)は保存しない。
@@ -75,7 +75,7 @@ meme-workflow は、親の入力欄や承認の画面に何も書き込まない
 
 ### Codex の親
 
-ユーザの操作なしにターンを始めないように、担当が終わっても Codex の親は起こさない。担当が動いている間はターンを終えず、skill の「Codex の親が待つとき」の手順で `worker wait` を背景の端末で動かして待つ。
+ユーザの操作なしにターンを始めないように、担当が終わっても Codex の親は起こさない。担当が動いている間はターンを終えず、skill の「Codex の親が待つとき」の手順で `worker wait ID1 ID2 …` を背景の端末で動かして待つ。どれか1つが終わると返る。
 ターンを終えた後に終わった分は、ユーザの次の発言のときに hook が1回だけ渡す。先に `worker wait` や `worker result` で読んだ分は渡さない。
 `worker wait` の `--timeout` に上限は無く、終わればすぐ返る。1回の `write_stdin` で待てるのは、空の入力で最大 300000 ミリ秒(Codex の既定)。`exec_command` の `yield_time_ms` は最大 30000 なので、長い待ちには使わない。
 
@@ -94,7 +94,7 @@ Claude の inspect・edit・task の担当は `report --file -` と `ask --file 
 「引き継ぎして」「別のセッションにやらせて」と言われたら、担当ではなく新しいセッションに渡す。担当は結果を親が受け取って返す作業、引き継ぎは以後ユーザが新しいセッションと直接話す作業。確認を取らず、指示文をユーザに貼らせない。
 対象は直前の話題から決める。1つの依頼につき1セッション。
 
-`session handoff --title 題 --prompt-file - --request-id KEY [--project NAME] [--cwd DIR] [--model MODEL]` の標準入力に指示文を渡す。省いた Project と場所は、呼んだセッションと同じ。モデルは Project の default_model。`--project` だけを変えても場所は変わらないので、別の Project に渡すときは `--cwd` も付ける。
+`session handoff --title 題 --prompt-file - --request-id KEY [--project NAME] [--cwd DIR] [--model MODEL]` の標準入力に指示文を渡す(Codex の親は `--prompt '指示文'`)。省いた Project と場所は、呼んだセッションと同じ。モデルは Project の default_model。`--project` だけを変えても場所は変わらないので、別の Project に渡すときは `--cwd` も付ける。
 
 指示文に書くこと:
 

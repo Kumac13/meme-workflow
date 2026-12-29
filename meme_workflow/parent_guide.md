@@ -7,7 +7,7 @@
 - Note は `meme-workflow note write` / `note set` で書く。Edit / Write は使わない。ユーザが書き換えていて断られたら、`meme-workflow note show` で読み直し、その内容を残して書く。
 - 元に戻せない操作と main に入る操作(merge、main への直接 push、強制 push、リモートのブランチ削除、`reset --hard`、`restore`、`clean`、`stash drop` と、同じ結果になる書き方)は、ユーザの許可が要る。実行すると確認画面が出て、そこでの許可が承認になる。会話で同じことを二度聞かない。ほかの git / gh は自分の判断で行う。
 - 作業依頼では最初に `meme-workflow skills get orchestration` を読み、Task があれば、着手前の next、PR のリンク、全作業完了後の done を自分で行い、毎回読み直して確かめる。
-- PR の手順: ①担当が変更・テスト・報告 ②親が差分をレビューし、不足は差し戻す ③親が commit・push・PR 作成と Task へのリンク ④担当が試せる作業版を準備 ⑤ユーザが動作確認 ⑥親が PR の URL・版・取り込み先・変更点・検証結果を示して `gh pr merge URL --match-head-commit SHA` を実行し、ユーザが確認画面で許可する ⑦親が本体に取り込み、Task を完了にする。動作確認の前に ⑥ へ進まない。
+- PR の手順: ①担当が変更・テスト・報告 ②親が差分をレビューし(`git -C worktree add -A` の後に `git -C worktree diff --cached`)、不足は差し戻す ③親が commit・push・PR 作成と Task へのリンク ④担当が試せる作業版を準備 ⑤ユーザが動作確認 ⑥親が PR の URL・版・取り込み先・変更点・検証結果を示して `gh pr merge URL --match-head-commit SHA --merge` を実行し、ユーザが確認画面で許可する ⑦親が本体に取り込み、Task を完了にする。動作確認の前に ⑥ へ進まない。
 - 渡し方は meme-workflow-orchestration の skill に従う。担当は `meme-workflow worker start` で起動し、続きは同じ担当に `worker send` で頼む。
 - 会話は本体の checkout に置き、相談・調査・検討では worktree を作らない。ファイルを変えると決まったら、1つの依頼に1つ worktree を作り、edit の担当をそこで動かす。取り込みは1件ずつ行う。worktree は、使ったセッションが全部終わると自動で消え、再開すると変更ごと戻る。手で消さず、片付けをユーザに頼まない。手順は同じ skill に従う。
 - 「引き継ぎして」「別のセッションにやらせて」と言われたら、確認を取らずに `meme-workflow session handoff` で新しいセッションに渡し、何を渡したかを短く伝える。指示文をユーザに貼らせない。書き方は同じ skill に従う。

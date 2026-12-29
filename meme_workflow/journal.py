@@ -42,7 +42,9 @@ def register(groups):
     append = contexts.add_parser("append")
     append.add_argument("id")
     append.add_argument("--kind", choices=KINDS, required=True)
-    append.add_argument("--stdin", action="store_true", required=True)
+    body = append.add_mutually_exclusive_group(required=True)
+    body.add_argument("--stdin", action="store_true")
+    body.add_argument("--text", help="the entry itself, instead of standard input")
     for key in ("source", "supersedes", "version", "speaker"):
         append.add_argument("--" + key)
     events = groups.add_parser("events")
@@ -102,7 +104,7 @@ def contexts(db, args):
     if args.action == "show":
         return overview(db, info)
 
-    body = sys.stdin.buffer.read().decode()
+    body = args.text if args.text is not None else sys.stdin.buffer.read().decode()
     if not body.strip():
         raise ValueError("Empty body")
     if args.supersedes is not None and not db.execute(

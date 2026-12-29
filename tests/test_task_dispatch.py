@@ -48,7 +48,7 @@ class TaskDispatch(unittest.TestCase):
         body.update(fields)
         with patch.object(sys, "stdin", Mock(buffer=io.BytesIO(json.dumps(body).encode()))):
             return journal.contexts(self.db, argparse.Namespace(
-                action="append", id=context, kind="verification", speaker=speaker, source=source, version=None,
+                action="append", text=None, id=context, kind="verification", speaker=speaker, source=source, version=None,
                 supersedes=supersedes))["entry_id"]
 
     def test_task_gate_and_resumed_prompt(self):
@@ -83,7 +83,7 @@ class TaskDispatch(unittest.TestCase):
         with self.assertRaisesRegex(store.Error, "source"):
             workers.reserve(self.db, parsed("other", entry), "work", "12345678")
         with patch.object(sys, "stdin", Mock(buffer=io.BytesIO("動いた".encode()))):         # 動作確認の記録は、照合を妨げない
-            journal.contexts(self.db, argparse.Namespace(action="append", id=self.task, kind="verification", speaker="parent",
+            journal.contexts(self.db, argparse.Namespace(action="append", text=None, id=self.task, kind="verification", speaker="parent",
                                                          source=None, version=None, supersedes=None))
         self.assertEqual(workers.reserve(self.db, parsed("own", entry), "work", "abcdef12")[0]["task"], 7)
 

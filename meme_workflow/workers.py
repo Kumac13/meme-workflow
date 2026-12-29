@@ -71,7 +71,7 @@ def register(subparsers):
                        help="Task number for a linked edit")
         p.add_argument("--task-report", metavar="ENTRY_ID",
                        help="fresh verification entry of next for --task-next")
-        p.add_argument("--prompt-file", required=True)
+        add_text(p, "--prompt-file", "--prompt", "instructions")
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
             p.add_argument("worker_id")
@@ -85,11 +85,21 @@ def register(subparsers):
         p.add_argument("--parent-session", help="session to tell about the result (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
-        p.add_argument("dispatch_id")
+        p.add_argument("dispatch_id", **(dict(nargs="+", help="with several IDs, returns when any of them ends") if action == "wait" else {}))
         if action == "wait":
             p.add_argument("--timeout", type=float, required=True)
         if action != "stop":
             p.add_argument("--parent-session")
+
+
+def add_text(parser, file_option, option, what):
+    """文を、ファイル(- は標準入力)か、引数そのもので受け取る。
+
+    Codex の rules は heredoc を含むコマンドに一致せず、毎回承認になる。引数で渡せば一致する。
+    """
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(file_option, help="%s; - reads standard input" % what)
+    group.add_argument(option, metavar="TEXT", help="%s, given directly" % what)
 
 
 def migrate(db):
@@ -224,12 +234,13 @@ def stop(db, dispatch):
         return public(attempt(db, dispatch))
 
 
-def read_body(path):
-    try:
-        raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
-        text = raw.decode("utf-8")
-    except (OSError, UnicodeError) as e:
-        raise Error("invalid", "Could not read UTF-8 input") from e
+def read_body(path, text=None):
+    if text is None:
+        try:
+            raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeError) as e:
+            raise Error("invalid", "Could not read UTF-8 input") from e
     if not text.strip():
         raise Error("invalid", "Empty input")
     return text
@@ -485,7 +496,7 @@ def handle(args):
         return report(db, args)
     if args.action in ("start", "send"):
         parent = wake.caller(args.parent_session)
-        row, new = reserve(db, args, read_body(args.prompt_file), parent)
+        row, new = reserve(db, args, read_body(args.prompt_file, args.prompt), parent)
         result = launch(db, row) if new else public(row)
         if result["state"] not in ACTIVE:
             received(db, attempt(db, row["id"]), parent)    # 起動の失敗などは、この応答で伝わる
@@ -504,14 +515,18 @@ def handle(args):
         until = time.monotonic() + args.timeout
         check = 0.0
         while True:
-            row = attempt(db, dispatch)
-            if row["state"] not in ACTIVE:
-                received(db, row, parent)
-                return dict(public(row), timed_out=False, **conflicts_for(db, parent))
+            rows = [attempt(db, one) for one in dict.fromkeys(dispatch)]
+            done = next((row for row in rows if row["state"] not in ACTIVE), None)
+            # まだ受け取っていない担当。続けて待つ相手。同時に終わったものも含める
+            others = {"waiting": [row["id"] for row in rows if row is not done]} if len(rows) > 1 else {}
+            if done:
+                received(db, done, parent)
+                return dict(public(done), timed_out=False, **others, **conflicts_for(db, parent))
             if time.monotonic() >= until:
-                return dict(public(row), timed_out=True)
+                return dict(public(rows[0]), timed_out=True, **others)
             if time.monotonic() >= check:
-                reconcile(db, row["project_id"])
+                for project in {row["project_id"] for row in rows}:
+                    reconcile(db, project)
                 check = time.monotonic() + 2
             time.sleep(min(0.1, max(0, until - time.monotonic())))
     reconcile(db)

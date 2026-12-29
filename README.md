@@ -48,7 +48,7 @@ meme-workflow skills install --agent both --codex-parent
 ```
 
 [Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、Codex フォルダか両ファイルのシンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。
-同時に、承認の規則 `$CODEX_HOME/rules/meme-workflow.rules` を置く([Codex の親の権限](#codex-の親の権限))。ほかの rules のファイルには触れない。このファイルを手で直していれば競合として止める。同名の skill が複数見えても CLI の同梱手順を読む。
+同時に、承認の規則 `$CODEX_HOME/rules/meme-workflow.rules` と、その抜けを塞ぐ hook `$CODEX_HOME/hooks/meme-workflow-guard.py` を置く。**hook は、[登録と信頼](#codex-の-hook-の登録)を自分で行うまで動かない。** ほかの rules と hook のファイルには触れない。この2つを手で直していれば競合として止める。同名の skill が複数見えても CLI の同梱手順を読む。
 
 導入後に始める新しいセッションで有効になる。管理画面の p・n、通常の CLI 起動、Desktop に共通。開いている会話には注入しない。そのまま続ける場合は親に「最初に `meme-workflow skills get orchestration --current-project` を読んで進めて」と伝える。登録外の場所や担当ではこのコマンドは空を返す。雑談や会話だけで答えられる質問では呼ばない。projects.json が壊れていればエラーで知らせる。登録済みの場所で空なら projects.json と作業ディレクトリ、コマンドが見つからなければ親から見える PATH を確認する。
 
@@ -116,7 +116,7 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 #### Claude Code の親の権限
 
-[parent_guard.py](meme_workflow/parent_guard.py) を `PreToolUse` の hook にした設定を、`--settings` で渡す(状態の保存先の `parent-settings-*.json`)。Claude Code 2.1.314 以降が要る。
+[parent_guard.py](meme_workflow/parent_guard.py) を `PreToolUse` の hook にした設定を、`--settings` で渡す(状態の保存先の `parent-settings-*.json`)。Claude Code 2.1.314 以降が要る。hook も、会話を開いた時点の写し(`parent-guard-*.py`)を指すので、本体の checkout を別のブランチに切り替えても、開いている親は止まらない。
 
 - 効くのは、meme-workflow が開いた会話だけ。担当と、手で起動した会話には効かない。手で起動した Project の中の会話には、仕組みが無いことを指示と一緒に伝える
 - 許可した操作は確認なしで通し、許可が要る操作は確認画面を出す。利用者の設定に `Bash(git *)` や `Bash(gh *)` の許可があっても出る
@@ -124,16 +124,20 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 - シェルは、つないだコマンドを1つずつ見る。引用符付きの heredoc(`<<'EOF'`)は通し、変数、`$(…)`、`cd`、ファイルへのリダイレクトなどは止める
 - ファイルの中身を読む git / gh(`git show REV:パス`、`git blame`、`gh api …/contents/…` など)は、ファイルを開くのと同じ条件で見る
 - 報告・差分・発言との照合は、会話記録と担当の報告から行い、パスの末尾の一部(`workers.py` だけなど)でも一致とみなす
-- merge は `gh pr merge PRの完全なURL --match-head-commit 完全なSHA` の形だけを受け付ける
+- 差分は、`git diff` や `gh pr diff` の出力。`git fetch` や `git add` のように、ファイルの中身を出さないものとつないでいてもよい
+- main にいるときは、まだ main に入っていないものを入れる `merge`、`pull`、`rebase`、`cherry-pick`、`reset` にも確認を出す。main の指す先を変える `checkout -B`、`switch -C`、`worktree add -B` なども同じ
+- 何も失わない `git restore --staged` と `git clean -n` は、確認なしで通す
+- merge は `gh pr merge PRの完全なURL --match-head-commit 完全なSHA --merge` の形だけを受け付ける(方式は `--squash` か `--rebase` でもよい)
 - 製品のサブエージェントには、許可が要る操作の確認だけをかける(担当を起動できない間の代わりに使うため)
 - Claude Code の自動メモリも Edit / Write で書くので、親では書けない
-- 完全な隔離ではない。`git diff` で空の版と比べて全体を読む、`meme-workflow server add … -- コマンド` で別のコマンドを動かす、同じ名前の別のファイルを開く、といった抜け道は残る
+- 完全な隔離ではない。`git diff` で空の版と比べたり `git log -p` で履歴をたどったりして全体を読む、`meme-workflow server add … -- コマンド` で別のコマンドを動かす、同じ名前の別のファイルを開く、といった抜け道は残る
 
 #### Codex の親の権限
 
 起動時に `--sandbox read-only --ask-for-approval on-request -c 'approvals_reviewer="user"'` を渡す。meme-gtd を `config.toml` に登録していれば、その道具は確認なしで通す。
 
-- ファイルの変更と、サンドボックスの外で動かすコマンド(commit、fetch、push、`gh` など)は、人が承認するまで動かない。`meme-workflow` だけは、下の規則で承認なしに動く
+- ファイルの変更と、サンドボックスの外で動かすコマンドは、人が承認するまで動かない。下の `allow` に一致するものだけが、承認なしに動く
+- 一致するのは、単純なコマンドだけ。heredoc、リダイレクト、変数、`git -C` などを含むと承認になる。親は、文を `--prompt` / `--text` の引数で渡し、場所を作業フォルダで指定する
 - 閲覧と検索を止める仕組みは Codex に無い。指示だけで守る
 - Desktop、手で起動した会話、共有のデーモンが持つ会話の再開には、起動時の引数が渡らないので効かない
 
@@ -141,25 +145,46 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 | 規則 | 対象 |
 |---|---|
-| `prompt`(承認を求める) | `gh pr merge` |
+| `prompt`(承認を求める) | `gh pr merge`、`git merge --ff-only`、`git push origin main`(`master`、`HEAD:main`、`HEAD:master`、`-u` 付きも) |
 | | `git push` と `git push origin` に続く `--force` / `-f` / `--force-with-lease` / `--delete` / `-d`。`git push` に続く `--mirror` / `--prune` / `--all` |
-| | `git push origin main`(`master`、`HEAD:main`、`HEAD:master`、`-u` / `--set-upstream` 付きも) |
-| | `git reset --hard`、`git restore`、`git clean`、`git stash drop`、`git stash clear`、`git checkout` に続く `--` / `.` / `-f` / `--force` |
+| | `git reset --hard`、`git restore --` / `.`、`git clean -f`、`git checkout --` / `.` / `-f`、`git stash drop` / `clear`、`git worktree remove --force` |
+| | `git update-ref`、`git reflog expire` / `delete`、`git gc --prune=now`、`gh repo sync` / `delete`、`gh release delete` など |
 | `allow`(サンドボックスの外で、承認なしに動かす) | `meme-workflow` |
+| | `git` の `add` / `commit` / `fetch` / `push` / `rebase` / `stash` / `status` / `diff` / `log` / `show`、`git worktree add` / `list`、`git pull --ff-only`、`git restore --staged` |
+| | `gh pr` の `create` / `edit` / `view` / `list` / `diff` / `checks` / `status` |
 
 - 普通の会話では、`prompt` は `config.toml` の `approvals_reviewer` の相手(人か自動審査)に回る。ほかの rules で許可していても、`prompt` が優先する
 - Codex の `edit` の担当は承認を求められない(`never`)ので、`prompt` に当たるコマンドは拒否される
-- 前方一致なので、書き方を変えたもの(`git -C . push -f`、`git push origin 名前 --force`、`gh api` での merge)には一致しない。別の rules で `git push` を許可していると、これらは承認なしで動く。許可していなければ、サンドボックスの外に出る承認になる
-- やめるときは、このファイルを消す
+- ほかの rules に `forbidden` があれば、そちらが優先する。`git push origin main` を `forbidden` にしていれば、承認も出ずに止まる
+
+##### Codex の hook の登録
+
+規則は前方一致なので、`git push origin 名前 --force` は `git push` の `allow` に一致し、承認なしで動く。hook は、許可が要る操作のうち承認が出ない書き方(`git push origin +名前`、`git -C . reset --hard`、`gh api` での merge など)を断り、承認が出る形を返す。`allow` に一致する `git rebase --exec` や `git diff --output` のように、サンドボックスの外で別のコマンドを動かしたりファイルを書いたりするものも断る。ほかのコマンドには何もしない。
+
+**規則だけを入れて hook を動かさないと、確認が抜ける。** 導入したら続けて登録する。
+
+1. `~/.codex/hooks.json` の `hooks` に足す(`PreToolUse` が既にあれば、その配列に足す)。
+
+   ```json
+   "PreToolUse": [
+     { "matcher": "Bash",
+       "hooks": [ { "type": "command", "command": "python3 -I ~/.codex/hooks/meme-workflow-guard.py --codex", "timeout": 10 } ] }
+   ]
+   ```
+
+2. 新しく開いた Codex の `/hooks`(Desktop では設定の Hooks)で確認して信頼する。
+3. `git push origin x --delete` を実行させ、`[meme-workflow] リモートのブランチの削除。…` と断られることを確かめる。
+
+meme-workflow を更新して `skills install` をやり直したとき、登録の行は変わらないので、信頼し直さなくてよい。やめるときは、登録を外してから2つのファイルを消す(ファイルだけを消すと、Codex のシェルのコマンドがすべて止まる)。
 
 ### PR の手順
 
 1. 担当が変更・テスト・報告
-2. 親が差分をレビューし、不足は差し戻す
+2. 親が差分をレビューし、不足は差し戻す。`git add -A` の後に `git diff --cached` で、新しいファイルも読む
 3. 親が commit・push・PR 作成と、Task へのリンク
 4. 担当が、試せる作業版を準備する。サーバーが要るものは本体の checkout で動かし、worktree では起動しない
 5. ユーザが動作確認。親は試せる場所・開き方、版、確認箇所と操作、期待動作、実測結果、未確認点を示して待つ。指摘は差し戻し、更新版で 4 からやり直す
-6. 親が PR の URL、版、取り込み先、変更点、検証結果、未確認点を示して `gh pr merge URL --match-head-commit SHA` を実行し、ユーザが確認画面で許可する。確認画面が出ない環境では、会話で明示の承認を待つ
+6. 親が PR の URL、版、取り込み先、変更点、検証結果、未確認点を示して `gh pr merge URL --match-head-commit SHA --merge` を実行し、ユーザが確認画面で許可する。確認画面が出ない環境では、会話で明示の承認を待つ
 7. 親が本体に取り込み、Task を完了にする
 
 衝突の修正は、commit と push まで担当が行う。担当は merge しない(Claude Code の担当では `gh pr merge` を止める)。ユーザが動作を確かめたかは親が守る手順で、CLI は判定しない。
@@ -306,10 +331,11 @@ Claude Code の親が閉じている間に終わった分は、管理画面か�
 | `project list` / `project show NAME` / `project current` | 設定を確認。親との明示的な対応、次に現在地の最長一致を使う |
 | `context list --project NAME` / `context show ID` | 話題を探し、直近の要点と未確認事項を読む。作成時に任意で `--task NUMBER` を指定できる |
 | `context history ID --after N --limit 20` | 要約後や省略範囲の原文を連番で追う |
-| `context append ID --kind KIND --stdin` | UTF-8 で追記。出所は `--source REF`、訂正は `--supersedes ENTRY_ID` |
+| `context append ID --kind KIND --stdin` | UTF-8 で追記。`--stdin` の代わりに `--text '本文'` でもよい。出所は `--source REF`、訂正は `--supersedes ENTRY_ID` |
 | `note show` / `note write --file -` / `note set` | 自分の [Note](#note) を読み書きする |
 | `session list --project NAME` / `session show ID` | 親・担当・従来のセッションを確認 |
-| `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める |
+| `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める。`--prompt '指示文'` でもよい |
+| `worker wait DISPATCH_ID… --timeout 秒` | 終わるか質問で止まるまで待つ。複数の ID を渡すと、どれか1つで返る。`waiting` は、まだ受け取っていない担当 |
 | `worker list --context ID` / `worker stop DISPATCH_ID` | 担当の確認と試行の停止要求。stopping 中はまだ終了していない |
 | `server add` / `list` / `start` / `stop` / `restart` / `logs` / `remove` / `autostart` | [server](#server) の登録と操作 |
 | `report --file -` / `ask --file -` | 実行中の担当から結果・質問を記録。書き込みできない場合は最終応答を使う |
@@ -902,7 +928,7 @@ cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
   EOF
   ```
 
-- 会話に最後に渡した後でユーザが書き換えていれば、CLI は上書きせず `conflict` で断る。担当からは書けない
+- 会話に最後に渡した後でユーザが1行でも書き換えていれば、CLI は上書きせず `conflict` で断る。担当からは書けない
 - Note に経緯は積まない。20〜30 行以内の、現在のスナップショットに保つ(hook が Claude と Codex にそう伝える)
 
 ### いまできていないこと
@@ -920,7 +946,7 @@ cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
 | Note の状態 | 動き |
 |---|---|
 | 無い | 発言の `cwd` が分かれば、雛形(`cwd:` 付き)を作り、パスと記入の指示(6 行)を渡す。`cwd` が分からなければ作成の指示を渡す(作られるまで毎回) |
-| 雛形のまま(本文に見出しと空行しか無い) | 記入の指示を渡す(記入されるまで毎回)。`e` や `m` が作った雛形でも同じ |
+| 雛形のまま(本文に、雛形の見出しと空行しか無い) | 記入の指示を渡す(記入されるまで毎回)。冒頭の項目だけをユーザが書いていれば、全文も1回渡す。`e` や `m` が作った雛形でも同じ |
 | 前回渡したときから変わっている | 全文を渡す(人間が `e` / `m` やエディタで、外から書き換えたとき) |
 | 変わっていない | 何も渡さない |
 

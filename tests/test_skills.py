@@ -128,6 +128,7 @@ class SkillsTests(unittest.TestCase):
         self.cli(*args, "--codex-parent", **env)
         self.assertEqual(target.stat().st_ino, ino)
         self.assertEqual(sorted(p.name for p in rules.parent.iterdir()), ["default.rules", "meme-workflow.rules"])
+        self.assertEqual([p.name for p in (home / "hooks").iterdir()], ["meme-workflow-guard.py"])      # 規則の抜けを塞ぐ
         self.assertEqual(other.read_text(), "personal")         # ほかの rules には触れない
         written = rules.read_bytes()
         rules.write_bytes(written + b"edited")

@@ -6,6 +6,8 @@
 
 登録 Project の親が自分で行うのは、`meme-workflow` の全コマンド、`git` と `gh`、meme-gtd の Task の操作、Note の記入(`meme-workflow note write` / `note set`。`apply_patch` は使わない)。コードの編集、検索(`rg`、`git grep`、`gh search code` など)、テスト、そのほかのコマンドは担当に渡す。ファイルを開いてよいのは、文書、引き継ぎ文、Note と、担当の報告・変更の差分・ユーザの発言に出てきたものだけ。閲覧と検索を止める仕組みは Codex に無いので、自分で守る。
 
-元に戻せない操作と main に入る操作(merge、main への直接 push、強制 push、リモートのブランチ削除、`reset --hard`、`restore`、`clean`、`stash drop` と、同じ結果になる書き方)は、ユーザの許可が要る。承認の画面での許可が承認になり、会話で同じことを二度聞かない。承認を人に求める画面が出ない環境では、会話で明示の承認を待ってから実行する。merge は、ユーザが作業版の動作を確かめる前に進めず、`gh pr merge URL --match-head-commit SHA` で版を固定する。
+シェルは、`meme-workflow`・`git`・`gh` で始まる単純なコマンドで書く。heredoc、リダイレクト、変数、`$(…)`、ループ、`git -C`、`gh -R` を含むと、そのたびに承認が要る。場所は `workdir` で指定し、長い文は単一引用符の引数で渡す(`--prompt '依頼'`、`--text '本文'`、`git commit -m`、`gh pr create --body`)。
+
+元に戻せない操作と main に入る操作(merge、main への直接 push、強制 push、リモートのブランチ削除、`reset --hard`、`restore`、`clean`、`stash drop` と、同じ結果になる書き方)は、ユーザの許可が要る。承認の画面での許可が承認になり、会話で同じことを二度聞かない。承認を人に求める画面が出ない環境では、会話で明示の承認を待ってから実行する。merge は、ユーザが作業版の動作を確かめる前に進めず、`gh pr merge URL --match-head-commit SHA --merge` で版を固定する。hook に断られたら、返された形で書き直す。
 
 worktree でサーバーを起動しない(確認用も、コマンドの直接実行も同じ)。サーバーを使う確認は本体の checkout で行う。

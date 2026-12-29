@@ -45,13 +45,13 @@ MAX_PARALLEL = 5
 # 失敗したときに、親が次に何をすればよいか
 HINTS = {
     "authentication": "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、projects.json の "
-                      "worker.command_prefix に同じものを書く作業を標準サブエージェントに渡す"
+                      "worker.command_prefix に同じものを書く作業を、製品のサブエージェントに渡す"
                       "(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
                       "その CLI のログインが切れている。直した後、新しい request-id で worker start する。",
     "limit": "利用上限に達している。回復を待つか、許された別の model / provider で新しく worker start する。",
     "resume_failed": "前の会話を再開できない。worker result で前の結果を読み、要点を添えて新しく worker start する。",
     "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor を見て、projects.json の worker.command_prefix は"
-                     "標準サブエージェントに確かめさせる。",
+                     "製品のサブエージェントに確かめさせる。Task の担当なら、meme-gtd の MCP の登録も確かめる。",
     "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
 }
 JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model,c.task
@@ -70,7 +70,7 @@ def register(subparsers):
         p.add_argument("--task-next", type=int, metavar="NUMBER",
                        help="Task number for a linked edit")
         p.add_argument("--task-report", metavar="ENTRY_ID",
-                       help="fresh task-child verification entry for --task-next")
+                       help="fresh task-worker verification entry for --task-next")
         p.add_argument("--prompt-file", required=True)
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
@@ -80,7 +80,8 @@ def register(subparsers):
             p.add_argument("--cwd", required=True)
             p.add_argument("--model")
             p.add_argument("--provider", choices=providers.ADAPTERS)
-            p.add_argument("--mode", choices=["read-only", "inspect", "edit"], default="read-only")
+            p.add_argument("--mode", choices=["read-only", "inspect", "edit", "task"], default="read-only",
+                           help="task: read and update meme-gtd Tasks, with no other MCP server")
         p.add_argument("--parent-session", help="session to tell about the result (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
@@ -95,7 +96,7 @@ def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
         # parents.provider が NULL の行は、前の版が書いた Claude Code の親。handoffs.thread が NULL の行は Claude Code
-        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title")),
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree")),
                                                   ("parents", ("provider",)), ("handoffs", ("thread",)))
                 for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
                 for c in columns if c not in have]
@@ -112,6 +113,13 @@ def received(db, row, parent):
     if parent and row["parent_session"] == parent and row["state"] in notice.WORDS:
         db.execute("""UPDATE dispatches SET notified='read' WHERE id=? AND state=? AND """ + notice.UNREAD,
                    (row["id"], row["state"]))
+
+
+def conflicts_for(db, parent):
+    """Codex の親が待っている間に見つかった衝突の知らせ。Claude Code の親には wake が送る。"""
+    from . import wake
+    found = notice.take_conflicts(db, parent) if parent and wake.is_codex(parent) else []
+    return {"conflicts": found} if found else {}
 
 
 def headline(title, prompt):
@@ -259,17 +267,9 @@ def check_directory(project, path):
 
 
 def check_editable(checkout):
-    """ファイルを変える担当は、git の本体の checkout では動かさない。git 管理外のフォルダは対象にしない。
-
-    リンク worktree の .git は、本体の側の置き場を指すファイルで、その置き場に commondir がある。
-    """
-    mark = Path(checkout) / ".git"
-    if not mark.exists():
+    """ファイルを変える担当は、git の本体の checkout では動かさない。git 管理外のフォルダは対象にしない。"""
+    if not (Path(checkout) / ".git").exists() or data.main_checkout(checkout):
         return
-    if mark.is_file():
-        folder = mark.read_text(encoding="utf-8", errors="replace").partition("gitdir:")[2].strip()
-        if folder and (Path(checkout) / folder / "commondir").is_file():
-            return
     here = shlex.quote(str(checkout))
     raise Error("invalid", "Edit workers do not run in the main checkout (%s). Create a worktree and pass it to --cwd: "
                 "git -C %s worktree add -b NAME .claude/worktrees/NAME" % (checkout, here))
@@ -299,14 +299,14 @@ def delegated():
 
 
 def check_task_report(db, context, task, entry_id):
-    """Check a recorded child readback, not live MCP state. Called under the reservation lock."""
+    """Check a recorded Task worker readback, not live MCP state. Called under the reservation lock."""
     reports = db.execute("""SELECT e.*, EXISTS(SELECT 1 FROM entries correction
                             WHERE correction.supersedes=e.id) AS corrected
-                            FROM entries e WHERE context_id=? AND speaker='task-child'
+                            FROM entries e WHERE context_id=? AND speaker IN ('task-worker','task-child')
                             ORDER BY seq DESC""", (context,))
     latest = next(reports, None)
     if not latest or latest["id"] != entry_id or latest["corrected"]:
-        raise Error("conflict", "Expected the latest task-child report in this context")
+        raise Error("conflict", "Expected the latest task-worker report in this context")
 
     def read(row):
         try:
@@ -321,7 +321,7 @@ def check_task_report(db, context, task, entry_id):
             or report.get("phase") != "start" or report.get("confirmed") is not True
             or report.get("before") not in ("inbox", "open", "next", "waiting", "scheduled", "someday")
             or report.get("after") != "next"):
-        raise Error("invalid", "Expected a child verification of next for this Task and context")
+        raise Error("invalid", "Expected a Task worker verification of next for this Task and context")
     for row in reports:
         previous = read(row)
         if (not row["corrected"] and previous.get("id") == task
@@ -330,7 +330,7 @@ def check_task_report(db, context, task, entry_id):
     if db.execute("""SELECT 1 FROM dispatches d JOIN workers w ON w.id=d.worker_id
                      WHERE d.context_id=? AND w.mode='edit' AND d.history_seq>=? LIMIT 1""",
                   (context, latest["seq"])).fetchone():
-        raise Error("conflict", "Have the child read next again before each edit")
+        raise Error("conflict", "Have the Task worker read next again before each edit")
 
 
 def reserve(db, args, prompt, parent_session=None):
@@ -377,7 +377,9 @@ def reserve(db, args, prompt, parent_session=None):
     if args.task_report is not None and args.task_next is None:
         raise Error("invalid", "--task-report requires --task-next")
     if mode == "edit" and task is not None and not args.task_report:
-        raise Error("invalid", "Have the Task child verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
+        raise Error("invalid", "Have the Task worker verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
+    from . import worktrees         # 消してある worktree なら、変更ごと戻してから使う
+    worktrees.bring_back(db, path)
     cwd, checkout = check_directory(project, path)
     if mode == "edit":
         check_editable(checkout)
@@ -402,10 +404,16 @@ def reserve(db, args, prompt, parent_session=None):
     if mode not in providers.ADAPTERS[name].REQUIRED:
         raise Error("unsupported", "%s does not support --mode %s. Choose from: %s" % (
             name, mode, ", ".join(providers.ADAPTERS[name].REQUIRED)))
+    if mode == "task" and not providers.ADAPTERS[name].task_server(cwd):
+        raise Error("unavailable", "Task workers need the meme-gtd MCP server registered in " + name)
     if mode not in info["modes"] or (worker_id and not info["resume"]):
         raise Error("unsupported", "CLI does not advertise required execution or permission flags")
     reconcile(db)
-    with db:
+    # 片付け(worktrees.remove)と互いに守る。予約を書くまで、この worktree のロックを持つ。DB はロックの後に使う
+    with worktrees.checkout_lock(checkout), db:
+        if not Path(cwd).is_dir():
+            raise Error("busy", "The worktree was removed while starting. Try again", True)
+        worktree = worktrees.identity(checkout)
         db.execute("BEGIN IMMEDIATE")
         previous = existing()
         if previous:
@@ -431,10 +439,10 @@ def reserve(db, args, prompt, parent_session=None):
             db.execute("UPDATE workers SET model=? WHERE id=? AND model IS NULL", (model, worker_id))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
-                      checkout,parent_session,title,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,'starting',
+                      checkout,parent_session,title,worktree,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting',
                       (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
                    (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
-                    headline(args.title, prompt), context))
+                    headline(args.title, prompt), worktree, context))
         store.emit(db, context, dispatch, "starting", "starting")
         return attempt(db, dispatch), True
 
@@ -504,7 +512,7 @@ def handle(args):
             row = attempt(db, dispatch)
             if row["state"] not in ACTIVE:
                 received(db, row, parent)
-                return dict(public(row), timed_out=False)
+                return dict(public(row), timed_out=False, **conflicts_for(db, parent))
             if time.monotonic() >= until:
                 return dict(public(row), timed_out=True)
             if time.monotonic() >= check:
@@ -516,4 +524,4 @@ def handle(args):
     received(db, row, parent)
     artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
     return dict(public(row), result=row["result"], question=row["question"],
-                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts])
+                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], **conflicts_for(db, parent))

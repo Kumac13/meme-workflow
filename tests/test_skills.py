@@ -180,9 +180,10 @@ class SkillsTests(unittest.TestCase):
         for env in ({}, dict(CODEX_SESSION_ID="same", CODEX_THREAD_ID="same")):
             guide = self.cli(*args, **env)
             self.assertEqual(guide, self.cli("get", "orchestration"))
-            self.assertLess(guide.index("update_task"), guide.index("worker start"))
+            self.assertLess(guide.index("update_task"), guide.index("## 担当に渡す"))
             self.assertIn("--reference task", guide)
             self.assertIn("--task-next N", guide)
+            self.assertIn("--mode task", guide)
         self.assertEqual(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"), "")
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())
@@ -209,6 +210,15 @@ class SkillsTests(unittest.TestCase):
                      "マージしてよいですか", "明示承認後", "直前")
             for first, second in zip(steps, steps[1:]):
                 self.assertLess(section.index(first), section.index(second))
+
+    def test_one_kind_of_worker(self):
+        root = Path(__file__).resolve().parents[1]
+        texts = [self.cli("get", name, "--full") for name in ("orchestration", "operations")]
+        texts += [(root / name).read_text() for name in ("README.md", "meme_workflow/parent_guide.md", "meme_workflow/codex_parent.md",
+                                                         "meme_workflow/runner.py", "meme_workflow/workers.py")]
+        for text in texts:
+            for word in ("標準の子", "標準サブエージェント", "Worker の権限"):
+                self.assertNotIn(word, text)
 
     def test_merge_target_example(self):
         guide = self.cli("get", "orchestration", "--reference", "delegation")
@@ -251,7 +261,7 @@ class SkillsTests(unittest.TestCase):
         self.assertIn("--task-report", json.loads(self.cli(*args))["data"])
 
     @unittest.skipUnless(shutil.which("node"), "requires node to exercise Codex functions.exec example")
-    def test_child_task_operations(self):
+    def test_task_worker_operations(self):
         guide = self.cli("get", "orchestration", "--reference", "task")
         logic = guide.split("```js\n")[1].split("```")[0]
         checks = Path(__file__).with_name("task_steps.js").read_text()

@@ -168,15 +168,16 @@ class SkillsTests(unittest.TestCase):
         for env in ({}, dict(CODEX_SESSION_ID="same", CODEX_THREAD_ID="same")):
             guide = self.cli(*args, **env)
             self.assertEqual(guide, self.cli("get", "orchestration"))
-            self.assertLess(guide.index("update_task"), guide.index("worker start"))
+            self.assertLess(guide.index("update_task"), guide.index("## 担当に渡す"))
             self.assertIn("--reference task", guide)
             self.assertIn("--task-next N", guide)
+            self.assertIn("--mode task", guide)
         self.assertEqual(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"), "")
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())
 
     @unittest.skipUnless(NODE, "requires node to exercise Codex functions.exec example")
-    def test_child_task_operations(self):
+    def test_task_worker_operations(self):
         guide = self.cli("get", "orchestration", "--reference", "task")
         logic = guide.split("```js\n")[1].split("```")[0]
         checks = Path(__file__).with_name("task_steps.js").read_text()

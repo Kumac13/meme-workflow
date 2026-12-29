@@ -42,7 +42,7 @@ class TaskDispatch(unittest.TestCase):
         parsed = self.parser.parse_args(["worker", *args, "--prompt-file", "-", "--request-id", key, *options])
         return workers.reserve(self.db, parsed, prompt)[0]
 
-    def report(self, context=None, source="agent-42", speaker="task-child", supersedes=None, **fields):
+    def report(self, context=None, source="agent-42", speaker="task-worker", supersedes=None, **fields):
         context = context or self.task
         body = dict(contextId=context, id=7, phase="start", before="open", after="next", confirmed=True)
         body.update(fields)
@@ -76,8 +76,9 @@ class TaskDispatch(unittest.TestCase):
 
     def test_instructions_by_mode(self):
         # 権限の確認を無効にする引数は使わない
-        for mode, tools in (("inspect", "Read,Glob,Grep,Bash"), ("edit", "Read,Glob,Grep,Edit,Write,Bash")):
+        for mode, tools, permission in (("inspect", "Read,Glob,Grep,Bash", "auto"), ("edit", "Read,Glob,Grep,Edit,Write,Bash", "auto"),
+                                        ("task", "Read,Glob,Grep,Bash", "dontAsk")):
             argv = providers.claude.command(mode, None, None)
             self.assertEqual(argv[argv.index("--tools") + 1], tools)
-            self.assertEqual(argv[argv.index("--permission-mode") + 1], "auto")
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], permission)
             self.assertFalse([a for a in argv if "skip-permissions" in a or "bypass" in a])

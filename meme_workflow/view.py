@@ -20,6 +20,7 @@ MODES = {
     "read-only": "調査(ファイルを読むだけ)",
     "inspect": "調査・検証(ファイルは変更しない)",
     "edit": "実装(ファイルを変更する)",
+    "task": "Task の確認・更新(meme-gtd だけを使う)",
 }
 STATES = {"succeeded": "完了", "waiting_input": "質問", "failed": "失敗", "cancelled": "停止", "interrupted": "停止"}
 # workers.HINTS に無い失敗の理由と、その次にすること

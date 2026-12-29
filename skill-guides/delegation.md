@@ -1,20 +1,20 @@
 # 担当に渡す
 
 親が自分で答えるのは、会話・Note・担当の報告にある情報だけで答えられること。ファイルを開くかコマンドを動かす確認は、小さくても担当に渡す。親が実行してよいコマンドは skill の冒頭にある。
-1回で終わる短い独立作業は標準サブエージェント、後で同じ担当に続きを頼む作業は Worker を選ぶ。両方に同じ作業を出さない。ユーザに依頼票、工程の選択、コマンドやキー操作、子 Task の作成や巡回を求めない。
+短い作業も長い作業も担当に渡す。続きは同じ担当に頼み、同じ作業を二人に出さない。ユーザに依頼票、工程の選択、コマンドやキー操作、子 Task の作成や巡回を求めない。
 
-依頼には「何を知ると判断が変わるか、なぜ必要か、対象版・範囲と資料、許された変更、いったん止まる条件」を書く。実装では試行錯誤を担当に任せ、親は報告を読む。Worker は孫 Worker を作れない。
+依頼には「何を知ると判断が変わるか、なぜ必要か、対象版・範囲と資料、許された変更、いったん止まる条件」を書く。実装では試行錯誤を担当に任せ、親は報告を読む。担当は別の担当を起動できない。
 
 テストの流し方(inspect と edit のみ)と、報告に入れる証拠は、自動で前置きされる。依頼には、その作業に固有の証拠だけを書き足す。内容は verification にある。
 
 ## Task を伴うとき
 
-親は orchestration の「Task と着手・PR・完了の順序」を先に行う。親が管理する番号、目的、完了条件、PR と今回の段階を、`meme-workflow skills get orchestration --reference task` の手順とともに MCP が使える標準の子一人に渡す。Claude Worker は MCP 禁止、Codex read-only はユーザ設定を読まない。Worker の制限は変えない。
-Task 付き edit の `worker start` と `worker send` では、その都度子が再読した next の報告を親が話題に記録し、`--task-next NUMBER --task-report ENTRY_ID` を指定する。記録方法は orchestration の手順 4 に従う。Worker には話題の番号と分担が自動で付く。PR の URL を受け取った時点で外部リンクを子に委任し、再照合後に下の「PR マージ前の確認」に進む。merge 後に必要な反映などの委任と検証も済ませてから、対象 PR 全件の一覧を Task 担当に渡し、全件の merge とリンクを確認して done を再読するよう頼む。完了後に edit を続けない。
+親は orchestration の「Task と着手・PR・完了の順序」を先に行う。親が管理する番号、目的、完了条件、PR と今回の段階を、`meme-workflow skills get orchestration --reference task` の手順とともに Task の担当一人に渡す。Task の担当は `--mode task` で起動する。この担当が使える MCP は meme-gtd だけで、Task の削除はできない。ほかの mode の担当に Task の操作を頼まない。
+Task 付き edit の `worker start` と `worker send` では、その都度 Task の担当が再読した next の報告を親が話題に記録し、`--task-next NUMBER --task-report ENTRY_ID` を指定する。記録方法は orchestration の手順 4 に従う。実装の担当には話題の番号と分担が自動で付く。PR の URL を受け取った時点で外部リンクを Task の担当に頼み、再照合後に下の「PR マージ前の確認」に進む。merge 後に必要な反映などの委任と検証も済ませてから、対象 PR 全件の一覧を Task 担当に渡し、全件の merge とリンクを確認して done を再読するよう頼む。完了後に edit を続けない。
 
 ## PR マージ前の確認
 
-Task の有無を問わず、PR 作成の担当にはマージせず報告させる。新規・既存 PR の特定と必要な外部リンク確認後、標準の子または Worker に次のように準備を頼む。
+Task の有無を問わず、PR 作成の担当にはマージせず報告させる。新規・既存 PR の特定と必要な外部リンク確認後、担当に次のように準備を頼む。
 
 > PR【URL・head ブランチと完全な SHA・取り込み先】の作業版を、マージせず本人が手元で試せるようにしてください。許可範囲【…】だけで準備し、無関係な設定や並行中の環境を変更しないこと。サーバーが要るものは本体の checkout で動かし、worktree では起動しないこと。本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・版・具体的な確認箇所と操作・期待動作・実測結果・未確認点を返してください。準備できない場合は理由を返してください。
 
@@ -24,7 +24,7 @@ Task の有無を問わず、PR 作成の担当にはマージせず報告させ
 
 本人の明示承認後だけ、親は別の依頼として「本人の動作確認結果【版・回答】。マージ承認の回答【…】。承認された PR【URL】の【head ブランチ・SHA】を【取り込み先リポジトリ・base ブランチ】にマージしてください。直前に現状と照合し、マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず、不明・変更時と同じく停止して親に返してください」と渡す。再開時も両方の回答を対象と照合し、変更時は作業版の準備からやり直す。
 
-子が直前に照合する例。checked は本人が動作を確認し指摘が残っていない対象、approved はその後に本人が明示承認した対象（各段階が済むまで None）、requested は今回の依頼対象、current は子が `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state` 等で取得した現状。完全な URL に取り込み先リポジトリも含む。取得失敗や False ならマージしない。
+担当が直前に照合する例。checked は本人が動作を確認し指摘が残っていない対象、approved はその後に本人が明示承認した対象（各段階が済むまで None）、requested は今回の依頼対象、current は担当が `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state` 等で取得した現状。完全な URL に取り込み先リポジトリも含む。取得失敗や False ならマージしない。
 
 ```python
 def matches_approval(checked, approved, requested, current):
@@ -49,10 +49,11 @@ True のときだけ、`gh pr merge URL --match-head-commit 承認済みSHA` を
 | read-only(既定) | ファイルを読む | コードや資料を読むだけの調査 |
 | inspect | 読む、Bash(git、テスト) | 履歴や実行結果が要る調査・検証。Claude のみ |
 | edit | 読む、Bash、ファイルの変更 | 実装。worktree で動かす。git の本体の checkout では起動せず、同じ checkout で並行して動かせない |
+| task | meme-gtd の Task の確認・更新・作成、ファイルを読む、`gh pr view` | Task の操作。使う製品に meme-gtd の MCP が登録されていないと起動しない |
 
 inspect と edit の Bash は Claude Code の auto mode が1つずつ判定し、危険なものは拒否する。Codex は inspect に対応しない(unsupported)。
 Codex Desktop では親の製品が CLI に伝わらない。worker.provider の設定が無ければ --provider codex を渡す。製品をまたいでモデル名を流用しない。
-作業は fable や astra にさせない(Worker は起動を拒否する)。Claude の担当は、指定が無ければ opus で動く。標準サブエージェントにも opus などを指定する。
+作業は fable や astra にさせない(起動を拒否する)。Claude の担当は、指定が無ければ opus で動く。
 応答が途切れたら、同じ内容・同じ KEY でもう一度実行すると同じ試行が返る。worker_id は担当、dispatch_id は1回の試行を指す。
 
 ## worktree と取り込み
@@ -101,12 +102,12 @@ meme-workflow は、親の入力欄や承認の画面に何も書き込まない
 ### 止める・うまくいかないとき
 
 止めるときは `worker stop DISPATCH_ID`。unknown は成功扱いにせず、doctor で確かめ、実際のファイルは inspect の担当に確かめてもらう。失敗の hint が変更の確認を求めるときも同じ。
-authentication の失敗では、応答の hint に従い、認証の設定の修正を標準サブエージェントに渡す。
+authentication の失敗では、応答の hint に従い、認証の設定の修正を製品のサブエージェントに渡す。
 
 ## 担当が返すもの
 
 担当には、担当であること、依頼だけを行うこと、道具の使い分け(Claude のみ)、テストの流し方(inspect と edit のみ)、質問と報告の返し方、報告に入れる証拠が自動で前置きされる。
-Bash を使える担当は `report --file -` と `ask --file -`、ほかは最終応答の `{"result":"結論","artifacts":[{"ref":"相対パス","version":"対象版"}]}` か `{"question":"問い"}` で返す。
+Claude の inspect・edit・task の担当は `report --file -` と `ask --file -`、ほかは最終応答の `{"result":"結論","artifacts":[{"ref":"相対パス","version":"対象版"}]}` か `{"question":"問い"}` で返す。
 
 ## 引き継ぎ
 

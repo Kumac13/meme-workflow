@@ -25,10 +25,18 @@ if "--version" in sys.argv:
 if "--help" in sys.argv:
     if sys.argv[1] == "exec":
         print("  resume  Resume a previous session by id")
-        print("--model --json --sandbox read-only workspace-write --config --ignore-user-config --ignore-rules")
+        print("--model --json --sandbox read-only workspace-write --config --ignore-user-config --ignore-rules --enable --disable")
     else:
-        print("--print --output-format stream-json --verbose --permission-mode --model --tools --strict-mcp-config --disallowedTools --restricted dontAsk --allowedTools --resume (choices: \"acceptEdits\", \"auto\")")
+        print("--print --output-format stream-json --verbose --permission-mode --model --tools --strict-mcp-config --mcp-config --disallowedTools --restricted dontAsk --allowedTools --resume (choices: \"acceptEdits\", \"auto\")")
     exit()
+if "mcp" in sys.argv:                           # codex mcp list / get
+    servers = json.loads(Path.home().joinpath("codex-mcp.json").read_text()) if Path.home().joinpath("codex-mcp.json").exists() else []
+    if "list" in sys.argv:
+        print(json.dumps(servers))
+        exit()
+    found = [s for s in servers if s["name"] in sys.argv]
+    print(json.dumps(found[0]) if found else "")
+    exit(not found)
 sent = sys.stdin.read()
 prompt = sent.split("\n# 依頼\n\n", 1)[1]
 home = Path.home()

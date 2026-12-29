@@ -1,4 +1,4 @@
-// Run the actual child guide against a private, in-memory MCP fixture.
+// Run the actual Task worker guide against a private, in-memory MCP fixture.
 const assert = require("node:assert/strict")
 const contextId = "topic", id = 7, url = "https://github.com/demo/project/pull/42"
 const other = "https://github.com/demo/other/pull/42"

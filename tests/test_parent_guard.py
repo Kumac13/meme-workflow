@@ -189,6 +189,43 @@ class Guard(Original):
             self.say(meta("cli"), told(text))
             self.assertIn("----------", self.codex(newest, transcript_path=str(self.transcript)))       # 版が変わったら、出し直し
 
+    def test_codex_merges_without_an_explanation_when_the_user_says_so(self):
+        """ユーザが指示したら説明を求めない。親から求めるときは、必ず求める。"""
+        def user(text):
+            return dict(type="response_item", payload=dict(type="message", role="user", content=[dict(type="input_text", text=text)]))
+
+        def ran(number):
+            return dict(type="response_item", payload=dict(type="function_call", name="exec_command", arguments=json.dumps(
+                {"cmd": MERGE.replace("/pull/1", "/pull/%d" % number)})))
+        meta, agents = dict(type="session_meta", payload=dict(source="vscode")), user("# AGENTS.md instructions for /x\n\nマージして")
+
+        def free(*rows, command=MERGE):
+            self.say(meta, agents, *rows)
+            return self.codex(command, transcript_path=str(self.transcript)) is None
+        self.github(number=None)                # 指示があれば、GitHub に聞けなくても、本文が空でも進む
+        self.branch("main")
+        for text in ("マージして", "マージしろって言ってんだよ。\nもう出すな、その余計な情報。", "アージしろって言ってるその説明を出すなと、絶対に出すなと言っている。", "OK、マージで。よろしく\nマージお願いします",
+                     "PR #1 をマージして", "#1 マージしといて", "さっさとマージ", "マージしてくれない？", "mergeして", "please merge it", "動いた。マージしていいよ", "Task #2322 をマージして"):
+            with self.subTest(text):
+                self.assertTrue(free(user(text)))
+        self.assertTrue(free(user("マージして"), command="git fetch && " + MERGE))
+        self.assertTrue(free(user("mainにpushして"), command="git push origin main"))
+        self.assertTrue(free(user("マージしろ"), ran(1), user("説明を出すな"), ran(1)))              # 言い直しても、続きの発言でも効く
+        self.assertTrue(free(user("全部マージして"), ran(2), ran(1)))
+        self.assertIn("--match-head-commit", self.codex("gh pr merge 1"))
+        self.github()
+        for text in ("動いた", "直して PR を作って", "マージしていい?", "マージしていいか確認して", "マージするとどうなる？", "マージしないで", "まだマージするな", "マージは待って", "もうマージした？",
+                     "マージしてない", "さっさとマージしてくれなくなっている", "PR #2 をマージして", "「マージして」と書いて", "マージしろって言ったときは説明するな", "<environment_context>マージして</environment_context>",
+                     "トリアージして", "merge conflict を直して", "don't merge"):
+            with self.subTest(text):
+                self.assertFalse(free(user(text)))
+        self.assertFalse(free())
+        self.assertFalse(free(user("マージして"), user("やっぱりマージしないで")))
+        self.assertFalse(free(user("マージして"), ran(2), user("次を直して"), ran(1)))              # 前の PR への指示を使い回さない
+        self.assertFalse(free(user("マージして"), ran(2), ran(1)))
+        self.say(dict(meta, payload=dict(source="exec")), user("マージして"))
+        self.assertTrue(self.codex(MERGE, transcript_path=str(self.transcript)))
+
     def test_text_that_only_mentions_a_command_is_not_run(self):
         commands = ["rg 'git reset --hard' README.md", 'grep -rn "git push --force" .', "echo 'git push origin main'",
                     "git commit -m \"$(cat <<'EOF'\ngit push --force\nEOF\n)\""]
@@ -201,7 +238,7 @@ class Guard(Original):
         return parent_guard.judge_codex(dict(more, tool_name="Bash", cwd=str(self.root), tool_input={"command": command}), parent_guard.rules_of(RULES))
 
     def test_codex_is_refused_only_where_no_approval_would_appear(self):
-        """元に戻せない操作では、rules が承認を出す書き方には触れず、すり抜ける書き方だけを断る。main に入る操作は、説明が会話に無いので断る。"""
+        """元に戻せない操作では、rules が承認を出す書き方には触れず、すり抜ける書き方だけを断る。main に入る操作は、指示も説明も会話に無いので断る。"""
         approved = ["git push --force origin x", "git push origin --delete x", "git reset --hard", "git stash drop",
                     "git checkout -- x", "git restore -- x", "git clean -fd", "git merge --ff-only x"]
         forms = [form for _, forms in parent_guard._FORMS for form in forms]            # 断るときに案内する形

@@ -119,16 +119,20 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 [parent_guard.py](meme_workflow/parent_guard.py) を `PreToolUse` の hook にした設定を、`--settings` で渡す(状態の保存先の `parent-settings-*.json`)。Claude Code 2.1.314 以降が要る。hook も、会話を開いた時点の写し(`parent-guard-*.py`)を指すので、本体の checkout を別のブランチに切り替えても、開いている親は止まらない。
 
 - 効くのは、meme-workflow が開いた会話だけ。担当と、手で起動した会話には効かない。手で起動した Project の中の会話には、仕組みが無いことを指示と一緒に伝える
-- 許可した操作は確認なしで通し、許可が要る操作は確認画面を出す。利用者の設定に `Bash(git *)` や `Bash(gh *)` の許可があっても出る
+- 許可した操作は確認なしで通し、元に戻せない操作は、対象・消えるもの・戻し方を書いた確認画面を出す。利用者の設定に `Bash(git *)` や `Bash(gh *)` の許可があっても出る
+- **main に入る操作は、説明付きの確認画面を出す。説明を作れなければ、確認画面を出さずに止める。** 説明は、何をどこに入れるか、何が変わるか、許可・拒否するとどうなるか、変更の量と戻し方、版と URL の順
+- PR の「何が変わるか」は、本文の変更を述べた節(「何を変えたか」など)から取り、無ければ本文の先頭から取る。長ければ切り、切ったと書く。人が書いた文には、行の頭に `>` を付ける。手元の git では、新しく入るコミットの件名を出す
+- 本文に変更の説明が無い、PR の情報を GitHub から取れない、OPEN でない、版が違う、のどれかなら止め、次にすることを返す
+- 版や中身を示せない書き方(`gh api` での merge、`git push --all`、`git pull origin 名前:main`、ほかのコマンドとつないだもの)も止め、使う形を返す
 - 止めたときは、次に何をすればよいかを理由に書く。hook が動かなければ、その操作は止まる
 - シェルは、つないだコマンドを1つずつ見る。引用符付きの heredoc(`<<'EOF'`)は通し、変数、`$(…)`、`cd`、ファイルへのリダイレクトなどは止める
 - ファイルの中身を読む git / gh(`git show REV:パス`、`git blame`、`gh api …/contents/…` など)は、ファイルを開くのと同じ条件で見る
 - 報告・差分・発言との照合は、会話記録と担当の報告から行い、パスの末尾の一部(`workers.py` だけなど)でも一致とみなす
 - 差分は、`git diff` や `gh pr diff` の出力。`git fetch` や `git add` のように、ファイルの中身を出さないものとつないでいてもよい
-- main にいるときは、まだ main に入っていないものを入れる `merge`、`pull`、`rebase`、`cherry-pick`、`reset` にも確認を出す。main の指す先を変える `checkout -B`、`switch -C`、`worktree add -B` なども同じ
+- main にいるときは、まだ main に入っていないものを入れる `merge`、`pull`、`rebase`、`cherry-pick`、`reset` も、main に入る操作として扱う。main の指す先を変える `checkout -B`、`switch -C`、`worktree add -B` なども同じ。origin の main を取り込むだけの `git pull --ff-only` は確認なしで通す
 - 何も失わない `git restore --staged` と `git clean -n` は、確認なしで通す
 - merge は `gh pr merge PRの完全なURL --match-head-commit 完全なSHA --merge` の形だけを受け付ける(方式は `--squash` か `--rebase` でもよい)
-- 製品のサブエージェントには、許可が要る操作の確認だけをかける(担当を起動できない間の代わりに使うため)
+- 製品のサブエージェントには、許可が要る操作の、同じ説明付きの確認だけをかける(担当を起動できない間の代わりに使うため)
 - Claude Code の自動メモリも Edit / Write で書くので、親では書けない
 - 完全な隔離ではない。`git diff` で空の版と比べたり `git log -p` で履歴をたどったりして全体を読む、`meme-workflow server add … -- コマンド` で別のコマンドを動かす、同じ名前の別のファイルを開く、といった抜け道は残る
 
@@ -159,8 +163,10 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 ##### Codex の hook の登録
 
-規則は前方一致なので、`git push origin 名前 --force` は `git push` の `allow` に一致し、承認なしで動く。hook は、許可が要る操作のうち承認が出ない書き方(`git push origin +名前`、`git -C . reset --hard`、`gh api` での merge など)を断り、承認が出る形を返す。`allow` に一致する `git rebase --exec` や `git diff --output` のように、サンドボックスの外で別のコマンドを動かしたりファイルを書いたりするものも断る。ほかのコマンドには何もしない。
+規則は前方一致なので、`git push origin 名前 --force` は `git push` の `allow` に一致し、承認なしで動く。hook は、元に戻せない操作のうち承認が出ない書き方(`git push origin +名前`、`git -C . reset --hard` など)を断り、承認が出る形を返す。`allow` に一致する `git rebase --exec` や `git diff --output` のように、サンドボックスの外で別のコマンドを動かしたりファイルを書いたりするものも断る。ほかのコマンドには何もしない。
 
+- Codex の承認画面には、hook の文を出せない。そこで、main に入る操作(`gh pr merge`、手元の main への `git merge --ff-only`、`git push origin main` など)は、hook が作った説明が、親の1つの発言として会話に全文出ていなければ断り、出す文を返す。出ていれば `prompt` の承認に進める。普通の会話でも同じ
+- 説明には版が入るので、版が変わると出し直しになる。`codex exec` とサブエージェントの会話は、発言がユーザの画面に出ないので断る
 - 場所は、`cd`、`pushd`、サブシェル、`bash -c`、`env -C` まで追う。移動先を決められないとき(`cd "$D"`、`cd -` など)は、main に入りうる `push`、`merge`、`rebase` などだけを断り、作業フォルダ(`workdir`)で指定する形を案内する
 - 変数を含む `git checkout "$b"` と、コメントやラベルを消す `gh api -X DELETE` は断らず、ふだんの承認に任せる。`DELETE` で断るのは、ref、ブランチ、リポジトリごとの削除だけ
 
@@ -191,10 +197,10 @@ meme-workflow を更新して `skills install` をやり直したとき、登録
 3. 親が commit・push・PR 作成と、Task へのリンク
 4. 担当が、試せる作業版を準備する。サーバーが要るものは本体の checkout で動かし、worktree では起動しない
 5. ユーザが動作確認。親は試せる場所・開き方、版、確認箇所と操作、期待動作、実測結果、未確認点を示して待つ。指摘は差し戻し、更新版で 4 からやり直す
-6. 親が PR の URL、版、取り込み先、変更点、検証結果、未確認点を示して `gh pr merge URL --match-head-commit SHA --merge` を実行し、ユーザが確認画面で許可する。確認画面が出ない環境では、会話で明示の承認を待つ
+6. 親が、どの PR を・どこに・何が変わるか・確認済みと未確認を会話で説明してから `gh pr merge URL --match-head-commit SHA --merge` を実行し、ユーザが説明付きの確認画面で許可する。別の質問は挟まない。拒否されたら止め、同じ承認を求め直さない
 7. 親が本体に取り込み、Task を完了にする
 
-衝突の修正は、commit と push まで担当が行う。担当は merge しない(Claude Code の担当では `gh pr merge` を止める)。ユーザが動作を確かめたかは親が守る手順で、CLI は判定しない。
+衝突の修正は、commit と push まで担当が行う。担当は merge しない(Claude Code の担当では `gh pr merge` を止める)。ユーザが動作を確かめたかは親が守る手順で、CLI は判定しない。動作確認のために、ユーザに承認を押させる操作はしない。
 
 ### Task を指定した作業
 

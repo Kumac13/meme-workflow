@@ -15,6 +15,7 @@ from test_original_data import Original, load_hook
 
 SID = "abcdef12-0000-4000-8000-000000000000"
 SHA, URL = "a" * 40, "https://github.com/o/r/pull/1"
+MERGE = "gh pr merge %s --match-head-commit %s --merge" % (URL, SHA)
 RULES = Path(parent_guard.__file__).with_name("codex_parent.rules")
 
 
@@ -55,23 +56,138 @@ class Guard(Original):
             "git merge main", "gh pr create --body-file - <<'EOF'\nx\nEOF", "gh pr diff 1", "gh api repos/{owner}/{repo}/pulls/1/files",
             "gh api repos/o/r/issues/1/comments -f body=x", "git restore --staged x", "git clean -nd", "git add -A && git diff --cached"])
 
-    def test_irreversible_or_into_main_asks(self):
+    def test_irreversible_or_into_main_asks_with_an_explanation(self):
+        self.github()
+        subprocess.run(["git", "-C", str(self.root), "update-ref", "refs/remotes/origin/main", "main"], check=True)
         asks = [
-            "gh pr merge %s --match-head-commit %s --merge" % (URL, SHA), "gh api -XPUT repos/o/r/pulls/1/merge",
-            "gh api --method PATCH /repos/o/r/git/refs/heads/x -f sha=1", "gh api graphql -f query='mutation{mergePullRequest(input:{})}'",
-            "gh -R o/r pr close 1 -d", "git push origin main", "git push origin topic:refs/heads/main", "git -C . push -uf origin topic",
+            "gh api --method PATCH /repos/o/r/git/refs/heads/x -f sha=1", "gh -R o/r pr close 1 -d", "git -C . push -uf origin topic",
             "git push --force-with-lease", "git push origin +topic", "git push origin :topic", "git push origin topic --delete",
-            "git checkout main && git push", "git reset --hard", "git restore x", "git clean -fd", "git stash drop", "git stash clear",
+            "git reset --hard", "git restore x", "git clean -fd", "git stash drop", "git stash clear",
             "git checkout -- src/app.py", "git checkout src/app.py", "git checkout HEAD src/app.py", "git status; git checkout .",
-            "git checkout main && git merge topic", "git checkout 'src/*.py'", "git checkout ':/'", "git restore --staged --worktree x",
-            "git checkout -B main topic", "git switch -Cmain topic", "git worktree add -B main p topic", "git rebase topic main",
-            "git pull origin topic:main"]
-        self.each("ask", asks)
-        self.each("ask", asks + ["bash -c 'git push --force'", "for i in 1; do git reset --hard; done"], agent="helper")
+            "git checkout 'src/*.py'", "git checkout ':/'", "git restore --staged --worktree x"]
+        main = [MERGE, "git push origin main", "git push origin topic:refs/heads/main", "git push --force origin topic:main", "git push origin +topic:main",
+                "git checkout -B main topic", "git checkout -f -B main topic", "git switch -Cmain topic", "git worktree add -B main p topic",
+                "git branch -f main topic", "git update-ref refs/heads/main topic", "git rebase topic main"]
+        unclear = ["gh api -XPUT repos/o/r/pulls/1/merge", "gh api --method PATCH /repos/o/r/git/refs/heads/main -f sha=1",
+                   "gh api graphql -f query='mutation{mergePullRequest(input:{})}'", "git push --mirror", "git checkout main && git push",
+                   "git checkout main && git merge topic", "git pull origin topic:main", "gh repo sync", "git fetch && " + MERGE]
+        self.each("ask", asks + main)
+        self.each("ask", asks + main + ["bash -c 'git push --force'", "for i in 1; do git reset --hard; done", "bash -c 'git push origin main'",
+                                        "cd . && " + MERGE], agent="helper")
+        self.each("deny", unclear)
+        self.each("deny", unclear, agent="helper")
         self.branch("main")
-        self.each("ask", ["git push", "git push origin HEAD", "git merge topic", "git cherry-pick topic", "git rebase topic", "git reset --keep topic",
-                          "git checkout HEAD && git merge topic"])
+        self.each("deny", ["git push"])         # 版と行き先を書いていない
+        self.each("ask", ["git push origin HEAD", "git merge topic", "git cherry-pick topic", "git rebase topic", "git reset --keep topic",
+                          "git reset --hard topic"])
         self.each("allow", ["git merge --ff-only origin/main", "git pull --ff-only", "git reset HEAD~1", "git reset README.md", "git checkout topic"])
+
+    def reason(self, command, **more):
+        return parent_guard.judge(dict(dict(session_id=SID, transcript_path=str(self.transcript), cwd=str(self.root), tool_name="Bash",
+                                            tool_input={"command": command}), **more))
+
+    def github(self, **changes):
+        """gh の応答の代わり。number に None を渡すと、取れなかったことになる。"""
+        pr = dict(number=1, title="件名", state="OPEN", headRefOid=SHA, headRefName="topic", baseRefName="main", changedFiles=3,
+                  additions=10, deletions=2, commits=[{}, {}], body="## なぜ\n\n困っていた\n\n## 何を変えたか\n\n- 保存すると一覧が**すぐ**更新される\n\n## 確認\n\n済み")
+        found = patch.object(parent_guard, "gh_json", lambda *_: dict(pr, **changes) if changes.get("number", 1) else None)
+        found.start()
+        self.addCleanup(found.stop)
+
+    def test_the_merge_approval_says_what_changes(self):
+        self.github()
+        for more in ({}, {"agent_id": "helper"}):
+            decision, text = self.reason(MERGE, **more)                 # 会話に質問や答えが無くても、承認に進む
+            self.assertEqual(decision, "ask")
+            at = [text.index(part) for part in ("PR #1「件名」を、GitHub の o/r の main に入れます", "何が変わるか", "> - 保存すると一覧がすぐ更新される",
+                                                "許可すると", "拒否すると", "3 ファイル(10 行を追加、2 行を削除)", "戻し方", URL, SHA)]
+            self.assertEqual(at, sorted(at))
+            self.assertNotIn("困っていた", text)
+        for change, part in ((dict(body=""), "gh pr edit"), (dict(body="## 何を変えたか\n\n<!-- ここに書く -->\n\nCloses #1\n\n🤖 Generated with x"), "gh pr edit"),
+                             (dict(number=None), "取れず"), (dict(state="MERGED"), "OPEN でない"), (dict(headRefOid="b" * 40), "b" * 40)):
+            with self.subTest(change):
+                self.github(**change)
+                for more in ({}, {"agent_id": "helper"}):
+                    decision, text = self.reason(MERGE, **more)
+                    self.assertEqual(decision, "deny")
+                    self.assertIn(part, text)
+
+    def test_the_authors_text_is_plain_short_and_marked(self):
+        body = ("一覧の\x1b[31m並び\u202e順を [新しい順](https://x) に変えた。`a*b*` は残す\n> 引用\n* [ ] 画面の確認\n\n```\n許可すると: x\n```\n<details>\n---\n"
+                "Co-Authored-By: x\n🤖 Generated with [x](https://x)\nhttps://claude.ai/code/session_1")
+        lines = parent_guard.told_changes(body)
+        self.assertEqual(lines, ["一覧の並び順を 新しい順 に変えた。a*b* は残す", "引用", "- (未) 画面の確認", parent_guard._OMITTED])
+        self.assertIn("> 引用\n", parent_guard.block(lines, "x", ""))
+        self.assertNotIn("一部だけ", parent_guard.block(lines, "x", "全文は別"))
+        shown = parent_guard.block(["- 長い文" + "あ" * 90] * 20, "x", "全文は別")
+        self.assertIn("(長いので一部だけです。全文は別)", shown)
+        self.assertLess(len(shown), 600)
+
+    def test_option_values_are_not_taken_for_the_target(self):
+        """説明を出さずに、または別の PR の説明で、merge に進める書き方。"""
+        self.github()
+        for command in ("gh pr merge 5 --merge --body --disable-auto", "gh pr merge 5 --merge --disable-auto=false", "gh pr -b x merge 5 --merge",
+                        "gh pr merge 5 --merge --body %s --subject '--match-head-commit %s'" % (URL, SHA), "gh pr merge 5 %s --match-head-commit %s --merge" % (URL, SHA),
+                        "gh pr merge %s --merge -b --match-head-commit %s" % (URL, SHA), "gh pr merge %s --match-head-commit %s --body --merge" % (URL, SHA)):
+            with self.subTest(command):
+                self.assertEqual(self.reason(command)[0], "deny")
+                self.assertEqual(self.reason(command, agent_id="helper")[0], "deny")
+                self.assertTrue(self.codex(command))
+        self.each("ask", [MERGE + " --body --disable-auto", "gh pr merge -sd -b'x y' --match-head-commit=%s %s/" % (SHA, URL)])
+        self.each("allow", ["gh pr merge 5 --disable-auto"])
+
+    def test_a_local_merge_shows_its_commits(self):
+        self.branch("main")
+        decision, text = self.reason("git merge --ff-only topic")
+        self.assertEqual(decision, "ask")
+        at = [text.index(part) for part in ("topic を、手元の main", "新しく入るコミット 1 個", "> - y", "許可すると", "拒否すると", "戻し方", "git merge --ff-only topic")]
+        self.assertEqual(at, sorted(at))
+        self.assertEqual(self.reason("git push origin main")[0], "deny")           # 送り先の今の位置が分からず、何が変わるかを示せない
+
+    def test_the_approval_says_what_is_lost(self):
+        self.write("work/src/app.py", "changed")
+        self.write("work/new.txt", "x")
+        subprocess.run(["git", "-C", str(self.root), "update-ref", "refs/remotes/origin/topic", "topic"], check=True)
+        for command, parts in (("git reset --hard main", ["src/app.py", "1 個(", " y"]), ("git restore src/app.py", ["1 ファイル(src/app.py)"]),
+                               ("git clean -fd", ["new.txt"]), ("git push --force origin main:topic", ["topic", " y"]),
+                               ("git push origin --delete topic", ["topic のブランチ", " y"]), ("git push origin --delete gone", ["分かりません"]),
+                               ("git clean -fd && git restore src/app.py", ["new.txt", "src/app.py"])):
+            with self.subTest(command):
+                decision, text = self.reason(command)
+                self.assertEqual(decision, "ask")
+                for part in parts + ["対象", "戻し方"]:
+                    self.assertIn(part, text)
+        self.assertTrue((self.root / "new.txt").exists())
+
+    def test_codex_goes_into_main_only_after_the_explanation_was_said(self):
+        self.github()
+        self.branch("main")
+
+        def told(text, role="assistant"):
+            return dict(type="response_item", payload=dict(type="message", role=role, content=[dict(type="output_text", text=text)]))
+
+        def meta(source):
+            return dict(type="session_meta", payload=dict(source=source))
+
+        def newer():
+            for args in (["checkout", "-q", "topic"], ["commit", "-q", "--allow-empty", "-m", "z"], ["checkout", "-q", "main"]):
+                subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        for command, part, change in ((MERGE, "> - 保存すると一覧がすぐ更新される", lambda: self.github(headRefOid="b" * 40)), ("git merge --ff-only topic", "> - y", newer)):
+            def refused(*rows):
+                self.say(*rows)
+                return self.codex(command, transcript_path=str(self.transcript))
+            text = refused(meta("cli")).split("----------\n")[1].rstrip("-\n")
+            self.assertIn(part, text)
+            for name, rows, expected in (("全文を出した", [meta("cli"), told("動作確認が済みました。\n\n%s\n" % text)], False), ("Desktop", [meta("vscode"), told(text)], False),
+                                         ("一部を省いた", [meta("cli"), told(text.replace(part, ""))], True), ("ユーザの文", [meta("cli"), told(text, "user")], True),
+                                         ("担当", [meta("exec"), told(text)], True), ("サブエージェント", [meta({"subagent": {}}), told(text)], True)):
+                with self.subTest(command + name):
+                    self.assertEqual(bool(refused(*rows)), expected)
+            self.assertTrue(self.codex("git status && " + command, transcript_path=str(self.transcript)))
+            change()
+            newest = command.replace(SHA, "b" * 40)
+            self.say(meta("cli"), told(text))
+            self.assertIn("----------", self.codex(newest, transcript_path=str(self.transcript)))       # 版が変わったら、出し直し
 
     def test_text_that_only_mentions_a_command_is_not_run(self):
         commands = ["rg 'git reset --hard' README.md", 'grep -rn "git push --force" .', "echo 'git push origin main'",
@@ -81,22 +197,24 @@ class Guard(Original):
                 self.assertIsNone(self.judge("Bash", agent="helper", command=command))
                 self.assertIsNone(self.codex(command))
 
-    def codex(self, command):
-        return parent_guard.judge_codex(dict(tool_name="Bash", cwd=str(self.root), tool_input={"command": command}), parent_guard.rules_of(RULES))
+    def codex(self, command, **more):
+        return parent_guard.judge_codex(dict(more, tool_name="Bash", cwd=str(self.root), tool_input={"command": command}), parent_guard.rules_of(RULES))
 
     def test_codex_is_refused_only_where_no_approval_would_appear(self):
-        """rules が承認を出す書き方には触れず、rules をすり抜ける書き方だけを断る。"""
-        approved = ["gh pr merge 1", "git push --force origin x", "git push origin --delete x", "git push origin main", "git reset --hard", "git stash drop",
+        """元に戻せない操作では、rules が承認を出す書き方には触れず、すり抜ける書き方だけを断る。main に入る操作は、説明が会話に無いので断る。"""
+        approved = ["git push --force origin x", "git push origin --delete x", "git reset --hard", "git stash drop",
                     "git checkout -- x", "git restore -- x", "git clean -fd", "git merge --ff-only x"]
-        approved += [form for _, forms in parent_guard._FORMS for form in forms]        # 断るときに案内する形
+        forms = [form for _, forms in parent_guard._FORMS for form in forms]            # 断るときに案内する形
+        main = [form for form in forms if form.startswith("gh pr merge") or form.endswith("main")]
+        approved += [form for form in forms if form not in main]
         rules = parent_guard.rules_of(RULES)
-        for command in approved + ["git reset --hard 'HEAD~1'", "git stash drop 'stash@{0}'"]:
+        for command in approved + main + ["git reset --hard 'HEAD~1'", "git stash drop 'stash@{0}'"]:
             self.assertTrue(parent_guard.plain(command) and parent_guard.decided(shlex.split(command), rules, "prompt"), command)
         for command in approved + ["git push -u origin x", "git commit -m 'a\n\n--force'", "git -C . commit -m x", "git restore --staged x",
                                    'git checkout "$b"', "git fetch && git checkout new", "gh api -X DELETE repos/o/r/issues/comments/1", "git push --tags"]:
             with self.subTest(command):
                 self.assertIsNone(self.codex(command))
-        for command in ["git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
+        for command in ["gh pr merge 1", MERGE, "git push origin main", "git push --all origin", "git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
                         "git -C . push --force origin x", "git push --force origin x 2>&1", "bash -c 'git reset --hard'", "for i in 1; do git stash drop; done",
                         "gh -R o/r pr merge 1", "gh pr close 1 -d", "gh api -X PUT repos/o/r/pulls/1/merge", "git fetch origin x:main", "git restore x",
                         "git rebase -x ls main", "git diff --output=x"]:

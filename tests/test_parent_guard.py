@@ -159,35 +159,18 @@ class Guard(Original):
                     self.assertIn(part, text)
         self.assertTrue((self.root / "new.txt").exists())
 
-    def test_codex_goes_into_main_only_after_the_explanation_was_said(self):
-        self.github()
+    def test_codex_goes_straight_to_the_approval_for_main(self):
+        """会話に説明が無くても、PR の本文が空でも、GitHub に聞けなくても、止めずに rules の承認に進む。"""
+        self.github(number=None)
         self.branch("main")
-
-        def told(text, role="assistant"):
-            return dict(type="response_item", payload=dict(type="message", role=role, content=[dict(type="output_text", text=text)]))
-
-        def meta(source):
-            return dict(type="session_meta", payload=dict(source=source))
-
-        def newer():
-            for args in (["checkout", "-q", "topic"], ["commit", "-q", "--allow-empty", "-m", "z"], ["checkout", "-q", "main"]):
-                subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
-        for command, part, change in ((MERGE, "> - 保存すると一覧がすぐ更新される", lambda: self.github(headRefOid="b" * 40)), ("git merge --ff-only topic", "> - y", newer)):
-            def refused(*rows):
-                self.say(*rows)
-                return self.codex(command, transcript_path=str(self.transcript))
-            text = refused(meta("cli")).split("----------\n")[1].rstrip("-\n")
-            self.assertIn(part, text)
-            for name, rows, expected in (("全文を出した", [meta("cli"), told("動作確認が済みました。\n\n%s\n" % text)], False), ("Desktop", [meta("vscode"), told(text)], False),
-                                         ("一部を省いた", [meta("cli"), told(text.replace(part, ""))], True), ("ユーザの文", [meta("cli"), told(text, "user")], True),
-                                         ("担当", [meta("exec"), told(text)], True), ("サブエージェント", [meta({"subagent": {}}), told(text)], True)):
-                with self.subTest(command + name):
-                    self.assertEqual(bool(refused(*rows)), expected)
-            self.assertTrue(self.codex("git status && " + command, transcript_path=str(self.transcript)))
-            change()
-            newest = command.replace(SHA, "b" * 40)
-            self.say(meta("cli"), told(text))
-            self.assertIn("----------", self.codex(newest, transcript_path=str(self.transcript)))       # 版が変わったら、出し直し
+        for command in (MERGE, MERGE.replace("--merge", "--squash"), "git fetch && " + MERGE, "git merge --ff-only topic", "git push origin main",
+                        "git push --all origin"):
+            with self.subTest(command):
+                self.assertIsNone(self.codex(command))
+                self.assertTrue(parent_guard.decided(shlex.split(command.split("&& ")[-1]), parent_guard.rules_of(RULES), "prompt"))
+        for command in ("gh pr merge 1", "gh pr merge %s --merge" % URL, MERGE + " --auto"):
+            with self.subTest(command):
+                self.assertIn("--match-head-commit", self.codex(command))
 
     def test_text_that_only_mentions_a_command_is_not_run(self):
         commands = ["rg 'git reset --hard' README.md", 'grep -rn "git push --force" .', "echo 'git push origin main'",
@@ -201,7 +184,7 @@ class Guard(Original):
         return parent_guard.judge_codex(dict(more, tool_name="Bash", cwd=str(self.root), tool_input={"command": command}), parent_guard.rules_of(RULES))
 
     def test_codex_is_refused_only_where_no_approval_would_appear(self):
-        """元に戻せない操作では、rules が承認を出す書き方には触れず、すり抜ける書き方だけを断る。main に入る操作は、説明が会話に無いので断る。"""
+        """元に戻せない操作では、rules が承認を出す書き方には触れず、すり抜ける書き方だけを断る。"""
         approved = ["git push --force origin x", "git push origin --delete x", "git reset --hard", "git stash drop",
                     "git checkout -- x", "git restore -- x", "git clean -fd", "git merge --ff-only x"]
         forms = [form for _, forms in parent_guard._FORMS for form in forms]            # 断るときに案内する形
@@ -214,7 +197,7 @@ class Guard(Original):
                                    'git checkout "$b"', "git fetch && git checkout new", "gh api -X DELETE repos/o/r/issues/comments/1", "git push --tags"]:
             with self.subTest(command):
                 self.assertIsNone(self.codex(command))
-        for command in ["gh pr merge 1", MERGE, "git push origin main", "git push --all origin", "git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
+        for command in ["gh pr merge 1", "git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",
                         "git -C . push --force origin x", "git push --force origin x 2>&1", "bash -c 'git reset --hard'", "for i in 1; do git stash drop; done",
                         "gh -R o/r pr merge 1", "gh pr close 1 -d", "gh api -X PUT repos/o/r/pulls/1/merge", "git fetch origin x:main", "git restore x",
                         "git rebase -x ls main", "git diff --output=x"]:

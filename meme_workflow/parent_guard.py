@@ -1465,7 +1465,7 @@ def judge(payload):
 # この hook は、許可が要る操作のうち、rules が承認を出さない書き方を断り、出す書き方を案内する。
 # Codex の hook は ask を受け付けず、返すとそのまま実行される。必ず deny を使う。
 #
-# 承認の画面には hook の文を出せないので、main に入る操作は、説明が会話に出ていなければ承認に進めない(unexplained)。
+# main に入る操作も、rules の承認にそのまま進める。説明を会話に出させるために止めない。見るのは、gh pr merge の対象と版が決まっているかだけ。
 
 RULES = Path(__file__).resolve().parent.parent / "rules" / "meme-workflow.rules"      # skills install が、2つを並べて置く
 # (理由に含まれる語, 案内する形)。どれも、そのまま打てば rules の prompt に一致する(試験で全部を確かめる)
@@ -1479,42 +1479,6 @@ _FORMS = ((PR_MERGE, ["gh pr merge URL --match-head-commit SHA --merge"]), (API_
           ("worktree", ["git worktree remove --force パス"]), ("main のブランチの削除", ["git update-ref -d refs/heads/ブランチ"]),
           ("書き換え", ["git update-ref refs/heads/ブランチ コミット"]), ("記録", ["git reflog expire --all", "git reflog delete 'HEAD@{番号}'", "git gc --prune=now"]),
           ("gh repo sync", ["gh repo sync リポジトリ --branch ブランチ"]))
-LEAD = "この後に、実行してよいかを選ぶ承認画面が出ます。その画面には説明が出ないので、先にここに書きます。\n\n"
-SAY = """main に入る操作の説明が、まだ会話に出ていないので、実行していない。Codex の承認画面には説明を出せないので、先に会話で読めるようにする。
-次の2本の線の間の文を、一字も変えず、省かず、自分の発言として会話に出す。続けて、同じコマンドだけを実行する。ほかの質問は挟まない。拒否されたら、やり直さずに止める。
-----------
-%s
-----------"""
-UNSEEN = "この会話(codex exec かサブエージェント)の発言は、ユーザの画面に出ないので、main に入る操作の説明を示せない。実行せず、親に報告する。"
-
-
-def unexplained(payload, text):
-    """main に入る操作を止める理由。親が text を全部、1つの発言として会話に出していれば None。空白と改行の違いは見ない。"""
-    want = "".join(text.split())
-    for wait in (0, 1):                         # 会話の記録は少し遅れて書かれる
-        time.sleep(wait)
-        said_it = False
-        try:
-            with open(str(payload.get("transcript_path") or ""), "rb") as f:
-                for raw in f:
-                    if b'"session_meta"' not in raw and b'"assistant"' not in raw:
-                        continue
-                    try:
-                        row = json.loads(raw)
-                    except ValueError:
-                        continue
-                    p = row.get("payload") if isinstance(row, dict) and isinstance(row.get("payload"), dict) else {}
-                    if row.get("type") == "session_meta" and p.get("source") not in ("cli", "vscode"):
-                        return UNSEEN
-                    said_it = said_it or (row.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "assistant"
-                                          and want in "".join(flat(p.get("content")).split()))
-        except OSError:
-            pass
-        if said_it:
-            return None
-    return SAY % text
-
-
 QUOTES ="HEAD~1 や stash@{0} のように ~ ^ { } を含む値は、'HEAD~1' と引用符で囲む。"
 
 
@@ -1700,7 +1664,6 @@ def judge_codex(payload, rules):
     if payload.get("tool_name") != "Bash" or not isinstance(text, str):
         return None
     place, readable = Walk(str(payload.get("cwd") or os.getcwd()), "CDPATH" in text), plain(text)
-    alone = sum(step not in ("(", ")") and bool(step[0].words) for step in steps(text, False)) == 1
     for words, stdin, bare_form in walk(text, place):
         matched = readable and bare_form
         prompts = matched and decided(words, rules, "prompt")
@@ -1715,13 +1678,11 @@ def judge_codex(payload, rules):
                 continue
             if not prompts:
                 return "%s。%s" % (reason, advice(words, place, reason, rules))
-            if enters(reason):
+            if reason == PR_MERGE:
                 try:
-                    problem = unexplained(payload, LEAD + entry_text(words, place, reason)) if alone else ALONE % reason
+                    merge_target(words[1:])
                 except Denied as e:
-                    problem = str(e)
-                if problem:
-                    return problem
+                    return str(e)
         place.moved = {**moved, **after}
         if matched and words[0] == "git" and decided(words, rules, "allow"):
             _, sub, args, _ = git_parts(words, place)

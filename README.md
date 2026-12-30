@@ -165,7 +165,9 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 規則は前方一致なので、`git push origin 名前 --force` は `git push` の `allow` に一致し、承認なしで動く。hook は、元に戻せない操作のうち承認が出ない書き方(`git push origin +名前`、`git -C . reset --hard` など)を断り、承認が出る形を返す。`allow` に一致する `git rebase --exec` や `git diff --output` のように、サンドボックスの外で別のコマンドを動かしたりファイルを書いたりするものも断る。ほかのコマンドには何もしない。
 
-- main に入る操作(`gh pr merge`、手元の main への `git merge --ff-only`、`git push origin main` など)も、`prompt` の承認にそのまま進める。hook は説明を求めない。`gh pr merge` だけは、PR の完全な URL、`--match-head-commit`、方式がそろっていなければ断り、使う形を返す
+- Codex の承認画面には、hook の文を出せない。そこで、親から main に入る操作(`gh pr merge`、手元の main への `git merge --ff-only`、`git push origin main` など)の承認を求めるときは、hook が作った説明が、親の1つの発言として会話に全文出ていなければ断り、出す文を返す。出ていれば `prompt` の承認に進める。普通の会話でも同じ
+- **ユーザが「マージして」のように指示していれば、説明を求めずに `prompt` の承認に進める。** 指示は会話の記録から読む。番号(`PR #22`)があればその PR だけ、無ければ指示の後に最初に実行しようとした PR だけに効き、次の PR には使い回さない。「全部」などがあれば、その発言への対応の間は複数に効く。「まだマージしないで」で取り消される。「マージしていい?」のような質問は指示とみなさない
+- 説明には版が入るので、版が変わると出し直しになる。`codex exec` とサブエージェントの会話は、発言がユーザの画面に出ないので断る
 - 場所は、`cd`、`pushd`、サブシェル、`bash -c`、`env -C` まで追う。移動先を決められないとき(`cd "$D"`、`cd -` など)は、main に入りうる `push`、`merge`、`rebase` などだけを断り、作業フォルダ(`workdir`)で指定する形を案内する
 - 変数を含む `git checkout "$b"` と、コメントやラベルを消す `gh api -X DELETE` は断らず、ふだんの承認に任せる。`DELETE` で断るのは、ref、ブランチ、リポジトリごとの削除だけ
 

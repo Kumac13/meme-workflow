@@ -1465,7 +1465,8 @@ def judge(payload):
 # この hook は、許可が要る操作のうち、rules が承認を出さない書き方を断り、出す書き方を案内する。
 # Codex の hook は ask を受け付けず、返すとそのまま実行される。必ず deny を使う。
 #
-# main に入る操作も、rules の承認にそのまま進める。説明を会話に出させるために止めない。見るのは、gh pr merge の対象と版が決まっているかだけ。
+# 承認の画面には hook の文を出せない。main に入る操作を親から求めるときは、説明が会話に出ていなければ承認に進めない。
+# ユーザが merge を指示したときは、説明を求めずに承認に進める(unexplained)。
 
 RULES = Path(__file__).resolve().parent.parent / "rules" / "meme-workflow.rules"      # skills install が、2つを並べて置く
 # (理由に含まれる語, 案内する形)。どれも、そのまま打てば rules の prompt に一致する(試験で全部を確かめる)
@@ -1479,6 +1480,109 @@ _FORMS = ((PR_MERGE, ["gh pr merge URL --match-head-commit SHA --merge"]), (API_
           ("worktree", ["git worktree remove --force パス"]), ("main のブランチの削除", ["git update-ref -d refs/heads/ブランチ"]),
           ("書き換え", ["git update-ref refs/heads/ブランチ コミット"]), ("記録", ["git reflog expire --all", "git reflog delete 'HEAD@{番号}'", "git gc --prune=now"]),
           ("gh repo sync", ["gh repo sync リポジトリ --branch ブランチ"]))
+LEAD = "この後に、実行してよいかを選ぶ承認画面が出ます。その画面には説明が出ないので、先にここに書きます。\n\n"
+SAY = """ユーザが merge を指示していないのに、main に入る操作の説明が会話に出ていないので、実行していない。Codex の承認画面には説明を出せないので、先に会話で読めるようにする。
+次の2本の線の間の文を、一字も変えず、省かず、自分の発言として会話に出す。続けて、同じコマンドだけを実行する。ほかの質問は挟まない。拒否されたら、やり直さずに止める。
+----------
+%s
+----------"""
+UNSEEN = "この会話(codex exec かサブエージェント)の発言は、ユーザの画面に出ないので、main に入る操作の説明を示せない。実行せず、親に報告する。"
+
+
+# ユーザの発言の1つの文から、main に入れる指示と、止める指示を読む。どちらとも言えない文(質問、報告、仮定)は、前の指示を変えない。
+# 指示を読み落としても、説明が1回出るだけで済む。指示でないものを指示と読むと、説明なしで承認を求めてしまうので、迷う形は入れない
+_ENTER = r"(?:(?:マ|ま|(?<!リ)ア)ー[ジじ]|merge|(?:main|master)\s*(?:に|へ)\s*(?:push|プッシュ|反映))\s*[をもはで]?\s*"
+_STOP = re.compile(_ENTER + r"(?:し(?:ないで|ないこと|ないよう|ちゃ|ては|なくて|てほしくない|て欲しくない)|す(?:るな(?!ら)|んな)|待|まって|まだ|やめ|止め|禁止|不要|後で|あとで|だめ|ダメ|駄目)"
+                   r"|(?:don'?t|do not|never|not)\s+merge", re.I)
+_GO = re.compile(_ENTER + r"(?:しろ|しとけ|しといて|せよ|しなさい|しましょう|しよう|やって|やれ|お願い|おねがい|頼|たのむ|よろしく"
+                 r"|して(?!い?[なるたま]|あ[るっ]|は|も(?:いい|良い|よい)|(?:いい|良い|よい|大丈夫)(?:です)?か|何|どう|(?:ほし|欲し)くな|くれな(?!い[?？か])))"
+                 r"|^\s*(?:(?:please|ok|okay|yes|now|just|go ahead and)[\s,]+)*merge\b(?!\s+(?:conflict|commit))", re.I)
+_BARE = re.compile(r"^.{0,20}(?:マージ|(?<![a-z])merge)$", re.I)
+_SAID_IF = re.compile(r"(?:って|と)(?:言った|いった|言われた)(?:ら|とき|時|場合)")
+_MANY = re.compile(r"全部|ぜんぶ|すべて|全て|全PR|両方|どっちも|まとめて|[2-9２-９二三四五][つ件個本]|\b(?:all|both)\b", re.I)
+
+
+def ordered(text):
+    """main に入れる指示なら True、止める指示なら False、どちらでもなければ None。1つの発言に両方あれば、後のほう。"""
+    text, found = re.sub(r"```.*?(?:```|\Z)|「[^」]*」|`[^`\n]*`|^\s*>.*$", " ", text, flags=re.S | re.M), None
+    for part in re.findall(r"[^。！!\n、,?？]+[?？]?", text):
+        part = part.strip()
+        if _SAID_IF.search(part) or (part[-1:] in ("?", "？") and not re.search(r"くれ|もらえ|くださ", part)):
+            continue
+        if _STOP.search(part):
+            found = False
+        elif _GO.search(part) or _BARE.search(part):
+            found = True
+    return found
+
+
+def typed(content):
+    """Codex の記録の user の発言のうち、ユーザが打った文。AGENTS.md や環境の情報も user として記録されるので除く。"""
+    parts = [str(b.get("text") or "") for b in content if isinstance(b, dict)] if isinstance(content, list) else [flat(content)]
+    parts = [part for part in parts if not re.match(r"\s*(?:<[a-zA-Z_]|# AGENTS\.md instructions)", part)]
+    return re.split(r"## My request for Codex:?", "\n".join(parts))[-1].strip()
+
+
+def entry_key(text):
+    """main に入れるコマンドの対象。PR の番号か、手元の git なら "git"。そうでなければ None。"""
+    text = re.sub(r"[\\\"',\[\]]+", " ", text)
+    merge = re.search(r"\bpr\s+merge\b.*?/pull/(\d+)", text, re.S)
+    return merge.group(1) if merge else "git" if re.search(r"\bgit\s+(?:merge\s+--ff-only|push\s[^;&|]*\b(?:main|master)\b)", text) else None
+
+
+def covers(order, tries, latest, key):
+    """指示 order が、対象 key を指すか。番号が無ければ、指示の後に最初に実行しようとした対象だけを指す。次の PR に使い回さない。"""
+    if key in re.findall(r"(?:#|/pull/|PR\s*)(\d+)", order, re.I):
+        return True
+    if re.search(r"(?:PR\s*#?|プルリク\s*#?|/pull/)\d+", order, re.I):
+        return False
+    return not tries or key == tries[0] or bool(_MANY.search(order)) and (latest or key in tries)
+
+
+def unexplained(payload, key, explain_it):
+    """main に入る操作を止める理由。次のどちらかなら None。
+    - ユーザが、この対象を main に入れるように指示している。説明は求めない
+    - 親が、説明を全部、1つの発言として会話に出している。空白と改行の違いは見ない"""
+    text = None
+    for wait in (0, 1):                         # 会話の記録は少し遅れて書かれる
+        time.sleep(wait)
+        order, tries, latest, spoken = None, [], False, []
+        try:
+            with open(str(payload.get("transcript_path") or ""), "rb") as f:
+                for raw in f:
+                    if not re.search(rb'"session_meta"|"assistant"|"user"|_call"', raw):
+                        continue
+                    try:
+                        row = json.loads(raw)
+                    except ValueError:
+                        continue
+                    p = row.get("payload") if isinstance(row, dict) and isinstance(row.get("payload"), dict) else {}
+                    if row.get("type") == "session_meta" and p.get("source") not in ("cli", "vscode"):
+                        return UNSEEN
+                    if row.get("type") != "response_item":
+                        continue
+                    if p.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
+                        tried = entry_key(json.dumps([p.get("arguments"), p.get("input"), p.get("action")], ensure_ascii=False))
+                        tries += [tried] if tried else []
+                    elif p.get("type") == "message" and p.get("role") == "assistant":
+                        spoken.append("".join(flat(p.get("content")).split()))
+                    elif p.get("type") == "message" and p.get("role") == "user":
+                        words = typed(p.get("content"))
+                        if words:
+                            told, latest = ordered(words), False
+                            if told is not None:
+                                order, tries, latest = words if told else None, [], True
+        except OSError:
+            pass
+        if order and covers(order, tries, latest, key):
+            return None
+        if text is None:
+            text = LEAD + explain_it()
+        if any("".join(text.split()) in said_it for said_it in spoken):
+            return None
+    return SAY % text
+
+
 QUOTES ="HEAD~1 や stash@{0} のように ~ ^ { } を含む値は、'HEAD~1' と引用符で囲む。"
 
 
@@ -1664,6 +1768,7 @@ def judge_codex(payload, rules):
     if payload.get("tool_name") != "Bash" or not isinstance(text, str):
         return None
     place, readable = Walk(str(payload.get("cwd") or os.getcwd()), "CDPATH" in text), plain(text)
+    alone = sum(step not in ("(", ")") and bool(step[0].words) for step in steps(text, False)) == 1
     for words, stdin, bare_form in walk(text, place):
         matched = readable and bare_form
         prompts = matched and decided(words, rules, "prompt")
@@ -1678,11 +1783,18 @@ def judge_codex(payload, rules):
                 continue
             if not prompts:
                 return "%s。%s" % (reason, advice(words, place, reason, rules))
-            if reason == PR_MERGE:
+            if enters(reason):
+                def explain_it():
+                    if not alone:
+                        raise Denied(ALONE % reason)
+                    return entry_text(words, place, reason)
                 try:
-                    merge_target(words[1:])
+                    key = str(merge_target(words[1:])[1]) if reason == PR_MERGE else "git"
+                    problem = unexplained(payload, key, explain_it)
                 except Denied as e:
-                    return str(e)
+                    problem = str(e)
+                if problem:
+                    return problem
         place.moved = {**moved, **after}
         if matched and words[0] == "git" and decided(words, rules, "allow"):
             _, sub, args, _ = git_parts(words, place)

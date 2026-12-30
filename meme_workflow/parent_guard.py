@@ -8,11 +8,10 @@ data.guide_args() が --settings で渡す設定から、`python3 -I` で単体�
 - シェル   : meme-workflow・git・gh だけを通す。つないだコマンドは1つずつ見る。解釈できない形は止める
 - 閲覧     : 文書、Note、保存された出力は通す。ほかは、担当の報告・変更の差分・ユーザの発言に出てきたものだけ通す
 - 検索と編集: 止める
-- main に入る操作: ユーザが質問で「main に入れる」を選んだ記録が会話に無ければ止める。あれば、内容を示して確認する
+- main に入る操作: 何をどこに入れ、何が変わるかを示して、ユーザに確認する。示せなければ、確認を出さずに止める
 - 元に戻せない操作: 何が消えるかを示して、ユーザに確認する
 
-サブエージェントの呼び出し(agent_id あり)では、main に入る操作を止め、元に戻せない操作に確認をかけるだけ。
-担当を起動できない間の代わりに使うため。
+サブエージェントの呼び出し(agent_id あり)には、確認だけをかける。担当を起動できない間の代わりに使うため。
 シェルの完全な隔離ではない。許可したコマンド自身の機能による抜け道は残る。
 """
 import ast
@@ -24,9 +23,9 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime
+import unicodedata
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 DELEGATE = "コードの変更は担当に渡す(meme-workflow worker start / worker send)。"
 NO_SEARCH = "親は検索しない。調査は担当に渡す(meme-workflow worker start / worker send)。"
@@ -298,14 +297,14 @@ _WRAPPERS = {"command", "builtin", "exec", "nohup", "sudo", "env", "nice", "xarg
 
 
 def unwrap(words, stdin, bare_form, inner=lambda text, shell: loose(text, True)):
-    """前置きや、別のシェルに渡す文の中から、git と gh と codex を取り出す。文は inner(文, 別のシェルか) で読む。"""
+    """前置きや、別のシェルに渡す文の中から、git と gh を取り出す。文は inner(文, 別のシェルか) で読む。"""
     while words and (words[0] in _KEYWORDS or re.match(r"[A-Za-z_]\w*=", words[0])):
         words, bare_form = words[1:], False
     if words and os.path.basename(words[0]) in _WRAPPERS:
-        at = next((i for i, w in enumerate(words) if i and os.path.basename(w) in _SHELLS | {"git", "gh", "codex", "eval"}), None)
+        at = next((i for i, w in enumerate(words) if i and os.path.basename(w) in _SHELLS | {"git", "gh", "eval"}), None)
         words, bare_form = words[at:] if at else [], False
     name = os.path.basename(words[0]) if words else ""
-    if name in ("git", "gh", "codex"):
+    if name in ("git", "gh"):
         return [([name, *words[1:]], stdin, bare_form and name == words[0])]
     if name == "eval":
         return inner(" ".join(words[1:]), False)
@@ -742,8 +741,8 @@ def graphql_text(call, stdin):
 def gh_asks(args, stdin):
     words = gh_words(args)
     group, action = (words + ["", ""])[:2]
-    if (group, action) == ("pr", "merge"):
-        return "" if "--disable-auto" in args else PR_MERGE
+    if merging(args):
+        return None if "--disable-auto" in (merge_call(args) or [()])[0] else PR_MERGE
     if (group, action) == ("pr", "close") and (has(args, "--delete-branch") or short(args, "d", "cR")):
         return "リモートのブランチの削除"
     if (group, action) == ("pr", "checkout") and (has(args, "--force") or short(args, "f", "bR")):
@@ -773,14 +772,52 @@ def gh_asks(args, stdin):
     return None
 
 
-METHOD = "方式は --merge / --squash / --rebase のどれかを、依頼や Project の決まりに合わせて付ける。"
+METHODS = {"--merge": "PR のコミットをそのまま残し、まとめるコミットを1つ足す(merge)", "--squash": "PR のコミットを1つにまとめて入れる(squash)",
+           "--rebase": "PR のコミットを main の先に並べ直して入れる(rebase)"}
+_MERGE_VALUED = {"-b": "--body", "-F": "--body-file", "-t": "--subject", "-A": "--author-email", "-R": "--repo", "": "--match-head-commit"}
+_MERGE_SHORT = {**_MERGE_VALUED, "-m": "--merge", "-s": "--squash", "-r": "--rebase", "-d": "--delete-branch"}
+_MERGE_LONG = {*_MERGE_SHORT.values(), "--auto", "--admin", "--disable-auto"}
 
 
-def pinned(args):
-    """gh pr merge に書かれた (PR の URL, 番号, 版)。URL と完全な SHA が揃っていなければ None。"""
-    sha = re.search(r"(?:^|\s)--match-head-commit[= ]([0-9a-fA-F]{40})(?:\s|$)", " ".join(args))
-    urls = [w for w in gh_words(args) if re.fullmatch(r"https://[^/]+/[^/]+/[^/]+/pull/\d+/?", w)]
-    return (urls[0].rstrip("/"), int(urls[0].rstrip("/").rpartition("/")[2]), sha.group(1).lower()) if sha and len(urls) == 1 else None
+def merging(args):
+    """gh pr merge か。gh は、オプションを merge の前に書いても受け付ける。"""
+    return positional(args, {*_MERGE_VALUED, *_MERGE_VALUED.values()})[:2] == ["pr", "merge"]
+
+
+def merge_call(args):
+    """gh pr merge の (オプションと値, 対象)。値を、本物のオプションや対象と取り違えない。gh と同じに読めると言えない書き方なら None。"""
+    given, names, rest = {}, [], list(args)
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--":
+            names, rest = names + rest, []
+        elif not arg.startswith("-"):
+            names.append(arg)
+        while arg.startswith("-") and arg != "--":
+            if arg.startswith("--"):
+                name, sep, value = arg.partition("=")
+                arg = ""
+            else:                               # -sd や -b文 のように、つないだ1文字のオプション
+                name, value = _MERGE_SHORT.get(arg[:2]), arg[2:]
+                sep = value and name in _MERGE_VALUED.values()
+                arg, value = "" if sep or not value else "-" + value, value.removeprefix("=")
+            valued = name in _MERGE_VALUED.values()
+            if name not in _MERGE_LONG or name in given or (sep and not valued) or (valued and not sep and not rest):
+                return None
+            given[name] = (value if sep else rest.pop(0)) if valued else ""
+    return given, names[2:]
+
+
+def merge_target(args):
+    """gh pr merge に書かれた (PR の URL, 番号, 版, オプション)。対象と版を1つに決められない書き方なら Denied。"""
+    given, names = merge_call(args) or ({}, [])
+    sha, url = given.get("--match-head-commit", ""), names[0].rstrip("/") if len(names) == 1 else ""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", sha) or not re.fullmatch(r"https://[^/\s]+/[^/\s]+/[^/\s]+/pull/\d+", url) or \
+            "--auto" in given or len(given.keys() & METHODS) != 1:
+        raise Denied("この書き方では、どの PR のどの版を merge するかを決められないので、実行していない。次の形で、1つだけを実行する: "
+                     "gh pr merge PRの完全なURL --match-head-commit 完全なSHA --merge。--auto は使わない。"
+                     "--merge は、依頼や Project の決まりがあれば --squash か --rebase にする。")
+    return url, int(url.rpartition("/")[2]), sha.lower(), given
 
 
 def gh_denies(args, stdin, files):
@@ -794,11 +831,6 @@ def gh_denies(args, stdin, files):
         if action != "read-file" or has(args, "--output") or len(words) < 3:
             raise Denied("ファイルの一覧と書き出しはしない。" + NO_SEARCH)
         files.check("/" + words[2].lstrip("/"))
-    if (group, action) == ("pr", "merge") and "--disable-auto" not in args:
-        if not pinned(args) or "--auto" in args:
-            raise Denied("版を固定して merge する: gh pr merge PRの完全なURL --match-head-commit 完全なSHA --merge。--auto は使わない。" + METHOD)
-        if not has(args, "--merge", "--squash", "--rebase") and not short(args, "msr", "bFtAR"):
-            raise Denied("merge の方式が無いと gh が失敗する。" + METHOD)
     if group != "api":
         return
     call = api_call(args)
@@ -1017,39 +1049,77 @@ def evidence(text):
     return ids, "diff" in diffs and "other" not in diffs
 
 
-# ---------- main に入れる前の答え ----------
+# ---------- main に入る操作の説明 ----------
 #
-# 答えの文と、質問の文を、モデルに任せない。質問は、ここで作ったものと一字一句同じでなければ答えとして数えない。
-# 質問には PR・版・取り込み先・変更の量が入るので、どれかが変われば、前の答えは合わなくなる。
+# 読むのは、経緯を覚えていない人。何をどこに入れるか、何が変わるか、許可と拒否の結果、量と戻し方、版の順に書く。
+# 何が変わるかを示せないときは、承認を出さずに Denied にする。
 
-NO_ANSWER = "main に入れるという、ユーザの答えがまだ無いので実行していない。動作確認の結果や、作業を進める返事は答えにならない。"
-LEAVE = "入れない"
-
-
-class Entry:
-    """main に入る操作1つの、ユーザに見せる内容。"""
-
-    def __init__(self, title, target, facts, words, url=""):
-        self.title, self.facts, self.words, self.url = title, facts, words, url
-        self.label = target + " に入れる"
-
-    def question(self):
-        return {"question": "%s入れますか?\n\n%s" % (self.title, self.facts), "header": self.label[:12], "multiSelect": False, "options": [
-            {"label": self.label, "description": "承認画面が1回出た後に実行します。"},
-            {"label": LEAVE, "description": "何も実行しません。今の状態のまま残ります。"}]}
-
-    def approval(self):
-        return "許可すると、%s入れます。\n\n%s\n入れないとき: この画面で拒否を選びます。何も変わりません。" % (self.title, self.facts)
-
-    def same(self, command):
-        """前に動かしたコマンドが、同じものを入れる操作か。"""
-        return any(words == self.words or (self.url and words[:3] == ["gh", "pr", "merge"] and self.url in [w.rstrip("/") for w in words])
-                   for words, _, _ in loose(command))
+def visible(text):
+    """画面の表示を変える文字(制御文字、エスケープ、書字方向など)を除く。"""
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(text)).replace("\r\n", "\n").replace("\t", " ")
+    return "".join(c for c in text if c == "\n" or unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp"))
 
 
 def one_line(text, limit=80):
-    text = " ".join(str(text).split())
+    text = " ".join(visible(text).split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+_CODE, _OMITTED = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S), "(コードの例は省略)"
+_SIGNATURE = re.compile(r"\W*(co-authored-by:|signed-off-by:|generated (with|by)\b|https://claude\.ai/\S+$)", re.I)
+_TELLS, _TELLS_NOT = re.compile(r"変更|変え|変わ|\bchang|\bwhat\b", re.I), re.compile(r"ない|なかった|なぜ|理由|\bnot\b|\bwhy\b", re.I)
+_TAGS = re.compile(r"</?(details|summary|br|b|i|p|div|span|img|a|sub|sup|ul|ol|li|h\d|table|tr|td|th|kbd|code|pre)\b[^>]*>", re.I)
+
+
+def unmarked(line):
+    """Markdown の1行を、記号の無い文にする。箇条書きの - と字下げは残す。"""
+    if re.fullmatch(r"[\s|:-]*|[\s*_]*", line) or _SIGNATURE.match(line):
+        return ""                               # 区切り線、表の罫線、署名
+    line = re.sub(r"^(\s*>)+\s?", "", line)
+    line = re.sub(r"^(\s*)[*+]\s+", r"\1- ", line)
+    line = re.sub(r"^(\s*- )\[([ xX])\]", lambda m: m.group(1) + ("(未)" if m.group(2) == " " else "(済)"), line)
+    if line.strip().startswith("|"):
+        line = " / ".join(cell.strip() for cell in line.strip().strip("|").split("|"))
+    line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
+    parts = re.split(r"(`[^`]+`)", line)        # コードの中の * や < は、記号ではない
+    parts[::2] = [re.sub(r"(?<![\w*])\*(?=\S)([^*]+)\*(?!\w)", r"\1", re.sub(r"\*\*|~~", "", _TAGS.sub("", part))) for part in parts[::2]]
+    line = "".join(parts).replace("`", "").rstrip()
+    return ("  " if line[:1] == " " else "") + line.strip()
+
+
+def told_changes(body):
+    """PR の本文のうち、何が変わるかを述べた行。変更を述べた節を先に見て、無ければ本文の先頭から。説明が無ければ空。"""
+    text = _CODE.sub(_OMITTED, re.sub(r"<!--.*?(-->|\Z)", "", visible(body or ""), flags=re.S))
+    rows = []                                   # (見出しの深さ。見出しでなければ 0, 文)
+    for line in text.split("\n"):
+        heading = re.match(r" {0,3}(#{1,6})\s+(.*?)[\s#]*$", line)
+        rows.append((len(heading.group(1)), unmarked(heading.group(2))) if heading else (0, unmarked(line)))
+    parts = [rows]
+    for at, (level, title) in reversed(list(enumerate(rows))):
+        if level and _TELLS.search(title) and not _TELLS_NOT.search(title):
+            end = next((i for i in range(at + 1, len(rows)) if 0 < rows[i][0] <= level), len(rows))
+            parts.insert(0, rows[at + 1:end])
+    for part in parts:
+        words = "".join(line for level, line in part if not level and line != _OMITTED)
+        if len(re.findall(r"\w", re.sub(r"https?://\S+", "", words))) >= 10:       # 「なし」や「Closes #1」だけでは、説明にならない
+            return [line + ":" if level else line for level, line in part if line]
+    return []
+
+
+def block(lines, source, whole):
+    """人が書いた文を、仕組みが書いた文と見分けられるように、> を付けて並べる。長ければ切り、切ったことを書く。"""
+    kept = [line for line in lines if len(lines) <= 8 and sum(map(len, lines)) <= 400 or not line.startswith(" ")] or lines
+    shown = []
+    for line in kept[:8]:
+        if shown and sum(map(len, shown)) + len(line) > 400:
+            break
+        shown.append(line if len(line) <= 160 else line[:160] + "…")
+    rest = "" if shown == lines else "\n(長いので一部だけです。%s)" % whole
+    return "%s:\n%s%s" % (source, "\n".join("> " + line for line in shown), rest)
+
+
+def amount(files, added, removed):
+    return "%s ファイル(%s 行を追加、%s 行を削除)" % (files, added, removed)
 
 
 def listing(lines, unit, limit=5):
@@ -1058,45 +1128,49 @@ def listing(lines, unit, limit=5):
     return "%d %s(%s%s)" % (len(lines), unit, "、".join(lines[:limit]), rest)
 
 
-def gh_json(args, cwd, timeout=8):
-    """gh の応答。取れなければ None。"""
+def gh_json(args, cwd):
+    """gh の応答。取れなければ None。Codex の hook は 10 秒で打ち切られるので、その前に諦める。"""
     try:
-        out = subprocess.run(["gh", *args], cwd=cwd if os.path.isdir(cwd or "") else None, capture_output=True, text=True, timeout=timeout,
+        out = subprocess.run(["gh", *args], cwd=cwd if os.path.isdir(cwd or "") else None, capture_output=True, text=True, timeout=5,
                              stdin=subprocess.DEVNULL, errors="replace")
         return json.loads(out.stdout) if out.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
 
-def pr_entry(words, cwd, timeout=8):
-    """gh pr merge が入れるもの。GitHub の今の状態と合わなければ Denied。(Entry, PR の情報)"""
-    args = words[1:]
-    url, number, sha = pinned(args)
-    pr = gh_json(["pr", "view", url, "--json", "number,title,state,url,headRefOid,headRefName,baseRefName,changedFiles,additions,deletions,"
-                  "commits,headRepository"], cwd, timeout)
+def pr_text(words, cwd):
+    """gh pr merge の説明。GitHub の今の状態と合わないか、何が変わるかを示せなければ Denied。"""
+    url, number, sha, given = merge_target(words[1:])
+    pr = gh_json(["pr", "view", url, "--json", "number,title,body,state,headRefOid,headRefName,baseRefName,changedFiles,additions,deletions,commits"], cwd)
     if not isinstance(pr, dict) or not pr.get("headRefOid") or not pr.get("baseRefName"):
-        raise Denied("PR の情報を GitHub から取れないので merge しない(%s)。gh pr view で状態を確かめ、取れるようになってからやり直す。" % url)
+        raise Denied("PR の情報を GitHub から取れず、何が変わるかをユーザに示せないので、承認を求めずに止めた(%s)。"
+                     "gh pr view で状態を確かめ、取れるようになってから、同じコマンドを実行する。" % url)
     if pr.get("state") != "OPEN":
         raise Denied("PR #%d は OPEN でない(%s)ので merge しない。" % (number, pr.get("state")))
     if pr["headRefOid"].lower() != sha or pr.get("number") != number:
         raise Denied("PR #%d の今の版は %s で、指定された %s と違うので merge しない。新しい版の動作確認からやり直す。" % (number, pr["headRefOid"], sha))
+    changes = told_changes(pr.get("body"))
+    if not changes:
+        raise Denied("PR #%d の本文に、何が変わるかの説明が無いので、承認を求めずに止めた。説明の無い承認画面を、ユーザに見せないため。"
+                     "本文に「## 何を変えたか」の節を作り、入れると何がどう変わるかを、経緯を知らない人に分かる短い日本語で書く"
+                     "(gh pr edit %s --body '本文'。本文は丸ごと置き換わるので、今の本文も残して渡す)。"
+                     "書いたら、同じ merge のコマンドを実行する。書く作業をユーザに頼まない。" % (number, url))
     into, commits = pr["baseRefName"], len(pr.get("commits") or [])
-    way = "squash(1つのコミットにまとめる)" if has(args, "--squash") or short(args, "s", "bFtAR") else \
-        "rebase(コミットを並べ直す)" if has(args, "--rebase") or short(args, "r", "bFtAR") else "merge commit を作る"
-    more = ["head ブランチの %s も GitHub から消えます。" % pr.get("headRefName")] if has(args, "--delete-branch") or short(args, "d", "bFtAR") else []
-    more += ["ブランチの保護の決まりを、管理者の権限で越えます。"] if has(args, "--admin") else []
-    facts = "\n".join([
-        "起きること: %s ブランチの変更が %s に入り、PR は merge 済みになります。%s" % (pr.get("headRefName"), into, "".join(more)),
-        "変更の量: %s ファイル、+%s / -%s 行、コミット %s 個" % (
-            pr.get("changedFiles"), pr.get("additions"), pr.get("deletions"), commits if commits < 100 else "100 以上"),
-        "方式: " + way, "版: " + sha, "PR: " + url,
-        "戻し方: 自動では戻りません。戻すには、打ち消すコミットを新しい PR で %s に入れます。" % into])
-    title = "PR #%d「%s」を、%s の %s に" % (number, one_line(pr.get("title") or "", 120), "/".join(url.split("/")[3:5]), into)
-    return Entry(title, into, facts, words, url), pr
+    more = "GitHub にある %s ブランチは消えます。" % pr.get("headRefName") if "--delete-branch" in given else ""
+    more += "ブランチの保護の決まりを、管理者の権限で越えます。" if "--admin" in given else ""
+    return "\n".join([
+        "PR #%d「%s」を、GitHub の %s の %s に入れます。" % (number, one_line(pr.get("title") or "", 120), "/".join(url.split("/")[3:5]), into), "",
+        block(changes, "何が変わるか(PR の本文から抜き出した、PR を書いた人の文)", "全文は、下の URL の PR にあります。"), "",
+        "許可すると: この変更がすぐに %s に入り、PR は merge 済みになります。%s" % (into, more),
+        "拒否すると: 何も変わりません。PR は開いたまま残ります。", "",
+        "変更の量: %s、コミット %s 個" % (amount(pr.get("changedFiles"), pr.get("additions"), pr.get("deletions")), commits if commits < 100 else "100 以上"),
+        "入れ方: " + next(METHODS[name] for name in METHODS if name in given),
+        "戻し方: 自動では戻りません。戻すには、この変更を打ち消す PR を作って %s に入れます。" % into, "",
+        "PR: " + url, "入れる版(コミット): " + sha])
 
 
-def git_entry(words, place, reason):
-    """手元の git で main に入れるもの。版と行き先を1つに決められなければ Denied。"""
+def git_text(words, place, reason):
+    """手元の git で main に入れる操作の説明。版と行き先を1つに決められないか、何が変わるかを示せなければ Denied。"""
     folder, sub, args, _ = git_parts(words, place)
     names, defaults, force = positional(args), place.defaults(folder), False
     if sub == "push":
@@ -1133,117 +1207,44 @@ def git_entry(words, place, reason):
         raise Denied("%sは、入る版か行き先を決められないので実行しない。動かす場所と、入れるブランチかコミットの SHA を、名前で1つずつ書く。" % reason)
 
     def log(*revisions):
-        out = place.ask(folder, "log", "--format=%h %s", *revisions)
-        return None if out is None else out.splitlines()
+        out = place.ask(folder, "log", "--format=%s", *revisions)
+        return None if out is None else ["- " + one_line(line, 120) for line in out.splitlines()]
     known = place.commit(folder, base)
     new = log("--no-walk", *shas) if sub == "cherry-pick" else log(*shas, "^" + known) if known else None
     lost = log(known, *["^" + sha for sha in shas]) if known and (force or sub == "reset" or reason == REWRITES) else []
-    size = place.ask(folder, "diff", "--shortstat", known + "..." + shas[0]) if known and len(shas) == 1 and sub != "cherry-pick" else None
-    facts = ["実行するもの: " + shlex.join(words),
-             "入るコミット: " + ("分かりません(%s の今の位置が手元に無い)" % where if new is None else listing(new, "個") if new else "ありません")]
-    facts += ["%s から消えるコミット: %s" % (target, "分かりません" if lost is None else listing(lost, "個"))] if lost or lost is None else []
-    facts += ["強制の push なので、送り先だけにあるコミットは消えます。"] if force else []
-    facts += ["変更の量: " + ("分かりません" if size is None else size or "ありません"), "版: " + "、".join(shas), "戻し方: " + (
-        "自動では戻りません。戻すには、打ち消すコミットをもう一度 %s に入れます。" % target if sub == "push" else
-        "この操作の前の版は %s です。git reset でこの版に戻せます(送った後は、打ち消すコミットが要ります)。" % (known or "分かりません"))]
+    if new is None or lost is None:
+        raise Denied("%sで何が変わるかを、ユーザに示せないので、承認を求めずに止めた。%s の今の位置が手元に無い。"
+                     "git fetch origin を実行してから、送り先を origin と名前で書いて、もう一度実行する。" % (reason, where))
+    size = place.ask(folder, "diff", "--shortstat", known + "..." + shas[0]) if len(shas) == 1 and sub != "cherry-pick" else None
+    counts = [(re.search(r"(\d+) " + unit, size or "") or ["", "0"])[1] for unit in ("file", "insertion", "deletion")]
+    whole = "全部は git log で見られます。"
+    facts = [block(new, "何が変わるか(新しく入るコミット %d 個の件名。コミットを書いた人の文)" % len(new), whole) if new else
+             "何が変わるか: 新しく入るコミットはありません。"]
+    facts += [block(lost, "%s から消えるコミット %d 個の件名" % (target, len(lost)), whole)] if lost else []
+    pushed = sub == "push"
+    facts += ["", "許可すると: %s が、すぐにこの内容になります。%s" % (("送り先の " if pushed else "手元の ") + target, (
+        "送り先だけにあるコミットは消えます。" if force else "") if pushed else "この操作だけでは、GitHub には送られません。"),
+              "拒否すると: 何も変わりません。", "",
+              "変更の量: " + ("分かりません" if size is None else amount(*counts) if size else "ファイルの変更はありません"),
+              "戻し方: " + ("自動では戻りません。戻すには、この変更を打ち消すコミットを作って %s に入れます。" % target if pushed else
+                         "GitHub に送る前なら、git reset で、下の「今の版」に戻せます。送った後は、この変更を打ち消すコミットが要ります。"), "",
+              "入れる版(コミット): " + "、".join(shas), "今の版(コミット): " + known, "コマンド: " + one_line(shlex.join(words), 300)]
     shown = [place.branch(folder) or name if name in ("HEAD", "@") else name for name in found]
-    return Entry("%s を、%s に" % ("、".join(one_line(name, 60) for name in shown), where), target, "\n".join(facts), words)
+    return "%s を、%s に入れます。\n\n%s" % ("、".join(one_line(name, 60) for name in shown), where, "\n".join(facts))
 
 
-GITHUB_ONLY = "%sは、版を固定できないので、答えがあっても実行しない。PR にして、gh pr merge PRの完全なURL --match-head-commit 完全なSHA --merge を使う。"
+ALONE = "%sは、main に入る操作なので、ほかのコマンドとつながず、1つだけで実行する。"
 
 
-def entry_of(words, place, reason):
+def entry_text(words, place, reason):
+    """main に入る操作の、ユーザに見せる説明。示せなければ Denied。"""
     if words[0] == "git":
-        return git_entry(words, place, reason)
+        return git_text(words, place, reason)
     if reason == PR_MERGE:
-        return pr_entry(words, place.cwd)[0]
-    raise Denied(GITHUB_ONLY % reason + ("手元の main の更新は git pull --ff-only で行う。" if reason == SYNC else ""))
-
-
-def rows_of(path):
-    try:
-        with open(path, "rb") as f:
-            for raw in f:
-                try:
-                    row = json.loads(raw)
-                except ValueError:
-                    continue
-                if isinstance(row, dict):
-                    yield row
-    except OSError:
-        return
-
-
-# 会話に割り込む前の発言の行(queue-operation)のうち、ユーザが打っていないもの
-_NOT_USER = ("<task-notification>", "<cross-session-message", "<agent-message")
-
-
-def answered(payload, entry):
-    """ユーザが、この質問で main に入れる方を選び、その後に何も言わず、まだ使っていないか。
-
-    見るのは、Claude Code が会話の記録に書く行だけ。質問の答えは、質問の呼び出しの ID が付いた行の toolUseResult に入る。
-    モデルの文、別の会話や担当からのメッセージ、hook の文は、この形にならない。
-    """
-    asked, running, valid = {}, set(), False
-    current = payload.get("tool_use_id")
-    for row in rows_of(str(payload.get("transcript_path") or "")):
-        if row.get("isSidechain"):
-            continue
-        kind, content = row.get("type"), (row.get("message") or {}).get("content")
-        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
-        if kind == "queue-operation":           # 作業中に打った発言は、会話に入る前にここへ出る
-            if row.get("operation") == "enqueue" and not str(row.get("content") or "").startswith(_NOT_USER):
-                valid = False
-        elif kind == "attachment":
-            queued = row.get("attachment") or {}
-            if queued.get("type") == "queued_command" and kind_of(queued) == "human":
-                valid = False
-        elif kind == "assistant":
-            for b in blocks:
-                if b.get("type") != "tool_use" or not isinstance(b.get("input"), dict):
-                    continue
-                if b.get("name") == "AskUserQuestion":
-                    asked[b.get("id")] = b["input"]
-                elif valid and b.get("id") != current and entry.same(str(b["input"].get("command") or "")):
-                    running.add(b.get("id"))
-        elif kind == "user":
-            texts = [content] if isinstance(content, str) else [str(b.get("text") or "") for b in blocks if b.get("type") == "text"]
-            if kind_of(row) == "human" or row.get("toolDenialByPerson") or row.get("toolUseResult") == "User rejected tool use" or \
-                    any(t.startswith("[Request interrupted by user") for t in texts):
-                valid = False
-            for b in blocks:
-                call = b.get("tool_use_id") if b.get("type") == "tool_result" else None
-                if call in asked:
-                    valid, running = chose(asked[call], row, b, entry), set()
-                elif call in running:
-                    running.discard(call)
-                    if not (b.get("is_error") and "hook error: [meme-workflow]" in flat(b.get("content"))):
-                        valid = False           # 1回だけ有効。hook が止めたものは、使ったと数えない
-    return valid and len(running) <= (0 if current else 1)
-
-
-def chose(given, row, block, entry):
-    want, result, source = entry.question(), row.get("toolUseResult"), row.get("permissionDecision")
-    questions = given.get("questions")
-    if block.get("is_error") or not isinstance(result, dict) or "answers" in given or not isinstance(questions, list) or len(questions) != 1 or \
-            (isinstance(source, dict) and not str(source.get("source")).startswith("user")):
-        return False
-    q = questions[0] if isinstance(questions[0], dict) else {}
-    return all(q.get(key) == want[key] for key in ("question", "options")) and not q.get("multiSelect") and \
-        not result.get("annotations") and result.get("answers") == {want["question"]: entry.label}
-
-
-def confirm(payload, words, place, reason):
-    """main に入る操作の承認画面の文。答えが無ければ、聞くための質問を付けて Denied。"""
-    entry = entry_of(words, place, reason)
-    for wait in (0, 1):                         # 会話の記録は少し遅れて書かれる
-        time.sleep(wait)
-        if answered(payload, entry):
-            return entry.approval()
-    raise Denied("%s次の内容を、文も選択肢も変えずに AskUserQuestion に渡し、ほかの質問と一緒にせずに聞く。「%s」が選ばれたら、"
-                 "同じコマンドだけをもう一度実行する。それまでは待つ。\n%s" % (
-                     NO_ANSWER, entry.label, json.dumps({"questions": [entry.question()]}, ensure_ascii=False)))
+        return pr_text(words, place.cwd)
+    raise Denied("%sは、どの版が入り、何が変わるかをユーザに示せないので、承認を求めずに止めた。" % reason + (
+        "手元の main の更新は git pull --ff-only で行う。" if reason == SYNC else
+        "PR にして、gh pr merge PRの完全なURL --match-head-commit 完全なSHA --merge を使う。"))
 
 
 # ---------- 元に戻せない操作の説明 ----------
@@ -1397,8 +1398,8 @@ def judge_shell(payload, text):
         reason = asks(words, command.stdin, place)
         if reason and enters(reason):
             if len(commands) > 1:
-                raise Denied("%sは、main に入る操作なので、ほかのコマンドとつながず、1つだけで実行する。" % reason)
-            return confirm(payload, words, place, reason)
+                raise Denied(ALONE % reason)
+            return entry_text(words, place, reason)
         if reason:
             reasons.append(explain(words, command.stdin, place, reason))
     return approval_of(reasons, len(commands))
@@ -1413,20 +1414,18 @@ def approval_of(reasons, count):
 
 
 def scan(payload, text):
-    """サブエージェントのシェルから、main に入る操作と、確認の要る操作だけを探す。"""
+    """サブエージェントのシェルから、確認の要る操作だけを探す。止めるのは、main に入る操作の説明を作れないときだけ。"""
     place = Place(str(payload.get("cwd") or os.getcwd()))
     moved = re.match(r"\s*cd\s+([^\s;&|$`'\"]+)\s*(?:&&|;|\n)", text)
     if moved:
         place.cwd = os.path.normpath(os.path.join(place.cwd, os.path.expanduser(moved.group(1))))
     reasons, found = [], loose(text)
     for words, stdin, _ in found:
-        if words[0] == "codex":
-            if speaks(words):
-                raise Denied(SPEAKS)
-            continue
         reason = asks(words, stdin, place)
         if reason and enters(reason):
-            raise Denied("%sは、main に入る操作なので、サブエージェントは行わない。親に報告し、親がユーザの答えを得てから行う。" % reason)
+            if len(found) > 1:
+                raise Denied(ALONE % reason)
+            return entry_text(words, place, reason)
         if reason:
             reasons.append(explain(words, stdin, place, reason))
     return approval_of(reasons, len(found))
@@ -1466,12 +1465,13 @@ def judge(payload):
 # この hook は、許可が要る操作のうち、rules が承認を出さない書き方を断り、出す書き方を案内する。
 # Codex の hook は ask を受け付けず、返すとそのまま実行される。必ず deny を使う。
 #
-# main に入る操作は、ユーザが「merge #番号」とだけ打った PR の merge だけを、rules の承認に進める(codex_answer)。
+# 承認の画面には hook の文を出せないので、main に入る操作は、説明が会話に出ていなければ承認に進めない(unexplained)。
 
 RULES = Path(__file__).resolve().parent.parent / "rules" / "meme-workflow.rules"      # skills install が、2つを並べて置く
-MERGE_FORM = "gh pr merge URL --match-head-commit SHA --merge"
-# (理由に含まれる語, 案内する形)。どれも、そのまま打てば hook を通り、rules の prompt に一致する(試験で全部を確かめる)
-_FORMS = ((API_LOSS, ["git push origin --delete ブランチ", "git push --force origin ブランチ"]), ("強制 push", ["git push --force origin ブランチ"]),
+# (理由に含まれる語, 案内する形)。どれも、そのまま打てば rules の prompt に一致する(試験で全部を確かめる)
+_FORMS = ((PR_MERGE, ["gh pr merge URL --match-head-commit SHA --merge"]), (API_MERGE, ["gh pr merge URL --match-head-commit SHA --merge"]),
+          (TO_MAIN, ["git push origin main"]), ("main に別のブランチ", ["git merge --ff-only ブランチ"]),
+          (API_LOSS, ["git push origin --delete ブランチ", "git push --force origin ブランチ"]), ("強制 push", ["git push --force origin ブランチ"]),
           ("リモートのブランチの削除", ["git push origin --delete ブランチ"]), ("git reset", ["git reset --hard コミット"]), ("git clean", ["git clean -f"]),
           ("git restore", ["git restore -- パス"]), ("stash", ["git stash drop 番号"]), ("git checkout", ["git checkout -- パス", "git checkout -f ブランチ"]),
           ("git switch", ["git checkout -f ブランチ"]), ("gh pr checkout", ["git checkout -f ブランチ"]),
@@ -1479,81 +1479,43 @@ _FORMS = ((API_LOSS, ["git push origin --delete ブランチ", "git push --force
           ("worktree", ["git worktree remove --force パス"]), ("main のブランチの削除", ["git update-ref -d refs/heads/ブランチ"]),
           ("書き換え", ["git update-ref refs/heads/ブランチ コミット"]), ("記録", ["git reflog expire --all", "git reflog delete 'HEAD@{番号}'", "git gc --prune=now"]),
           ("gh repo sync", ["gh repo sync リポジトリ --branch ブランチ"]))
-ONLY_PR = ("Codex で main に入れられるのは、ユーザが「merge #番号」と打った PR の merge だけ。%sは、答えを確かめる方法が無いので実行しない。"
-           "PR にするか、ユーザ自身に端末で実行してもらう。")
-SPEAKS = "別の Codex の会話に文を送る形(codex resume / fork に続けた文、codex queue)は、ユーザの発言と見分けられないので使わない。文を付けない再開は使える。"
-_CODEX_VALUED = ("-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd", "-i", "--image",
-                 "--add-dir", "--enable", "--disable", "--local-provider", "--remote", "--remote-auth-token-env")
+LEAD = "この後に、実行してよいかを選ぶ承認画面が出ます。その画面には説明が出ないので、先にここに書きます。\n\n"
+SAY = """main に入る操作の説明が、まだ会話に出ていないので、実行していない。Codex の承認画面には説明を出せないので、先に会話で読めるようにする。
+次の2本の線の間の文を、一字も変えず、省かず、自分の発言として会話に出す。続けて、同じコマンドだけを実行する。ほかの質問は挟まない。拒否されたら、やり直さずに止める。
+----------
+%s
+----------"""
+UNSEEN = "この会話(codex exec かサブエージェント)の発言は、ユーザの画面に出ないので、main に入る操作の説明を示せない。実行せず、親に報告する。"
 
 
-def speaks(words):
-    """Codex の会話に、ユーザの発言として文を送る形か。"""
-    names, last = positional(words[1:], _CODEX_VALUED), "--last" in words
-    if names[:1] == ["queue"]:
-        return not {"-h", "--help"} & set(words)
-    return names[:1] in (["resume"], ["fork"]) and len(names) > (1 if last else 2)
-
-
-def codex_answer(payload, number):
-    """ユーザが最後に「merge #番号」とだけ打ったか。(打った時刻, その前に親が会話で示した文)。違えば None。
-
-    発言の全文がこの形で、端末から打ったターンの最初の発言で(追加で送られた発言には、送り元の記録が無い)、会話の最初の発言ではなく、
-    同じターンの中であること。codex exec と codex queue は turn_trigger が違う。
-    """
-    found, shown, spoken, turn, trigger, opening, calls = None, "", False, None, None, False, set()
-    for row in rows_of(str(payload.get("transcript_path") or "")):
-        p = row.get("payload") if isinstance(row.get("payload"), dict) else {}
-        kind, item = p.get("type"), p.get("item") if isinstance(p.get("item"), dict) else {}
-        if row.get("type") == "session_meta" and p.get("source") not in ("cli", "vscode"):
-            return None                         # codex exec の担当と、サブエージェント
-        if kind == "task_started":
-            found, turn, opening = None, p.get("turn_id"), True
-            trigger = (p.get("turn_attribution") or {}).get("turn_trigger")
-        elif kind == "item_completed" and item.get("type") == "UserMessage":
-            text = "".join(str(c.get("text") or "") for c in item.get("content") or [] if isinstance(c, dict))
-            said_it = spoken and opening and trigger == "user" and text.strip() == "merge #%d" % number and turn == payload.get("turn_id")
-            found, shown, spoken, opening, calls = (row.get("timestamp"), shown) if said_it else None, "", True, False, set()
-        elif row.get("type") == "response_item" and p.get("role") == "assistant":
-            shown += flat(p.get("content")) + "\n"
-        elif found and kind in ("function_call", "custom_tool_call") and re.search(r"\bpr\b.{0,9}\bmerge\b", json.dumps(p)):
-            calls.add(p.get("call_id"))
-        elif kind in ("function_call_output", "custom_tool_call_output") and p.get("call_id") in calls:
-            if "[meme-workflow]" not in json.dumps(p, ensure_ascii=False):
-                found = None                    # 1回だけ有効。hook が止めたものは、使ったと数えない
-    return found
-
-
-def moment(text):
-    return datetime.fromisoformat(re.sub(r"(\.\d+)?Z$", "+00:00", str(text))).timestamp()
-
-
-def codex_merge(payload, words):
-    """PR の merge を止める理由。答えがあり、版が変わっていなければ None。"""
-    if payload.get("agent_id"):
-        return "サブエージェントは merge しない。親に報告する。"
-    try:
-        entry, pr = pr_entry(words, str(payload.get("cwd") or ""), 5)
-    except Denied as e:
-        return str(e)
-    url, number, sha = pinned(words[1:])
-    answer = codex_answer(payload, number)
-    if not answer:
-        return ("%s次の内容を会話で示し、「入れるなら merge #%d とだけ打ってください」と書いて、発言を終えて待つ。打たれたら、同じコマンドだけを実行する。\n%s入れます。\n%s"
-                % (NO_ANSWER, number, entry.title, entry.facts))
-    versions = set(re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", answer[1])) if url in answer[1] else set()
-    if sha in versions:
-        return None
-    if versions:
-        return "会話で示した版と、PR #%d の今の版 %s が違うので merge しない。今の版を示して、もう一度聞く。" % (number, sha)
-    repo = (pr.get("headRepository") or {}).get("nameWithOwner")
-    pushes = gh_json(["api", "repos/%s/activity?per_page=1&ref=refs/heads/%s" % (repo, quote(str(pr.get("headRefName"))))], None, 3) if repo else None
-    try:
-        if pushes[0]["after"].lower() == sha and moment(pushes[0]["timestamp"]) < moment(answer[0]):
+def unexplained(payload, text):
+    """main に入る操作を止める理由。親が text を全部、1つの発言として会話に出していれば None。空白と改行の違いは見ない。"""
+    want = "".join(text.split())
+    for wait in (0, 1):                         # 会話の記録は少し遅れて書かれる
+        time.sleep(wait)
+        said_it = False
+        try:
+            with open(str(payload.get("transcript_path") or ""), "rb") as f:
+                for raw in f:
+                    if b'"session_meta"' not in raw and b'"assistant"' not in raw:
+                        continue
+                    try:
+                        row = json.loads(raw)
+                    except ValueError:
+                        continue
+                    p = row.get("payload") if isinstance(row, dict) and isinstance(row.get("payload"), dict) else {}
+                    if row.get("type") == "session_meta" and p.get("source") not in ("cli", "vscode"):
+                        return UNSEEN
+                    said_it = said_it or (row.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "assistant"
+                                          and want in "".join(flat(p.get("content")).split()))
+        except OSError:
+            pass
+        if said_it:
             return None
-    except (TypeError, KeyError, IndexError, ValueError, AttributeError):
-        pass
-    return "答えの後に PR #%d の版が変わっていないことを確かめられないので merge しない。PR の URL と完全な SHA を会話で示して、もう一度聞く。" % number
-QUOTES = "HEAD~1 や stash@{0} のように ~ ^ { } を含む値は、'HEAD~1' と引用符で囲む。"
+    return SAY % text
+
+
+QUOTES ="HEAD~1 や stash@{0} のように ~ ^ { } を含む値は、'HEAD~1' と引用符で囲む。"
 
 
 def rules_of(path):
@@ -1717,16 +1679,14 @@ def advice(words, place, reason, rules):
     where = "場所は -C や cd でなく作業フォルダ(workdir)で指定し、リダイレクト・heredoc・変数を使わない。" + ("-R は最後に書く。" if words[0] == "gh" else QUOTES)
     if reason.startswith(("push(", "main に別の")) and place.branch(git_parts(words, place)[0]) is None:
         return "動かす場所のブランチを確かめられない。cd も -C も使わず、作業フォルダ(workdir)を指定して、同じ git のコマンドだけを実行する。"
-    if reason == PR_MERGE or (reason == API_MERGE and "/pulls/" in endpoint):
-        return "PR の merge は、次の形で、1つだけを実行する: %s。%s" % (MERGE_FORM, where)
-    if reason.startswith(("push(", "まとめての")):
+    if reason.startswith(("push(", "まとめての", ALL_BRANCHES)):
         return "行き先のブランチを名前で書く: git push origin ブランチ。" + where
     if reason.startswith("中身を"):
         return "本文をファイルでなく引数で渡す: gh api graphql -f query='…'。"
     if "/branches/" in endpoint:
         return "ブランチの保護の設定を消す操作には、承認の出る形が無い。ユーザに GitHub の画面で行ってもらう。"
-    if enters(reason):
-        return ONLY_PR % reason
+    if reason == SYNC:
+        return "手元の main の更新は git pull --ff-only で行う。" + where
     forms = next((forms for key, forms in _FORMS if key in reason), None)
     if re.fullmatch(r"repos/[^/]+/[^/]+", endpoint):
         forms = ["gh repo delete リポジトリ"]
@@ -1742,19 +1702,8 @@ def judge_codex(payload, rules):
     place, readable = Walk(str(payload.get("cwd") or os.getcwd()), "CDPATH" in text), plain(text)
     alone = sum(step not in ("(", ")") and bool(step[0].words) for step in steps(text, False)) == 1
     for words, stdin, bare_form in walk(text, place):
-        if words[0] == "codex":
-            if speaks(words):
-                return SPEAKS
-            continue
         matched = readable and bare_form
         prompts = matched and decided(words, rules, "prompt")
-        if words[0] == "gh" and prompts and gh_asks(words[1:], stdin) == PR_MERGE:
-            if not alone or not pinned(words[1:]) or "--auto" in words:
-                return "%s。%s" % (PR_MERGE, advice(words, place, PR_MERGE, rules))
-            problem = codex_merge(payload, words)
-            if problem:
-                return problem
-            continue
         moved, after = dict(place.moved), {}
         for folder in sorted(place.here):
             place.cwd, place.moved = folder, dict(moved)
@@ -1762,8 +1711,17 @@ def judge_codex(payload, rules):
                 place.cwd = UNKNOWN
             reason = asks(words, stdin, place) or unsure_reset(words, place)
             after.update((k, v) for k, v in place.moved.items() if k not in moved or moved[k] != v)
-            if reason and (enters(reason) or not prompts) and not left_to_codex(words, stdin, place, reason, rules):
+            if not reason or left_to_codex(words, stdin, place, reason, rules):
+                continue
+            if not prompts:
                 return "%s。%s" % (reason, advice(words, place, reason, rules))
+            if enters(reason):
+                try:
+                    problem = unexplained(payload, LEAD + entry_text(words, place, reason)) if alone else ALONE % reason
+                except Denied as e:
+                    problem = str(e)
+                if problem:
+                    return problem
         place.moved = {**moved, **after}
         if matched and words[0] == "git" and decided(words, rules, "allow"):
             _, sub, args, _ = git_parts(words, place)
@@ -1777,8 +1735,8 @@ def judge_codex(payload, rules):
 def codex(payload_text, path):
     try:
         reason = judge_codex(json.loads(payload_text), rules_of(path))
-    except Exception as e:                      # git と gh と codex のほかは、判定の失敗で止めない
-        reason = "操作の判定に失敗した(%s: %s)。ユーザに伝える。" % (type(e).__name__, e) if re.search(r"\b(git|gh|codex)\b", payload_text) else None
+    except Exception as e:                      # git と gh のほかは、判定の失敗で止めない
+        reason = "操作の判定に失敗した(%s: %s)。ユーザに伝える。" % (type(e).__name__, e) if re.search(r"\b(git|gh)\b", payload_text) else None
     return ("deny", reason) if reason else (None, "")
 
 

@@ -28,13 +28,14 @@ Codex の親は、下の「Codex の親のシェル」の書き方を使う。�
 
 - 場所は、`cd` や `git -C` でなく `exec_command` の `workdir` で指定する
 - 文は、改行を含めて引数に単一引用符で渡す: `worker start` / `worker send` / `session handoff` は `--prompt '依頼'`、`note write` と `context append` は `--text '本文'`(`--prompt-file -`、`--file -`、`--stdin` の代わり)、`git commit -m '件名' -m '本文'`、`gh pr create --title '題' --body '本文'`。文の中の `'` は `'"'"'` と書く
-- 許可が要る操作は、承認が出る書き方だけを使う。オプションを先に書く: `git push --force origin 名前`、`git push origin --delete 名前`、`git restore -- パス`。`~ ^ { }` を含む値は引用符で囲む: `git reset --hard 'HEAD~1'`、`git stash drop 'stash@{0}'`。違う書き方は hook が断り、使う形を返す
+- 許可が要る操作は、承認が出る書き方だけを使う。オプションを先に書く: `git push --force origin 名前`、`git push origin --delete 名前`、`git restore -- パス`、`git merge --ff-only 名前`。`~ ^ { }` を含む値は引用符で囲む: `git reset --hard 'HEAD~1'`、`git stash drop 'stash@{0}'`。違う書き方は hook が断り、使う形を返す
 
 ### 許可が要る操作
 
 元に戻せない操作と main に入る操作は、ユーザの許可が要る: merge、main への直接 push、強制 push、リモートのブランチ削除、`git reset --hard`、`git restore`、`git clean`、`git stash drop`。同じ結果になる別の書き方(`git checkout -- パス`、`git stash clear`、`git push --delete`、`+refspec`、`gh api` での merge や ref の更新など)も同じ。
-元に戻せない操作は、何のために実行するかを会話で示してから実行する。確認画面が出ない環境では、会話で明示の承認を待つ。
-**動作確認の結果や、作業を進める返事は、merge の指示ではない。main に入れる前に、必ず単独の質問で聞き、main に入れるという答えをもらってから実行する。答えが無ければ止めて待つ。** どの環境でも同じ。Claude Code の親では、答えが無いと hook が止め、聞くための質問を返す。変えずに AskUserQuestion に渡す。答えは、その対象のその版に1回だけ効き、後にユーザが何か言えば無効になる。Codex では、ユーザが `merge #番号` とだけ打った PR の merge だけが答えになる。
+何のために実行するかを会話で示してから実行する。説明付きの確認画面での許可が承認になる。確認画面が出ない環境では、会話で明示の承認を待つ。
+**説明無しに承認だけを求めない。** main に入れるときは、ユーザの動作確認が済んだ後に、どの PR を・どこに・何が変わるか・確認済みと未確認を会話で説明してから、コマンドを実行する。別の質問は挟まない。拒否されたら止め、同じ承認を求め直さない。
+確認画面の説明は hook が作る。PR の「何が変わるか」は本文の「何を変えたか」の節から取り、書かれていなければ、確認画面を出さずに止める。Codex の承認画面には説明を出せないので、hook は、作った説明が会話に出ていなければ止めて、出す文を返す。その文を一字も変えず、省かずに会話に出してから、同じコマンドを実行する。
 動作確認のために、ユーザに承認を押させる操作をしない・頼まない。止まることは、拒否される操作で確かめる。
 ほか(commit、通常の push、PR の作成・更新、fetch、rebase、stash、worktree の作成など)は、親の判断で行う。
 
@@ -44,10 +45,10 @@ Task の有無を問わず、新規・既存 PR とも次の順で進める。
 
 1. 担当が worktree で変更してテストし、報告する。
 2. 親が差分と報告を Note と照らし、不足は同じ担当に差し戻す。差分は `git -C worktree add -A` の後に `git -C worktree diff --cached` で読む(`git diff` だけでは、新しいファイルが出ない)。
-3. 親が commit・push・PR 作成を行い、Task があればリンクする。
+3. 親が commit・push・PR 作成を行い、Task があればリンクする。PR の本文には「何を変えたか」の節を作り、入れると何がどう変わるかを、経緯を知らない人に分かる短い日本語で書く(merge の確認画面に出る)。
 4. 担当に PR の URL・head SHA・取り込み先と許可範囲を渡し、本人が手元で試せる作業版の準備を頼む。無関係な設定や並行中の環境は変更させない。サーバーが要るものは本体の checkout で動かし、worktree では起動しない。準備できなければ理由を伝え、未確認のまま止める。
 5. 親は **試せる場所・開き方、版（PR の URL・head SHA）、確認箇所と操作、期待動作、担当の実測結果、未確認点** を短く示し、質問ツール（なければ会話）で「この作業版を試して、実際にどう動きましたか？」と尋ね、本人の結果を待つ。担当の検証やテスト成功で代えない。指摘は差し戻し、更新版で 4 からやり直す。
-6. 本人がその版で期待どおりの動作を確認した後だけ、main に入れるかを聞く。`gh pr view URL --json url,state,headRefOid,headRefName,baseRefName` で、OPEN で、本人が確かめた版と取り込み先のままであることを確かめる。会話で **PR の完全な URL、head ブランチと完全な SHA、取り込み先、変更点、検証結果、未確認・残件** を示し、「許可が要る操作」のとおり単独で聞く。答えをもらったら、`gh pr merge URL --match-head-commit SHA --merge` だけを PR ごとに実行する(方式が無いと失敗する。`--squash` か `--rebase` にするのは、依頼や Project の決まりがあるとき。方式を変えたら聞き直す)。`--auto` や版を固定できない方法は使わない。断られたら止める。失敗や版の変更では固定を外さず、4 に戻る。本人がマージを禁じている場合はその範囲で止める。
+6. 本人がその版で期待どおりの動作を確認した後だけ、merge に進む。`gh pr view URL --json url,state,headRefOid,headRefName,baseRefName` で、OPEN で、本人が確かめた版と取り込み先のままであることを確かめる。会話で **PR の完全な URL、head ブランチと完全な SHA、取り込み先、何が変わるか、確認済みのこと、未確認・残件** を説明し、続けて `gh pr merge URL --match-head-commit SHA --merge` だけを PR ごとに実行する(方式が無いと止まる。`--squash` か `--rebase` にするのは、依頼や Project の決まりがあるとき)。説明付きの確認画面での許可が承認になる。`--auto` や版を固定できない方法は使わない。拒否されたら止める。失敗や版の変更では固定を外さず、4 に戻る。本人がマージを禁じている場合はその範囲で止める。
 7. 親が本体の checkout に取り込み(`git -C 本体 pull --ff-only`)、必要な反映・配布・検証を済ませ、Task を完了にする。
 
 ## Task と着手・PR・完了の順序
@@ -119,7 +120,7 @@ Task の閲覧と更新は親が自分で行う。操作の細部と確認結果
    ```
 
 2. edit の担当を、その worktree を `--cwd` にして動かす。実装中の変更を調べる read-only / inspect も、同じ worktree で動かす。
-3. 取り込みは1件ずつ。担当が worktree で最新の本体のブランチに合わせてテスト全体を1回通し、結果を報告する → 親が報告と差分を Note と照らす。合わせ方は、push 前なら rebase、PR を出した後なら `git fetch origin` の後に `git merge origin/本体のブランチ`(強制 push が要らない)。ローカルだけで取り込む場合は、本体で `git merge --ff-only 名前`(main に入るので、先に聞いて答えをもらう。Codex の親は行わず、PR にする)。
+3. 取り込みは1件ずつ。担当が worktree で最新の本体のブランチに合わせてテスト全体を1回通し、結果を報告する → 親が報告と差分を Note と照らす。合わせ方は、push 前なら rebase、PR を出した後なら `git fetch origin` の後に `git merge origin/本体のブランチ`(強制 push が要らない)。ローカルだけで取り込む場合は、本体で `git merge --ff-only 名前`(main に入るので、説明してから実行し、許可をもらう)。
 4. commit、push、PR は「PR の手順」に従って親が行う。PR はローカルで先に取り込まない。skills install は、ユーザの指示や Project の決まりに従う。
 5. worktree は片付けない。使ったセッションが全部終わると、未保存の変更を保存してから自動で消える(担当の終了では消えない)。ブランチと PR は残る。セッションを再開するか、その場所で担当を動かすと、変更ごと戻る。手で消さず、ユーザに知らせたり頼んだりしない。
 

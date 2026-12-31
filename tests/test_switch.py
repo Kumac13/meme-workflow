@@ -60,6 +60,18 @@ class Follow(unittest.TestCase):
         self.press_only("G", WAIT)
         self.assertEqual(events, ["adopt", "%3"])
 
+    def test_keys_work_before_the_list_is_read(self):
+        """起動では、キーを割り当て、画面を出してから、一覧を読む。読む前の画面に「無い」とは書かない。"""
+        events = []
+        self.replace(self.screen, "label", side_effect=lambda ui: events.append("keys"))
+        self.reload.side_effect = lambda: events.append(self.window.text)
+        self.screen.groups, self.screen.ws = [], None
+        self.screen.recall = lambda: setattr(self.screen, "ws", "main") or setattr(self.screen, "level", tui.SESSIONS) or True
+        self.screen.take_over()
+        self.assertEqual((events[0], len(events)), ("keys", 2))
+        self.assertIn("SESSIONS", events[1])
+        self.assertNotRegex(events[1], "No (projects|sessions)")
+
     def test_place_is_read_again_before_hiding(self):
         """まとめて読んだ後に、利用者が管理画面へ戻ってきた。"""
         self.replace(tui, "manager_visible", side_effect=[False, True])
@@ -251,6 +263,10 @@ class Swap(unittest.TestCase):
             self.assertEqual((self.homes().get(self.c), self.slot.borrowed, tui.option("@mw_borrowed")),
                              (tui.MANAGER, self.c, self.c))
             self.assertEqual(self.homes()[self.placeholder], "c")
+
+    def test_the_rest_is_sent_after_a_failure(self):
+        tui.send_all([("set-option", "-t", "=a:", "@one", "1"), ("kill-pane", "-t", "%99"), ("set-option", "-t", "=a:", "@two", "2")])
+        self.assertEqual(tui.tmux("show-options", "-v", "-t", "=a:", "@two").strip(), "2")
 
     def test_size_is_kept(self):
         """meme-workflow の裏の窓は右の枠と同じ大きさにそろえ、出し入れで会話の大きさを変えない。"""

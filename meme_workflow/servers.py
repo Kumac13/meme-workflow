@@ -53,16 +53,18 @@ def register(groups):
 
 # ---------- 状態 ----------
 
+PANES = ("list-panes", "-a", "-F", "\t".join((
+    "#{@mw_server}", "#{pane_id}", "#{pane_pid}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_dead_signal}", "#{pane_dead_time}",
+    "#{@mw_server_at}", "#{@mw_server_stopped}")))
+
+
 def server_panes() -> dict:
     """{@mw_server の値: ペインの状態}。tmux が動いていなければ空。読めなければ Error(無いものとして二重に起動しないため)。"""
     names = ("mw_server", "id", "pid", "dead", "status", "signal", "dead_at", "started_at", "stopped")
-    fmt = "\t".join(("#{@mw_server}", "#{pane_id}", "#{pane_pid}", "#{pane_dead}", "#{pane_dead_status}",
-                     "#{pane_dead_signal}", "#{pane_dead_time}", "#{@mw_server_at}", "#{@mw_server_stopped}"))
-    args = ("list-panes", "-a", "-F", fmt)
-    text = reads.answer(args)
+    text = reads.answer(PANES)
     if text is None:
         try:
-            out = subprocess.run(["tmux", *args], capture_output=True, text=True, errors="replace", timeout=5)
+            out = subprocess.run(["tmux", *PANES], capture_output=True, text=True, errors="replace", timeout=5)
         except (OSError, subprocess.SubprocessError) as e:
             raise Error("unavailable", "Could not read tmux panes") from e
         if out.returncode:

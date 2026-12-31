@@ -30,6 +30,7 @@ def tmux_ok(*args) -> bool:
         return False
 
 
+TAGS = ("list-panes", "-a", "-F", "#{pane_id} #{@mw_dispatch}")
 START_GRACE = 30   # 打ち込んだ行をシェルが実行し始めるまで待つ秒数
 
 
@@ -268,7 +269,7 @@ def dashboard(db, projects, rows):
     # 起動したサブエージェントか Worker が動いている会話
     delegating = {row.session_id for row in rows if any(not a.finished for a in row.subagents)}
     tags = {}
-    for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{@mw_dispatch}").splitlines():
+    for line in tmux(*TAGS).splitlines():
         if len(line.split()) == 2:
             pane, dispatch = line.split()
             tags[pane] = dispatch

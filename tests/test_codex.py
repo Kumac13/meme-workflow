@@ -116,7 +116,7 @@ class Codex(Case):
         self.assertRegex(self.window.text, r"─ NOTE +sol 87k ─")
         self.press("\n")
         self.assertEqual(self.screen.target_pane(), "%5")
-        self.screen.slot.show.assert_called_with("%5")
+        self.screen.slot.show.assert_called_with("%5", True)
         self.screen.slot.focus.assert_called_once_with()
 
     def test_question_is_hidden_after_codex_closed_its_database(self):
@@ -289,6 +289,9 @@ class Codex(Case):
             self.pane(title, command)
             for _ in range(3):
                 self.screen.reload()
+                for write in self.screen.later:
+                    write()
+                self.screen.later.clear()
             self.assertEqual(bool(killed()), gone, (title, command))
 
     def test_conversation_held_by_desktop_opens_in_the_app(self):
@@ -504,7 +507,7 @@ class DefaultTitle(Case):
         self.screen.ws, self.screen.level, self.screen.inner["main"] = "main", tui.SESSIONS, ("pane", "%5")
         self.assertRegex(self.press(), r"(?m)^   Fix the build +S:87k  waiting.*\n   └ Work +running$")
         self.press("\n")
-        self.screen.slot.show.assert_called_with("%5")
+        self.screen.slot.show.assert_called_with("%5", True)
 
     def test_resume_through_the_daemon_that_still_holds_it(self):
         self.thread(CLI, name="Fix")

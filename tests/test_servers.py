@@ -360,6 +360,8 @@ class Keys(Base):
         self.window = Terminal()
         self.window.size = (58, 50)
         self.screen = tui.Screen(self.window)
+        self.window.screen = self.screen
+        self.replace(tui, "raw_panes", return_value=[data.TmuxPane("x", 0, 0, "%7", "node", "/", False, 80, 24)])
         self.screen.slot = Mock(ui="%0", borrowed="")
         self.screen.slot.focused.return_value = False
 
@@ -396,7 +398,7 @@ class Keys(Base):
         self.called()
         self.answer = ""
         self.press("\n")
-        self.assertEqual((self.screen.level, self.screen.slot.show.call_args.args), (tui.PANE, ("%7",)))
+        self.assertEqual((self.screen.level, self.screen.slot.show.call_args.args), (tui.PANE, ("%7", True)))
         self.assertIn("keys do not reach the server", self.window.text)
         self.press("G")                                                # two/web(止まっていて、ペインが無い)
         self.assertEqual(self.screen.target_pane(), "")

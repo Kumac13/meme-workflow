@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from meme_workflow import conflicts, data, handoffs, store, tui, watch, workers, worktrees
 
@@ -299,8 +299,11 @@ class Cleaning(Case):
         self.git(self.repo, "branch", "-D", "fix")
         self.git(self.repo, "reflog", "expire", "--expire=now", "--all")
         self.git(self.repo, "gc", "-q", "--prune=now")
-        screen = Namespace(message="")                  # 中で動いていた会話を r で開き直す前
-        self.assertTrue(tui.Screen.bring_back(screen, str(self.top)), screen.message)
+        said, then = [], Mock()                         # 中で動いていた会話を r で開き直す前
+        screen = Namespace(tell=said.append, perform=lambda row, action, done, entering: done(action()))
+        tui.Screen.bring_back(screen, A, str(self.top), then)
+        self.assertEqual(said, [])
+        then.assert_called_once_with()
         self.assertEqual((self.git(self.top, "rev-parse", "HEAD"), self.git(self.top, "branch", "--show-current"),
                           (self.top / "f").read_text()), (head, "fix", "b\n"))
 

@@ -13,6 +13,7 @@ import atexit
 import copy
 import curses
 import fcntl
+import functools
 import hashlib
 import json
 import locale
@@ -49,6 +50,7 @@ NOTICE_MS = 4000       # notify の知らせを出しておく時間。キーを
 SIDES = shells.SIDES   # 出していない会話の、隣のペインを置いておく tmux セッション
 TICK_MS = 300          # キー入力が無いときに状態を見直す間隔
 MOVED_MS = 40          # 選んでいる行を移した後、右のペインを切り替えるまでの間隔。続けて移っている間は切り替えない
+WORK_MS = 10           # 裏の処理が終わるのを見に行く間隔
 RELOAD_TICKS = 3       # 何回に1回、一覧を読み直すか
 REPLACE_WAIT = 5.0     # 一覧を入れ替えるとき、前の一覧の終了を待つ秒数。過ぎても動いていれば、新しい一覧は起動しない
 ROTATE_WAIT = 5.0      # R で元のセッションを閉じた後、終了を待つ秒数。過ぎても動いていれば、新しいセッションは起動しない
@@ -514,6 +516,17 @@ def put_away(pane_id: str) -> None:
         tmux("kill-pane", "-t", empty)
 
 
+RIGHT = threading.RLock()      # 右のペインを動かしている間、持つ。終了の処理は、裏の切り替えが済むのを待ってから戻す
+
+
+def exclusive(method):
+    @functools.wraps(method)
+    def run(*args):
+        with RIGHT:
+            return method(*args)
+    return run
+
+
 class Slot:
     """右の枠。選んだセッションの本物のペインを、置き場のペインと入れ替えて借りる。
 
@@ -521,6 +534,7 @@ class Slot:
     """
 
     arriving = ()      # 直前に読んだときに要った、出すペインの大きさを枠に合わせるコマンド
+    entered = False    # 直前の show が、出したペインへ利用者も移した
     moved = False      # 右のペインを置き直した。一覧の幅を決め直す必要がある
 
     def __init__(self):
@@ -533,6 +547,7 @@ class Slot:
             self.__init__()
         return bool(self.placeholder)
 
+    @exclusive
     def restore(self) -> None:
         """借りているペインを元の場所へ戻す。"""
         reads.forget()
@@ -577,11 +592,12 @@ class Slot:
         if self.borrowed:
             self.show_sides()           # 前の一覧が、並べている途中で止められた分
 
-    def show(self, pane_id: str) -> None:
-        """pane_id のペインを右に出す。空文字なら何も借りない。"""
+    def show(self, pane_id: str, enter: bool = False) -> None:
+        """pane_id のペインを右に出す。空文字なら何も借りない。enter なら、入れ替えと同じ送信で中へも入る(入れたかは focus で分かる)。"""
+        self.entered = False
         if not self.ready() or pane_id == self.borrowed:
             return
-        if self.swap(pane_id):
+        if self.swap(pane_id, enter):
             return
         self.restore()
         if pane_id and send([*self.arriving, ("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder)]):
@@ -589,7 +605,7 @@ class Slot:
             set_option("@mw_borrowed", pane_id)
             self.show_sides()
 
-    def swap(self, pane_id: str) -> bool:
+    def swap(self, pane_id: str, enter: bool = False) -> bool:
         """隣のペインが関わらない入れ替えを、1回の読み取りと1回の送信で行う。
 
         行えなければ偽を返す。そのとき borrowed は実際の配置に合っていて、続きは show が1つずつ行う。
@@ -621,8 +637,10 @@ class Slot:
         if pane_id:
             steps += [*self.arriving, ("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder),
                       ("set-option", "-t", "=" + MANAGER + ":", "@mw_borrowed", pane_id)]
+        if enter:
+            steps.append(("select-pane", "-t", pane_id))
         if send(steps):
-            self.borrowed = pane_id
+            self.borrowed, self.entered = pane_id, enter
             return True
         self.take_over()            # どこまで進んだかは、ペインの居場所で決める
         return self.borrowed == pane_id
@@ -679,14 +697,16 @@ class Slot:
         return pane_id
 
     def focus(self) -> bool:
-        return bool(self.borrowed) and tmux_ok("select-pane", "-t", self.borrowed)
+        entered, self.entered = self.entered, False
+        return bool(self.borrowed) and (entered or tmux_ok("select-pane", "-t", self.borrowed))
 
-    def focused(self) -> bool:
-        """利用者がいま右にいるか。会話の隣のペインにいるときも含む。"""
+    def focused(self, again: bool = True) -> bool:
+        """利用者がいま右にいるか。会話の隣のペインにいるときも含む。again が偽なら、いままとめて読んだ答えを使う。"""
         if not self.borrowed:
             return False
         where = ("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id} #{@mw_owner}")
-        reads.forget(where)
+        if again:
+            reads.forget(where)
         active = tmux(*where).split()
         return self.borrowed in active
 
@@ -928,6 +948,14 @@ def wait_exit(pids, seconds: float = 2.0) -> None:
         time.sleep(0.1)
 
 
+def end_session(row, *seconds) -> bool:
+    """セッションを閉じ、後始末を終えるのを待つ(秒数は wait_exit)。閉じられなければ偽。"""
+    if not close_session(row):
+        return False
+    wait_exit([row.pid], *seconds)
+    return True
+
+
 def edit_note(stdscr, row) -> None:
     path = data.ensure_note(row.session_id, row.cwd)
     editor = shlex.split(os.environ.get("EDITOR") or "vim")
@@ -1070,6 +1098,26 @@ class Reading(threading.Thread):
             self.error = str(exc) or type(exc).__name__
 
 
+def identity(item):
+    """操作の途中で key が変わっても(ペインの会話が終わったときなど)、同じ行と分かるもの。"""
+    return item and (item.row.session_id if item.row is not None else item.key)
+
+
+class Work(threading.Thread):
+    """入力のスレッドを止めないよう、裏で行う処理。終わったら、入力のスレッドが done に答えを渡す(Screen.collect)。"""
+
+    def __init__(self, action, done):
+        super().__init__(daemon=True)
+        self.action, self.done, self.result, self.error = action, done, None, ""
+        self.start()
+
+    def run(self):
+        try:
+            self.result = self.action()
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+
 class Screen:
     """上に Project とその中のセッションの一覧(LIST)、下に選んだセッションの md(NOTE)。
 
@@ -1121,6 +1169,14 @@ class Screen:
         self.turn = 0          # キー入力と読み直しの回数。裏で読んでいる間に変わったら、その答えは古い
         self.reading = None    # 裏で始めた読み取り(Reading)。答えを使うまで持つ
         self.due = False       # 次の読み取りで、間隔を待たずに一覧を読む
+        self.work = None       # 右のペインか一覧を扱う裏の処理(Work)。同時に1つだけで、動いている間、slot はこの処理のもの
+        self.task = None       # 閉じる・移す・server の操作(Work)。右のペインには触らないので、work と並んで動ける
+        self.op = None         # 操作が済んで一覧に出るまでの、その行(identity)
+        self.entering = False  # 操作が済んだら、右の中へ入る(R と、片付けた worktree を戻してからの起動)
+        self.next = None       # 操作の終わった後、work が空いたら行うこと
+        self.later = []        # 次の裏の処理で行う、tmux への書き込み
+        self.heard = []        # まだ出していない、server の知らせ
+        self.held = []         # 裏の処理が済むまで待たせているキー。(キー, 押したときに選んでいた行)
         self.awaited = False   # h / a で出す行を変え、新しい一覧がまだ出ていない
         self.moved = False     # 選んでいる行を移した後、まだ右を切り替えていない
         self.window_size = None
@@ -1133,13 +1189,6 @@ class Screen:
 
     def view(self) -> str:
         return json.dumps({name: getattr(self, name) for name in KEPT})
-
-    def remember(self) -> None:
-        """選んでいる行などを管理用のセッションに書いておく。入れ替えのときは突然止められるので、キーが途切れるたびに書く。"""
-        view = self.view()
-        if view != self.saved:
-            set_option("@mw_view", view)
-            self.saved = view
 
     def recall(self) -> bool:
         """前の一覧が書いたものを読み込む。無いか、読めなければ偽。"""
@@ -1254,21 +1303,148 @@ class Screen:
 
     def read_ahead(self) -> None:
         """見直しの読み取りを裏で始める。動いているか、使える答えが残っていれば始めない。"""
+        if self.work is not None:
+            return             # 右のペインを動かしている間に読むと、借りているペインの居場所を取り違える
         if self.reading is None or not self.reading.is_alive() and self.reading.turn != self.turn:
             self.reading = Reading(self.snapshot(), self.due or self.ticks + 1 >= RELOAD_TICKS)
             self.reading.start()
 
-    def catch_up(self) -> None:
-        """h / a の直後に、次のキーが来た。新しい一覧の上で動くよう、裏の読み取りを待って入れる。"""
-        done = self.reading
-        if done is not None and done.full and done.turn == self.turn:
-            done.join()
-        if done is not None and done.found is not None and done.turn == self.turn:
-            self.accept(done.found)
-            self.reading = None
+    # --- 裏の処理 ---
+
+    def begin(self, action, done) -> None:
+        """右のペインか一覧を扱う処理を、裏で始める。action は画面の写しを受け取り、画面には触らない。"""
+        seen = self.snapshot()
+        seen.slot, seen.due, seen.heard = self.slot, False, []
+        self.work = Work(lambda: action(seen), lambda result: (self.merge(seen), done(result)))
+
+    def merge(self, seen) -> None:
+        for name in ("window_size", "labelled", "bound", "prefix", "homes"):
+            setattr(self, name, getattr(seen, name))
+        self.heard += seen.heard
+        if seen.due:
+            self.refresh()
+
+    def collect(self) -> None:
+        """終わった裏の処理の答えを、画面に入れる。"""
+        for name in ("work", "task"):
+            work = getattr(self, name)
+            if work is None or work.is_alive():
+                continue
+            setattr(self, name, None)
+            if work.error:
+                self.message = work.error
+                self.due = True
+                if name == "task" or self.task is None and self.next is None:
+                    self.op, self.entering = None, False
+            else:
+                work.done(work.result)
+        if self.next is not None and self.work is None:
+            following, self.next = self.next, None
+            following()
+
+    def perform(self, row, action, done, entering: bool = False) -> None:
+        """行 row(identity)への操作 action を裏で行う。済んだら、work の空いたところで done(答え) を呼ぶ。"""
+        self.op, self.entering = row, entering
+        self.task = Work(action, lambda result: setattr(self, "next", lambda: done(result)))
+
+    def renew(self, done, action=lambda seen: None) -> None:
+        """操作の後の一覧を裏で読み、画面に入れてから done(action の答え, その間に行を移していないか) を呼ぶ。
+
+        action は、読む前に行う右のペインの操作。
+        """
+        self.turn += 1
+        here = self.choice()
+
+        def read(seen):
+            result = action(seen)
+            with Reading.gate, reads.together("list"):
+                return result, seen.gather() if raw_panes() else None
+
+        def show(answer):
+            result, found = answer
+            self.op, still = None, here == self.choice()
+            if found is None:
+                self.due = True
+            else:
+                self.accept(found)
+                if (found.all_ended, found.plain) == (self.all_ended, self.plain):     # その間に h / a を押していれば、読み直す
+                    self.due = self.awaited = False
+            done(result, still)
+        self.begin(read, show)
+
+    def choice(self) -> tuple:
+        """利用者がいま居る所。"""
+        return self.ws, self.level, self.inner.get(self.ws)
+
+    def tell(self, text: str) -> None:
+        """操作の結果を知らせる。その間に始めた問いの文は消さず、済んでから出す。"""
+        if self.asking():
+            self.heard.append((True, text))
         else:
-            self.reload()
-        self.due = self.awaited = False
+            self.message = text
+
+    def place(self) -> tuple:
+        """選んでいる行。Project の行なら、その名前だけ。"""
+        return self.ws, identity(self.current()) if self.level != PROJECTS else None
+
+    def light(self, ch) -> bool:
+        """裏の処理の途中でも、すぐ行えるキーか。画面の中だけで済み、右のペインにも、ほかのプログラムにも触らないもの。"""
+        if ch in (OPEN_KEY, NEXT_KEY, PREV_KEY):
+            return False
+        enter = ch in ("\n", "\r") or ch == curses.KEY_ENTER
+        if self.chooser is not None:
+            return ch in ("j", "k", curses.KEY_DOWN, curses.KEY_UP)
+        if self.adder is not None:
+            return not (enter and self.adder["field"] == len(self.adder["values"]) - 1)
+        if self.starter is not None or self.picker is not None or self.mover is not None or self.modeler is not None:
+            return ch == "\x1b"
+        if self.confirm is not None:
+            return ch != "y"
+        if ch in ("j", "k", "g", "G", "J", "K", "\x04", "\x15", "h", "a", "n", "N", curses.KEY_DOWN, curses.KEY_UP):
+            return True
+        level = self.back_level if self.level == PANE else self.level
+        if level == PROJECTS:
+            return enter or ch == "e"
+        item = self.current()
+        if ch in ("q", "\x1b"):
+            return True
+        return (ch in ("x", "m") and item is not None and identity(item) != self.op
+                and (item.pane is not None or item.row is None or item.row.provider != "codex"))
+
+    def blocked(self, ch) -> bool:
+        """裏の処理が済むまで、待たせるキーか。"""
+        if self.awaited and ch not in ("h", "a", "J", "K"):
+            return True        # h / a の直後。新しい一覧の上で動かす
+        if self.entering and ch not in ("j", "k", "g", "G", "J", "K", "h", "a", curses.KEY_DOWN, curses.KEY_UP):
+            return True        # 問いや入力欄を開いた後に右へ移ると、続きの文字が右のセッションに入る
+        if self.light(ch):
+            return False
+        if self.work is not None or self.next is not None:
+            return True
+        if self.op is None:
+            return False
+        # 操作は1つずつ。操作している行へのキーも、結果が一覧に出てから扱う
+        item = self.current()
+        return (self.confirm is not None or self.mover is not None or self.modeler is not None or self.adder is not None
+                or ch in ("r", "R") or identity(item) == self.op)
+
+    def key(self):
+        """次に扱うキー。無ければ None。待たせたキーがあれば、後から来たキーも、押した順に待たせる。"""
+        if self.held and not self.blocked(self.held[0][0]):
+            ch, place = self.held.pop(0)
+            if place is None or place == self.place():
+                return ch
+            self.held, self.message = [k for k in self.held if k[0] == OPEN_KEY], "Cancelled"
+            return None               # 待っている間に、選んでいる行か、その中の会話が変わった
+        ch = self.scr.get_wch()       # 文字は str、矢印などは int で返る
+        if ch == curses.KEY_RESIZE:
+            return None               # 大きさが変わった知らせ。キー入力ではないので、描き直すだけにする
+        if self.held or self.blocked(ch):
+            free = (self.held or self.awaited or self.asking() and self.confirm is None      # 行が変わっても、効く先は変わらない
+                    or ch in (OPEN_KEY, NEXT_KEY, PREV_KEY))
+            self.held.append((ch, None if free else self.place()))
+            return None
+        return ch
 
     def snapshot(self):
         """読み取りに渡す、この画面の写し。"""
@@ -1309,7 +1485,7 @@ class Screen:
             if self.warned:
                 self.message = self.warned[0]
         for pane_id in (found.live - self.started) | (found.talking - found.codex_started):
-            mark_pane(pane_id, "starting", "started %d" % time.time())
+            self.later.append(functools.partial(mark_pane, pane_id, "starting", "started %d" % time.time()))
         for name in GATHERED:
             setattr(self, name, getattr(found, name))
         for row in found.joined:
@@ -1365,9 +1541,9 @@ class Screen:
         over = {s.owner for s in sides.values() if s.talked and s.owner not in self.started}
         for pane_id, side in sides.items():
             if side.owner not in alive or side.owner in over & self.over:
-                tmux("kill-pane", "-t", pane_id)
+                self.later.append(functools.partial(tmux, "kill-pane", "-t", pane_id))
             elif side.owner in self.started and not side.talked:
-                tmux("set-option", "-p", "-t", pane_id, "@mw_talked", "1")
+                self.later.append(functools.partial(tmux, "set-option", "-p", "-t", pane_id, "@mw_talked", "1"))
         self.over = over
 
     def hidden_panes(self) -> set:
@@ -1460,11 +1636,14 @@ class Screen:
         """C-j / C-k: 操作している場所(階層)を保ったまま、隣の Project へ移る。
 
         移った先では、前に選んでいた行に関わらず、稼働中のセッションの一番上を選ぶ。無ければ終了済みの一番上。
-        右の中にいるときは、移った先でも右の中にいる。
+        右の中にいるときは、移った先でも右の中にいる。居場所の確認と、入れ替えに要る読み取りは、1回でまとめて行う。
         移った先に右へ出せるペインが無いとき(終了済みだけの Project など)は、一覧へ戻って
         その Project の SESSIONS に居る。
         """
-        inside = self.slot.focused()
+        with reads.together("switch", keep=True):
+            self.change_project(delta, self.slot.focused(False))
+
+    def change_project(self, delta: int, inside: bool) -> None:
         names = [g[0].group for g in self.groups]
         if not names:
             return
@@ -1497,7 +1676,7 @@ class Screen:
 
     def enter_pane(self, pane_id: str) -> None:
         """pane_id のペインを右に出して、その中へ入る。"""
-        self.slot.show(pane_id)
+        self.slot.show(pane_id, True)
         if not self.inside and self.level != PANE:
             self.back_level = self.level       # 右から戻ったときに居る階層
         if self.slot.focus():
@@ -1529,15 +1708,21 @@ class Screen:
         if done.error:
             self.message = done.error
         if done.full:
-            self.due = self.awaited = False
+            if done.found is None:
+                self.due = self.awaited = False
             self.ticks = 0 if done.found is not None else RELOAD_TICKS - 1      # 一覧を読めなければ、次も一覧を読む
         else:
             self.ticks += 1
-        with reads.together(done.name, done.answers):
-            self.look(done.found)
+        self.begin(lambda seen: seen.look(done), lambda seen: self.looked(seen, done.found))
 
-    def look(self, found=None):
-        turn = self.turn
+    def look(self, reading):
+        """tick の、tmux を使う部分。裏のスレッドで、画面の写しに対して行う。右のペインは動かす。"""
+        with RIGHT, reads.together(reading.name, reading.answers):
+            if threading.main_thread().is_alive():      # 終了の処理が右を戻した後は、動かさない
+                self.look_right(reading.full)
+        return self
+
+    def look_right(self, full: bool) -> None:
         ui = self.slot.ui if self.slot.ready() else ""
         if ui:
             self.label(ui)
@@ -1551,31 +1736,63 @@ class Screen:
             self.slot.restore()       # 見ていない間は、借りたペインを元の場所に置いておく
         else:
             self.show_current()
-        inside = self.slot.focused()
-        if inside:
+        self.inside = self.slot.focused()
+        if full:
+            if ui:
+                self.bind(ui)                      # 利用者が ~/.tmux.conf を読み直すと変わる
+            if not self.asking():
+                self.heard = servers.take_said()
+
+    def looked(self, seen, found) -> None:
+        """look の答えを画面に入れる。その間にキー入力があれば、居場所は次に見直し、一覧は読み直す。"""
+        if seen.turn != self.turn or seen.due:
+            self.due = self.due or found is not None
+            return
+        if seen.inside:
             if not self.inside and self.level != PANE:
                 self.back_level = self.level       # prefix h/j/k/l やマウスで右へ入った
             self.level = PANE
         elif self.inside:
             # 右から一覧へ戻ってきた
             self.level = self.back_level
-        self.inside = inside
-        if self.ticks % RELOAD_TICKS == 0:
-            if ui:
-                self.bind(ui)                      # 利用者が ~/.tmux.conf を読み直すと変わる
-            # 読んだ後に、ここで一覧が変わったか、一覧に出さないペインの中へ利用者が入っていれば、読み直す
-            if found is None or turn != self.turn or inside and self.slot.borrowed in found.hidden:
-                self.refresh()
-            else:
-                self.hear(found)
+        self.inside = seen.inside
+        if found is None:
+            return
+        # 読んだ後に、一覧に出さないペインの中へ利用者が入っていれば、読み直す
+        if seen.inside and self.slot.borrowed in found.hidden:
+            self.refresh()
+        else:
+            self.accept(found)                     # 知らせと行の状態を合わせる
+            self.due = self.awaited = False
 
     def follow(self) -> None:
-        """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。
+        """短い待ちが過ぎたときに、裏で行う。溜めた書き込みと、行を移した後の右のペインの入れ替えと、選んでいる行などの記録。
 
-        居場所の確認と、入れ替えに要る読み取りを、入れ替えの直前に1回でまとめて行う。
+        ほかの見直しは次の tick に任せる。動いている間に移った行は、済んだ後に、最後の行だけを出す。
+        記録は、入れ替えのときは突然止められるので、キーが途切れるたびに書く。
         """
-        with reads.together("follow", keep=True):
-            self.show_moved()
+        moved, self.moved = self.moved, False
+        later, self.later = self.later, []
+        view, saved = self.view(), self.saved
+        self.saved = view
+        if moved:
+            self.turn += 1             # 裏で読んでいる一覧は、入れ替える前のもの
+
+        def act(seen):
+            for write in later:
+                write()
+            if moved:
+                seen.move_right()
+            if view != saved:
+                set_option("@mw_view", view)
+        self.begin(act, lambda _: None)
+
+    def move_right(self) -> None:
+        """居場所の確認と、入れ替えに要る読み取りを、入れ替えの直前に1回でまとめて行う。"""
+        with RIGHT:
+            if threading.main_thread().is_alive():      # 終了の処理が右を戻した後は、動かさない
+                with reads.together("follow", keep=True):
+                    self.show_moved()
 
     def show_moved(self) -> None:
         if self.confirm is not None or not manager_visible():
@@ -2102,17 +2319,27 @@ class Screen:
         self.enter_pane(pane)
         return pane
 
-    def bring_back(self, cwd: str) -> bool:
-        """cwd が片付けた worktree の中なら、変更ごと戻す。戻せなければ、理由を出して偽。"""
+    def bring_back(self, row, cwd: str, then) -> None:
+        """cwd が片付けた worktree の中なら、裏で変更ごと戻す。済んだら then を呼ぶ。戻せなければ、理由を出して終わる。"""
         if not cwd or os.path.isdir(cwd) or not (store.state_dir() / "workflow.db").is_file():
-            return True
-        try:
-            with closing(store.connect()) as db:
-                worktrees.bring_back(db, cwd)
-        except (store.Error, sqlite3.Error, OSError) as exc:
-            self.message = str(exc)
-            return False
-        return True
+            then()
+            return
+
+        def action():
+            try:
+                with closing(store.connect()) as db:
+                    worktrees.bring_back(db, cwd)
+            except (store.Error, sqlite3.Error, OSError) as exc:
+                return str(exc)
+            return ""
+
+        def done(error):
+            self.op, self.entering = None, False
+            if error:
+                self.tell(error)
+            else:
+                then()
+        self.perform(row, action, done, True)
 
     # --- 作業途中の分岐(f: fork)と文脈の入れ替え(R: rotate) ---
 
@@ -2172,8 +2399,9 @@ class Screen:
         subdirs のある Project でも、ディレクトリは選ばせない(元のセッションの cwd を使う)。
         rotate は、先に元のセッションを閉じる(Note は残る)。閉じられなければ起動しない。
         """
-        if not self.bring_back(row.cwd):
-            return
+        self.bring_back(row.session_id, row.cwd, lambda: self.hand_over(mode, row, group, project, model))
+
+    def hand_over(self, mode: str, row, group: str, project, model: str) -> None:
         cwd, sid = data.handoff_cwd(row, project), str(uuid.uuid4())
         if not os.path.isdir(cwd):
             self.message = "Directory not found: %s" % data.short_path(cwd)
@@ -2189,30 +2417,36 @@ class Screen:
         else:
             command = data.claude_command(project, cwd, model=model, prompt=data.handoff_prompt(row, mode),
                                           session_id=sid if tracked else "")
-        if mode == "rotate":
-            if not close_session(row):
-                self.message = 'Could not close "%s". Not rotated' % data.clip(row.title, 40)
+        def start():
+            pane = self.launch(group, cwd, command, *(["Codex"] if row.provider == "codex" else []))
+            if not pane:
                 return
-            wait_exit([row.pid], ROTATE_WAIT)
-            if data.pid_alive(row.pid):
+            if tracked:
+                try:
+                    with closing(store.connect()) as db:
+                        handoffs.follow(db, row.session_id, sid, cwd, pane, row.provider == "codex")
+                except (store.Error, sqlite3.Error, OSError) as exc:
+                    self.message = "Could not record the handoff: %s" % exc
+            home = data.match_project(cwd, self.projects)
+            if group != data.OTHER and (home.name if home is not None else data.OTHER) != group:
+                self.pending[pane] = group      # cwd だけでは同じ Project に入らない。起動したら Note の project: に書く
+            if not self.message:
+                self.message = ('Rotated "%s"' if mode == "rotate" else 'Forked "%s"') % data.clip(row.title, 40)
+
+        def closed(ok):
+            self.op, self.entering = None, False
+            if not ok:
+                self.tell('Could not close "%s". Not rotated' % data.clip(row.title, 40))
+            elif data.pid_alive(row.pid):
                 # 終了シグナルは届いたが、まだ終わっていない。2つ同時に動かさないよう、新しいセッションは起動しない
-                self.message = 'Still closing "%s". Not rotated. Press f on it once it has ended' % (
-                    data.clip(row.title, 30))
-                return
-        pane = self.launch(group, cwd, command, *(["Codex"] if row.provider == "codex" else []))
-        if not pane:
-            return
-        if tracked:
-            try:
-                with closing(store.connect()) as db:
-                    handoffs.follow(db, row.session_id, sid, cwd, pane, row.provider == "codex")
-            except (store.Error, sqlite3.Error, OSError) as exc:
-                self.message = "Could not record the handoff: %s" % exc
-        home = data.match_project(cwd, self.projects)
-        if group != data.OTHER and (home.name if home is not None else data.OTHER) != group:
-            self.pending[pane] = group      # cwd だけでは同じ Project に入らない。起動したら Note の project: に書く
-        if not self.message:
-            self.message = ('Rotated "%s"' if mode == "rotate" else 'Forked "%s"') % data.clip(row.title, 40)
+                self.tell('Still closing "%s". Not rotated. Press f on it once it has ended' % data.clip(row.title, 30))
+            else:
+                self.message = ""
+                start()
+        if mode == "rotate":
+            self.perform(row.session_id, lambda: end_session(row, ROTATE_WAIT), closed, True)
+        else:
+            start()
 
     # --- 新しい Project を足す ---
 
@@ -2351,10 +2585,12 @@ class Screen:
             self.homes = {k: (project.name if v == old else v) for k, v in self.homes.items()}
             if old in self.inner:
                 self.inner[project.name] = self.inner.pop(old)
-        self.reload()
-        self.ws, self.level = project.name, PROJECTS
-        self.message = '%s project "%s" (%s)' % ("Added" if old is None else "Saved", project.name,
-                                                 data.short_path(project.root))
+
+        def done(_, still):
+            if still:
+                self.ws, self.level = project.name, PROJECTS
+            self.tell('%s project "%s" (%s)' % ("Added" if old is None else "Saved", project.name, data.short_path(project.root)))
+        self.renew(done)
 
     # --- セッションを別の Project へ移す ---
 
@@ -2378,24 +2614,34 @@ class Screen:
         if not found:
             return
         self.mover = None
-        try:
-            written = data.assign_project(row.session_id, name, projects, "" if row.launched else row.cwd)
-        except (OSError, ValueError) as e:
-            self.message = "Could not move: %s" % e
-            return
-        self.reload()
-        # 移した行を選んだままにする(その行が入った Project へ付いていく)
-        for g, children in self.groups:
-            if any(c.key == key for c in children):
-                self.ws = g.group
-                self.inner[g.group] = key
-                break
-        if written:
-            self.message = 'Moved to "%s"' % written
-        elif name:
-            self.message = 'Already in "%s" by its directory. Override removed' % name
-        else:
-            self.message = "Override removed. Now in %s" % self.ws
+        here = self.choice()
+
+        def action():
+            try:
+                return data.assign_project(row.session_id, name, projects, "" if row.launched else row.cwd), ""
+            except (OSError, ValueError) as e:
+                return None, "Could not move: %s" % e
+
+        def moved(answer):
+            written, error = answer
+            if error:
+                self.op = None
+                self.tell(error)
+                return
+            stayed = here == self.choice()
+
+            def done(_, still):
+                group = next((g.group for g, children in self.groups if any(c.key == key for c in children)), self.ws)
+                if stayed and still:       # 移した行を選んだままにする(その行が入った Project へ付いていく)。その間に行を移していれば、動かさない
+                    self.ws, self.inner[group] = group, key
+                if written:
+                    self.tell('Moved to "%s"' % written)
+                elif name:
+                    self.tell('Already in "%s" by its directory. Override removed' % name)
+                else:
+                    self.tell("Override removed. Now in %s" % group)
+            self.renew(done)
+        self.perform(row.session_id, action, moved)
 
     # --- キー ---
 
@@ -2404,51 +2650,54 @@ class Screen:
         if ch != "y" or item is None or target != item.key:
             self.message = "Cancelled"
         elif item.kind == "server":
-            self.operate(lambda db, title: servers.request(db, "restart" if self.restarting else "stop", title), item.server)
+            action = "restart" if self.restarting else "stop"
+            self.operate(lambda db, title: servers.request(db, action, title), item)
         elif item.row is None:
-            self.slot.restore()
-            ok = tmux_ok("kill-pane", "-t", item.pane.pane_id)
-            self.message = "Closed the pane" if ok else "Could not close the pane"
-            self.reload()
-        else:
-            ok = close_session(item.row)
-            self.message = ('Closed "%s"' if ok else 'Could not close "%s"') % item.row.title
-            if ok:
-                wait_exit([item.row.pid])
-            self.reload()
+            self.op = identity(item)
 
-    def operate(self, action, server) -> None:
+            def close(seen):
+                with RIGHT:
+                    seen.slot.restore()
+                    return tmux_ok("kill-pane", "-t", item.pane.pane_id)
+            self.renew(lambda ok, _: self.tell("Closed the pane" if ok else "Could not close the pane"), close)
+        else:
+            self.perform(identity(item), lambda: end_session(item.row), lambda ok: self.renew(
+                lambda *_: self.tell(('Closed "%s"' if ok else 'Could not close "%s"') % item.row.title)))
+
+    def operate(self, action, item) -> None:
         """server を起動する・止める・起動し直す。action は知らせを返す。できなければ理由を出す。
 
-        終わるのを待つものは裏で進み、知らせは後から hear が出す。
+        終わるのを待つものは裏で進み、知らせは後から announce が出す。
         """
-        try:
-            with closing(store.connect()) as db:
-                self.message = action(db, server.title)
-        except (store.Error, sqlite3.Error, OSError) as exc:
-            self.message = str(exc)
-        self.reload()
+        def run():
+            try:
+                with closing(store.connect()) as db:
+                    return action(db, item.server.title)
+            except (store.Error, sqlite3.Error, OSError) as exc:
+                return str(exc)
+        self.perform(identity(item), run, lambda text: self.renew(lambda *_: self.tell(text)))
 
     def asking(self) -> bool:
         """知らせの行を、問いや入力の案内に使っているか。"""
         return any(state is not None for state in (self.confirm, self.starter, self.picker, self.mover, self.modeler, self.adder, self.chooser))
 
-    def hear(self, found) -> None:
-        """裏で server を止め終わったか、止められなかった知らせを出す。問いの途中なら、済むまで待つ。"""
-        said = [] if self.asking() else servers.take_said()
-        self.accept(found)                         # 知らせと行の状態を合わせる
-        failed = [text for ok, text in said if not ok]
-        if failed:
-            self.refuse("; ".join(failed))
-        elif said:
-            self.message = "; ".join(text for _, text in said)
+    def announce(self) -> None:
+        """server を止め終わったか、止められなかった知らせなどを出す。問いの途中なら、済むまで待つ。"""
+        if not self.heard or self.asking():
+            return
+        heard, self.heard = self.heard, []
+        failed = [text for ok, text in heard if not ok]
+        self.message = "; ".join(failed or [text for _, text in heard])
+        if failed and self.inside:                 # 右にいる利用者の目にも入るように
+            self.later.append(functools.partial(notify, self.message))
 
     def leave(self, target: str = "") -> None:
         """借りているペインを戻してから、管理用のセッションを離れる。"""
-        self.slot.restore()
-        ok = switch_to(target) if target else tmux_ok("switch-client", "-l")
-        if not ok:
-            self.message = "Could not switch"
+        def go(seen):
+            with RIGHT:
+                seen.slot.restore()
+                return switch_to(target) if target else tmux_ok("switch-client", "-l")
+        self.begin(go, lambda ok: None if ok else self.tell("Could not switch"))
 
     def management(self, item):
         """親として開いたセッションの記録。それ以外の行では None。"""
@@ -2515,7 +2764,7 @@ class Screen:
             if server.state == "running":
                 self.message = "Only stopped servers can be started"
             else:
-                self.operate(lambda db, title: 'Started "%s"' % servers.start(db, title, wait=False).title, server)
+                self.operate(lambda db, title: 'Started "%s"' % servers.start(db, title, wait=False).title, item)
         elif ch in ("e", "f", "m", "o"):
             self.message = "Not available on a server"
 
@@ -2590,42 +2839,46 @@ class Screen:
         elif ch == "r":
             if row.state != "ended" and not adrift:
                 self.message = "Only ended sessions can be resumed"
-            elif not self.bring_back(row.cwd):
-                pass
-            elif not row.cwd or not os.path.isdir(row.cwd):
-                self.message = "Could not find the directory of this session"
-            elif row.provider == "codex":
-                self.launch(item.group, row.cwd, codex_command(item.project, row.cwd, row.session_id), "Codex")
             else:
-                # 元の作業ディレクトリで、同じ Project の窓として再開する
-                self.launch(item.group, row.cwd, resume_command(row.session_id, item.project, row.cwd))
-                wake.ensure(row.session_id)     # 閉じている間に動いていた担当の分
+                self.bring_back(identity(item), row.cwd, lambda: self.resume(item))
+
+    def resume(self, item) -> None:
+        """r: 終了したセッションを、元の作業ディレクトリで、同じ Project の窓として再開する。"""
+        row = item.row
+        if not row.cwd or not os.path.isdir(row.cwd):
+            self.message = "Could not find the directory of this session"
+        elif row.provider == "codex":
+            self.launch(item.group, row.cwd, codex_command(item.project, row.cwd, row.session_id), "Codex")
+        else:
+            self.launch(item.group, row.cwd, resume_command(row.session_id, item.project, row.cwd))
+            wake.ensure(row.session_id)     # 閉じている間に動いていた担当の分
 
     def run(self):
         self.reload()
         if self.slot.ready():
             self.label(self.slot.ui)      # 画面が出た時点で C-q などが効くよう、描く前に割り当てる
         while True:
+            self.collect()
+            self.announce()
             self.draw()
-            changed = self.moved or self.view() != self.saved
+            changed = self.moved or self.later or self.view() != self.saved
             if self.due:
                 self.read_ahead()
-            self.scr.timeout(MOVED_MS if changed or self.reading is not None else TICK_MS)
+            busy = self.work is not None or self.next is not None
+            self.scr.timeout(WORK_MS if busy else MOVED_MS if changed or self.reading is not None or self.task is not None
+                             else TICK_MS)
             try:
-                ch = self.scr.get_wch()   # 文字は str、矢印などは int で返る
+                ch = self.key()
             except curses.error:
-                if changed:
-                    if self.moved:
-                        self.moved = False
-                        self.follow()
-                    self.remember()
+                if busy:
+                    pass              # 済むのを待つ間も、キーを受け取って描く
+                elif changed:
+                    self.follow()
                 else:
                     self.tick()
                 continue
-            if ch == curses.KEY_RESIZE:
-                continue                  # 大きさが変わった知らせ。キー入力ではないので、描き直すだけにする
-            if self.awaited and ch not in ("h", "a", "J", "K"):
-                self.catch_up()
+            if ch is None:
+                continue
             self.turn += 1
             if ch == OPEN_KEY:
                 self.handle_requests()

@@ -6,10 +6,25 @@ from contextlib import closing
 from pathlib import Path
 import shlex
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from meme_workflow import data, store, tui
+
+
+def busy(screen):
+    """裏の処理か、待たせているキーが残っているか。"""
+    return screen.work or screen.task or screen.next or screen.held or screen.due
+
+
+def finish(screen):
+    """run を通さずに始めた裏の処理を、終わらせる。"""
+    while screen.work or screen.task or screen.next:
+        for work in (screen.work, screen.task):
+            if work is not None:
+                work.join(5)
+        screen.collect()
 
 
 class Terminal:
@@ -38,9 +53,9 @@ class Terminal:
         try:
             return next(self.keys)
         except StopIteration:
-            if self.screen is None or not self.screen.due:
+            if self.screen is None or not busy(self.screen):
                 raise
-            self.screen.reading.join(5)      # 最後に h か a を押したら、新しい一覧が出るまで待つ
+            time.sleep(0.001)                # 裏の処理の結果が出るまで待つ
             raise curses.error("no input") from None
 
 
@@ -165,7 +180,7 @@ class OriginalScreen(unittest.TestCase):
             self.press(*keys)
             self.assertEqual((self.screen.ws, self.screen.current().key), ("main", key))
         self.press("g", "j", "\n")
-        self.screen.slot.show.assert_called_with("%1")
+        self.screen.slot.show.assert_called_with("%1", True)
         self.screen.slot.focus.assert_called_once_with()
         for _ in range(4):
             self.press(tui.NEXT_KEY)
@@ -195,7 +210,7 @@ class OriginalScreen(unittest.TestCase):
 
     def test_input_switch_and_back(self):
         self.assertIn("INPUT", self.press("i"))
-        self.screen.slot.show.assert_called_with("%1")
+        self.screen.slot.show.assert_called_with("%1", True)
         self.assertEqual(self.screen.back_level, tui.PROJECTS)
         self.press("\n")
         self.assertEqual(self.screen.level, tui.SESSIONS)

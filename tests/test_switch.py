@@ -7,8 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import test_original_tui
 from meme_workflow import data, reads, tui
@@ -63,7 +64,7 @@ class Follow(unittest.TestCase):
     def test_place_is_read_again_before_hiding(self):
         """まとめて読んだ後に、利用者が管理画面へ戻ってきた。"""
         self.replace(tui, "manager_visible", side_effect=[False, True])
-        self.screen.look()
+        self.screen.look(Mock(full=False, answers={}))
         self.slot.restore.assert_not_called()
 
     def background(self, during=lambda: None, **build):
@@ -88,6 +89,9 @@ class Follow(unittest.TestCase):
             go.set()
             first.join(5)
             self.screen.tick()
+            test_original_tui.finish(self.screen)
+            if self.screen.reading is None and self.screen.due:
+                self.screen.read_ahead()
             again = self.screen.reading
             if again is not None:
                 again.join(5)
@@ -110,6 +114,7 @@ class Follow(unittest.TestCase):
         self.assertNotIn("New", self.names())
         self.assertEqual((self.screen.target_pane(), self.screen.all_ended), ("%3", True))
         self.screen.tick()                                  # 読み直した答えは使う
+        test_original_tui.finish(self.screen)
         self.assertIn("New", self.names())
         self.assertEqual((self.screen.target_pane(), self.screen.all_ended), ("%3", True))
 
@@ -134,6 +139,7 @@ class Follow(unittest.TestCase):
             self.screen.read_ahead()                    # run が、次の入力を待つ前に始める
             self.screen.reading.join(5)
             self.screen.tick()
+            test_original_tui.finish(self.screen)
         self.assertEqual((self.screen.due, self.screen.all_ended), (False, True))
         self.assertEqual(data.build_rows.call_args.args, (True,))
 
@@ -145,7 +151,131 @@ class Follow(unittest.TestCase):
             self.screen.tick()
             self.screen.reading.join(5)
             self.screen.tick()
+            test_original_tui.finish(self.screen)
         self.assertEqual(self.names(), before)
+
+    # --- 裏の処理の途中に押したキー ---
+
+    def until(self, check):
+        """check が真になるまで、キー入力の無い時間を過ごす。"""
+        end = time.monotonic() + 5
+        while not check():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.001)
+            yield WAIT
+
+    def play(self, keys):
+        with patch.object(self.screen, "label"), patch.object(tui, "raw_panes", return_value=self.panes):
+            self.window.keys = keys
+            self.assertRaises(StopIteration, self.screen.run)
+
+    def idle(self):
+        return not test_original_tui.busy(self.screen) and self.screen.reading is None and not self.screen.moved
+
+    def test_rows_passed_during_a_switch_are_skipped(self):
+        go, shown, drawn = threading.Event(), [], []
+        self.addCleanup(go.set)
+
+        def show(pane, *_):
+            shown.append(pane)
+            go.wait(5)
+        self.slot.show.side_effect = show
+
+        def keys():
+            yield "j"
+            yield from self.until(lambda: shown)
+            for key in "jjkjj":                       # 切り替えの途中でも、すぐ受け取って描く
+                yield key
+                drawn.append((self.screen.ws, self.screen.level))
+                self.assertEqual(len(shown), 1)
+            go.set()
+            yield from self.until(lambda: len(shown) > 1 and self.idle())
+        self.play(keys())
+        self.assertEqual(drawn[0], ("other", tui.PROJECTS))
+        self.assertEqual((shown[0], set(shown[1:])), ("%1", {self.screen.target_pane()}))
+        self.assertEqual(self.screen.target_pane(), "%3")
+
+    def closing(self, keys, exits=lambda: None):
+        """閉じている間に keys を行う。(閉じた会話の並び) を返す。"""
+        self.go, closed = threading.Event(), []
+        self.addCleanup(self.go.set)
+        with patch.object(tui, "close_session", side_effect=lambda row: closed.append(row.name) or True), \
+                patch.object(tui, "wait_exit", side_effect=lambda *_: (self.go.wait(5), exits())):
+            self.play(keys(closed))
+        return closed
+
+    def test_same_row_is_not_closed_twice(self):
+        def ended():
+            self.live.state, self.live.pane = "ended", ""
+
+        def keys(closed):
+            yield from "jxy"
+            yield from self.until(lambda: closed)
+            yield from "xy"                            # 同じ行。結果が一覧に出るまで待たせる
+            self.assertIsNone(self.screen.confirm)
+            self.go.set()
+            yield from self.until(self.idle)
+        self.assertEqual(self.closing(keys, ended), ["Review"])
+
+    def test_row_that_went_away_does_not_pass_the_key_to_another(self):
+        def keys(closed):
+            yield from "jxy"
+            yield from self.until(lambda: closed)
+            yield from "xy"
+            self.go.set()
+            yield from self.until(self.idle)
+            self.assertEqual((self.screen.confirm, self.screen.message), (None, "Cancelled"))
+        self.assertEqual(self.closing(keys, lambda: self.rows.remove(self.live)), ["Review"])
+
+    def test_other_row_can_be_chosen_while_closing(self):
+        def keys(closed):
+            yield from "jxy"
+            yield from self.until(lambda: closed)
+            yield from "Gx"
+            self.assertEqual(self.screen.target_pane(), "%3")
+            self.assertIn("Far", self.screen.message)
+            self.go.set()
+            yield from self.until(lambda: self.screen.op is None and self.idle())
+            self.assertIn('Close Claude Code session "Far"', self.screen.message)      # 問いの文を、前の結果で消さない
+            yield "n"
+            yield from self.until(lambda: "Closed" in self.screen.message)
+        self.assertEqual(self.closing(keys), ["Review"])
+
+    def test_no_prompt_opens_before_a_rotated_session_takes_the_focus(self):
+        """R で閉じるのを待つ間に入力欄を開くと、続きの文字が、右に出た新しいセッションに入る。"""
+        def keys(closed):
+            yield from "jR1"
+            yield from self.until(lambda: closed)
+            yield "N"
+            self.assertIsNone(self.screen.adder)
+            self.launch.assert_not_called()
+            self.go.set()
+            yield from self.until(lambda: self.launch.called and self.idle())
+        with patch.object(data, "pid_alive", return_value=False):
+            self.assertEqual(self.closing(keys), ["Review"])
+        self.launch.assert_called_once()
+
+    def test_moving_a_session_does_not_pull_back_the_selection(self):
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def keys():
+            yield from "jm2"
+            yield from self.until(lambda: self.screen.task)
+            yield "G"
+            go.set()
+            yield from self.until(lambda: self.screen.op is None and self.idle())
+        with patch.object(data, "assign_project", side_effect=lambda *_: (go.wait(5), "other")[1]) as assign:
+            self.play(keys())
+        assign.assert_called_once()
+        self.assertEqual((self.screen.target_pane(), self.screen.message), ("%3", 'Moved to "other"'))
+
+    def test_nothing_is_borrowed_after_the_end(self):
+        """終了の処理が右を戻した後に、待っていた切り替えが動き出しても、借りない。"""
+        with patch.object(tui.threading, "main_thread", return_value=Mock(is_alive=lambda: False)):
+            self.screen.move_right()
+            self.screen.look(Mock(full=False, answers={}))
+        self.slot.show.assert_not_called()
 
 
 @unittest.skipUnless(TMUX, "needs tmux")
@@ -276,6 +406,35 @@ class Swap(unittest.TestCase):
         before = size(self.a)
         self.slot.show(self.a)
         self.assertEqual(size(self.placeholder), before)       # 利用者の窓は変えない
+
+    def test_the_end_waits_for_the_switch(self):
+        """切り替えの途中で終了しても、終わってから戻す。"""
+        real, started, go = tui.send, threading.Event(), threading.Event()
+
+        def send(steps):
+            started.set()
+            go.wait(5)
+            return real(steps)
+
+        def switch():
+            with tui.RIGHT:
+                self.slot.show(self.a)
+        with patch.object(tui, "send", side_effect=send):
+            worker = threading.Thread(target=switch)
+            worker.start()
+            started.wait(5)
+            threading.Timer(0.1, go.set).start()
+            self.slot.restore()
+            worker.join(5)
+        self.check("")
+
+    def test_entering_takes_two_runs(self):
+        with patch.object(tui.subprocess, "run", wraps=subprocess.run) as run:
+            self.slot.show(self.a, True)
+            self.assertTrue(self.slot.focus())
+        self.assertEqual(run.call_count, 2)
+        self.check(self.a)
+        self.assertTrue(self.slot.focused())
 
     def test_reads_are_sent_together(self):
         def look():

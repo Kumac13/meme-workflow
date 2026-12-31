@@ -531,7 +531,6 @@ class Slot:
         """pane_id のペインを右に出す。空文字なら何も借りない。"""
         if not self.ready() or pane_id == self.borrowed:
             return
-        reads.forget()
         if self.swap(pane_id):
             return
         self.restore()
@@ -1049,9 +1048,12 @@ class Screen:
 
     # --- 一覧の入れ替え ---
 
+    def view(self) -> str:
+        return json.dumps({name: getattr(self, name) for name in KEPT})
+
     def remember(self) -> None:
-        """選んでいる行などを管理用のセッションに書いておく。入れ替えのときは突然止められるので、変わるたびに書く。"""
-        view = json.dumps({name: getattr(self, name) for name in KEPT})
+        """選んでいる行などを管理用のセッションに書いておく。入れ替えのときは突然止められるので、キーが途切れるたびに書く。"""
+        view = self.view()
         if view != self.saved:
             set_option("@mw_view", view)
             self.saved = view
@@ -1422,7 +1424,14 @@ class Screen:
             self.hear()
 
     def follow(self) -> None:
-        """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。"""
+        """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。
+
+        居場所の確認と、入れ替えに要る読み取りを、入れ替えの直前に1回でまとめて行う。
+        """
+        with reads.together("follow", keep=True):
+            self.show_moved()
+
+    def show_moved(self) -> None:
         if self.confirm is not None or not manager_visible():
             return
         ui = self.slot.ui if self.slot.ready() else ""
@@ -2452,16 +2461,16 @@ class Screen:
             self.label(self.slot.ui)      # 画面が出た時点で C-q などが効くよう、描く前に割り当てる
         while True:
             self.draw()
-            self.remember()
-            if self.moved:
-                self.scr.timeout(MOVED_MS)
+            changed = self.moved or self.view() != self.saved
+            self.scr.timeout(MOVED_MS if changed else TICK_MS)
             try:
                 ch = self.scr.get_wch()   # 文字は str、矢印などは int で返る
             except curses.error:
-                if self.moved:
-                    self.moved = False
-                    self.scr.timeout(TICK_MS)
-                    self.follow()
+                if changed:
+                    if self.moved:
+                        self.moved = False
+                        self.follow()
+                    self.remember()
                 else:
                     self.tick()
                 continue

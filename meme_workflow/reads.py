@@ -41,7 +41,8 @@ def forget(args=None) -> None:
 
 
 @contextmanager
-def together(name):
+def together(name, keep=False):
+    """keep なら、この回に使わなくても、答えの出た読み取りを次の回もまとめて読む。"""
     known = _used.get(name, ())
     answers = {}
     if known:
@@ -52,7 +53,7 @@ def together(name):
             out = ""
         # 失敗したコマンドから後は、tmux が行わない。区切りまで届いたものだけを使う
         answers = dict(zip(known, out.split(MARK + "\n")[:-1]))
-    _now.answers, _now.used = answers, {}
+    _now.answers, _now.used = answers, dict.fromkeys(answers) if keep else {}
     try:
         yield
     finally:

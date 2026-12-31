@@ -122,17 +122,60 @@ def open_window(group: str, cwd: str, command: str = "", product: str = "") -> s
     product は、起動に失敗したときの文に出す製品の名前。空なら Claude Code。
     """
     name = data.tmux_session_name(group)
-    pane = ""
+    pane, size = "", right_size()
     if tmux_ok("has-session", "-t", "=" + name):
-        pane = tmux("new-window", "-d", "-t", "=" + name + ":", "-c", cwd, "-P", "-F", "#{pane_id}").strip()
+        # 端末に映していないセッションの新しい窓は、default-size の大きさになる
+        sized = ("set-option", "-t", "=" + name + ":", "default-size", "%dx%d" % size, ";") if size else ()
+        pane = tmux(*sized, "new-window", "-d", "-t", "=" + name + ":", "-c", cwd, "-P", "-F", "#{pane_id}").strip()
     if not pane:     # 無いか、確かめた直後に最後の窓が閉じて消えた
-        pane = tmux("new-session", "-d", "-s", name, "-c", cwd, "-P", "-F", "#{pane_id}").strip()
+        sized = ("-x", str(size[0]), "-y", str(size[1])) if size else ()
+        pane = tmux("new-session", "-d", *sized, "-s", name, "-c", cwd, "-P", "-F", "#{pane_id}").strip()
     if pane:
         tmux("set-option", "-p", "-t", pane, "@mw_pane", "starting" if command else "shell")
     if pane and command:
         tmux("send-keys", "-t", pane, "-l", command + "; " + cleanup_command(pane) + (product and " " + shlex.quote(product)))
         tmux("send-keys", "-t", pane, "Enter")
     return pane
+
+
+SIZE_FORMAT = "\t".join("#{%s}" % f for f in (
+    "session_name", "session_attached", "window_panes", "window_width", "window_height", "pane_width", "pane_height"))
+
+
+def frame_of(ui_row: str):
+    """一覧のペインの SIZE_FORMAT から、右の枠の (幅, 高さ)。分からなければ None。隣のペインが並んでいても、その全体の大きさ。"""
+    try:
+        _, _, _, width, _, left, height = ui_row.split("\t")
+        size = int(width) - int(left) - 1, int(height)
+    except ValueError:
+        return None
+    return size if min(size) > 0 else None
+
+
+def right_size():
+    return frame_of(tmux("display-message", "-p", "-t", option("@mw_ui") or "%none", SIZE_FORMAT).rstrip("\n"))
+
+
+def size_steps(pane_id: str, row: str, size) -> list:
+    """meme-workflow が作った裏の窓にあるペインを、size にするコマンドの並び。もう同じか、対象でなければ空。row は SIZE_FORMAT。
+
+    入れ替えで会話の大きさが変わると、Claude Code と Codex が画面を全部描き直す。
+    端末に映している窓は変えない。resize-window は窓の大きさを固定するので、すぐ外す。端末に映せば、その大きさに合う。
+    """
+    session, attached, panes, *numbers = (row.split("\t") + [""] * 7)[:7]
+    if (not size or attached != "0" or panes != "1" or session.startswith(JOB)
+            or not (session.startswith("mw-") or session == shells.SERVERS)):
+        return []
+    window_width, window_height, width, height = map(int, numbers)
+    if (width, height) == size:
+        return []
+    return [("resize-window", "-t", pane_id, "-x", str(size[0] + window_width - width), "-y", str(size[1] + window_height - height)),
+            ("set-option", "-wu", "-t", pane_id, "window-size")]
+
+
+def send(steps) -> bool:
+    """続けて行うコマンドを、1回の起動で送る。途中で失敗すると、tmux は残りを行わない。"""
+    return tmux_ok(*[arg for step in steps for arg in (";", *step)][1:])
 
 
 def cleanup_command(pane: str) -> str:
@@ -293,8 +336,8 @@ def right_panes() -> list:
 
 def placeholder_session() -> str:
     """置き場のペインだけの tmux セッションを裏に作る。元の場所が無くなった会話の、戻り先になる。"""
-    size = tmux("display-message", "-p", "-t", "=%s:" % MANAGER, "#{window_width} #{window_height}").split() or ["200", "50"]
-    return tmux("new-session", "-d", "-x", size[0], "-y", size[1], "-c", os.path.expanduser("~"),
+    size = right_size() or (200, 50)
+    return tmux("new-session", "-d", "-x", str(size[0]), "-y", str(size[1]), "-c", os.path.expanduser("~"),
                 "-P", "-F", "#{pane_id}", self_command("placeholder")).strip()
 
 
@@ -477,6 +520,7 @@ class Slot:
     会話の隣に開いたペインは、その会話を借りている間だけ右に並べ、返すときに裏(SIDES)へ移す。
     """
 
+    arriving = ()      # 直前に読んだときに要った、出すペインの大きさを枠に合わせるコマンド
     moved = False      # 右のペインを置き直した。一覧の幅を決め直す必要がある
 
     def __init__(self):
@@ -500,7 +544,11 @@ class Slot:
         panes = {p.pane_id: p for p in raw_panes()}
         slot = panes.get(self.placeholder)
         if slot is not None and slot.session != MANAGER:
-            if self.borrowed in panes and tmux_ok("swap-pane", "-d", "-s", self.borrowed, "-t", self.placeholder):
+            steps, here = [], panes.get(self.borrowed)
+            if here is not None and (here.width, here.height) != (slot.width, slot.height):     # 借りている間に、枠の大きさが変わった
+                row = tmux("display-message", "-p", "-t", self.placeholder, SIZE_FORMAT).rstrip("\n")
+                steps = size_steps(self.placeholder, row, (here.width, here.height))
+            if self.borrowed in panes and send([*steps, ("swap-pane", "-d", "-s", self.borrowed, "-t", self.placeholder)]):
                 pass
             elif self.ui in panes:
                 # 借りていたペインが無くなっていた。置き場だけを一覧の右隣へ戻す。幅は apply_layout が決め直す
@@ -536,7 +584,7 @@ class Slot:
         if self.swap(pane_id):
             return
         self.restore()
-        if pane_id and tmux_ok("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder):
+        if pane_id and send([*self.arriving, ("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder)]):
             self.borrowed = pane_id
             set_option("@mw_borrowed", pane_id)
             self.show_sides()
@@ -546,14 +594,18 @@ class Slot:
 
         行えなければ偽を返す。そのとき borrowed は実際の配置に合っていて、続きは show が1つずつ行う。
         """
-        homes, ui = {}, ""
-        for line in tmux("list-panes", "-a", "-F", "#{pane_id}\t#{session_name}\t#{@mw_owner}\t#{@mw_ui}").splitlines():
-            pane, session, owner, manager_ui = (line.split("\t") + [""] * 3)[:4]
-            if owner and (session == MANAGER or owner == pane_id):
-                return False
-            homes[pane] = session
+        homes, sizes, ui, beside = {}, {}, "", False
+        fmt = "#{pane_id}\t#{session_name}\t#{@mw_owner}\t#{@mw_ui}\t" + SIZE_FORMAT
+        for line in tmux("list-panes", "-a", "-F", fmt).splitlines():
+            pane, session, owner, manager_ui, size = (line.split("\t", 4) + [""] * 4)[:5]
+            beside = beside or bool(owner) and (session == MANAGER or owner == pane_id)
+            homes[pane], sizes[pane] = session, size
             if session == MANAGER:
                 ui = manager_ui
+        frame = frame_of(sizes.get(self.ui, ""))
+        self.arriving = size_steps(pane_id, sizes.get(pane_id, ""), frame)
+        if beside:
+            return False
         if ui != self.ui or self.placeholder not in homes:
             return False
         away = homes[self.placeholder] != MANAGER
@@ -562,13 +614,14 @@ class Slot:
             return self.borrowed == pane_id
         if pane_id and homes.get(pane_id, MANAGER) == MANAGER:
             return False
-        steps = [("swap-pane", "-d", "-s", self.borrowed, "-t", self.placeholder)] if away else []
+        steps = [*size_steps(self.placeholder, sizes[self.placeholder], frame),
+                 ("swap-pane", "-d", "-s", self.borrowed, "-t", self.placeholder)] if away else []
         # 途中で失敗すると、tmux は残りを行わない。どこで止まっても記録が合うよう、入れ替えるたびに書く
         steps.append(("set-option", "-t", "=" + MANAGER + ":", "@mw_borrowed", ""))
         if pane_id:
-            steps += [("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder),
+            steps += [*self.arriving, ("swap-pane", "-d", "-s", pane_id, "-t", self.placeholder),
                       ("set-option", "-t", "=" + MANAGER + ":", "@mw_borrowed", pane_id)]
-        if tmux_ok(*[arg for step in steps for arg in (";", *step)][1:]):
+        if send(steps):
             self.borrowed = pane_id
             return True
         self.take_over()            # どこまで進んだかは、ペインの居場所で決める

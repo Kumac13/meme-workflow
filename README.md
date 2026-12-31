@@ -597,7 +597,7 @@ Project は `projects.json` に書く。
 | `default_model` | `n` で Claude Code を起動するときに `--model` に渡す。無ければ付けない。`f` / `R` では、モデルの選択の `[1] default` になる |
 | `orchestrator` | 親の provider（既定 claude）と任意の model。provider が codex なら、`p` は Codex CLI を起動し、`n` の問いの既定は Codex になる。どちらもこの model を `--model` に渡す（`default_model` は使わない） |
 | `servers` | 登録した [server](#server) の並び。`server add` が書く。`id` は、動いているものとの対応に使うので変えない(手で足すときは書かなくてよい)。`port`(1〜65535 の整数、無くてもよい)は、一覧に出すポート番号 |
-| `worker` | 担当の provider（既定は親と同じ）、model、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。同時に動かす数の `max_parallel` は、一番上の階層だけに書ける(下を参照)。model に fable と astra は使えない(起動を拒否する)。Claude の担当は、指定が無ければ opus |
+| `worker` | 担当の provider（既定は親と同じ）、model、command_prefix。一番上の階層(`projects` と同じ並び)に書くと、すべての Project の既定になる。同時に動かす数の `max_parallel` は、一番上の階層だけに書ける(下を参照)。model に fable と astra は使えない(起動を拒否する)。指定が無ければ、Claude の担当は opus、Codex の担当は gpt-6.2-sol(Codex の設定の `model` は使わない) |
 
 例えば Project 内に `"worker": {"provider":"codex"}` を追加できる。担当の起動時は `--provider`、`--model` で指定できる。
 

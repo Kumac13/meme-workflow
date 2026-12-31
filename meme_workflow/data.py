@@ -1435,7 +1435,7 @@ def add_project(path: str, name: str = "", config=None, subdirs=None, default_mo
 @dataclass
 class Row:
     session_id: str
-    state: str            # busy / idle / ended
+    state: str            # busy / idle / ended。開いたばかりの Claude Code の親は starting(sessions.dashboard が入れる)
     task: str = ""
     status: str = ""
     purpose: str = ""
@@ -1533,13 +1533,16 @@ def build_rows(ended_subagents: bool = False) -> list:
 
 
 def row_order(row):
-    """返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)"""
-    return ({"idle": 0, "busy": 1, "ended": 2}[row.state],
+    """返事待ち(idle が長い順)→ 作業中と起動中 → 終了(新しい順)"""
+    return ({"idle": 0, "busy": 1, "starting": 1, "ended": 2}[row.state],
             -row.since_ms if row.state == "ended" else row.since_ms, row.session_id)
 
 
 def add_codex(rows: list, found: list, is_codex) -> list:
-    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。is_codex は、ID が Codex の会話のものか。"""
+    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。is_codex は、ID が Codex の会話のものか。
+
+    起動中の親だけは、Note だけの行として並べた後に state が変わっている(sessions.dashboard)ので、差し込み直す。
+    """
     # Codex の会話の Note は、終了した Claude Code のセッションとして rows に入っている。Note から読んだものを会話の行に移す
     notes = {r.session_id: r for r in rows if r.state == "ended" and is_codex(r.session_id)}
     for row in found:
@@ -1550,7 +1553,9 @@ def add_codex(rows: list, found: list, is_codex) -> list:
             row.worktree = note.worktree or row.worktree     # Note に書かれていれば、会話記録より優先する
             if row.state == "ended":
                 row.since_ms = note.since_ms
-    return list(heapq.merge([r for r in rows if r.session_id not in notes], sorted(found, key=row_order), key=row_order))
+    rows = [r for r in rows if r.session_id not in notes]
+    starting = [r for r in rows if r.state == "starting"]
+    return list(heapq.merge([r for r in rows if r.state != "starting"], sorted(found + starting, key=row_order), key=row_order))
 
 
 # ---------- 表示用 ----------

@@ -34,7 +34,7 @@ Task 付き edit の `worker start` と `worker send` では、その都度、�
 
 inspect と edit の Bash は Claude Code の auto mode が1つずつ判定し、危険なものは拒否する。Codex は inspect に対応しない(unsupported)。
 Codex Desktop では親の製品が CLI に伝わらない。worker.provider の設定が無ければ --provider codex を渡す。製品をまたいでモデル名を流用しない。
-作業は fable や astra にさせない(起動を拒否する)。Claude の担当は、指定が無ければ opus で動く。
+作業は fable や astra にさせない(起動を拒否する)。指定が無ければ、Claude の担当は opus、Codex の担当は gpt-6.2-sol で動く。
 応答が途切れたら、同じ内容・同じ KEY でもう一度実行すると同じ試行が返る。worker_id は担当、dispatch_id は1回の試行を指す。
 
 ## worktree と取り込み

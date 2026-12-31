@@ -2,19 +2,21 @@
 import argparse
 from contextlib import closing
 import curses
+import io
 import json
 import os
 import re
 import shlex
 import sqlite3
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import test_orchestration
 import test_original_tui
 import test_wake
-from meme_workflow import codex_threads, data, journal, notice, sessions, store, tui, wake
+from meme_workflow import codex_threads, data, journal, notice, providers, runner, sessions, store, tui, wake, workers
 from meme_workflow.providers import codex
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
@@ -209,6 +211,30 @@ class Codex(Case):
                 if closed:
                     wait.assert_called_once_with([12])
         self.tmux.assert_any_call("if-shell", "-F", "-t", "%5", "#{m:started*,#{@mw_pane}}", "set-option -p -t %5 @mw_pane 'closing'")
+
+    def test_running_worker_is_not_a_conversation(self):
+        """担当の会話の ID は動いている間に保存され、担当の行だけになる。"""
+        self.thread(CLI, name="[meme-workflow] あなたは", source="exec")
+        self.lock(CLI)
+        self.held = {"50": ("?? codex", [CLI])}
+        self.delegate(("%7", "running", None, "Work", False))
+        self.assertEqual(self.only().row.session_id, CLI)
+        shown = []
+
+        def poll():                     # 会話の行が消えるまで動き続け、消えなければ10回で終わる
+            shown.append(len(self.items()))
+            return None if shown[-1] and len(shown) < 10 else 0
+        process = Mock(pid=1, returncode=0, poll=poll, stdin=MagicMock(), stderr=io.BytesIO(), stdout=io.BytesIO(
+            json.dumps(dict(type="thread.started", thread_id=CLI)).encode()))
+        with closing(store.connect()) as db:
+            db.execute("UPDATE workers SET provider='codex'")
+            db.execute("UPDATE dispatches SET pid=?,checkout=?", (os.getpid(), str(self.main)))
+            with patch.object(providers, "probe", return_value=dict(modes=["edit"])), \
+                    patch.object(runner.subprocess, "Popen", return_value=process):
+                runner.execute(db, workers.attempt(db, "d7"), "topic", providers.Response(), "token", threading.Event(), Mock())
+            row = workers.attempt(db, "d7")
+        self.assertEqual((row["state"], row["provider_id"], shown[-1]), ("running", CLI, 0))
+        self.assertTrue(any("Work" in line for line in self.listed()))
 
     def test_new_asks_what_to_start(self):
         """設定が既定の Project で、Claude Code と Codex のどちらでも始められる。"""

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """親に許可・禁止する操作を、道具の実行前に判定する PreToolUse の hook。
 
-data.guide_args() が --settings で渡す設定から、`python3 -I` で単体で動く。担当や、meme-workflow を通さずに
-開いた会話では動かない。標準ライブラリだけを使い、ほかのモジュールを import しない。
+data.guide_args() が --settings で渡す設定から、写しを guard_start.py が動かす。`python3 -I` で単体でも動く。
+担当や、meme-workflow を通さずに開いた会話では動かない。標準ライブラリだけを使い、ほかのモジュールを import しない。
 `--codex` を付けると Codex 用に動く(judge_codex)。こちらは利用者が登録し、Codex のすべての会話に効く。
 
 - シェル   : meme-workflow・git・gh だけを通す。つないだコマンドは1つずつ見る。解釈できない形は止める
@@ -14,18 +14,26 @@ data.guide_args() が --settings で渡す設定から、`python3 -I` で単体�
 サブエージェントの呼び出し(agent_id あり)には、確認だけをかける。担当を起動できない間の代わりに使うため。
 シェルの完全な隔離ではない。許可したコマンド自身の機能による抜け道は残る。
 """
-import ast
 import json
 import os
 import re
-import shlex
-import sqlite3
-import subprocess
 import sys
 import time
-import unicodedata
-from pathlib import Path
-from urllib.parse import unquote
+
+# 道具を使うたびに起動するので、いつも使うもののほかは、使う所で import する
+
+
+class Pattern:
+    """初めて使うときにコンパイルする正規表現。"""
+
+    def __init__(self, *args):
+        self.args = args
+
+    def __getattr__(self, name):
+        value = getattr(re.compile(*self.args), name)
+        setattr(self, name, value)
+        return value
+
 
 DELEGATE = "コードの変更は担当に渡す(meme-workflow worker start / worker send)。"
 NO_SEARCH = "親は検索しない。調査は担当に渡す(meme-workflow worker start / worker send)。"
@@ -50,7 +58,7 @@ class Command:
 
 
 HEREDOC = "長い文は引用符付きの heredoc で標準入力に渡す(例: git commit -F - <<'EOF'、gh pr create --body-file - <<'EOF')。"
-_EXPANDS = re.compile(r"[A-Za-z0-9_{(@*#?$!'\"-]")
+_EXPANDS = Pattern(r"[A-Za-z0-9_{(@*#?$!'\"-]")
 
 
 def split(text):
@@ -315,7 +323,7 @@ def unwrap(words, stdin, bare_form, inner=lambda text, shell: loose(text, True))
 
 
 # 値を付けても別のものを動かさない環境変数。ほかは git や gh の動きを変えられるので通さない
-_ENV = re.compile(r"(GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|GH_PAGER|PAGER)=(true|cat|:|)$")
+_ENV = Pattern(r"(GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|GH_PAGER|PAGER)=(true|cat|:|)$")
 
 
 def bare(command):
@@ -389,6 +397,7 @@ class Place:
         self.cwd, self.moved = cwd, {}
 
     def ask(self, folder, *args):
+        import subprocess
         try:
             out = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=5,
                                  stdin=subprocess.DEVNULL, errors="replace")
@@ -464,7 +473,7 @@ GIT_EDITS = set("apply am rm mv checkout-index update-index read-tree hash-objec
                 "commit-tree mktree replace filter-branch".split())
 GIT_SEARCH = {"grep", "ls-files", "ls-tree"}
 GIT_DIFFS = {"log", "diff", "show", "stash", "diff-tree", "diff-index", "diff-files", "range-diff", "whatchanged", "format-patch"}
-_CONFIG = re.compile(r"(user\.(name|email)|core\.quotepath|color\..+|advice\..+)=|core\.editor=(true|:)$", re.I)
+_CONFIG = Pattern(r"(user\.(name|email)|core\.quotepath|color\..+|advice\..+)=|core\.editor=(true|:)$", re.I)
 
 
 def git_parts(words, place):
@@ -683,7 +692,7 @@ GH = set("pr issue repo run workflow release label api search auth status gist p
 _API_VALUED = {"X": "method", "f": "field", "F": "field", "H": "header", "q": "", "t": "", "p": ""}
 _API_LONG = {"--method": "method", "--raw-field": "field", "--field": "field", "--header": "header", "--input": "input",
              "--jq": "", "--template": "", "--cache": "", "--hostname": "", "--preview": ""}
-_MERGES = re.compile(r"\b(mergePullRequest|mergeBranch|enqueuePullRequest|enablePullRequestAutoMerge|updateRefs?|delete[A-Z]\w*)\b")
+_MERGES = Pattern(r"\b(mergePullRequest|mergeBranch|enqueuePullRequest|enablePullRequestAutoMerge|updateRefs?|delete[A-Z]\w*)\b")
 
 
 def gh_words(args):
@@ -720,6 +729,7 @@ def api_call(args):
                     break
         elif arg != "--":
             names.append(arg)
+    from urllib.parse import unquote
     path = unquote(re.sub(r"^https?://[^/]+/(api/v3/)?", "", names[0] if names else "").partition("?")[0])
     call["endpoint"] = "/".join(p for p in path.split("/") if p not in ("", "."))
     call["method"] = call["method"].upper() or ("POST" if call["field"] or call["input"] else "GET")
@@ -860,11 +870,11 @@ def gh_denies(args, stdin, files):
 
 # ---------- 開いてよいファイル ----------
 
-_DOCUMENT = re.compile(r"\.(md|markdown|mdx|rst|adoc|org|txt|pdf|docx)$|^(README|LICENSE|NOTICE|CHANGELOG|CONTRIBUTING|AUTHORS)$", re.I)
-_NOT_DOCUMENT = re.compile(r"^(requirements.*|constraints.*|CMakeLists|robots)\.txt$", re.I)
-_WORKTREE = re.compile(r"/\.claude/worktrees/[^/\s]+")
+_DOCUMENT = Pattern(r"\.(md|markdown|mdx|rst|adoc|org|txt|pdf|docx)$|^(README|LICENSE|NOTICE|CHANGELOG|CONTRIBUTING|AUTHORS)$", re.I)
+_NOT_DOCUMENT = Pattern(r"^(requirements.*|constraints.*|CMakeLists|robots)\.txt$", re.I)
+_WORKTREE = Pattern(r"/\.claude/worktrees/[^/\s]+")
 # パスの始まりの直前。差分の a/ b/、./、--stat の省略 .../ は読み飛ばす
-_START = re.compile(r"(?:^|[^A-Za-z0-9_./~+%-])(?:(?:\.{1,3}/)+|[ab]/)?$")
+_START = Pattern(r"(?:^|[^A-Za-z0-9_./~+%-])(?:(?:\.{1,3}/)+|[ab]/)?$")
 
 
 def mentions(text, path):
@@ -960,10 +970,11 @@ class Files:
         home = os.environ.get("MEME_WORKFLOW_CLAUDE_HOME")
         folder = os.environ.get("MEME_WORKFLOW_STATE_DIR") or (
             os.path.join(home, "state") if home else "~/.local/state/meme-workflow")
-        path = Path(folder).expanduser() / "workflow.db"
-        if not path.is_file():
+        path = os.path.join(os.path.expanduser(folder), "workflow.db")
+        if not os.path.isfile(path):
             return []
-        db = sqlite3.connect(str(path), timeout=2)
+        import sqlite3
+        db = sqlite3.connect(path, timeout=2)
         try:
             marks = ",".join("?" * len(ids))
             where = "FROM dispatches d WHERE d.parent_session=? OR d.id IN (%s)" % marks
@@ -1056,6 +1067,7 @@ def evidence(text):
 
 def visible(text):
     """画面の表示を変える文字(制御文字、エスケープ、書字方向など)を除く。"""
+    import unicodedata
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(text)).replace("\r\n", "\n").replace("\t", " ")
     return "".join(c for c in text if c == "\n" or unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp"))
 
@@ -1065,10 +1077,10 @@ def one_line(text, limit=80):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-_CODE, _OMITTED = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S), "(コードの例は省略)"
-_SIGNATURE = re.compile(r"\W*(co-authored-by:|signed-off-by:|generated (with|by)\b|https://claude\.ai/\S+$)", re.I)
-_TELLS, _TELLS_NOT = re.compile(r"変更|変え|変わ|\bchang|\bwhat\b", re.I), re.compile(r"ない|なかった|なぜ|理由|\bnot\b|\bwhy\b", re.I)
-_TAGS = re.compile(r"</?(details|summary|br|b|i|p|div|span|img|a|sub|sup|ul|ol|li|h\d|table|tr|td|th|kbd|code|pre)\b[^>]*>", re.I)
+_CODE, _OMITTED = Pattern(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S), "(コードの例は省略)"
+_SIGNATURE = Pattern(r"\W*(co-authored-by:|signed-off-by:|generated (with|by)\b|https://claude\.ai/\S+$)", re.I)
+_TELLS, _TELLS_NOT = Pattern(r"変更|変え|変わ|\bchang|\bwhat\b", re.I), Pattern(r"ない|なかった|なぜ|理由|\bnot\b|\bwhy\b", re.I)
+_TAGS = Pattern(r"</?(details|summary|br|b|i|p|div|span|img|a|sub|sup|ul|ol|li|h\d|table|tr|td|th|kbd|code|pre)\b[^>]*>", re.I)
 
 
 def unmarked(line):
@@ -1130,6 +1142,7 @@ def listing(lines, unit, limit=5):
 
 def gh_json(args, cwd):
     """gh の応答。取れなければ None。Codex の hook は 10 秒で打ち切られるので、その前に諦める。"""
+    import subprocess
     try:
         out = subprocess.run(["gh", *args], cwd=cwd if os.path.isdir(cwd or "") else None, capture_output=True, text=True, timeout=5,
                              stdin=subprocess.DEVNULL, errors="replace")
@@ -1171,6 +1184,7 @@ def pr_text(words, cwd):
 
 def git_text(words, place, reason):
     """手元の git で main に入れる操作の説明。版と行き先を1つに決められないか、何が変わるかを示せなければ Denied。"""
+    import shlex
     folder, sub, args, _ = git_parts(words, place)
     names, defaults, force = positional(args), place.defaults(folder), False
     if sub == "push":
@@ -1262,6 +1276,7 @@ def explain(words, stdin, place, reason):
 
 
 def git_loss(words, place):
+    import shlex
     folder, sub, args, _ = git_parts(words, place)
     names, at = positional(args), "(%s)" % folder
 
@@ -1345,6 +1360,7 @@ def git_loss(words, place):
 
 
 def gh_loss(words, place):
+    import shlex
     args = words[1:]
     names = gh_words(args)
     if names[:2] == ["pr", "close"]:
@@ -1468,7 +1484,7 @@ def judge(payload):
 # 承認の画面には hook の文を出せない。main に入る操作を親から求めるときは、説明が会話に出ていなければ承認に進めない。
 # ユーザが merge を指示したときは、説明を求めずに承認に進める(unexplained)。
 
-RULES = Path(__file__).resolve().parent.parent / "rules" / "meme-workflow.rules"      # skills install が、2つを並べて置く
+RULES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "rules", "meme-workflow.rules")      # skills install が、2つを並べて置く
 # (理由に含まれる語, 案内する形)。どれも、そのまま打てば rules の prompt に一致する(試験で全部を確かめる)
 _FORMS = ((PR_MERGE, ["gh pr merge URL --match-head-commit SHA --merge"]), (API_MERGE, ["gh pr merge URL --match-head-commit SHA --merge"]),
           (TO_MAIN, ["git push origin main"]), ("main に別のブランチ", ["git merge --ff-only ブランチ"]),
@@ -1492,14 +1508,14 @@ UNSEEN = "この会話(codex exec かサブエージェント)の発言は、ユ
 # ユーザの発言の1つの文から、main に入れる指示と、止める指示を読む。どちらとも言えない文(質問、報告、仮定)は、前の指示を変えない。
 # 指示を読み落としても、説明が1回出るだけで済む。指示でないものを指示と読むと、説明なしで承認を求めてしまうので、迷う形は入れない
 _ENTER = r"(?:(?:マ|ま|(?<!リ)ア)ー[ジじ]|merge|(?:main|master)\s*(?:に|へ)\s*(?:push|プッシュ|反映))\s*[をもはで]?\s*"
-_STOP = re.compile(_ENTER + r"(?:し(?:ないで|ないこと|ないよう|ちゃ|ては|なくて|てほしくない|て欲しくない)|す(?:るな(?!ら)|んな)|待|まって|まだ|やめ|止め|禁止|不要|後で|あとで|だめ|ダメ|駄目)"
-                   r"|(?:don'?t|do not|never|not)\s+merge", re.I)
-_GO = re.compile(_ENTER + r"(?:しろ|しとけ|しといて|せよ|しなさい|しましょう|しよう|やって|やれ|お願い|おねがい|頼|たのむ|よろしく"
-                 r"|して(?!い?[なるたま]|あ[るっ]|は|も(?:いい|良い|よい)|(?:いい|良い|よい|大丈夫)(?:です)?か|何|どう|(?:ほし|欲し)くな|くれな(?!い[?？か])))"
-                 r"|^\s*(?:(?:please|ok|okay|yes|now|just|go ahead and)[\s,]+)*merge\b(?!\s+(?:conflict|commit))", re.I)
-_BARE = re.compile(r"^.{0,20}(?:マージ|(?<![a-z])merge)$", re.I)
-_SAID_IF = re.compile(r"(?:って|と)(?:言った|いった|言われた)(?:ら|とき|時|場合)")
-_MANY = re.compile(r"全部|ぜんぶ|すべて|全て|全PR|両方|どっちも|まとめて|[2-9２-９二三四五][つ件個本]|\b(?:all|both)\b", re.I)
+_STOP = Pattern(_ENTER + r"(?:し(?:ないで|ないこと|ないよう|ちゃ|ては|なくて|てほしくない|て欲しくない)|す(?:るな(?!ら)|んな)|待|まって|まだ|やめ|止め|禁止|不要|後で|あとで|だめ|ダメ|駄目)"
+                r"|(?:don'?t|do not|never|not)\s+merge", re.I)
+_GO = Pattern(_ENTER + r"(?:しろ|しとけ|しといて|せよ|しなさい|しましょう|しよう|やって|やれ|お願い|おねがい|頼|たのむ|よろしく"
+              r"|して(?!い?[なるたま]|あ[るっ]|は|も(?:いい|良い|よい)|(?:いい|良い|よい|大丈夫)(?:です)?か|何|どう|(?:ほし|欲し)くな|くれな(?!い[?？か])))"
+              r"|^\s*(?:(?:please|ok|okay|yes|now|just|go ahead and)[\s,]+)*merge\b(?!\s+(?:conflict|commit))", re.I)
+_BARE = Pattern(r"^.{0,20}(?:マージ|(?<![a-z])merge)$", re.I)
+_SAID_IF = Pattern(r"(?:って|と)(?:言った|いった|言われた)(?:ら|とき|時|場合)")
+_MANY = Pattern(r"全部|ぜんぶ|すべて|全て|全PR|両方|どっちも|まとめて|[2-9２-９二三四五][つ件個本]|\b(?:all|both)\b", re.I)
 
 
 def ordered(text):
@@ -1588,8 +1604,10 @@ QUOTES ="HEAD~1 や stash@{0} のように ~ ^ { } を含む値は、'HEAD~1' �
 
 def rules_of(path):
     """rules のファイルの [(語の並び, 決定)]。読めなければ空(承認が出ると言えないので、許可が要る操作は断る)。"""
+    import ast
     try:
-        calls = [n.value for n in ast.parse(Path(path).read_text(encoding="utf-8")).body]
+        with open(path, encoding="utf-8") as f:
+            calls = [n.value for n in ast.parse(f.read()).body]
         given = [{k.arg: ast.literal_eval(k.value) for k in call.keywords} for call in calls]
         return [(rule["pattern"], rule["decision"]) for rule in given]
     except (OSError, ValueError, SyntaxError, AttributeError, KeyError):
@@ -1823,9 +1841,9 @@ ASK = ["gh pr merge *", "git push --force*", "git push -f *", "git push * --forc
        "git clean -f*", "git clean --force*", "git stash drop *", "git stash clear *", "git checkout -- *", "git checkout * -- *"]
 
 
-def settings(script=__file__):
-    """Claude Code の親にだけ --settings で渡す設定。script は、この hook の置き場所。"""
-    hook = {"type": "command", "command": sys.executable, "args": ["-I", str(Path(script).resolve())],
+def settings(start, script=__file__):
+    """Claude Code の親にだけ --settings で渡す設定。start は入口(guard_start.py)、script は、この hook の置き場所。"""
+    hook = {"type": "command", "command": sys.executable, "args": ["-I", "-S", os.path.realpath(start), os.path.realpath(script)],
             "timeout": 30, "onFailure": "block"}
     # env は、この設定で開いた会話かを hooks/note-sync.py が見分けるため
     return {"env": {"MEME_WORKFLOW_GUARD": "1"}, "permissions": {"allow": ["mcp__meme-gtd__*"], "ask": ["Bash(%s)" % a for a in ASK]},

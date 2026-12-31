@@ -30,6 +30,36 @@ class Safety(unittest.TestCase):
             self.assertEqual("worktree でサーバーを起動しない" in runner.preamble(row, "題"), mode != "read-only", mode)
 
 
+class Xcodebuild(unittest.TestCase):
+    """担当の PATH の先頭に置く xcodebuild。本物の代わりに、受け取った引数を出すだけのファイルを後ろに置く。"""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.real = Path(temp.name) / "xcodebuild"
+
+    def run_with(self, script, *args):
+        self.real.write_text("#!/bin/sh\n" + script)
+        self.real.chmod(0o700)
+        return subprocess.run(["xcodebuild", *args], capture_output=True, text=True, timeout=10,
+                              env=dict(PATH=os.pathsep.join((runner.BIN, str(self.real.parent), os.defpath))))
+
+    def test_only_a_test_without_the_option_gets_it(self):
+        never = ["-collect-test-diagnostics", "never"]
+        for args, added in ((["test", "-scheme", "My App"], never), (["clean", "build", "test"], never),
+                            (["-scheme", "A", "test-without-building", "-only-testing:A/B"], never),
+                            (["test", "-collect-test-diagnostics", "on-failure"], []),
+                            (["-scheme", "test", "build"], []), (["build-for-testing"], []), (["-version"], [])):
+            self.assertEqual(self.run_with('printf "%s\\n" "$@"', *args).stdout.splitlines(), args + added)
+
+    def test_output_and_exit_code_are_the_real_ones(self):
+        # 診断を集めると、失敗の後で止まる。途中の結果の行では終わらない
+        done = self.run_with("""case "$*" in *never) ;; *) sleep 60 ;; esac
+echo "** BUILD SUCCEEDED **"; echo warning >&2; sleep 1; echo "** TEST FAILED **"; exit 65""", "build", "test")
+        self.assertEqual((done.returncode, done.stdout, done.stderr),
+                         (65, "** BUILD SUCCEEDED **\n** TEST FAILED **\n", "warning\n"))
+        self.assertEqual(self.run_with("kill -TERM $$", "test").returncode, -15)
+
+
 class WorkerRules(unittest.TestCase):
     """tmux も担当も起動せず、worker コマンドの中身を同じプロセスで呼ぶ。"""
     def setUp(self):
@@ -118,6 +148,7 @@ class WorkerRules(unittest.TestCase):
         return workers.attempt(self.db, row["dispatch_id"])
 
     def test_command_and_result(self):
+        self.installed("xcodebuild")
         prompt, answer = "日本語\n'\" # $(touch unexpected)\n", '{"result":"done","artifacts":[{"ref":"file","version":"v1"}]}'
         for name, flag, events in (
                 ("claude", "--restricted", [dict(type="result", result=answer, session_id="conversation")]),
@@ -141,6 +172,7 @@ class WorkerRules(unittest.TestCase):
                 self.assertTrue(sent.endswith("\n\n# 依頼\n\n" + prompt), sent)
                 self.assertIn("dispatch_id: %s / 話題: topic" % row["dispatch_id"], sent)
                 self.assertEqual(call[1]["cwd"], str(self.root))
+                self.assertEqual(call[1]["env"]["PATH"], runner.BIN + os.pathsep + str(self.home))
                 self.assertEqual((call[1]["env"]["MEME_WORKFLOW_DISPATCH"], call[1]["env"]["MEME_WORKFLOW_TOKEN"]),
                                  (row["dispatch_id"], "token"))
                 with patch.object(workers, "identity", return_value="running"):

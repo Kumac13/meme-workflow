@@ -1,0 +1,29 @@
+#!/bin/sh
+# 担当の PATH の先頭に置く xcodebuild。テストが失敗した後の診断の収集が終わらず、結果も出ないまま
+# 止まることがあるので、指定が無ければ収集を切る。あとは本物に置き換わるので、出力も終了コードも本物のもの。
+given= testing= prev=
+for arg; do
+  case $arg in
+    -collect-test-diagnostics*) given=1 ;;
+    test|test-without-building)
+      case $prev in
+        -scheme|-target|-configuration|-testPlan) ;;    # 動作ではなく名前
+        *) testing=1 ;;
+      esac ;;
+  esac
+  prev=$arg
+done
+[ -n "$testing" ] && [ -z "$given" ] && set -- "$@" -collect-test-diagnostics never
+
+# 本物は、PATH でこのファイルより後ろにある最初の xcodebuild
+real=
+set -f
+IFS=:
+for dir in $PATH; do
+  if [ "$dir/xcodebuild" -ef "$0" ]; then
+    real=
+  elif [ -z "$real" ] && [ -f "$dir/xcodebuild" ] && [ -x "$dir/xcodebuild" ]; then
+    real=$dir/xcodebuild
+  fi
+done
+exec "${real:-/usr/bin/xcodebuild}" "$@"

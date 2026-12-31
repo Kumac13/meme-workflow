@@ -263,6 +263,26 @@ class Codex(Case):
         self.assertEqual((self.screen.starter, self.screen.picker), (None, None))
         self.launch.assert_not_called()
 
+    def test_claude_parent_that_is_starting(self):
+        """p の直後は、Note だけの行の state が起動中に変わる。並べ替えで落ちず、作業中のものと並べる。"""
+        def note(sid, since):
+            return data.Row(sid, "ended", name=sid, cwd=str(self.main), since_ms=since)
+        self.thread(CLI, name="Fix")
+        self.delegate()
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO parents(id,project_id,provider_id,cwd,pane,selected,state) "
+                       "VALUES('p','p','opened',?,'%9',1,'starting')", (str(self.main),))
+        self.panes.append(data.TmuxPane("mw-main", 0, 0, "%9", "sh", str(self.main), False, 80, 24))
+        self.replace(sessions, "tmux", side_effect=lambda *a: "p|%d|1\n" % time.time() if "%9" in a else "")
+        for title, first in (("Ready", [(CLI, "idle"), ("opened", "starting")]),
+                             ("Working", [("opened", "starting"), (CLI, "busy")])):
+            self.pane(CLI + " | " + title)
+            for since in (3, 2, 1):                             # ほかの Note の前、間、後ろ
+                with self.subTest(title=title, since=since):
+                    self.rows[:] = sorted([note("opened", since), note("a", 2), note("b", 1)], key=data.row_order)
+                    self.screen.reload()
+                    self.assertEqual([(r.session_id, r.state) for r in self.screen.rows], first + [("a", "ended"), ("b", "ended")])
+
     def test_desktop_conversation(self):
         """開いている間は、アプリがほかの会話と一緒に持っているので閉じられない。閉じた後は、Claude Code と同じく r で再開できる。"""
         self.replace(tui.shutil, "which", return_value="/bin/codex")

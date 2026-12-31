@@ -170,6 +170,31 @@ class Swap(unittest.TestCase):
                              (tui.MANAGER, self.c, self.c))
             self.assertEqual(self.homes()[self.placeholder], "c")
 
+    def test_size_is_kept(self):
+        """meme-workflow の裏の窓は右の枠と同じ大きさにそろえ、出し入れで会話の大きさを変えない。"""
+        def size(pane):
+            return tui.tmux("display-message", "-p", "-t", pane, "#{pane_width} #{pane_height}").strip()
+        x, y = self.window("mw-x"), self.window("mw-y")
+        for width in ("200", "150"):
+            tui.tmux("resize-window", "-t", self.ui, "-x", width, "-y", "40")
+            self.slot.show(x)
+            self.slot.show(y)              # x も y も、ここまでに枠の大きさになる
+            frame = size(y)
+            for pane in (x, y, "", x):
+                with self.subTest(width=width, pane=pane):
+                    self.assertLessEqual(self.runs(pane), 2)
+                    self.assertEqual((size(x), size(y)), (frame, frame))
+        new = tui.open_window("x", "/")
+        self.assertEqual(size(new), frame)
+        tui.tmux("resize-window", "-t", self.ui, "-x", "180", "-y", "45")
+        frame = size(x)                    # 借りている間に枠が変わってから、元の場所へ戻す
+        self.slot.restore()
+        self.assertEqual(size(x), frame)
+        self.assertEqual(tui.tmux("show-options", "-wv", "-t", x, "window-size"), "")       # 端末に映せば、その大きさに合う
+        before = size(self.a)
+        self.slot.show(self.a)
+        self.assertEqual(size(self.placeholder), before)       # 利用者の窓は変えない
+
     def test_reads_are_sent_together(self):
         def look():
             with reads.together("test"):

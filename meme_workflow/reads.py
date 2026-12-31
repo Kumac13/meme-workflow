@@ -3,6 +3,7 @@
 tmux を起動している間、一覧はキーを受け取れない。前の同じ見直しで使った読み取りを、最初にまとめて行い、答えを渡す。
 答えの無いもの(初めてのもの、対象が無くなったもの)は、呼んだ側がその場で読む。
 読み取り以外のコマンドを送ったら、残りの答えは古いので捨てる。答えを渡すのは、together の中の、そのスレッドだけ。
+別のスレッドで先に fetch した答えは、together に渡せば使える。
 """
 import subprocess
 import threading
@@ -40,8 +41,8 @@ def forget(args=None) -> None:
         answers.pop(args, None)
 
 
-@contextmanager
-def together(name):
+def fetch(name) -> dict:
+    """前の同じ見直しで使った読み取りを、まとめて行った答え。"""
     known = _used.get(name, ())
     answers = {}
     if known:
@@ -52,6 +53,12 @@ def together(name):
             out = ""
         # 失敗したコマンドから後は、tmux が行わない。区切りまで届いたものだけを使う
         answers = dict(zip(known, out.split(MARK + "\n")[:-1]))
+    return answers
+
+
+@contextmanager
+def together(name, answers=None):
+    answers = fetch(name) if answers is None else answers
     _now.answers, _now.used = answers, {}
     try:
         yield

@@ -6,8 +6,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import test_original_tui
 from meme_workflow import data, reads, tui
@@ -64,6 +65,65 @@ class Follow(unittest.TestCase):
         self.replace(tui, "manager_visible", side_effect=[False, True])
         self.screen.look()
         self.slot.restore.assert_not_called()
+
+    def background(self, during=lambda: None, **build):
+        """一覧の見直しを裏で始め、読んでいる間に during を行ってから、答えを受け取らせる。"""
+        self.window.timeout(tui.TICK_MS)
+        self.screen.ticks, self.screen.reading = tui.RELOAD_TICKS - 1, None
+        started, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        build = build or dict(return_value=self.rows + [data.Row("00000000-0000-0000-0000-000000000004", "idle", name="New",
+                                                                 cwd=str(self.main), pane="%2")])
+
+        def slow(*_):
+            started.set()
+            go.wait(5)
+            return DEFAULT
+        with patch.object(tui, "raw_panes", return_value=self.panes, side_effect=slow), patch.object(data, "build_rows", **build):
+            self.screen.tick()
+            self.assertTrue(started.wait(5))
+            first = self.screen.reading
+            self.screen.tick()                      # 終わるまでは、待たずに戻り、2つ目も始めない
+            self.assertIs(self.screen.reading, first)
+            during()
+            go.set()
+            first.join(5)
+            self.screen.tick()
+            again = self.screen.reading
+            if again is not None:
+                again.join(5)
+        return again
+
+    def names(self):
+        return [c.row.name for _, children in self.screen.groups for c in children if c.row is not None]
+
+    def test_list_is_read_in_the_background(self):
+        self.assertIsNone(self.background())
+        self.assertIn("New", self.names())
+        self.assertEqual(self.window.wait, tui.TICK_MS)
+        self.reload.assert_not_called()
+
+    def test_answer_is_dropped_when_keys_came_while_reading(self):
+        def keys():
+            self.window.keys = iter("Gh")
+            with patch.object(self.screen, "reload"), patch.object(self.screen, "label"):
+                self.assertRaises(StopIteration, self.screen.run)
+        self.assertIsNotNone(self.background(keys))         # 捨てて、読み直している
+        self.assertNotIn("New", self.names())
+        self.assertEqual((self.screen.target_pane(), self.screen.all_ended), ("%3", True))
+        self.screen.tick()                                  # 読み直した答えは使う
+        self.assertIn("New", self.names())
+        self.assertEqual((self.screen.target_pane(), self.screen.all_ended), ("%3", True))
+
+    def test_list_stays_when_reading_fails(self):
+        before = self.names()
+        self.background(side_effect=OSError("unreadable"))
+        self.assertEqual((self.names(), self.screen.message), (before, "unreadable"))
+        with patch.object(tui, "raw_panes", return_value=[]), patch.object(tui, "list_panes", return_value=[]):
+            self.screen.tick()
+            self.screen.reading.join(5)
+            self.screen.tick()
+        self.assertEqual(self.names(), before)
 
 
 @unittest.skipUnless(TMUX, "needs tmux")

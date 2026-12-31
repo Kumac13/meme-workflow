@@ -10,6 +10,7 @@ tmux セッションは裏側の置き場所で、一覧には出ない。新し
 from __future__ import annotations
 
 import atexit
+import copy
 import curses
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -990,6 +992,30 @@ def put(win, y, x, text, attr=0):
 
 # 一覧を入れ替えても引き継ぐもの(Screen の属性の名前)。@mw_view に JSON で置く
 KEPT = ("ws", "level", "back_level", "inner", "homes", "pending", "all_ended", "plain")
+# 一覧の読み取り(Screen.gather)の答えのうち、そのまま画面に入れるもの(Screen の属性の名前)
+GATHERED = ("rows", "projects", "homes", "pending", "codex_started", "started", "managed", "parents", "unread", "jobs", "groups")
+
+
+class Reading(threading.Thread):
+    """見直しに使う読み取りを、裏で1回行う。画面の写し seen だけを変え、画面と右のペインには触らない。"""
+
+    gate = threading.Lock()        # 一覧の読み取りを、同時に1つだけにする
+
+    def __init__(self, seen, full: bool):
+        super().__init__(daemon=True)
+        self.seen, self.full, self.turn = seen, full, seen.turn
+        self.name = "reload" if full else "tick"
+        self.answers, self.found, self.error = {}, None, ""
+
+    def run(self):
+        try:
+            self.answers = reads.fetch(self.name)      # 知らせを見た後に一覧を読むので、知らせと行の状態が合う
+            if self.full:
+                with self.gate, reads.together("list"):
+                    if raw_panes():                    # この画面のペインがあるので、空なら tmux を読めていない
+                        self.found = self.seen.gather()
+        except Exception as exc:                       # 前の一覧を出したまま、次の見直しで読み直す
+            self.error = str(exc) or type(exc).__name__
 
 
 class Screen:
@@ -1040,6 +1066,8 @@ class Screen:
         self.confirm = None    # 閉じる・止める・起動し直す確認中の対象
         self.restarting = False        # server の確認が、止める(x)ではなく起動し直す(R)のもの
         self.ticks = 0
+        self.turn = 0          # キー入力と読み直しの回数。裏で読んでいる間に変わったら、その答えは古い
+        self.reading = None    # 裏で動いている読み取り(Reading)
         self.moved = False     # 選んでいる行を移した後、まだ右を切り替えていない
         self.window_size = None
         self.inside = False    # 利用者が右のペインの中にいる
@@ -1157,38 +1185,63 @@ class Screen:
     # --- データ ---
 
     def reload(self):
-        shown = self.current()
-        target = shown.row.session_id if shown is not None and shown.row is not None else ""
+        self.turn += 1
+        with Reading.gate:
+            found = self.view().gather()
+        self.accept(found)
+
+    def view(self):
+        """読み取りに渡す、この画面の写し。"""
+        seen = copy.copy(self)
+        seen.slot = copy.copy(self.slot)
+        seen.homes, seen.pending, seen.codex_started = dict(self.homes), dict(self.pending), set(self.codex_started)
+        return seen
+
+    def gather(self):
+        """一覧を読み、写し(view)に入れて返す。裏のスレッドでも動くので、読むだけにする。tmux や Note への書き込みは accept で行う。"""
+        self.joined = []
         self.rows = data.build_rows(self.all_ended)
-        self.projects, warnings = data.load_projects()
-        if warnings != self.warned:
-            self.warned = warnings
-            if warnings:
-                self.message = warnings[0]
+        self.projects, self.warnings = data.load_projects()
         panes = list_panes(self.slot)
         alive = {p.pane_id for p in panes}
         self.homes = {k: v for k, v in self.homes.items() if k in alive}
         self.pending = {k: v for k, v in self.pending.items() if k in alive}
         self.keep_projects(self.rows)
-        live = {r.pane for r in self.rows if r.state != "ended" and r.pane in alive}
-        for pane_id in live - self.started:
-            mark_pane(pane_id, "starting", "started %d" % time.time())
+        self.live = {r.pane for r in self.rows if r.state != "ended" and r.pane in alive}
         # Codex は、題から会話が分からなくなっても(名前を変えた、/new の直後など)、前面で動いている間は終わっていない
         self.codex_started &= {p.pane_id for p in panes if p.command == "codex"}
-        self.started = live | self.codex_started
-        self.close_sides()
-        hidden = self.hidden_panes() - live
-        panes = [p for p in panes if p.pane_id not in hidden]
-        items, self.rows, (self.managed, self.parents, self.unread), self.jobs, error = arrange(
+        self.started = self.live | self.codex_started
+        self.sides = side_panes()
+        self.hidden = self.hidden_panes() - self.live
+        panes = [p for p in panes if p.pane_id not in self.hidden]
+        items, self.rows, (self.managed, self.parents, self.unread), self.jobs, self.error = arrange(
             self.rows, panes, self.projects, self.homes, self.all_ended, self.plain, self.keep_projects)
-        talking = {r.pane for r in self.rows if r.provider == "codex" and r.pane}
-        for pane_id in talking - self.codex_started:
-            mark_pane(pane_id, "starting", "started %d" % time.time())
-        self.codex_started |= talking
-        self.started |= talking
-        if error:
-            self.message = error
+        self.talking = {r.pane for r in self.rows if r.provider == "codex" and r.pane}
         self.groups = data.group_items(items)
+        return self
+
+    def accept(self, found) -> None:
+        """読んだ一覧(gather の答え)を画面に入れる。"""
+        shown = self.current()
+        target = shown.row.session_id if shown is not None and shown.row is not None else ""
+        if found.warnings != self.warned:
+            self.warned = found.warnings
+            if self.warned:
+                self.message = self.warned[0]
+        for pane_id in (found.live - self.started) | (found.talking - found.codex_started):
+            mark_pane(pane_id, "starting", "started %d" % time.time())
+        for name in GATHERED:
+            setattr(self, name, getattr(found, name))
+        for row in found.joined:
+            try:
+                row.project = data.assign_project(row.session_id, row.project, self.projects, row.cwd) or ""
+            except (OSError, ValueError):
+                row.project = ""
+        self.close_sides(*found.sides)
+        self.codex_started |= found.talking
+        self.started |= found.talking
+        if found.error:
+            self.message = found.error
         names = [g[0].group for g in self.groups]
         if self.ws not in names:
             self.ws = names[0] if names else None
@@ -1224,12 +1277,11 @@ class Screen:
             self.ws, key = min(left)[2:]
             self.inner[self.ws] = key
 
-    def close_sides(self) -> None:
+    def close_sides(self, alive, sides) -> None:
         """終わった会話の、隣のペインを閉じる。
 
         会話のペインが無くなったか、ペインは残っていても、その中の Claude Code が続けて2回見当たらないとき。
         """
-        alive, sides = side_panes()
         over = {s.owner for s in sides.values() if s.talked and s.owner not in self.started}
         for pane_id, side in sides.items():
             if side.owner not in alive or side.owner in over & self.over:
@@ -1249,19 +1301,16 @@ class Screen:
         """f / R で作ったペインで Claude Code か Codex が起動したら、そのセッションを元と同じ Project の下に出す。
 
         元のセッションが Note の `project:` でその Project に入っていたとき、新しいセッションは cwd だけでは
-        同じ Project に入らない。起動したセッションの Note に `project:` を書いて、同じ Project に入れる。
+        同じ Project に入らない。起動したセッションの Note に `project:` を書いて(accept)、同じ Project に入れる。
         """
         for row in rows:
             name = self.pending.get(row.pane) if row.state != "ended" and row.pane and not unnamed(row) else None
             if name is None:
                 continue
             del self.pending[row.pane]
-            if row.project:
-                continue
-            try:
-                row.project = data.assign_project(row.session_id, name, self.projects, row.cwd) or ""
-            except (OSError, ValueError):
-                pass
+            if not row.project and name in {p.name for p in self.projects}:
+                row.project = name
+                self.joined.append(row)
 
     def group(self, name=None):
         name = self.ws if name is None else name
@@ -1388,12 +1437,29 @@ class Screen:
         self.prefix = self.bound[0][0] if self.bound else self.prefix
 
     def tick(self):
-        """キー入力が途切れたときに行う。右のペインの入れ替えと、利用者の居場所の確認。"""
-        self.ticks += 1
-        with reads.together("reload" if self.ticks % RELOAD_TICKS == 0 else "tick"):
-            self.look()
+        """キー入力が途切れたときに行う。右のペインの入れ替えと、利用者の居場所の確認。
 
-    def look(self):
+        読み取りを裏で始め、終わっていれば答えを使う。その間にキー入力があれば、答えを捨てて読み直す。
+        """
+        done = self.reading
+        if done is not None and done.is_alive():
+            return
+        self.reading = None
+        if done is None or done.turn != self.turn:
+            self.reading = Reading(self.view(), (self.ticks + 1) % RELOAD_TICKS == 0)
+            self.reading.start()
+            self.scr.timeout(MOVED_MS)
+            return
+        self.scr.timeout(TICK_MS)
+        if done.error:
+            self.message = done.error
+        if done.found is not None or not done.full:    # 一覧を読めなければ進めず、次も一覧を読む
+            self.ticks += 1
+        with reads.together(done.name, done.answers):
+            self.look(done.found)
+
+    def look(self, found=None):
+        turn = self.turn
         ui = self.slot.ui if self.slot.ready() else ""
         if ui:
             self.label(ui)
@@ -1419,7 +1485,9 @@ class Screen:
         if self.ticks % RELOAD_TICKS == 0:
             if ui:
                 self.bind(ui)                      # 利用者が ~/.tmux.conf を読み直すと変わる
-            self.hear()
+            # 読んだ後に、ここで一覧が変わったか、一覧に出さないペインの中へ利用者が入っていれば、読み直す
+            stale = found is None or turn != self.turn or inside and self.slot.borrowed in found.hidden
+            self.hear(None if stale else found)
 
     def follow(self) -> None:
         """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。"""
@@ -2278,10 +2346,13 @@ class Screen:
         """知らせの行を、問いや入力の案内に使っているか。"""
         return any(state is not None for state in (self.confirm, self.starter, self.picker, self.mover, self.modeler, self.adder, self.chooser))
 
-    def hear(self) -> None:
+    def hear(self, found=None) -> None:
         """裏で server を止め終わったか、止められなかった知らせを出す。問いの途中なら、済むまで待つ。"""
         said = [] if self.asking() else servers.take_said()
-        self.reload()                              # 知らせと行の状態を合わせる
+        if found is None:
+            self.reload()                          # 知らせと行の状態を合わせる
+        else:
+            self.accept(found)
         failed = [text for ok, text in said if not ok]
         if failed:
             self.refuse("; ".join(failed))
@@ -2467,6 +2538,7 @@ class Screen:
                 continue
             if ch == curses.KEY_RESIZE:
                 continue                  # 大きさが変わった知らせ。キー入力ではないので、描き直すだけにする
+            self.turn += 1
             if ch == OPEN_KEY:
                 self.handle_requests()
                 continue

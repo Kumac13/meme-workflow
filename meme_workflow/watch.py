@@ -2,6 +2,7 @@
 終わった会話が作ったシミュレータも消す(simulators)。
 
 一覧のプロセスが受け持つ。一覧が無い間は wake が代わる。どちらも Keeper をスレッドで動かし、ロック(watch.lock)を取れた1つだけが働く。
+始まった後でソースが変わったら、ロックを放して、新しいコードで始まったプロセスに譲る。
 画面にもユーザにも出さない。モデルは呼ばない。残した理由と失敗は、状態の保存先の watch.log に書く。
 
 セッションの終わりは、稼働中の一覧に2回続けて居ないことで決める。一覧、DB、Codex のロックのどれかが読めなければ、終わったと決めない。
@@ -146,8 +147,17 @@ def finished(sids, top="") -> bool:
 
 # ---------- 裏の処理 ----------
 
+def source_version():
+    try:
+        return data.source_version()
+    except OSError:
+        return None
+
+
 class Keeper:
     def __init__(self):
+        self.version = source_version()     # 始まったときのソース。読めなければ None
+        self.outdated = False   # ソースが変わったので譲ったか。戻っても取り直さない
         self.mine = False       # このプロセスが受け持っているか
         self.busy = True        # まだ見届けるものがあるか(開いているセッションが使う worktree か、消し終えていない worktree)
         self.gone = set()       # 前の回に居なかったセッション
@@ -156,15 +166,23 @@ class Keeper:
         self.devices, self.listed = [], None        # 印のあるシミュレータと、一覧を取った時刻
 
     def run(self) -> None:
-        while True:
+        while self.current():
             lock = acquire()
-            if lock is not None:
-                with lock:
-                    self.mine = True
-                    while True:
-                        self.once()
-                        time.sleep(EVERY)
-            time.sleep(EVERY)
+            if lock is None:
+                time.sleep(EVERY)
+                continue
+            with lock:
+                self.mine = True
+                while self.current():
+                    self.once()
+                    time.sleep(EVERY)
+                self.mine = False
+
+    def current(self) -> bool:
+        """始まったときのソースのままか。いま読めなければ、変わったとは決めない。"""
+        now = source_version()
+        self.outdated = self.outdated or bool(self.version and now and now != self.version)
+        return not self.outdated
 
     def once(self) -> None:
         if not (store.state_dir() / "workflow.db").is_file():
@@ -292,6 +310,6 @@ def start() -> Keeper:
 
 
 def linger(keeper) -> None:
-    """一覧が無くて、このプロセスが受け持っている間は、見届けるものが無くなるまで終わらない。"""
+    """一覧が無くて、このプロセスが受け持っている間は、見届けるものが無くなるか、ソースが変わって譲るまで終わらない。"""
     while keeper.mine and keeper.busy:
         time.sleep(1)

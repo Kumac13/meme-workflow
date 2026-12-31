@@ -206,6 +206,16 @@ def load_live_sessions() -> dict:
     return live
 
 
+def source_version() -> str:
+    """パッケージの *.py の内容から決まる値。動いている一覧と裏の処理のコードと、いまのソースを比べるのに使う。"""
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        body = path.read_bytes()
+        digest.update(("%s %d\n" % (path.relative_to(root), len(body))).encode() + body)
+    return digest.hexdigest()
+
+
 def known_closed(session_id: str) -> bool:
     """稼働中の一覧に無い Claude Code のセッションが、閉じているか。一覧を読めないか、セッションの記録が無ければ、分からないので偽。"""
     return os.access(claude_home() / "sessions", os.R_OK | os.X_OK) and bool(

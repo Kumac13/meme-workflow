@@ -1,0 +1,44 @@
+#!/bin/sh
+# 担当の PATH の先頭に置く axe。1操作ずつ動かすと、そのたびに往復と待ちが増えて何分もかかるので、
+# 操作はせずに meme-workflow screen の書き方を返す。screen の中と、使い方や一覧を見るだけのときは本物に置き換わる。
+
+# 本物は、PATH でこのファイルより後ろにある最初の axe
+real=
+set -f
+old=$IFS
+IFS=:
+for dir in $PATH; do
+  if [ "$dir/axe" -ef "$0" ]; then
+    real=
+  elif [ -z "$real" ] && [ -f "$dir/axe" ] && [ -x "$dir/axe" ]; then
+    real=$dir/axe
+  fi
+done
+IFS=$old
+if [ -z "$real" ]; then
+  echo "axe: command not found" >&2
+  exit 127
+fi
+
+[ -n "$MEME_WORKFLOW_SCREEN" ] && exec "$real" "$@"
+case ${1:-help} in help|--help|-h|--version|list-simulators) exec "$real" "$@" ;; esac
+for arg; do
+  case $arg in --help|-h) exec "$real" "$@" ;; esac
+done
+
+cat >&2 <<'EOF'
+axe was not run. Do the whole check in one call instead; it waits for each screen by itself, so no sleep is needed:
+
+meme-workflow screen --project X.xcodeproj --file - <<'STEPS'     (or --app X.app)
+launch
+tap "Button label"
+wait "Text that appears"
+shot name
+show
+STEPS
+
+Leave out launch to continue from the current screen. A failed step prints the screen and the steps that were not run.
+Anything else goes in as a step: `axe gesture pinch --scale 2`, or `sh COMMAND` (UDID, APP_ID and OUT are set).
+All steps: meme-workflow screen --help
+EOF
+exit 1

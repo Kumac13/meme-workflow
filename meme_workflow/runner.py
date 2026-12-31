@@ -65,6 +65,9 @@ def preamble(row, title):
         ]
         if row["mode"] != "task":
             lines.append("- server(裏で動かしておく開発サーバーなど)の起動・停止・再起動は `meme-workflow server …` で行い、tmux を直接操作しない。")
+        if row["mode"] in ("inspect", "edit"):
+            lines.append("- iOS の画面の確認は `meme-workflow screen` で行う。起動、build、操作、撮影の全手順を1回の呼び出しにまとめる。"
+                         "`axe`・`simctl`・`sleep` を1つずつ動かさず、シミュレーターを新しく作らない。途中で止まったら、返ってきたコマンドで残りだけを続ける。書き方は `meme-workflow screen --help`。")
     else:
         lines += [
             '- ユーザには直接聞けない。判断に必要な問いがあれば、最終応答を `{"question":"問い"}` だけにして終える。',

@@ -373,7 +373,8 @@ AI が人間の発言を整理した記録には元発言への参照を付け�
 ほかの mode では、Claude Code の担当は MCP を使わない。Codex の担当は制限せず、`edit` は利用者の Codex の設定(登録した MCP、ChatGPT の連携、plugins)のまま、`read-only` は `config.toml` を読まずに動く。
 mode を強制できない環境では起動を拒否する。`auto` は Claude Code がコマンドを1つずつ判定する mode で、権限の確認を無効にするものではない。inspect は Edit / Write を持たないが、Bash からの書き込みを OS で止めるものではない。
 担当の `PATH` の先頭には [bin/xcodebuild](meme_workflow/bin/xcodebuild) を置く。テストに `-collect-test-diagnostics` の指定が無ければ `never` を足して、本物に置き換わる。失敗した後の診断の収集で止まるのを防ぐためで、集めたいときは `on-failure` を指定する。Codex の担当では効かないことがある(コマンドをログインシェルで動かすので、`/etc/zprofile` が `/usr/bin` を前に戻す)。
-担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、道具の使い分け(Claude のみ)、テストの流し方と worktree でサーバーを起動しないこと(`inspect` と `edit` のみ)、質問と報告の返し方、報告に入れる証拠を付ける。保存する依頼の本文は元のまま。
+同じ場所に [bin/axe](meme_workflow/bin/axe) も置く。担当が `axe` を直接動かすと、操作はせずに [`meme-workflow screen`](#ios-の画面の確認) の書き方を返して失敗する。1操作ごとの往復で時間がかかるのを防ぐ。`--help`、`--version`、`list-simulators` と、`screen` の中からは本物が動く。担当の `PATH` だけに置くので、利用者のシェルの `axe` は変わらない。ログインシェルで動かしたコマンドと、フルパスで呼んだものには効かない。
+担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、道具の使い分け(Claude のみ)、テストの流し方と worktree でサーバーを起動しないこと(`inspect` と `edit` のみ)、iOS の画面の確認に [`meme-workflow screen`](#ios-の画面の確認) を使うこと(Claude の `inspect` と `edit` のみ)、質問と報告の返し方、報告に入れる証拠を付ける。保存する依頼の本文は元のまま。
 `edit` は、git の本体の checkout では起動を拒否する。worktree を作って `--cwd` に渡す(エラーにコマンドの形が出る)。前に本体で動かした edit の担当への `worker send` も同じ。git 管理外のフォルダでは、そのまま動く。`read-only` と `inspect` は本体でも動く。
 同一 Git 作業ツリーでの並行編集はできない。表示先の変更はアクセス範囲を変えない。
 
@@ -689,6 +690,34 @@ meme-workflow server autostart install
 - `~/Library/LaunchAgents/meme-workflow.server-autostart.plist` を置くだけで、その場では何も起動しない。外すときは `meme-workflow server autostart remove`。動いている server はそのまま
 - tmux の既定のシェルが設定を読んでから動かす。`install` は普段の tmux の中で行う。既定のシェルか、meme-workflow の置き場所を変えたら、もう一度 `install` する
 - 結果は、状態の保存先の `autostart.log` に、ログインごとに日時付きで1行足す。起動したものは `started:`、起動できないものがあれば `failed:` とその理由。1つ起動できなくても、残りは起動する。起動した後に落ちたものは `server list` と `server logs` で見る
+
+## iOS の画面の確認
+
+シミュレーターの起動、build、導入、操作、撮影を、1回の呼び出しで最後まで行う。担当は、操作のたびにコマンドを打つ代わりにこれを使う。
+
+```sh
+meme-workflow screen --project ios/Demo.xcodeproj --file - <<'EOF'
+launch -SampleData
+shot home
+tap Select
+tap "Photo 1"
+tap Import
+wait "Imported 1" 10
+shot imported
+EOF
+```
+
+- 手順は1行に1つ。書き方は `meme-workflow screen --help`。書き間違いは、何も動かす前にまとめて返す
+- 決め打ちでは待たない。操作の後は画面が変わって落ち着くまで、要素は出るまで待つ(既定は5秒)。目に見えない動きの残りは待たない。出なければそこで止まり、理由、その時の画面の画像と文字、流していない手順の数を返して、終了コード 1 になる
+- 止まったときは、残りの手順を `rest.txt` に書き、続きを流すコマンドを返す。先頭を直してそのまま流せば、最初からやり直さずに済む。`ui` で変えた見た目も付け直す
+- 画面の文字は `shot` ごとに返し、画像は `sheet.png` の1枚に並べる。`launch` を書かなければ、いまの画面から続ける
+- シミュレーターは、この道具が起動した iPhone を選び、無ければ止まっているものを起動する。人が起動したものは、操作の途中かもしれないので `--device 名前` で名指ししたときだけ使う。`xcodebuild` かほかの確認が使っているものは避け、ほかの担当が10分以内に使ったものは後に回す。終わっても止めない
+- シミュレーターは使い続けると描画が遅くなる。前の確認で操作1回が0.15秒を超えていて、この道具が起動したものなら、次の確認の前に起動し直す(9秒ほど)
+- build は、ソースが前と同じなら行わない。ソースは、Project のフォルダの全部のファイル(無視ファイルも含む)と、リポジトリの git の状態で見分ける。build 済みのアプリがあれば `--project` の代わりに `--app X.app`
+- `ui` で変えた見た目と文字の大きさは、終わると元に戻す
+- 起動、build、導入、操作、画像をまとめる時間を、分けて出す
+- build の置き場は、状態の保存先の `screen/builds`。元の Project が消えると、次に使ったときに消す
+- [axe](https://github.com/cameroncooke/AXe) と Xcode が必要
 
 ## 操作
 
@@ -1041,6 +1070,7 @@ bind-key g run-shell "meme-workflow"
 | `meme-workflow adopt` | 番号だけの名前の tmux セッションを、ディレクトリから付けた名前に変える(ホームは `home`、同名があれば `-2`、`-3`)。一覧の操作からは使わない |
 | `meme-workflow adopt --dry` | 変える前に、新しい名前だけ出す |
 | `meme-workflow path <セッション ID>` | そのセッションの Note のパスを出す |
+| `meme-workflow screen --file 手順 --project X.xcodeproj` | [iOS の画面の確認](#ios-の画面の確認)を1回の呼び出しで行う |
 
 `ui`、`placeholder` は、管理用のセッションの各ペインが内部で使う。
 
@@ -1080,7 +1110,7 @@ Claude Code セッションが動いているかは、`~/.claude/sessions/` に�
 
 ## 依存
 
-依存は Python 標準ライブラリだけ(Python 3.9 以上)。tmux が必要。隣のペインには git、tig、vim を使う。
+依存は Python 標準ライブラリだけ(Python 3.9 以上)。tmux が必要。隣のペインには git、tig、vim を使う。`screen` には Xcode と axe を使う。
 
 ## テスト
 

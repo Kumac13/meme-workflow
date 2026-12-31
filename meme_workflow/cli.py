@@ -41,6 +41,8 @@ Additional commands (use --json for machine-readable output):
                               start the stopped servers you did not stop yourself
   meme-workflow server autostart install | remove
                               do that when you log in to macOS
+  meme-workflow screen --file STEPS --project X.xcodeproj | --app X.app
+                              run one iOS screen check in a single call: boot, build, operate, capture
   meme-workflow report --file FILE
   meme-workflow ask --file FILE
   meme-workflow events [ack] --context ID
@@ -147,7 +149,7 @@ def main(argv=None) -> int:
     if argv in (["--help"], ["-h"], ["project", "--help"], ["project", "-h"]):
         sys.stderr.write(USAGE + WORKFLOW_USAGE)
         return 2
-    if argv and argv[0] in {"context", "parent", "session", "worker", "note", "server", "report", "ask", "events",
+    if argv and argv[0] in {"context", "parent", "session", "worker", "note", "server", "screen", "report", "ask", "events",
                             "skills", "doctor", "reload", "--json"}:
         return workflow_cli(argv)
     if len(argv) > 1 and argv[0] == "project" and argv[1] in {"list", "show", "current", "--json"}:
@@ -188,7 +190,7 @@ def workflow_cli(argv):
     import json
     import sqlite3
     from contextlib import closing
-    from . import journal, note, servers, sessions, skills_cli, workers, store
+    from . import journal, note, screen, servers, sessions, skills_cli, workers, store
 
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -202,6 +204,7 @@ def workflow_cli(argv):
     skills_cli.register(groups)
     note.register(groups)
     servers.register(groups)
+    screen.register(groups)
     run = []
     if argv[:2] == ["server", "add"] and "--" in argv:
         at = argv.index("--")
@@ -215,6 +218,10 @@ def workflow_cli(argv):
         elif args.command == "server":
             args.run = run
             result = servers.handle(args)
+        elif args.command == "screen":
+            result = screen.handle(args)
+            if not as_json:
+                result = result["text"]
         elif args.command == "note":
             result = note.handle(args)
             if args.action == "show" and not as_json:

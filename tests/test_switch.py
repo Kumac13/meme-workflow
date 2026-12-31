@@ -239,6 +239,23 @@ class Follow(unittest.TestCase):
             self.assertEqual((self.screen.confirm, self.screen.message), (None, "Cancelled"))
         self.assertEqual(self.closing(keys, lambda: self.rows.remove(self.live)), ["Review"])
 
+    def test_keys_held_behind_another_do_not_reach_another_row(self):
+        """最初の y も待たされたとき。後ろの x y は、閉じた行に打ったもので、次に選ばれた行のものではない。"""
+        def keys(closed):
+            yield from "jx"
+            wait = threading.Event()
+            self.addCleanup(wait.set)
+            self.assertIsNone(self.screen.work)
+            self.screen.begin(lambda _: wait.wait(5), lambda _: None)
+            yield from "yxy"
+            self.assertEqual(closed, [])
+            wait.set()
+            yield from self.until(lambda: closed)
+            self.go.set()
+            yield from self.until(self.idle)
+            self.assertEqual((self.screen.confirm, self.screen.message), (None, "Cancelled"))
+        self.assertEqual(self.closing(keys, lambda: self.rows.remove(self.live)), ["Review"])
+
     def test_other_row_can_be_chosen_while_closing(self):
         def keys(closed):
             yield from "jxy"

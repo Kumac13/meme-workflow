@@ -1202,7 +1202,7 @@ class Screen:
         self.next = None       # 操作の終わった後、work が空いたら行うこと
         self.later = []        # 次の裏の処理で行う、tmux への書き込み
         self.heard = []        # まだ出していない、server の知らせ
-        self.held = []         # 裏の処理が済むまで待たせているキー。(キー, 押したときに選んでいた行)
+        self.held = []         # 裏の処理が済むまで待たせているキー。[キー, 効くはずの行(aim)]。先頭より後ろは、前のキーが済むまで行が決まらず空
         self.awaited = False   # h / a で出す行を変え、新しい一覧がまだ出ていない
         self.moved = False     # 選んでいる行を移した後、まだ右を切り替えていない
         self.window_size = None
@@ -1463,6 +1463,12 @@ class Screen:
         return (self.confirm is not None or self.mover is not None or self.modeler is not None or self.adder is not None
                 or ch in ("r", "R") or identity(item) == self.op)
 
+    def aim(self, ch):
+        """待たせるキーが効くはずの行。行が変わっても効く先の変わらないキーなら None。"""
+        if self.awaited or self.asking() and self.confirm is None or ch in (OPEN_KEY, NEXT_KEY, PREV_KEY):
+            return None
+        return self.place()
+
     def key(self):
         """次に扱うキー。無ければ None。待たせたキーがあれば、後から来たキーも、押した順に待たせる。"""
         if self.held and not self.blocked(self.held[0][0]):
@@ -1475,9 +1481,7 @@ class Screen:
         if ch == curses.KEY_RESIZE:
             return None               # 大きさが変わった知らせ。キー入力ではないので、描き直すだけにする
         if self.held or self.blocked(ch):
-            free = (self.held or self.awaited or self.asking() and self.confirm is None      # 行が変わっても、効く先は変わらない
-                    or ch in (OPEN_KEY, NEXT_KEY, PREV_KEY))
-            self.held.append((ch, None if free else self.place()))
+            self.held.append([ch, *([] if self.held else [self.aim(ch)])])
             return None
         return ch
 
@@ -2895,6 +2899,8 @@ class Screen:
         if self.slot.ready():
             self.label(self.slot.ui)      # 画面が出た時点で C-q などが効くよう、描く前に割り当てる
         while True:
+            if self.held and len(self.held[0]) == 1:
+                self.held[0].append(self.aim(self.held[0][0]))     # 前のキーが済んだ。裏の処理の答えで行が変わる前に決める
             self.collect()
             self.announce()
             self.draw()

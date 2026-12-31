@@ -125,15 +125,15 @@ class Conflicts(unittest.TestCase):
             did = self.fix("b", TWO, state)
             text = self.told(TWO)
             self.assertIn("ユーザに知らせず聞かず", text)
-            self.assertIn("ほかの依頼が入っていれば、その分はユーザに報告してください", text)
+            self.assertIn("ほかの依頼は個別に扱い", text)
             self.assertTrue(text.endswith("worker result " + did))
         self.fix("b", TWO, about="別の作業")
-        self.assertIn("確かめ、ユーザに報告してください", self.told(TWO))
+        self.assertIn("。結果を回収し", self.told(TWO))
         self.fix("a", TWO)                                              # 衝突 ID を引用した、別の場所の作業
-        self.assertIn("確かめ、ユーザに報告してください", self.told(TWO))
+        self.assertIn("。結果を回収し", self.told(TWO))
         self.fix("b", TWO)
         self.db.execute("UPDATE workers SET mode='inspect' WHERE id='b'")
-        self.assertIn("確かめ、ユーザに報告してください", self.told(TWO))
+        self.assertIn("。結果を回収し", self.told(TWO))
 
     def test_closed_before_fixing_is_handed_over(self):
         self.work("a", ONE, "a\n")

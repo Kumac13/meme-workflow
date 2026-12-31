@@ -32,7 +32,7 @@ Additional commands (use --json for machine-readable output):
   meme-workflow session list | show
   meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID
                               start a new session on the instructions in FILE
-  meme-workflow worker start | list | result | wait | send | stop
+  meme-workflow worker start | list | result | wait | send | update | inbox | stop
   meme-workflow server add NAME --project PROJECT [--cwd DIR] [--port N] -- COMMAND...
                               register a server; it is not started
   meme-workflow server list

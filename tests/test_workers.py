@@ -117,6 +117,69 @@ class WorkerRules(unittest.TestCase):
         runner.finish(self.db, row["dispatch_id"], response, code, Mock())
         return workers.attempt(self.db, row["dispatch_id"])
 
+    def test_silent_correction_during_work(self):
+        def command(*args):
+            return workers.handle(self.parser.parse_args(["worker", *args]))
+
+        parent = str(uuid.uuid4())
+        row = self.call("start", "--context", self.cid, "--cwd", str(self.root), "--mode", "inspect",
+                        "--request-id", "work", "--report-when", "進捗も報告", parent=parent,
+                        prompt="5分で単体と通しを両方確かめて")
+        did = row["dispatch_id"]
+        self.installed("meme-workflow")
+        _, sent, _ = self.execute(row, b"")
+        self.assertIn("worker inbox --ack ID", sent)
+        self.assertEqual(row["report_when"], "進捗も報告")
+        update = ("update", did, "--request-id", "quiet", "--prompt", "黙れ。作業は続けて",
+                  "--report-when", "完了時のみ")
+        with self.refused("forbidden"):
+            command(*update, "--parent-session", str(uuid.uuid4()))
+        with patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=parent):
+            first = command(*update)
+            self.assertEqual(first, command(*update))
+            with self.refused("conflict"):
+                command(*update[:-1], "実況する")
+            more = command("update", did, "--request-id", "hurry", "--prompt", "急いで。範囲は削るな")
+            self.assertEqual(more["report_when"], "完了時のみ")
+        with patch.dict(os.environ, MEME_WORKFLOW_DISPATCH=did, MEME_WORKFLOW_TOKEN="bad"):
+            with self.refused("forbidden"):
+                command("inbox")
+            os.environ["MEME_WORKFLOW_TOKEN"] = "token"
+            pending = command("inbox")["unread"]
+            self.assertEqual([x["prompt"] for x in pending], ["黙れ。作業は続けて", "急いで。範囲は削るな"])
+            self.assertEqual(command("inbox")["unread"], pending)
+            self.assertEqual(command("inbox", "--ack", str(first["update_id"]))["unread"], pending[1:])
+            with self.refused("forbidden"):
+                command(*update)
+        with patch.object(workers, "identity", return_value="running"):
+            self.finish(row, text="単体合格。通し未確認")
+        with patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=parent):
+            for result in (command("wait", did, "--timeout", "0"), command("result", did)):
+                self.assertEqual(result["unread"], pending[1:])
+                self.assertEqual(result["report_when"], "完了時のみ")
+            self.assertEqual(result["acknowledged"][0]["id"], first["update_id"])
+            self.assertTrue(command(*update)["acknowledged"])
+            with self.refused("conflict"):
+                command("update", did, "--request-id", "late", "--prompt", "追加")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM dispatches").fetchone()[0], 1)
+            self.assertEqual(self.send(row, "follow")["report_when"], "完了時のみ")
+            self.assertIsNone(self.start("other")["report_when"])
+
+    def test_unread_on_failure_without_inbox(self):
+        row = self.start("codex", provider="codex")
+        did = row["dispatch_id"]
+        self.assertNotIn("worker inbox", self.execute(row, b"")[1])
+        other = self.start("other")
+        change = workers.handle(self.parser.parse_args(["worker", "update", did, "--request-id", "a", "--prompt", "追加"]))
+        self.running(other)
+        with patch.dict(os.environ, MEME_WORKFLOW_DISPATCH=other["dispatch_id"], MEME_WORKFLOW_TOKEN="token"):
+            with self.refused("not_found"):
+                workers.inbox(self.db, change["update_id"])
+        with patch.object(workers, "identity", return_value="running"):
+            self.finish(row, code=1)
+        result = workers.handle(self.parser.parse_args(["worker", "result", did]))
+        self.assertEqual((result["state"], result["unread"][0]["prompt"]), ("failed", "追加"))
+
     def test_command_and_result(self):
         prompt, answer = "日本語\n'\" # $(touch unexpected)\n", '{"result":"done","artifacts":[{"ref":"file","version":"v1"}]}'
         for name, flag, events in (

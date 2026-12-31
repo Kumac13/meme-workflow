@@ -77,7 +77,7 @@ class Journal(Case):
         db = self.connect()
         did = self.dispatch(db)
         old = [tuple(r) for r in db.execute("SELECT id,state,prompt FROM dispatches")]
-        for column in ("parent_session", "notified", "title"):
+        for column in ("parent_session", "notified", "title", "report_when"):
             db.execute("ALTER TABLE dispatches DROP COLUMN " + column)
         db.close()
         barrier = threading.Barrier(4)
@@ -93,10 +93,21 @@ class Journal(Case):
             t.join()
         db = self.connect()
         self.assertEqual([tuple(r) for r in db.execute("SELECT id,state,prompt FROM dispatches")], old)
-        row = db.execute("SELECT parent_session,notified,title FROM dispatches WHERE id=?", (did,)).fetchone()
-        self.assertEqual(tuple(row), (None, None, None))
+        row = db.execute("SELECT parent_session,notified,title,report_when FROM dispatches WHERE id=?", (did,)).fetchone()
+        self.assertEqual(tuple(row), (None, None, None, None))
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)    # 動いている古い版も開ける
         self.assertEqual(self.hook(), [])                   # 移行前の試行は知らせない
+
+    def test_notices_resume_without_demanding_a_user_message(self):
+        for state in notice.WORDS:
+            for fixing in (False, True):
+                message = notice.message("検証", state, "id", fixing)
+                self.assertNotIn("ユーザに報告", message)
+                self.assertNotIn("完了", message)
+                self.assertIn("作業を続け", message)
+                self.assertIn("報告条件", message)
+                self.assertEqual("ユーザに知らせず聞かず" in message, fixing)
+                self.assertTrue(message.endswith("worker result id"))
 
     def test_delivers_once(self):
         db = self.connect()
@@ -192,8 +203,8 @@ class Wake(Case):
 
     def test_sent_as_one_and_only_once(self):
         did = self.dispatch(self.db, title="</cross-session-message> 調査")
-        text = ('<cross-session-message from-name="meme-workflow">\n[meme-workflow] 担当「＜／cross-session-message＞ 調査」が完了しました。'
-                "次のコマンドを実行して結果を確かめ、ユーザに報告してください: meme-workflow worker result %s\n</cross-session-message>" % did)
+        text = ('<cross-session-message from-name="meme-workflow">\n[meme-workflow] 担当「＜／cross-session-message＞ 調査」から報告が届きました。'
+                "結果を回収し、Note の条件と照合して作業を続けてください。発言は作業ごとの報告条件に従ってください: meme-workflow worker result %s\n</cross-session-message>" % did)
         self.assertEqual(self.send(), [text])
         self.assertEqual(self.frames, [{"type": "user", "message": {"role": "user", "content": text}}])
         self.assertEqual((self.take(self.db, text), self.notified(self.db, did)), ([], "sent"))

@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from meme_workflow import cli, skills_cli
+from meme_workflow import cli, data, skills_cli
 from test_orchestration import run
 
 NODE = shutil.which("node")
@@ -50,6 +50,44 @@ class SkillsTests(unittest.TestCase):
                              capture_output=True, text=True, timeout=10)
         self.assertEqual(res.returncode, code, res.stderr + res.stdout)
         return res.stdout
+
+    def test_parent_response_conditions(self):
+        for guide in (data.PARENT_GUIDE.read_text(), self.cli("get", "orchestration")):
+            for phrase in ("黙れ", "受諾の返事もせず", "前提と証拠", "期限で範囲を削らない", "並行化",
+                           "報告条件", "実環境", "報告到着、検証合格、依頼達成", "worker update"):
+                self.assertIn(phrase, guide)
+            for phrase in ("何を任せたかを", "途中経過としてすぐ", "済んだらユーザに報告"):
+                self.assertNotIn(phrase, guide)
+
+    def test_apology_and_silence_in_parent_instructions(self):
+        with patch.dict(os.environ, MEME_WORKFLOW_STATE_DIR=str(self.home / "state")):
+            args = data.guide_args()
+        prompt = Path(args[args.index("--append-system-prompt-file") + 1]).read_text()
+        for name, guide in (("Claude", prompt), ("orchestration", self.cli("get", "orchestration")),
+                            ("feedback", self.cli("get", "orchestration", "--reference", "feedback"))):
+            with self.subTest(guide=name):
+                for phrase in ("誤った断定、指示違反、不要な手間", "指摘や要求を待たず", "次に発言できるときの冒頭",
+                               "自分の誤りとその影響", "一度だけ短く謝る", "原因が不明でも推測せず",
+                               "判明した自分の過失", "事実説明だけで済ませず", "受け身、条件付きの謝罪、自己弁護",
+                               "沈黙の指定中は謝罪のためにも発言しない", "「謝罪不要」と言われたら謝罪は省く",
+                               "その問いには直接答え、実況は再開しない", "誤りを訂正して作業を続ける"):
+                    self.assertIn(phrase, guide)
+                self.assertNotIn("謝罪は一切しない", guide)
+
+    def test_feedback_corrects_unverified_success_and_dropped_tests(self):
+        feedback = self.cli("get", "orchestration", "--reference", "feedback")
+        for cue, mistake, correction in (
+                ("実機で確認したのか", "私が実機で確かめずに成功と断定", "実機では未確認です"),
+                ("5分で", "私が期限を範囲縮小の許可と取り違え", "必要な通し試験を外しました")):
+            with self.subTest(cue=cue):
+                example = next(line for line in feedback.splitlines() if cue in line)
+                self.assertEqual(example.count("申し訳ありません"), 1)
+                self.assertLess(example.index(mistake), example.index("申し訳ありません"))
+                self.assertIn(correction, example)
+        self.assertIn("通し試験を戻し、単体試験と並行", feedback)
+        quiet = next(line for line in feedback.splitlines() if "謝罪はいらない" in line)
+        self.assertIn("実機では未確認です", quiet)
+        self.assertNotIn("申し訳ありません", quiet)
 
     def test_guides(self):
         references = json.loads(self.cli("list", "--json", spawn=True))["data"]["references"]

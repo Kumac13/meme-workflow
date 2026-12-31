@@ -25,9 +25,9 @@ TOOL_HINTS = {
                "Bash は git・テスト・コマンドの実行に使い、cat / sed / heredoc などでファイルを読み書きしない。",
     "edit": "ファイルを読むときは Read、探すときは Grep / Glob、変えるときは Edit / Write を使う。"
             "Bash は git・テスト・コマンドの実行に使い、cat / sed / heredoc などでファイルを読み書きしない。",
-    "task": "Bash で動かせるのは `meme-workflow skills get`、`meme-workflow report`、`meme-workflow ask`、`gh pr view` だけ。",
+    "task": "Bash で動かせるのは `meme-workflow skills get`、`meme-workflow report`、`meme-workflow ask`、`meme-workflow worker inbox`、`gh pr view` だけ。",
 }
-_REPORTING = ["Bash(meme-workflow report *)", "Bash(meme-workflow ask *)"]
+_REPORTING = ["Bash(meme-workflow report *)", "Bash(meme-workflow ask *)", "Bash(meme-workflow worker inbox *)"]
 _NO_MERGE = "Bash(gh pr merge *)"       # merge は、ユーザの許可を得た親だけが行う
 
 

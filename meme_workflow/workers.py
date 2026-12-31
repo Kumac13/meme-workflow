@@ -64,6 +64,13 @@ def register(subparsers):
         subparsers.add_parser(action).add_argument("--file", required=True)
     commands = subparsers.add_parser("worker").add_subparsers(dest="action", required=True)
     commands.add_parser("list").add_argument("--context", required=True)
+    p = commands.add_parser("update", help="leave instructions for an active dispatch without launching a worker")
+    p.add_argument("dispatch_id")
+    p.add_argument("--request-id", required=True)
+    p.add_argument("--parent-session")
+    p.add_argument("--report-when")
+    p.add_argument("--prompt", required=True)
+    commands.add_parser("inbox").add_argument("--ack", type=int, metavar="ID")
     for action in ("start", "send"):
         p = commands.add_parser(action)
         p.add_argument("--request-id", required=True)
@@ -72,6 +79,7 @@ def register(subparsers):
         p.add_argument("--task-report", metavar="ENTRY_ID",
                        help="fresh verification entry of next for --task-next")
         add_text(p, "--prompt-file", "--prompt", "instructions")
+        p.add_argument("--report-when", help="when the parent should report to the user")
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
             p.add_argument("worker_id")
@@ -103,10 +111,15 @@ def add_text(parser, file_option, option, what):
 
 
 def migrate(db):
-    """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
+    """表と列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
+    db.execute("""CREATE TABLE IF NOT EXISTS worker_updates(
+        id INTEGER PRIMARY KEY, dispatch_id TEXT NOT NULL REFERENCES dispatches,
+        request_id TEXT NOT NULL, prompt TEXT NOT NULL, report_when TEXT, acknowledged_at TEXT,
+        UNIQUE(dispatch_id, request_id))""")
+
     def missing():
         # parents.provider が NULL の行は、前の版が書いた Claude Code の親。handoffs.thread が NULL の行は Claude Code
-        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree")),
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree", "report_when")),
                                                   ("parents", ("provider",)), ("handoffs", ("thread",)))
                 for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
                 for c in columns if c not in have]
@@ -154,7 +167,7 @@ def attempt(db, dispatch):
 def public(row):
     value = dict(dispatch_id=row["id"], **{key: row[key] for key in (
         "worker_id", "context_id", "provider", "provider_id", "state", "mode", "cwd",
-        "model", "history_seq", "pane", "pid", "error", "parent_session", "title", "created_at", "updated_at")})
+        "model", "history_seq", "pane", "pid", "error", "parent_session", "title", "report_when", "created_at", "updated_at")})
     if row["error"] in HINTS:
         value["hint"] = HINTS[row["error"]]
     return value
@@ -246,16 +259,65 @@ def read_body(path, text=None):
     return text
 
 
-def report(db, args):
-    body = read_body(args.file)
+def active_dispatch(db):
     dispatch = os.getenv("MEME_WORKFLOW_DISPATCH")
     token = os.getenv("MEME_WORKFLOW_TOKEN", "")
+    row = db.execute("SELECT state, token_hash FROM dispatches WHERE id=?", (dispatch,)).fetchone()
+    if (not row or row["state"] != "running" or not token or
+            not secrets.compare_digest(row["token_hash"] or "", hashlib.sha256(token.encode()).hexdigest())):
+        raise Error("forbidden", "Requires the active runner's credentials")
+    return dispatch
+
+
+def update(db, args, parent):
+    if delegated():
+        raise Error("forbidden", "Only the parent can update a dispatch")
+    prompt = read_body(None, args.prompt)
+    if not args.request_id.strip() or (args.report_when is not None and not args.report_when.strip()):
+        raise Error("invalid", "Empty request ID or reporting condition")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT state, token_hash FROM dispatches WHERE id=?", (dispatch,)).fetchone()
-        if (not row or row["state"] != "running" or not token or
-                not secrets.compare_digest(row["token_hash"] or "", hashlib.sha256(token.encode()).hexdigest())):
-            raise Error("forbidden", "This report requires the active runner's credentials")
+        row = attempt(db, args.dispatch_id)
+        if row["parent_session"] != parent:
+            raise Error("forbidden", "Different parent session")
+        key = (row["id"], args.request_id)
+        old = db.execute("SELECT * FROM worker_updates WHERE dispatch_id=? AND request_id=?", key).fetchone()
+        if old:
+            if (old["prompt"], old["report_when"]) != (prompt, args.report_when):
+                raise Error("conflict", "Request ID already used with different input")
+            number = old["id"]
+        else:
+            if row["state"] not in ("starting", "running", "unknown"):
+                raise Error("conflict", "Dispatch is no longer active. Read worker result " + row["id"])
+            number = db.execute("""INSERT INTO worker_updates(dispatch_id,request_id,prompt,report_when)
+                                   VALUES(?,?,?,?)""", (*key, prompt, args.report_when)).lastrowid
+            if args.report_when is not None:
+                db.execute("UPDATE dispatches SET report_when=? WHERE id=?", (args.report_when, row["id"]))
+        return dict(public(attempt(db, row["id"])), update_id=number,
+                    acknowledged=bool(old and old["acknowledged_at"]))
+
+
+def unread(db, dispatch):
+    return [dict(r) for r in db.execute("""SELECT id,prompt FROM worker_updates
+            WHERE dispatch_id=? AND acknowledged_at IS NULL ORDER BY id""", (dispatch,))]
+
+
+def inbox(db, ack):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        dispatch = active_dispatch(db)
+        if ack is not None:
+            if not db.execute("""UPDATE worker_updates SET acknowledged_at=coalesce(acknowledged_at,CURRENT_TIMESTAMP)
+                                 WHERE dispatch_id=? AND id=?""", (dispatch, ack)).rowcount:
+                raise Error("not_found", "Unknown update")
+        return dict(dispatch_id=dispatch, acknowledged=ack, unread=unread(db, dispatch))
+
+
+def report(db, args):
+    body = read_body(args.file)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        dispatch = active_dispatch(db)
         field = "report" if args.command == "report" else "question"
         db.execute(f"UPDATE dispatches SET {field}=? WHERE id=?", (body, dispatch))
         return {"dispatch_id": dispatch, "recorded": True}
@@ -367,6 +429,11 @@ def reserve(db, args, prompt, parent_session=None):
         key.append(args.task_next)
     if args.task_report is not None:
         key.append(args.task_report)
+    condition = getattr(args, "report_when", None)
+    if condition is not None:
+        if not condition.strip():
+            raise Error("invalid", "Empty reporting condition")
+        key.append({"report_when": condition})
     digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
     def existing():
@@ -430,8 +497,15 @@ def reserve(db, args, prompt, parent_session=None):
             check_task_report(db, context, task, args.task_report, parent_session)
         active = db.execute(JOIN + "WHERE d.state IN (?,?,?,?)", ACTIVE).fetchall()
         if worker_id:
-            if any(r["worker_id"] == worker_id for r in active):
-                raise Error("busy", "Worker is running", True)
+            for current in active:
+                if current["worker_id"] == worker_id:
+                    raise Error("busy", "Worker is running. For additional instructions use worker update "
+                                + current["id"] + " --request-id KEY --prompt TEXT")
+            if condition is None:
+                last = db.execute("""SELECT report_when,parent_session FROM dispatches
+                                     WHERE worker_id=? ORDER BY rowid DESC LIMIT 1""", (worker_id,)).fetchone()
+                if last and last["parent_session"] == parent_session:
+                    condition = last["report_when"]
             if not db.execute("SELECT provider_id FROM workers WHERE id=?", (worker_id,)).fetchone()[0]:
                 raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
         if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
@@ -445,10 +519,10 @@ def reserve(db, args, prompt, parent_session=None):
                           VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
-                      checkout,parent_session,title,worktree,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting',
+                      checkout,parent_session,title,worktree,report_when,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?,'starting',
                       (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
                    (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
-                    headline(args.title, prompt), worktree, context))
+                    headline(args.title, prompt), worktree, condition, context))
         store.emit(db, context, dispatch, "starting", "starting")
         return attempt(db, dispatch), True
 
@@ -494,6 +568,10 @@ def handle(args):
                 "unknown": [r[0] for r in db.execute("SELECT id FROM dispatches WHERE state='unknown'")]}
     if args.command in ("report", "ask"):
         return report(db, args)
+    if args.action == "update":
+        return update(db, args, wake.caller(args.parent_session))
+    if args.action == "inbox":
+        return inbox(db, args.ack)
     if args.action in ("start", "send"):
         parent = wake.caller(args.parent_session)
         row, new = reserve(db, args, read_body(args.prompt_file, args.prompt), parent)
@@ -521,7 +599,7 @@ def handle(args):
             others = {"waiting": [row["id"] for row in rows if row is not done]} if len(rows) > 1 else {}
             if done:
                 received(db, done, parent)
-                return dict(public(done), timed_out=False, **others, **conflicts_for(db, parent))
+                return dict(public(done), unread=unread(db, done["id"]), timed_out=False, **others, **conflicts_for(db, parent))
             if time.monotonic() >= until:
                 return dict(public(rows[0]), timed_out=True, **others)
             if time.monotonic() >= check:
@@ -533,5 +611,8 @@ def handle(args):
     row = attempt(db, dispatch)
     received(db, row, parent)
     artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
-    return dict(public(row), result=row["result"], question=row["question"],
-                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], **conflicts_for(db, parent))
+    acknowledged = db.execute("""SELECT id,prompt,acknowledged_at FROM worker_updates
+                                 WHERE dispatch_id=? AND acknowledged_at IS NOT NULL ORDER BY id""", (dispatch,))
+    return dict(public(row), result=row["result"], question=row["question"], unread=unread(db, dispatch),
+                acknowledged=[dict(r) for r in acknowledged], exit_code=row["exit_code"],
+                artifacts=[dict(r) for r in artifacts], **conflicts_for(db, parent))

@@ -16,7 +16,7 @@ import collections
 import unicodedata
 
 WORDS = {
-    "succeeded": "が完了しました",
+    "succeeded": "から報告が届きました",
     "waiting_input": "が質問して止まっています",
     "failed": "が失敗しました",
     "cancelled": "が停止しました",
@@ -101,11 +101,10 @@ def sign(state, key):
 def message(title, state, dispatch, fixing=False):
     if state == "conflict":
         return title
-    if fixing:
-        return ("[meme-workflow] 担当「%s」%s。衝突を直した分は、ユーザに知らせず聞かず、次のコマンドを実行して結果を確かめてください。"
-                "ほかの依頼が入っていれば、その分はユーザに報告してください: meme-workflow worker result %s" % (label(title), WORDS[state], dispatch))
-    return "[meme-workflow] 担当「%s」%s。次のコマンドを実行して結果を確かめ、ユーザに報告してください: meme-workflow worker result %s" % (
-        label(title), WORDS[state], dispatch)
+    rule = "衝突を直した分は、ユーザに知らせず聞かず、ほかの依頼は個別に扱い、" if fixing else ""
+    return ("[meme-workflow] 担当「%s」%s。%s結果を回収し、Note の条件と照合して作業を続けてください。"
+            "発言は作業ごとの報告条件に従ってください: meme-workflow worker result %s" % (
+                label(title), WORDS[state], rule, dispatch))
 
 
 def envelope(lines):

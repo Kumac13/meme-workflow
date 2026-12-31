@@ -56,6 +56,9 @@ def preamble(row, title):
         lines.append("- worktree でサーバーを起動しない(確認用も、コマンドの直接実行も同じ)。サーバーを使う確認は本体の checkout で行う。"
                      "本体で確かめられなければ、起動せずに理由を報告する。")
     if can_report:
+        lines.append("- 作業の区切りと最終報告の直前に `meme-workflow worker inbox --json` で追加指示を読む。"
+                     "読んだ各項目を `meme-workflow worker inbox --ack ID --json` で受領し、返った未読分も確認する。"
+                     "依頼の範囲と権限を守り、反映した内容と残りを報告に含める。")
         lines += [
             "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",
             "- 完了したら、報告を `meme-workflow report --file -` の標準入力に渡すか、最終応答に書く。",

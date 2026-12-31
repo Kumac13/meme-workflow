@@ -533,7 +533,6 @@ class Slot:
         """pane_id のペインを右に出す。空文字なら何も借りない。"""
         if not self.ready() or pane_id == self.borrowed:
             return
-        reads.forget()
         if self.swap(pane_id):
             return
         self.restore()
@@ -1067,7 +1066,9 @@ class Screen:
         self.restarting = False        # server の確認が、止める(x)ではなく起動し直す(R)のもの
         self.ticks = 0
         self.turn = 0          # キー入力と読み直しの回数。裏で読んでいる間に変わったら、その答えは古い
-        self.reading = None    # 裏で動いている読み取り(Reading)
+        self.reading = None    # 裏で始めた読み取り(Reading)。答えを使うまで持つ
+        self.due = False       # 次の読み取りで、間隔を待たずに一覧を読む
+        self.awaited = False   # h / a で出す行を変え、新しい一覧がまだ出ていない
         self.moved = False     # 選んでいる行を移した後、まだ右を切り替えていない
         self.window_size = None
         self.inside = False    # 利用者が右のペインの中にいる
@@ -1077,9 +1078,12 @@ class Screen:
 
     # --- 一覧の入れ替え ---
 
+    def view(self) -> str:
+        return json.dumps({name: getattr(self, name) for name in KEPT})
+
     def remember(self) -> None:
-        """選んでいる行などを管理用のセッションに書いておく。入れ替えのときは突然止められるので、変わるたびに書く。"""
-        view = json.dumps({name: getattr(self, name) for name in KEPT})
+        """選んでいる行などを管理用のセッションに書いておく。入れ替えのときは突然止められるので、キーが途切れるたびに書く。"""
+        view = self.view()
         if view != self.saved:
             set_option("@mw_view", view)
             self.saved = view
@@ -1187,10 +1191,33 @@ class Screen:
     def reload(self):
         self.turn += 1
         with Reading.gate:
-            found = self.view().gather()
+            found = self.snapshot().gather()
         self.accept(found)
 
-    def view(self):
+    def refresh(self) -> None:
+        """一覧の読み直しを裏に頼む。答えは tick が画面に入れる。続けて新しい一覧を使うなら、reload で待つ。"""
+        self.turn += 1
+        self.due = True
+
+    def read_ahead(self) -> None:
+        """見直しの読み取りを裏で始める。動いているか、使える答えが残っていれば始めない。"""
+        if self.reading is None or not self.reading.is_alive() and self.reading.turn != self.turn:
+            self.reading = Reading(self.snapshot(), self.due or self.ticks + 1 >= RELOAD_TICKS)
+            self.reading.start()
+
+    def catch_up(self) -> None:
+        """h / a の直後に、次のキーが来た。新しい一覧の上で動くよう、裏の読み取りを待って入れる。"""
+        done = self.reading
+        if done is not None and done.full and done.turn == self.turn:
+            done.join()
+        if done is not None and done.found is not None and done.turn == self.turn:
+            self.accept(done.found)
+            self.reading = None
+        else:
+            self.reload()
+        self.due = self.awaited = False
+
+    def snapshot(self):
         """読み取りに渡す、この画面の写し。"""
         seen = copy.copy(self)
         seen.slot = copy.copy(self.slot)
@@ -1198,7 +1225,7 @@ class Screen:
         return seen
 
     def gather(self):
-        """一覧を読み、写し(view)に入れて返す。裏のスレッドでも動くので、読むだけにする。tmux や Note への書き込みは accept で行う。"""
+        """一覧を読み、写し(snapshot)に入れて返す。裏のスレッドでも動くので、読むだけにする。tmux や Note への書き込みは accept で行う。"""
         self.joined = []
         self.rows = data.build_rows(self.all_ended)
         self.projects, self.warnings = data.load_projects()
@@ -1442,18 +1469,16 @@ class Screen:
         読み取りを裏で始め、終わっていれば答えを使う。その間にキー入力があれば、答えを捨てて読み直す。
         """
         done = self.reading
-        if done is not None and done.is_alive():
+        if done is None or done.is_alive() or done.turn != self.turn:
+            self.read_ahead()
             return
         self.reading = None
-        if done is None or done.turn != self.turn:
-            self.reading = Reading(self.view(), (self.ticks + 1) % RELOAD_TICKS == 0)
-            self.reading.start()
-            self.scr.timeout(MOVED_MS)
-            return
-        self.scr.timeout(TICK_MS)
         if done.error:
             self.message = done.error
-        if done.found is not None or not done.full:    # 一覧を読めなければ進めず、次も一覧を読む
+        if done.full:
+            self.due = self.awaited = False
+            self.ticks = 0 if done.found is not None else RELOAD_TICKS - 1      # 一覧を読めなければ、次も一覧を読む
+        else:
             self.ticks += 1
         with reads.together(done.name, done.answers):
             self.look(done.found)
@@ -1486,11 +1511,20 @@ class Screen:
             if ui:
                 self.bind(ui)                      # 利用者が ~/.tmux.conf を読み直すと変わる
             # 読んだ後に、ここで一覧が変わったか、一覧に出さないペインの中へ利用者が入っていれば、読み直す
-            stale = found is None or turn != self.turn or inside and self.slot.borrowed in found.hidden
-            self.hear(None if stale else found)
+            if found is None or turn != self.turn or inside and self.slot.borrowed in found.hidden:
+                self.refresh()
+            else:
+                self.hear(found)
 
     def follow(self) -> None:
-        """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。"""
+        """行を移した後の、短い待ちが過ぎたときに行う。右のペインの入れ替えだけで、ほかの見直しは次の tick に任せる。
+
+        居場所の確認と、入れ替えに要る読み取りを、入れ替えの直前に1回でまとめて行う。
+        """
+        with reads.together("follow", keep=True):
+            self.show_moved()
+
+    def show_moved(self) -> None:
         if self.confirm is not None or not manager_visible():
             return
         ui = self.slot.ui if self.slot.ready() else ""
@@ -1544,7 +1578,7 @@ class Screen:
             mark_side(pane.pane_id, slot.borrowed, "shell", "-h",
                       checkouts.title("shell", pane.path, checkouts.find(pane.path)))
         self.window_size = None            # ペインが動いたので、大きさを決め直す
-        self.reload()
+        self.refresh()
 
     # --- 会話の隣のペイン ---
 
@@ -2346,13 +2380,10 @@ class Screen:
         """知らせの行を、問いや入力の案内に使っているか。"""
         return any(state is not None for state in (self.confirm, self.starter, self.picker, self.mover, self.modeler, self.adder, self.chooser))
 
-    def hear(self, found=None) -> None:
+    def hear(self, found) -> None:
         """裏で server を止め終わったか、止められなかった知らせを出す。問いの途中なら、済むまで待つ。"""
         said = [] if self.asking() else servers.take_said()
-        if found is None:
-            self.reload()                          # 知らせと行の状態を合わせる
-        else:
-            self.accept(found)
+        self.accept(found)                         # 知らせと行の状態を合わせる
         failed = [text for ok, text in said if not ok]
         if failed:
             self.refuse("; ".join(failed))
@@ -2491,7 +2522,7 @@ class Screen:
                 edit_note(self.scr, row)
             finally:
                 tmux("set-option", "-pu", "-t", self.slot.ui, "@mw_editing")
-            self.reload()
+            self.refresh()
         elif ch == "m":
             self.start_move(item)
         elif ch == "f":
@@ -2523,21 +2554,25 @@ class Screen:
             self.label(self.slot.ui)      # 画面が出た時点で C-q などが効くよう、描く前に割り当てる
         while True:
             self.draw()
-            self.remember()
-            if self.moved:
-                self.scr.timeout(MOVED_MS)
+            changed = self.moved or self.view() != self.saved
+            if self.due:
+                self.read_ahead()
+            self.scr.timeout(MOVED_MS if changed or self.reading is not None else TICK_MS)
             try:
                 ch = self.scr.get_wch()   # 文字は str、矢印などは int で返る
             except curses.error:
-                if self.moved:
-                    self.moved = False
-                    self.scr.timeout(TICK_MS)
-                    self.follow()
+                if changed:
+                    if self.moved:
+                        self.moved = False
+                        self.follow()
+                    self.remember()
                 else:
                     self.tick()
                 continue
             if ch == curses.KEY_RESIZE:
                 continue                  # 大きさが変わった知らせ。キー入力ではないので、描き直すだけにする
+            if self.awaited and ch not in ("h", "a", "J", "K"):
+                self.catch_up()
             self.turn += 1
             if ch == OPEN_KEY:
                 self.handle_requests()
@@ -2587,12 +2622,14 @@ class Screen:
                 self.all_ended = not self.all_ended
                 self.message = "Showing all ended sessions" if self.all_ended else (
                     "Showing the %d most recent ended sessions per project" % data.RECENT_ENDED)
-                self.reload()
+                self.awaited = True
+                self.refresh()
             elif ch == "a":
                 self.plain = not self.plain
                 self.message = "Showing panes without Claude Code" if self.plain else (
                     "Hiding panes without Claude Code")
-                self.reload()
+                self.awaited = True
+                self.refresh()
             elif ch == "p":
                 self.parent(ws, item)
             elif ch == "n":
@@ -2657,6 +2694,7 @@ def _main(stdscr):
     atexit.register(screen.slot.restore)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
+    sys.setswitchinterval(0.001)       # 裏で一覧を読んでいる間も、入力のスレッドがすぐ動けるようにする(既定は 5 ミリ秒)
     watch.start()
     screen.run()
 

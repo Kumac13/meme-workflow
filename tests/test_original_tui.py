@@ -16,6 +16,7 @@ class Terminal:
     """Drive the curses event loop and retain the text of the last frame."""
 
     size = (42, 72)
+    screen = None
 
     def getmaxyx(self):
         return self.size
@@ -34,7 +35,13 @@ class Terminal:
         self.wait = ms
 
     def get_wch(self):
-        return next(self.keys)
+        try:
+            return next(self.keys)
+        except StopIteration:
+            if self.screen is None or not self.screen.due:
+                raise
+            self.screen.reading.join(5)      # 最後に h か a を押したら、新しい一覧が出るまで待つ
+            raise curses.error("no input") from None
 
 
 class OriginalScreen(unittest.TestCase):
@@ -74,7 +81,9 @@ class OriginalScreen(unittest.TestCase):
         self.ok = self.replace(tui, "tmux_ok", return_value=True)
         self.window = Terminal()
         self.screen = tui.Screen(self.window)
-        self.screen.slot = Mock(ui="%0")
+        self.window.screen = self.screen
+        self.screen.slot = Mock(ui="%0", borrowed="")
+        self.replace(tui, "raw_panes", return_value=self.panes)
         self.screen.slot.focused.return_value = False
         self.launch = self.replace(self.screen, "launch")
 

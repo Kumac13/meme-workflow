@@ -68,7 +68,6 @@ class Follow(unittest.TestCase):
 
     def background(self, during=lambda: None, **build):
         """一覧の見直しを裏で始め、読んでいる間に during を行ってから、答えを受け取らせる。"""
-        self.window.timeout(tui.TICK_MS)
         self.screen.ticks, self.screen.reading = tui.RELOAD_TICKS - 1, None
         started, go = threading.Event(), threading.Event()
         self.addCleanup(go.set)
@@ -100,7 +99,6 @@ class Follow(unittest.TestCase):
     def test_list_is_read_in_the_background(self):
         self.assertIsNone(self.background())
         self.assertIn("New", self.names())
-        self.assertEqual(self.window.wait, tui.TICK_MS)
         self.reload.assert_not_called()
 
     def test_answer_is_dropped_when_keys_came_while_reading(self):
@@ -114,6 +112,30 @@ class Follow(unittest.TestCase):
         self.screen.tick()                                  # 読み直した答えは使う
         self.assertIn("New", self.names())
         self.assertEqual((self.screen.target_pane(), self.screen.all_ended), ("%3", True))
+
+    def test_waits_are_short_only_while_something_is_pending(self):
+        """行を移した後の切り替えと記録、裏の読み取りの答え待ち、何も無いときの順。どの後でも tick は進む。"""
+        with patch.object(tui, "raw_panes", return_value=self.panes), patch.object(tui, "RELOAD_TICKS", 99):
+            real = self.screen.read_ahead
+
+            def read():
+                real()
+                self.screen.reading.join(5)
+            self.replace(self.screen, "read_ahead", side_effect=read)
+            self.press_only("G", *[WAIT] * 4)
+        short, long = tui.MOVED_MS, tui.TICK_MS
+        self.assertEqual(self.window.waits[1:], [short, long, short, long, short])
+        self.assertEqual(self.screen.ticks, 1)
+
+    def test_pressing_h_does_not_read_in_the_input_thread(self):
+        with patch.object(tui, "raw_panes", return_value=self.panes):
+            self.press_only("h")
+            self.assertTrue(self.screen.due)
+            self.screen.read_ahead()                    # run が、次の入力を待つ前に始める
+            self.screen.reading.join(5)
+            self.screen.tick()
+        self.assertEqual((self.screen.due, self.screen.all_ended), (False, True))
+        self.assertEqual(data.build_rows.call_args.args, (True,))
 
     def test_list_stays_when_reading_fails(self):
         before = self.names()

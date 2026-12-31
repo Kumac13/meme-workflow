@@ -57,9 +57,10 @@ def fetch(name) -> dict:
 
 
 @contextmanager
-def together(name, answers=None):
+def together(name, answers=None, keep=False):
+    """answers は、先に fetch した答え。keep なら、この回に使わなくても、答えの出た読み取りを次の回もまとめて読む。"""
     answers = fetch(name) if answers is None else answers
-    _now.answers, _now.used = answers, {}
+    _now.answers, _now.used = answers, dict.fromkeys(answers) if keep else {}
     try:
         yield
     finally:

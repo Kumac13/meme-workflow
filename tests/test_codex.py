@@ -15,11 +15,14 @@ import test_orchestration
 import test_original_tui
 import test_wake
 from meme_workflow import codex_threads, data, journal, notice, sessions, store, tui, wake
+from meme_workflow.providers import codex
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 CLAUDE = CLI[:14] + "4" + CLI[15:]      # Claude Code の ID は、UUID の版が 4
 DESKTOP = "/Applications/Some App.app/Contents/Resources/codex-cli/codex -c features.x=true app-server --analytics-default-enabled"
 TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
+# 親は、ファイルを書けず、サンドボックスの外で動かすものを人が承認する
+ACCESS = "--sandbox read-only --ask-for-approval on-request -c 'approvals_reviewer=\"user\"'"
 
 
 class Case(unittest.TestCase):
@@ -183,8 +186,7 @@ class Codex(Case):
         with patch.object(wake, "ensure") as ensure:
             self.press("r")
             self.launch.assert_called_once_with("main", str(self.main / "src"),
-                                                "codex resume %s -c '%s' --add-dir '%s'" % (
-                                                    CLI, TITLE, self.home / "shared repo"), "Codex")
+                                                "codex resume %s -c '%s' %s" % (CLI, TITLE, ACCESS), "Codex")
             ensure.assert_not_called()                      # 起こさない。閉じている間に終わった分は、次の発言のときに hook が渡す
             self.pane(CLI + " | Ready")
             self.assertIn("Only ended sessions can be resumed", self.press("r"))
@@ -220,15 +222,15 @@ class Codex(Case):
         self.assertIsNone(self.screen.starter)
         self.launch.assert_not_called()
         self.press("n", "2")
-        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s'" % TITLE, "Codex")
+        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s' %s" % (TITLE, ACCESS), "Codex")
         for key in ("1", "\n", "\r", curses.KEY_ENTER):
             with self.subTest(key):
                 self.press("n", key)
                 self.launch.assert_called_with("other", str(self.home / "other"), data.claude_command(None))
         self.assertIn("Dir:", self.press("g", "n", "2"))        # 場所の選び方は Claude Code と同じ
         self.press("2")
-        self.launch.assert_called_with("main", str(self.main / "src"), "codex -c '%s' --add-dir '%s'" % (
-            TITLE, self.home / "shared repo"), "Codex")         # default_model は Claude Code のものなので渡さない
+        self.launch.assert_called_with("main", str(self.main / "src"), "codex -c '%s' %s" % (
+            TITLE, ACCESS), "Codex")         # default_model は Claude Code のものなので渡さない
         self.launch.reset_mock()
         which.return_value = None
         self.assertIn("Codex CLI executable not found", self.press("n", "2"))
@@ -624,9 +626,12 @@ class Parent(test_wake.Case):
         self.db.execute("INSERT INTO contexts(id,project_id,title) VALUES('c',?,'話題')", (store.project(self.db, "demo")["id"],))
         parent = sessions.open_parent(self.db, "demo", "c", provider="codex", model="gpt")
         self.assertEqual(self.opened, [("demo", str(self.root), "MEME_WORKFLOW_PARENT_ID=%s MEME_WORKFLOW_CLAUDE_HOME=%s "
-                                        "codex -c '%s' --model gpt --add-dir '/x y'" % (parent["id"], self.home, TITLE), "Codex")])
+                                        "codex -c '%s' %s --model gpt" % (parent["id"], self.home, TITLE, ACCESS), "Codex")])
         self.assertEqual((parent["provider"], parent["provider_id"], parent["state"], parent["context_id"], parent["pane"]),
                          ("codex", None, "starting", "c", "%11"))
+        self.home.joinpath("codex").mkdir(exist_ok=True)
+        self.home.joinpath("codex/config.toml").write_text("[mcp_servers.meme-gtd]\ncommand='x'\n")       # 登録があるときだけ、確認なしで通す
+        self.assertIn('mcp_servers.meme-gtd.default_tools_approval_mode="approve"', codex.parent_argv(None, ""))
         self.assertEqual(self.state(), ("starting", None, "%11"))       # まだシェルが前にいる
         self.shown(CLI)
         self.assertEqual(self.state(), ("idle", CLI, "%11"))            # 最初の発言の前でも ID が分かる

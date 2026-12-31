@@ -42,7 +42,9 @@ def register(groups):
     append = contexts.add_parser("append")
     append.add_argument("id")
     append.add_argument("--kind", choices=KINDS, required=True)
-    append.add_argument("--stdin", action="store_true", required=True)
+    body = append.add_mutually_exclusive_group(required=True)
+    body.add_argument("--stdin", action="store_true")
+    body.add_argument("--text", help="the entry itself, instead of standard input")
     for key in ("source", "supersedes", "version", "speaker"):
         append.add_argument("--" + key)
     events = groups.add_parser("events")
@@ -102,19 +104,23 @@ def contexts(db, args):
     if args.action == "show":
         return overview(db, info)
 
-    body = sys.stdin.buffer.read().decode()
+    body = args.text if args.text is not None else sys.stdin.buffer.read().decode()
     if not body.strip():
         raise ValueError("Empty body")
     if args.supersedes is not None and not db.execute(
             "SELECT 1 FROM entries WHERE context_id=? AND id=?", (cid, args.supersedes)).fetchone():
         raise ValueError("Correction must refer to an entry in the same context")
+    source = args.source
+    if args.speaker == "parent" and not source:
+        from . import wake
+        source = wake.caller()          # 親が自分で確かめた記録
     eid = str(uuid4())
     with db:
         db.execute("BEGIN IMMEDIATE")
         seq = db.execute("""INSERT INTO entries
             (id,context_id,author,speaker,kind,body,source,version,supersedes)
             VALUES(?,?,'ai',?,?,?,?,?,?)""", (eid, cid, args.speaker or "ai", args.kind,
-                                               body, args.source, args.version, args.supersedes)).lastrowid
+                                               body, source, args.version, args.supersedes)).lastrowid
         db.execute("UPDATE contexts SET updated_at=CURRENT_TIMESTAMP WHERE id=?", (cid,))
     return dict(id=eid, entry_id=eid, seq=seq, context_id=cid)
 

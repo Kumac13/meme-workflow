@@ -1,47 +1,28 @@
 # 担当に渡す
 
-親が自分で答えるのは、会話・Note・担当の報告にある情報だけで答えられること。ファイルを開くかコマンドを動かす確認は、小さくても担当に渡す。親が実行してよいコマンドは skill の冒頭にある。
+親が自分で行う範囲は skill の冒頭にある。それ以外は、小さな確認でも担当に渡す。
 短い作業も長い作業も担当に渡す。続きは同じ担当に頼み、同じ作業を二人に出さない。ユーザに依頼票、工程の選択、コマンドやキー操作、子 Task の作成や巡回を求めない。
 
-依頼には「何を知ると判断が変わるか、なぜ必要か、対象版・範囲と資料、許された変更、いったん止まる条件」を書く。実装では試行錯誤を担当に任せ、親は報告を読む。担当は別の担当を起動できない。
+依頼には「何を知ると判断が変わるか、なぜ必要か、対象版・範囲と資料、許された変更、いったん止まる条件」を書く。実装では試行錯誤を担当に任せ、親は報告と差分を読む。担当は別の担当を起動できない。
 
 テストの流し方(inspect と edit のみ)と、報告に入れる証拠は、自動で前置きされる。依頼には、その作業に固有の証拠だけを書き足す。内容は verification にある。
 
 ## Task を伴うとき
 
-親は orchestration の「Task と着手・PR・完了の順序」を先に行う。親が管理する番号、目的、完了条件、PR と今回の段階を、`meme-workflow skills get orchestration --reference task` の手順とともに Task の担当一人に渡す。Task の担当は `--mode task` で起動する。この担当が使える MCP は meme-gtd だけで、Task の削除はできない。ほかの mode の担当に Task の操作を頼まない。
-Task 付き edit の `worker start` と `worker send` では、その都度 Task の担当が再読した next の報告を親が話題に記録し、`--task-next NUMBER --task-report ENTRY_ID` を指定する。記録方法は orchestration の手順 4 に従う。実装の担当には話題の番号と分担が自動で付く。PR の URL を受け取った時点で外部リンクを Task の担当に頼み、再照合後に下の「PR マージ前の確認」に進む。merge 後に必要な反映などの委任と検証も済ませてから、対象 PR 全件の一覧を Task 担当に渡し、全件の merge とリンクを確認して done を再読するよう頼む。完了後に edit を続けない。
+Task の照合・更新・リンク・完了は、親が orchestration の「Task と着手・PR・完了の順序」に従って自分で行う。
+Task 付き edit の `worker start` と `worker send` では、その都度、親が再読した next を話題に記録し、`--task-next NUMBER --task-report ENTRY_ID` を指定する。CLI は、記録が最新で、source が呼んだ親のセッション ID であることも見る。実装の担当には、話題の番号と分担が自動で付く。完了後に edit を続けない。
 
-## PR マージ前の確認
+## PR
 
-Task の有無を問わず、PR 作成の担当にはマージせず報告させる。新規・既存 PR の特定と必要な外部リンク確認後、担当に次のように準備を頼む。
+順序と、main に入れるときの説明と許可の取り方は orchestration の「PR の手順」と「許可が要る操作」にある。作業版の準備は、次のように頼む。
 
 > PR【URL・head ブランチと完全な SHA・取り込み先】の作業版を、マージせず本人が手元で試せるようにしてください。許可範囲【…】だけで準備し、無関係な設定や並行中の環境を変更しないこと。サーバーが要るものは本体の checkout で動かし、worktree では起動しないこと。本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・版・具体的な確認箇所と操作・期待動作・実測結果・未確認点を返してください。準備できない場合は理由を返してください。
 
-親は試せる場所と上記の内容を簡潔に示し、質問ツール（なければ会話）で一問ずつ尋ねる。まず本人の動作確認の結果を待つ。準備できない、本人が試せない、結果が不明ならマージ可否に進まない。指摘は差し戻し、更新版を準備・確認して再提示する。
-
-本人がその版で期待どおりの動作を確認した後だけ、PR の完全な URL、head ブランチと完全な SHA、取り込み先のリポジトリと base ブランチ、変更点、検証結果、未確認・残件を短く示し、本人に「この PR のこの版をこの取り込み先にマージしてよいですか？」と尋ねる。動作確認だけ、返答なし、曖昧、別 PR・別版、作成やレビューの依頼、テスト成功だけでは委任しない。
-
-本人の明示承認後だけ、親は別の依頼として「本人の動作確認結果【版・回答】。マージ承認の回答【…】。承認された PR【URL】の【head ブランチ・SHA】を【取り込み先リポジトリ・base ブランチ】にマージしてください。直前に現状と照合し、マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず、不明・変更時と同じく停止して親に返してください」と渡す。再開時も両方の回答を対象と照合し、変更時は作業版の準備からやり直す。
-
-担当が直前に照合する例。checked は本人が動作を確認し指摘が残っていない対象、approved はその後に本人が明示承認した対象（各段階が済むまで None）、requested は今回の依頼対象、current は担当が `gh pr view URL --json url,headRefOid,headRefName,baseRefName,state` 等で取得した現状。完全な URL に取り込み先リポジトリも含む。取得失敗や False ならマージしない。
-
-```python
-def matches_approval(checked, approved, requested, current):
-    if not checked or not approved or not requested or not current or current.get("state") != "OPEN":
-        return False
-    for key in ("url", "headRefOid", "headRefName", "baseRefName"):
-        value = approved.get(key)
-        if not value or value != checked.get(key) or value != requested.get(key) or value != current.get(key):
-            return False
-    return True
-```
-
-True のときだけ、`gh pr merge URL --match-head-commit 承認済みSHA` を実行する。承認済みSHA は approved の headRefOid。照合の後に push されていれば GitHub が拒否する。方式(`--merge` など)は依頼や Project の決まりに従って付ける。
+準備できない、本人が試せない、結果が不明なら merge に進まない。動作確認の後に push されていれば、`--match-head-commit` を付けた merge を GitHub が拒否する。方式は必ず付ける。`--merge` を使い、依頼や Project の決まりがあれば `--squash` か `--rebase` にする。担当は merge しない(Claude Code の担当では `gh pr merge` を止めてある)。
 
 ## 起動
 
-`worker start --context ID --cwd PATH --mode MODE --title 題 --prompt-file - --request-id KEY` の標準入力に依頼を渡す。PATH は Project 内の実パス。
+`worker start --context ID --cwd PATH --mode MODE --title 題 --prompt-file - --request-id KEY` の標準入力に依頼を渡す(Codex の親は `--prompt-file -` の代わりに `--prompt '依頼'`)。PATH は Project 内の実パス。
 題は、この回の作業を表す短い文(例: `再開に使う ID を調べる`)。一覧の行と知らせに出る。`worker send` でも、続きの作業に合わせて `--title` を付ける。無ければ依頼の最初の意味のある行から作る。
 
 | mode | できること | 使うとき |
@@ -49,7 +30,7 @@ True のときだけ、`gh pr merge URL --match-head-commit 承認済みSHA` を
 | read-only(既定) | ファイルを読む | コードや資料を読むだけの調査 |
 | inspect | 読む、Bash(git、テスト) | 履歴や実行結果が要る調査・検証。Claude のみ |
 | edit | 読む、Bash、ファイルの変更 | 実装。worktree で動かす。git の本体の checkout では起動せず、同じ checkout で並行して動かせない |
-| task | meme-gtd の Task の確認・更新・作成、ファイルを読む、`gh pr view` | Task の操作。使う製品に meme-gtd の MCP が登録されていないと起動しない |
+| task | meme-gtd の Task の確認・更新・作成、ファイルを読む、`gh pr view` | ふだんは使わない(Task は親が操作する)。使う製品に meme-gtd の MCP が登録されていないと起動しない |
 
 inspect と edit の Bash は Claude Code の auto mode が1つずつ判定し、危険なものは拒否する。Codex は inspect に対応しない(unsupported)。
 Codex Desktop では親の製品が CLI に伝わらない。worker.provider の設定が無ければ --provider codex を渡す。製品をまたいでモデル名を流用しない。
@@ -68,16 +49,15 @@ worktree でサーバーを起動しない(確認用も、コマンドの直接�
 合わせ方は、push 前なら rebase、PR を出した後なら `git fetch origin` の後に `git merge origin/本体のブランチ`。push した後の rebase は強制 push が要るので、しない。
 
 1. 担当が worktree で本体のブランチに合わせ、衝突を直して、テスト全体を1回通し、結果を報告する。
-2. 親が報告を Note と照らす。確かめ方は verification に従う。
-3. ローカルだけで取り込む場合は親が本体で `git merge --ff-only 名前`。できなければ本体が進んでいるので、1 に戻る。PR の場合は下記の手順で取り込む。
+2. 親が報告と差分を Note と照らす。差分は `git -C worktree add -A` の後に `git -C worktree diff --cached` で読む(新しいファイルも出る)。確かめ方は verification に従う。
+3. ローカルだけで取り込む場合は親が本体で `git merge --ff-only 名前`(main に入るので、説明してから実行し、許可をもらう)。できなければ本体が進んでいるので、1 に戻る。PR の場合は「PR の手順」で取り込む。
 4. worktree は片付けない。使ったセッションが全部終わると、裏で自動で消える(担当の終了では消えない)。手で消さず、ユーザに知らせたり頼んだりしない。
    - 未コミット・未追跡の変更と `.env` などの無視ファイルは、保存してから消す。作り直せるもの(`.venv`、`node_modules`、キャッシュ)は保存しない。
    - ブランチと PR は残る。
    - セッションを再開するか、その場所を `--cwd` にした `worker start`、前の担当への `worker send` をすると、同じ場所に変更ごと戻る。`git worktree add` で作り直さない。
    - 引き継ぎ先のセッションと、その場所で開いている会話も、使っているものに数える。プロセスが中を使っているなどで消せなければ、裏でやり直す。
 
-commit、取り込み、push、PR、skills install は、ユーザの指示や Project の決まりに従う。
-push、PR の作成と merge、skills install は、その worktree の edit の担当に渡す。PR で取り込むときは上の「PR マージ前の確認」を経て、worktree の edit の担当が merge と `git fetch` まで行い、親が本体で `git merge --ff-only origin/本体のブランチ` を実行する。
+commit、push、PR の作成、merge、本体への取り込み(`git -C 本体 pull --ff-only`)は親が行う。担当は変更を作業ツリーに残して報告する。衝突の修正だけは、担当が commit と push まで行う。skills install は、ユーザの指示や Project の決まりに従う。
 
 ## 渡した後
 
@@ -95,13 +75,13 @@ meme-workflow は、親の入力欄や承認の画面に何も書き込まない
 
 ### Codex の親
 
-ユーザの操作なしにターンを始めないように、担当が終わっても Codex の親は起こさない。担当が動いている間はターンを終えず、skill の「Codex の親が待つとき」の手順で `worker wait` を背景の端末で動かして待つ。
+ユーザの操作なしにターンを始めないように、担当が終わっても Codex の親は起こさない。担当が動いている間はターンを終えず、skill の「Codex の親が待つとき」の手順で `worker wait ID1 ID2 …` を背景の端末で動かして待つ。どれか1つが終わると返る。
 ターンを終えた後に終わった分は、ユーザの次の発言のときに hook が1回だけ渡す。先に `worker wait` や `worker result` で読んだ分は渡さない。
 `worker wait` の `--timeout` に上限は無く、終わればすぐ返る。1回の `write_stdin` で待てるのは、空の入力で最大 300000 ミリ秒(Codex の既定)。`exec_command` の `yield_time_ms` は最大 30000 なので、長い待ちには使わない。
 
 ### 止める・うまくいかないとき
 
-止めるときは `worker stop DISPATCH_ID`。unknown は成功扱いにせず、doctor で確かめ、実際のファイルは inspect の担当に確かめてもらう。失敗の hint が変更の確認を求めるときも同じ。
+止めるときは `worker stop DISPATCH_ID`。unknown は成功扱いにせず、doctor で確かめ、残った変更は `git status` と差分で確かめる。
 authentication の失敗では、応答の hint に従い、認証の設定の修正を製品のサブエージェントに渡す。
 
 ## 担当が返すもの
@@ -114,7 +94,7 @@ Claude の inspect・edit・task の担当は `report --file -` と `ask --file 
 「引き継ぎして」「別のセッションにやらせて」と言われたら、担当ではなく新しいセッションに渡す。担当は結果を親が受け取って返す作業、引き継ぎは以後ユーザが新しいセッションと直接話す作業。確認を取らず、指示文をユーザに貼らせない。
 対象は直前の話題から決める。1つの依頼につき1セッション。
 
-`session handoff --title 題 --prompt-file - --request-id KEY [--project NAME] [--cwd DIR] [--model MODEL]` の標準入力に指示文を渡す。省いた Project と場所は、呼んだセッションと同じ。モデルは Project の default_model。`--project` だけを変えても場所は変わらないので、別の Project に渡すときは `--cwd` も付ける。
+`session handoff --title 題 --prompt-file - --request-id KEY [--project NAME] [--cwd DIR] [--model MODEL]` の標準入力に指示文を渡す(Codex の親は `--prompt '指示文'`)。省いた Project と場所は、呼んだセッションと同じ。モデルは Project の default_model。`--project` だけを変えても場所は変わらないので、別の Project に渡すときは `--cwd` も付ける。
 
 指示文に書くこと:
 

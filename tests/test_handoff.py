@@ -51,7 +51,7 @@ class Handoff(unittest.TestCase):
 
     def handoff(self, body=PROMPT, title="集計の直し", request="r1", **options):
         (self.home / "prompt").write_text(body, encoding="utf-8")
-        args = argparse.Namespace(**dict(dict(title=title, prompt_file=str(self.home / "prompt"), project=None, cwd=None,
+        args = argparse.Namespace(**dict(dict(title=title, prompt_file=str(self.home / "prompt"), prompt=None, project=None, cwd=None,
                                               model=None, request_id=request), **options))
         with patch.object(tui, "open_window", self.open_window), closing(store.connect()) as db:
             return handoffs.handoff(db, args)

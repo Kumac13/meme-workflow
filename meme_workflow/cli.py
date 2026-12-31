@@ -26,6 +26,9 @@ Additional commands (use --json for machine-readable output):
   meme-workflow project list | show NAME | current
   meme-workflow parent open --project NAME [--context ID] [--new]
   meme-workflow context create | list | show | history | append
+  meme-workflow note show [--session ID]
+  meme-workflow note write --file FILE | --text TEXT, or set  [--task N] [--status STATUS] [--worktree NAME]
+                              write this session's note; refused if it changed after you read it
   meme-workflow session list | show
   meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID
                               start a new session on the instructions in FILE
@@ -144,7 +147,7 @@ def main(argv=None) -> int:
     if argv in (["--help"], ["-h"], ["project", "--help"], ["project", "-h"]):
         sys.stderr.write(USAGE + WORKFLOW_USAGE)
         return 2
-    if argv and argv[0] in {"context", "parent", "session", "worker", "server", "report", "ask", "events",
+    if argv and argv[0] in {"context", "parent", "session", "worker", "note", "server", "report", "ask", "events",
                             "skills", "doctor", "reload", "--json"}:
         return workflow_cli(argv)
     if len(argv) > 1 and argv[0] == "project" and argv[1] in {"list", "show", "current", "--json"}:
@@ -185,7 +188,7 @@ def workflow_cli(argv):
     import json
     import sqlite3
     from contextlib import closing
-    from . import journal, servers, sessions, skills_cli, workers, store
+    from . import journal, note, servers, sessions, skills_cli, workers, store
 
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -197,6 +200,7 @@ def workflow_cli(argv):
     journal.register(groups)
     workers.register(groups)
     skills_cli.register(groups)
+    note.register(groups)
     servers.register(groups)
     run = []
     if argv[:2] == ["server", "add"] and "--" in argv:
@@ -211,6 +215,10 @@ def workflow_cli(argv):
         elif args.command == "server":
             args.run = run
             result = servers.handle(args)
+        elif args.command == "note":
+            result = note.handle(args)
+            if args.action == "show" and not as_json:
+                result = result["text"]
         elif args.command == "skills":
             result = skills_cli.handle(args)
         elif args.command in ("project", "context", "events", "session", "parent"):

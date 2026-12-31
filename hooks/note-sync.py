@@ -7,12 +7,12 @@ UserPromptSubmit と PostToolUse の両方に登録する。標準入力の JSON
 UserPromptSubmit(ユーザの発言のたび):
 - Note が無い       : cwd が分かれば雛形(cwd: 付き)を作り、パスと記入の指示を出す。
                         cwd が分からなければ、作成の指示を出す(作られるまで毎回)
-- Note が未記入     : 記入の指示を出す(記入されるまで毎回)
+- Note が未記入     : 記入の指示を出す(記入されるまで毎回)。人間が冒頭の項目だけを書いていれば、全文も出す
 - Note が変わっていた: 全文を出す(人間が外から書き換えたとき)
 - 変わっていない    : 何も出さない
 PostToolUse(Write / Edit / MultiEdit の後。Codex では apply_patch の後。Bash を matcher に足してもよい):
 - Claude か Codex が自分の Note を書き換えたら、何も出さずに、渡し済みの印(.state/<session_id>)だけを最新にする。
-    これで、自分で書いた Note が次の発言で送り返されない。
+    これで、自分で書いた Note が次の発言で送り返されない。`meme-workflow note` で書いたときは、CLI が印を最新にする。
 
 Worker(環境変数 MEME_WORKFLOW_DISPATCH のある実行)では何もしない。Note を作らず、指示も出さない。
 
@@ -39,10 +39,11 @@ status:
 
 # 作成・記入の指示。1行目(Note のパスと状態)の下に続ける
 GUIDE = (
-    "- 冒頭の --- の間: `task:`(meme-gtd の Task 番号。無ければ空)、"
-    "`status:`(検討 / 計画 / 実装 / 修正)、worktree で作業するなら `worktree:`\n"
+    "- `meme-workflow note write --task 番号 --status 段階 --file - <<'EOF'` の標準入力に、本文の全体を渡す"
+    "(Codex では、承認にならない `--text '本文'` で渡す。Edit や apply_patch では書かない)。項目だけなら `meme-workflow note set`\n"
+    "- 段階は 検討 / 計画 / 実装 / 修正。`--task` は meme-gtd の Task があるときだけ、`--worktree` は worktree で作業するときだけ付ける\n"
     "- 本文: `# 目的`(依頼から1〜3行)`# やらないこと` `# いまの状況`\n"
-    "段階が変わったとき・指摘を受けたとき・区切りがついたときに `status:` と `# いまの状況` を書き直す"
+    "段階が変わったとき・指摘を受けたとき・区切りがついたときに、段階と `# いまの状況` を書き直す"
     "(指摘は項目にし、済んだら印を付ける)。報告は項目がすべて済んでから行う。\n"
     "Note に経緯は積まない。20〜30 行以内の、現在のスナップショットに保つ。"
 )
@@ -50,6 +51,11 @@ GUIDE = (
 # meme-workflow が起動時に --append-system-prompt-file で渡すものと同じファイル
 PACKAGE = Path(__file__).resolve().parent.parent
 PARENT_GUIDE = PACKAGE / "meme_workflow" / "parent_guide.md"
+
+# 手で開いた会話には、親の権限の設定(meme_workflow/parent_guard.py)が付いていない
+UNGUARDED = ("- この会話は meme-workflow から開かれていないので、範囲の外を止める仕組みと、許可が要る操作の確認画面が無い。"
+             "上の範囲を自分で守り、許可が要る操作は、会話で対象と、何が消えるか・変わるかを示し、明示の承認を待ってから実行する。"
+             "main に入れるときは、何をどこに入れ、何が変わるか、確認済みと未確認、戻し方、版を示す。説明無しに承認だけを求めない。")
 
 
 def notes_dir() -> Path:
@@ -87,13 +93,19 @@ def template_for(cwd: str) -> str:
 
 
 def is_unfilled(text: str) -> bool:
-    """本文に、見出しと空行のほかに何も書かれていない(雛形のまま)。"""
+    """本文に、雛形の見出しと空行のほかに何も書かれていない。# で始まる行でも、雛形に無ければ人間が書いたもの。"""
     lines = text.splitlines()
     if lines and lines[0].strip() == "---":
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is not None:
             lines = lines[end + 1:]
-    return not any(l.strip() and not l.strip().startswith("#") for l in lines)
+    return not any(l.strip() and l.strip() not in NOTE_TEMPLATE.splitlines() for l in lines)
+
+
+def has_fields(text: str) -> bool:
+    """冒頭に、cwd: のほかの項目の値がある。"""
+    head = text.split("---")[1] if text.startswith("---") and text.count("---") > 1 else ""
+    return any(l.partition(":")[2].strip() and not l.startswith("cwd:") for l in head.splitlines())
 
 
 def same_file(a: str, b: Path, cwd: str = "") -> bool:
@@ -155,13 +167,14 @@ def user_prompt_submit(payload: dict, note: Path, seen: Path) -> None:
         if text is None:
             # 作れなかった。作られるまで毎回この指示を出す(印は付けない)
             print("このセッションの Note: %s (未作成)\n"
-                  "依頼に取りかかる前に、このファイルを作る。\n%s" % (note, GUIDE))
+                  "依頼に取りかかる前に、次のコマンドで作る。\n%s" % (note, GUIDE))
             return
     if is_unfilled(text):
         # 雛形のまま。記入されるまで毎回この指示を出す
         print("このセッションの Note: %s (雛形のみ・未記入)\n"
-              "依頼に取りかかる前に、このファイルを %s で記入する。\n%s" % (
-                  note, "apply_patch" if from_codex(payload) else "Edit", GUIDE))
+              "依頼に取りかかる前に、次のコマンドで記入する。\n%s" % (note, GUIDE))
+        if has_fields(text) and (read_text(seen) or "").strip() != digest_of(text):
+            print("いまの内容:\n%s" % text)
         remember(seen, digest_of(text))
         return
     digest = digest_of(text)
@@ -169,8 +182,8 @@ def user_prompt_submit(payload: dict, note: Path, seen: Path) -> None:
     if previous is not None and previous.strip() == digest:
         return
     print("このセッションの Note %s の現在の内容。ユーザが直接編集していることがある。この内容を正として扱う。"
-          "段階が変わったとき、指摘を受けたとき、作業の区切りがついたときは、"
-          "`status:` と `# いまの状況` を書き直す(20〜30 行以内の現在のスナップショットに保つ)。\n\n%s" % (note, text))
+          "段階が変わったとき、指摘を受けたとき、作業の区切りがついたときは、段階と `# いまの状況` を "
+          "`meme-workflow note write --status 段階 --file - <<'EOF'`(Codex では `--text '本文'`)で書き直す(本文の全体を渡す。20〜30 行以内の現在のスナップショットに保つ)。\n\n%s" % (note, text))
     remember(seen, digest)
 
 
@@ -209,11 +222,13 @@ def parent_guide(payload: dict, told: Path) -> None:
     ここで渡すのは、手で起動したものと、再開したもの(再開では、引数で渡した指示が会話に届かない)。
     対象は、親として開かれたセッション(MEME_WORKFLOW_PARENT_ID)と、登録済みの Project の中で動いているセッション。
     印は中身のハッシュで持ち、指示を書き換えたときは新しいものをもう1回渡す。
+    親の権限の設定が無い会話(MEME_WORKFLOW_GUARD が無い)には、そのことも伝える。設定の有無が変わったときも渡し直す。
     """
     text = read_text(PARENT_GUIDE)
     if not text:
         return
-    digest = digest_of(text)[:16]
+    guarded = bool(os.environ.get("MEME_WORKFLOW_GUARD"))
+    digest = digest_of(text)[:16] + ("" if guarded else "-unguarded")
     known = (read_text(told) or os.environ.get("MEME_WORKFLOW_GUIDE") or "").strip()
     if known == digest:
         if not told.exists():
@@ -222,7 +237,7 @@ def parent_guide(payload: dict, told: Path) -> None:
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
     if not (os.environ.get("MEME_WORKFLOW_PARENT_ID") or in_project(cwd)):
         return
-    print(text.strip())
+    print(text.strip() + ("" if guarded else "\n" + UNGUARDED))
     remember(told, digest)
 
 

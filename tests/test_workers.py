@@ -304,6 +304,10 @@ class WorkerRules(unittest.TestCase):
             self.send(row, "more")
         waited = workers.handle(self.parser.parse_args(["worker", "wait", a, "--timeout", "0"]))
         self.assertTrue(waited["timed_out"])
+        other = self.start("other", cwd=self.root / "nested")["dispatch_id"]
+        self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (other,))
+        waited = workers.handle(self.parser.parse_args(["worker", "wait", a, other, "--timeout", "5"]))        # どれかが終わると返る
+        self.assertEqual((waited["dispatch_id"], waited["timed_out"], waited["waiting"]), (other, False, [a]))
         self.running(row)                       # この PID は、担当の runner ではない
         with self.refused("unknown"):
             workers.stop(self.db, a)

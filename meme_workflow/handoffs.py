@@ -24,7 +24,7 @@ WAIT = 60       # セッションとして登録されるまで待つ上限(秒)
 def register(commands):
     p = commands.add_parser("handoff", help="start a new session that works on the given instructions")
     p.add_argument("--title", required=True)
-    p.add_argument("--prompt-file", required=True, help="instructions (- reads standard input)")
+    workers.add_text(p, "--prompt-file", "--prompt", "instructions")
     p.add_argument("--project", help="default: the project of the calling session")
     p.add_argument("--cwd", help="default: the directory of the calling session")
     p.add_argument("--model", help="default: default_model of the project")
@@ -105,7 +105,7 @@ def handoff(db, args):
         raise ValueError("Provide a title and a request ID")
     if args.model is not None and (not args.model.strip() or args.model.startswith("-")):
         raise ValueError("Invalid model")
-    prompt = workers.read_body(args.prompt_file)
+    prompt = workers.read_body(args.prompt_file, args.prompt)
     key = [prompt, args.project, args.cwd and os.path.abspath(os.path.expanduser(args.cwd)), args.model]
     digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
     row = find(db, args.request_id, digest)

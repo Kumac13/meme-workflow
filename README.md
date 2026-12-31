@@ -10,9 +10,9 @@ Project と、その中の Claude Code と Codex のセッションを1つの画
 端末の窓は1枚にして、セッションの切り替えをこの画面で行う使い方を想定している。tmux セッションは裏側の置き場所で、一覧には出ない。
 
 同じ Project で複数の話題を扱い、親との対話から調査や修正を担当に任せるためのローカル CLI と tmux 管理画面。
-ユーザは親セッションとだけ話す。調査・実装・検証は裏の担当が行い、終わると親を起こす。親は作業せず、指示を出し、結果がユーザとのやり取りに沿っているかを確かめる。
+ユーザは親セッションとだけ話す。調査・実装・検証は裏の担当が行い、終わると親を起こす。親は指示を出し、結果がユーザとのやり取りに沿っているかを確かめ、git / gh と Task の操作を行う。
 話題ごとに発言、仮説、根拠、訂正と試行結果を残す。親が交代しても、必要な記録だけを読み直せる。
-Task 指定なしで利用できる。meme-gtd の Task を連携する場合だけ、担当に使う製品(Claude Code か Codex)に meme-gtd の MCP を登録しておく。meme-workflow 自身の常駐サービスも要らない(登録した [server](#server) は、tmux の中で動かす)。
+Task 指定なしで利用できる。meme-gtd の Task を連携する場合だけ、親に使う製品(Claude Code か Codex)に meme-gtd の MCP を登録しておく。meme-workflow 自身の常駐サービスも要らない(登録した [server](#server) は、tmux の中で動かす)。
 
 ## 最初の設定
 
@@ -47,7 +47,8 @@ meme-workflow skills install --agent both --codex-parent --dry-run
 meme-workflow skills install --agent both --codex-parent
 ```
 
-[Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、Codex フォルダか両ファイルのシンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。同名の skill が複数見えても CLI の同梱手順を読む。
+[Codex が起動時に読む AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)（`$CODEX_HOME/AGENTS.md`、既定は `~/.codex/AGENTS.md`）に[親の入口](meme_workflow/codex_parent.md)を追記する。CLI とアプリで CODEX_HOME が異なるならそれぞれに導入する。既存の本文を残し、再導入時は印の間だけを更新する。管理部分の手編集・重複、Codex フォルダか両ファイルのシンボリックリンク、空でない AGENTS.override.md は競合として止める。config.toml と developer_instructions は変更しない。
+承認の規則も使うので、導入は2段階になる。1回目は hook のファイル `$CODEX_HOME/hooks/meme-workflow-guard.py` だけを置く。**[登録と信頼](#codex-の-hook-の登録)を自分で行ってから、同じコマンドをもう一度実行すると**、規則 `$CODEX_HOME/rules/meme-workflow.rules` が入る。規則だけが先に働くと、確認が抜けるため。残りの手順は、導入の出力の `next` に出る。ほかの rules と hook のファイルには触れない。この2つを手で直していれば競合として止める。同名の skill が複数見えても CLI の同梱手順を読む。
 
 導入後に始める新しいセッションで有効になる。管理画面の p・n、通常の CLI 起動、Desktop に共通。開いている会話には注入しない。そのまま続ける場合は親に「最初に `meme-workflow skills get orchestration --current-project` を読んで進めて」と伝える。登録外の場所や担当ではこのコマンドは空を返す。雑談や会話だけで答えられる質問では呼ばない。projects.json が壊れていればエラーで知らせる。登録済みの場所で空なら projects.json と作業ディレクトリ、コマンドが見つからなければ親から見える PATH を確認する。
 
@@ -94,57 +95,131 @@ run-shell "~/.local/bin/meme-workflow"
 
 **Codex CLI** を親にするときは、Project の `orchestrator` に `"provider": "codex"` を書いて **p** を押すか、`meme-workflow parent open --project demo --provider codex` を実行する。置き場と記録は Claude Code の親と同じで、違うのは次の点。
 
-- 打ち込む行は `MEME_WORKFLOW_PARENT_ID=… codex -c 'tui.terminal_title=…'`(再開時は `codex resume <ID> -c …`)。`-c` を付けた Codex は共有のデーモンを使わず、窓を閉じると作業も止まる
+- 打ち込む行は `MEME_WORKFLOW_PARENT_ID=… codex -c 'tui.terminal_title=…' --sandbox read-only …`(再開時は `codex resume <ID> -c …`)。`-c` を付けた Codex は共有のデーモンを使わず、窓を閉じると作業も止まる
 - 会話の ID は Codex が決めるので、題に出るまでの間、応答の `provider_id` は null になる
 - Note は、会話の ID が分かった時点で作る
 - `p` は、`orchestrator` の provider の親だけから、最後に選んだものを開く
 
 ### 親への指示
 
-Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡す。担当と Codex には渡さない(Codex の親には上記の AGENTS.md を使う)。
+Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_workflow/parent_guide.md) の1か所に書く。`p`、`n`、`f`、`R`、`r` で開く Claude Code に `--append-system-prompt-file` で渡し、下の権限を `--settings` で渡す。担当と Codex には渡さない(Codex の親には上記の AGENTS.md を使う)。
 再開(`r` と、前の親を開き直す `p`)では、Claude Code が会話の最初に記録したシステムプロンプトを使い続けるので、引数の指示は届かない。その分と、手で起動したセッションには、[hook](#任意の-hook) が1回だけ渡す。
 
-### PR マージ前の確認
+### 親に許可・禁止する操作
 
-Task の有無を問わず、PR 作成とマージは別の依頼にする。新規・既存 PR の特定と必要な Task の外部リンク確認後、親は担当にマージせず手元で試せる作業版の準備を頼む。担当は無関係な設定や並行中の環境を変更せず、本人が使う入口から対象版と変更動作を確認し、試せる状態を保つ。サーバーが要るものは本体の checkout で動かし、worktree では起動しない。
+| | 操作 |
+|---|---|
+| 許可 | `meme-workflow` の全コマンド、`git` と `gh`、meme-gtd の Task の操作、Note の記入(`meme-workflow note`)、別のセッションへの連絡(Claude Code の `SendMessage` / `ListAgents`) |
+| ユーザの許可が要る | 元に戻せない操作と main に入る操作: merge、main への直接 push、強制 push、リモートのブランチ削除、`reset --hard`、`restore`、`clean`、`stash drop` と、同じ結果になる書き方(`checkout -- パス`、`stash clear`、`push --delete`、`+refspec`、`gh api` での merge や ref の更新など) |
+| 条件付き | ファイルを開くこと。文書、引き継ぎ文、Note、長すぎて保存された出力は制限なし。ほかは、担当の報告・変更の差分・ユーザの発言のどれかに出てきたものだけ |
+| 禁止 | コードの編集、検索(Grep、Glob、`git grep`、`git ls-files`、`gh search code` など)、`meme-workflow`・`git`・`gh` 以外のシェルのコマンド |
 
-親は試せる場所・開き方、版、具体的な確認箇所と操作、期待動作、実測結果、未確認点を短く示し、本人の動作確認の結果を待つ。準備できない、本人が試せない、結果が不明ならマージ可否に進まない。指摘は差し戻し、更新版を準備・確認して再提示する。
+#### Claude Code の親の権限
 
-本人がその版で期待どおりの動作を確認した後だけ、親は PR の URL、head ブランチと完全な SHA、取り込み先のリポジトリとブランチ、変更点、検証結果、未確認・残件を簡潔に示し、マージしてよいかを尋ねる。動作確認とマージ可否は質問ツール（なければ会話）で PR ごとに一問ずつ尋ねる。
+[parent_guard.py](meme_workflow/parent_guard.py) を `PreToolUse` の hook にした設定を、`--settings` で渡す(状態の保存先の `parent-settings-*.json`)。Claude Code 2.1.314 以降が要る。hook も、会話を開いた時点の写し(`parent-guard-*.py`)を指すので、本体の checkout を別のブランチに切り替えても、開いている親は止まらない。
 
-親は本人の明示承認を待つ。動作確認だけ、返答なし、曖昧な返答、別の PR や版への承認、作成やレビューの依頼、テスト成功だけではマージを委任しない。承認後、親が両方の回答と承認対象を明記して担当に別途マージを依頼する。担当は直前に PR を再取得し、動作確認・承認・依頼の URL・head・取り込み先と一致するか確認する。マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止する。変更や不明点があれば停止し、更新版では動作確認からやり直す。
+- 効くのは、meme-workflow が開いた会話だけ。担当と、手で起動した会話には効かない。手で起動した Project の中の会話には、仕組みが無いことを指示と一緒に伝える
+- 許可した操作は確認なしで通し、元に戻せない操作は、対象・消えるもの・戻し方を書いた確認画面を出す。利用者の設定に `Bash(git *)` や `Bash(gh *)` の許可があっても出る
+- **main に入る操作は、説明付きの確認画面を出す。説明を作れなければ、確認画面を出さずに止める。** 説明は、何をどこに入れるか、何が変わるか、許可・拒否するとどうなるか、変更の量と戻し方、版と URL の順
+- PR の「何が変わるか」は、本文の変更を述べた節(「何を変えたか」など)から取り、無ければ本文の先頭から取る。長ければ切り、切ったと書く。人が書いた文には、行の頭に `>` を付ける。手元の git では、新しく入るコミットの件名を出す
+- 本文に変更の説明が無い、PR の情報を GitHub から取れない、OPEN でない、版が違う、のどれかなら止め、次にすることを返す
+- 版や中身を示せない書き方(`gh api` での merge、`git push --all`、`git pull origin 名前:main`、ほかのコマンドとつないだもの)も止め、使う形を返す
+- 止めたときは、次に何をすればよいかを理由に書く。hook が動かなければ、その操作は止まる
+- シェルは、つないだコマンドを1つずつ見る。引用符付きの heredoc(`<<'EOF'`)は通し、変数、`$(…)`、`cd`、ファイルへのリダイレクトなどは止める
+- ファイルの中身を読む git / gh(`git show REV:パス`、`git blame`、`gh api …/contents/…` など)は、ファイルを開くのと同じ条件で見る
+- 報告・差分・発言との照合は、会話記録と担当の報告から行い、パスの末尾の一部(`workers.py` だけなど)でも一致とみなす
+- 差分は、`git diff` や `gh pr diff` の出力。`git fetch` や `git add` のように、ファイルの中身を出さないものとつないでいてもよい
+- main にいるときは、まだ main に入っていないものを入れる `merge`、`pull`、`rebase`、`cherry-pick`、`reset` も、main に入る操作として扱う。main の指す先を変える `checkout -B`、`switch -C`、`worktree add -B` なども同じ。origin の main を取り込むだけの `git pull --ff-only` は確認なしで通す
+- 何も失わない `git restore --staged` と `git clean -n` は、確認なしで通す
+- merge は `gh pr merge PRの完全なURL --match-head-commit 完全なSHA --merge` の形だけを受け付ける(方式は `--squash` か `--rebase` でもよい)
+- 製品のサブエージェントには、許可が要る操作の、同じ説明付きの確認だけをかける(担当を起動できない間の代わりに使うため)
+- Claude Code の自動メモリも Edit / Write で書くので、親では書けない
+- 完全な隔離ではない。`git diff` で空の版と比べたり `git log -p` で履歴をたどったりして全体を読む、`meme-workflow server add … -- コマンド` で別のコマンドを動かす、同じ名前の別のファイルを開く、といった抜け道は残る
 
-この確認は親と担当の手順で、CLI は本人の回答を判定しない。実装の担当には確認手順を自動で前置きする。
+#### Codex の親の権限
+
+起動時に `--sandbox read-only --ask-for-approval on-request -c 'approvals_reviewer="user"'` を渡す。meme-gtd を `config.toml` に登録していれば、その道具は確認なしで通す。
+
+- ファイルの変更と、サンドボックスの外で動かすコマンドは、人が承認するまで動かない。下の `allow` に一致するものだけが、承認なしに動く
+- 一致するのは、単純なコマンドだけ。heredoc、リダイレクト、変数、`git -C` などを含むと承認になる。親は、文を `--prompt` / `--text` の引数で渡し、場所を作業フォルダで指定する
+- 閲覧と検索を止める仕組みは Codex に無い。指示だけで守る
+- Desktop、手で起動した会話、共有のデーモンが持つ会話の再開には、起動時の引数が渡らないので効かない
+
+`skills install --codex-parent` は、[hook の登録と信頼](#codex-の-hook-の登録)が済んでいれば、[codex_parent.rules](meme_workflow/codex_parent.rules) を `$CODEX_HOME/rules/meme-workflow.rules` に置く。**規則は、親だけでなく Codex のすべての会話と担当に効く。**
+
+| 規則 | 対象 |
+|---|---|
+| `prompt`(承認を求める) | `gh pr merge`、`git merge --ff-only`、`git push origin main`(`master`、`HEAD:main`、`HEAD:master`、`-u` 付きも) |
+| | `git push` と `git push origin` に続く `--force` / `-f` / `--force-with-lease` / `--delete` / `-d`。`git push` に続く `--mirror` / `--prune` / `--all` |
+| | `git reset --hard`、`git restore --` / `.`、`git clean -f`、`git checkout --` / `.` / `-f`、`git stash drop` / `clear`、`git worktree remove --force`、`git submodule update --force` |
+| | `git update-ref`、`git reflog expire` / `delete`、`git gc --prune=now`、`gh repo sync` / `delete`、`gh release delete` など |
+| `allow`(サンドボックスの外で、承認なしに動かす) | `meme-workflow` |
+| | `git` の `add` / `commit` / `fetch` / `push` / `rebase` / `stash` / `status` / `diff` / `log` / `show`、`git worktree add` / `list`、`git pull --ff-only`、`git restore --staged` |
+| | `gh pr` の `create` / `edit` / `view` / `list` / `diff` / `checks` / `status` |
+
+- 普通の会話では、`prompt` は `config.toml` の `approvals_reviewer` の相手(人か自動審査)に回る。ほかの rules で許可していても、`prompt` が優先する
+- Codex の `edit` の担当は承認を求められない(`never`)ので、`prompt` に当たるコマンドは拒否される
+- ほかの rules に `forbidden` があれば、そちらが優先する。`git push origin main` を `forbidden` にしていれば、承認も出ずに止まる
+
+##### Codex の hook の登録
+
+規則は前方一致なので、`git push origin 名前 --force` は `git push` の `allow` に一致し、承認なしで動く。hook は、元に戻せない操作のうち承認が出ない書き方(`git push origin +名前`、`git -C . reset --hard` など)を断り、承認が出る形を返す。`allow` に一致する `git rebase --exec` や `git diff --output` のように、サンドボックスの外で別のコマンドを動かしたりファイルを書いたりするものも断る。ほかのコマンドには何もしない。
+
+- Codex の承認画面には、hook の文を出せない。そこで、親から main に入る操作(`gh pr merge`、手元の main への `git merge --ff-only`、`git push origin main` など)の承認を求めるときは、hook が作った説明が、親の1つの発言として会話に全文出ていなければ断り、出す文を返す。出ていれば `prompt` の承認に進める。普通の会話でも同じ
+- **ユーザが「マージして」のように指示していれば、説明を求めずに `prompt` の承認に進める。** 指示は会話の記録から読む。番号(`PR #22`)があればその PR だけ、無ければ指示の後に最初に実行しようとした PR だけに効き、次の PR には使い回さない。「全部」などがあれば、その発言への対応の間は複数に効く。「まだマージしないで」で取り消される。「マージしていい?」のような質問は指示とみなさない
+- 説明には版が入るので、版が変わると出し直しになる。`codex exec` とサブエージェントの会話は、発言がユーザの画面に出ないので断る
+- 場所は、`cd`、`pushd`、サブシェル、`bash -c`、`env -C` まで追う。移動先を決められないとき(`cd "$D"`、`cd -` など)は、main に入りうる `push`、`merge`、`rebase` などだけを断り、作業フォルダ(`workdir`)で指定する形を案内する
+- 変数を含む `git checkout "$b"` と、コメントやラベルを消す `gh api -X DELETE` は断らず、ふだんの承認に任せる。`DELETE` で断るのは、ref、ブランチ、リポジトリごとの削除だけ
+
+**規則だけを入れて hook を動かさないと、確認が抜ける。** 次の順で導入する。
+
+1. `meme-workflow skills install --agent codex --codex-parent` を実行する。hook のファイルが置かれ、規則はまだ入らない(ファイルより先に登録すると、Codex のシェルのコマンドがすべて止まる)。
+2. `~/.codex/hooks.json` の `hooks` に足す(`PreToolUse` が既にあれば、その配列に足す)。
+
+   ```json
+   "PreToolUse": [
+     { "matcher": "Bash",
+       "hooks": [ { "type": "command", "command": "python3 -I ~/.codex/hooks/meme-workflow-guard.py --codex", "timeout": 10 } ] }
+   ]
+   ```
+
+3. 新しく開いた Codex の `/hooks`(Desktop では設定の Hooks)で確認して信頼する。
+4. `git push origin no-such-branch --delete` を実行させ、`[meme-workflow] リモートのブランチの削除。…` と断られることを確かめる。hook が働いていなくても、無いブランチなので何も消えない。
+5. 1 のコマンドをもう一度実行する。登録と信頼の記録があれば、規則が入る。5 までは、許可が要る操作はどの書き方でも断られる。
+
+登録を外したり、信頼を取り消したりして規則だけが残ると、`meme-workflow doctor` の `skills` に `"action": "unguarded"` と、することが出る。見るのは設定の記録だけで、実際に断るかは 4 で確かめる。
+
+meme-workflow を更新して `skills install` をやり直したとき、登録の行は変わらないので、信頼し直さなくてよい。やめるときは、規則のファイルを消し、登録を外し、最後に hook のファイルを消す(登録が残ったまま hook のファイルを消すと、Codex のシェルのコマンドがすべて止まる)。
+
+### PR の手順
+
+1. 担当が変更・テスト・報告
+2. 親が差分をレビューし、不足は差し戻す。`git add -A` の後に `git diff --cached` で、新しいファイルも読む
+3. 親が commit・push・PR 作成と、Task へのリンク
+4. 担当が、試せる作業版を準備する。サーバーが要るものは本体の checkout で動かし、worktree では起動しない
+5. ユーザが動作確認。親は試せる場所・開き方、版、確認箇所と操作、期待動作、実測結果、未確認点を示して待つ。指摘は差し戻し、更新版で 4 からやり直す
+6. ユーザが merge を指示したら、親は説明も質問も挟まずすぐに実行する。指示がまだなら、親が、どの PR を・どこに・何が変わるか・確認済みと未確認を会話で説明してから `gh pr merge URL --match-head-commit SHA --merge` を実行し、ユーザが確認画面(Claude Code では説明付き)で許可する。別の質問は挟まない。拒否されたら止め、同じ承認を求め直さない
+7. 親が本体に取り込み、Task を完了にする
+
+衝突の修正は、commit と push まで担当が行う。担当は merge しない(Claude Code の担当では `gh pr merge` を止める)。ユーザが動作を確かめたかは親が守る手順で、CLI は判定しない。動作確認のために、ユーザに承認を押させる操作はしない。
 
 ### Task を指定した作業
 
-親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら Task の担当が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
+親は依頼・Note・話題の番号を照合し、対象別の完了条件、証拠と残件を記録する。番号だけなら親が本文とコメントを読み、対象が曖昧なら確定まで書き込まない。新しい話題では `context create --project demo --title 題 --task 123` のように指定し、別番号の話題を流用しない。
 
-Task の読み書きは、`--mode task` で起動した担当に頼む。この担当は meme-gtd のほかの MCP を使えず、Task の削除もできない。
+Task の読み書きは親が行う。`--mode task` の担当に頼む機能も残してある。
 
-新しい Task は本人の明示依頼があるときだけ、親が Task の担当に頼んで作る。話題の作成で Task は作らない。
+新しい Task は本人の明示依頼があるときだけ作る。話題の作成で Task は作らない。
 
-1. 親は [Task 手順](skill-guides/task.md) と話題 ID・対象を Task の担当一人に渡す。担当が着手前に状態を読み、必要なときだけ next にして再読する。
-2. 親が担当の報告を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した報告を照合する。MCP の照会や報告の真正性の検証は行わない。Task なしの依頼や、ファイルを変えない担当にはどちらも不要。
-3. 新規・既存の各 PR の完全な URL を Task の担当が外部リンクと照合し、未登録分だけ追加して再読する。上記の確認を経た merge、必要な反映などの委任と検証を済ませ、親が対象 PR の全件を Task の担当に渡す。担当は全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読する。親は finish 報告も同じ手順で記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
+1. 親は [Task 手順](skill-guides/task.md) に従い、着手前に状態を読み、必要なときだけ next にして再読する。
+2. 確認結果を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した記録を照合する。MCP の照会や記録の真正性の検証は行わない。Task なしの依頼や、ファイルを変えない担当にはどちらも不要。
+3. 新規・既存の各 PR の完全な URL を外部リンクと照合し、未登録分だけ追加して再読する。全 PR の merge と、必要な反映などが済んだら、全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読して記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
 
-Task 123 の例。CTX は話題 ID。まず Task の担当を起動し、結果を待つ。
-
-```sh
-meme-workflow worker start --context "$CTX" --cwd "$PWD" --mode task --title 'Task を next にする' \
-  --request-id task-01 --prompt-file - --json <<EOF
-話題 ID $CTX の Task #123 の start だけを依頼する。確認結果の JSON を返して。
-EOF
-# 応答の data.dispatch_id を CHECK に設定
-meme-workflow worker wait "$CHECK" --timeout 300 --json
-meme-workflow worker result "$CHECK" --json
-```
-
-REPORT は、その結果にある確認結果の JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際の報告を使う。
+Task 123 の例。CTX は話題 ID。REPORT は確認結果の JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際に読んだものを使う。
 
 ```sh
 printf '%s\n' "$REPORT" | meme-workflow context append "$CTX" --kind verification \
-  --speaker task-worker --source "$CHECK" --stdin --json
+  --speaker parent --stdin --json
 # 応答の data.entry_id を ENTRY に、用意した worktree を TREE に設定
 meme-workflow worker start --context "$CTX" --cwd "$TREE" --mode edit --provider codex \
   --task-next 123 --task-report "$ENTRY" --request-id edit-01 --prompt-file - --json <<'EOF'
@@ -152,7 +227,9 @@ meme-workflow worker start --context "$CTX" --cwd "$TREE" --mode edit --provider
 EOF
 ```
 
-追加依頼や差し戻しでも毎回、Task の担当に `worker send` で start の再読を頼み、上と同じ append で新しい entry_id を取得する。最初の報告は再利用できない。WORKER は上の worker_id、NEW_ENTRY は新しい entry_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
+記録の source には、呼んだ会話の ID が入る。`--speaker parent` の記録は、同じ会話から `worker start` / `worker send` を呼んだときだけ受け付ける。`--mode task` の担当に確認させたときは、`--speaker task-worker --source 試行のID` で記録する。
+
+追加依頼や差し戻しでも毎回、Task を読み直し、上と同じ append で新しい entry_id を取得する。最初の記録は再利用できない。WORKER は上の worker_id、NEW_ENTRY は新しい entry_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
 
 ```sh
 meme-workflow worker send "$WORKER" --task-next 123 --task-report "$NEW_ENTRY" \
@@ -268,9 +345,11 @@ Claude Code の親が閉じている間に終わった分は、管理画面か�
 | `project list` / `project show NAME` / `project current` | 設定を確認。親との明示的な対応、次に現在地の最長一致を使う |
 | `context list --project NAME` / `context show ID` | 話題を探し、直近の要点と未確認事項を読む。作成時に任意で `--task NUMBER` を指定できる |
 | `context history ID --after N --limit 20` | 要約後や省略範囲の原文を連番で追う |
-| `context append ID --kind KIND --stdin` | UTF-8 で追記。出所は `--source REF`、訂正は `--supersedes ENTRY_ID` |
+| `context append ID --kind KIND --stdin` | UTF-8 で追記。`--stdin` の代わりに `--text '本文'` でもよい。出所は `--source REF`、訂正は `--supersedes ENTRY_ID` |
+| `note show` / `note write --file -` / `note set` | 自分の [Note](#note) を読み書きする |
 | `session list --project NAME` / `session show ID` | 親・担当・従来のセッションを確認 |
-| `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める |
+| `session handoff --title 題 --prompt-file - --request-id KEY` | 指示文を渡して、新しいセッションを始める。`--prompt '指示文'` でもよい |
+| `worker wait DISPATCH_ID… --timeout 秒` | 終わるか質問で止まるまで待つ。複数の ID を渡すと、どれか1つで返る。`waiting` は、まだ受け取っていない担当 |
 | `worker list --context ID` / `worker stop DISPATCH_ID` | 担当の確認と試行の停止要求。stopping 中はまだ終了していない |
 | `server add` / `list` / `start` / `stop` / `restart` / `logs` / `remove` / `autostart` | [server](#server) の登録と操作 |
 | `report --file -` / `ask --file -` | 実行中の担当から結果・質問を記録。書き込みできない場合は最終応答を使う |
@@ -286,7 +365,7 @@ AI が人間の発言を整理した記録には元発言への参照を付け�
 | `--mode` | できること | Claude Code の起動 | Codex |
 |---|---|---|---|
 | `read-only`(既定) | ファイルを読む | `--restricted`、Read / Glob / Grep、`dontAsk` | sandbox `read-only` |
-| `inspect` | 読む、Bash(git、テスト) | Read / Glob / Grep / Bash、`auto` | 対応しない(`unsupported`) |
+| `inspect` | 読む、Bash(git、テスト) | Read / Glob / Grep / Bash、`auto`。`gh pr merge` は拒否 | 対応しない(`unsupported`) |
 | `edit` | 読む、Bash、ファイルの変更 | 上に Edit / Write を足す、`auto` | sandbox `workspace-write` |
 | `task` | meme-gtd の Task の確認・更新・作成、ファイルを読む、PR の確認 | `--restricted`、Read / Glob / Grep / Bash(`gh pr view` と報告だけ)、`dontAsk` | 読むだけ。通信は `api.github.com` だけ |
 
@@ -852,7 +931,18 @@ cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
 
 - `e` で開くと、md が無ければ雛形から作る。このとき、分かっている作業ディレクトリを `cwd:` に入れる。既にある Note は書き換えない
 - Codex の会話でも同じ。ファイルの名前は Codex の会話の ID
-- ユーザも Claude も Codex も同じファイルを直す
+- ユーザも Claude も Codex も同じファイルを直す。ユーザはエディタで、Claude と Codex は次の CLI で書く
+
+  ```sh
+  meme-workflow note show                                  # 読む。別のセッションのものは --session ID
+  meme-workflow note set --status 修正 --worktree fix-01   # 項目だけ。--task もある。空の値で消す
+  meme-workflow note write --status 実装 --file - <<'EOF'  # 本文の全体を置き換える。項目は指定したものだけ変わる
+  # 目的
+  …
+  EOF
+  ```
+
+- 会話に最後に渡した後でユーザが1行でも書き換えていれば、CLI は上書きせず `conflict` で断る。担当からは書けない
 - Note に経緯は積まない。20〜30 行以内の、現在のスナップショットに保つ(hook が Claude と Codex にそう伝える)
 
 ### いまできていないこと
@@ -870,7 +960,7 @@ cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
 | Note の状態 | 動き |
 |---|---|
 | 無い | 発言の `cwd` が分かれば、雛形(`cwd:` 付き)を作り、パスと記入の指示(6 行)を渡す。`cwd` が分からなければ作成の指示を渡す(作られるまで毎回) |
-| 雛形のまま(本文に見出しと空行しか無い) | 記入の指示を渡す(記入されるまで毎回)。`e` や `m` が作った雛形でも同じ |
+| 雛形のまま(本文に、雛形の見出しと空行しか無い) | 記入の指示を渡す(記入されるまで毎回)。冒頭の項目だけをユーザが書いていれば、全文も1回渡す。`e` や `m` が作った雛形でも同じ |
 | 前回渡したときから変わっている | 全文を渡す(人間が `e` / `m` やエディタで、外から書き換えたとき) |
 | 変わっていない | 何も渡さない |
 
@@ -881,6 +971,7 @@ cwd: /Users/me/ghq/github.com/org/hr-data-analytics/lookml
 
 `PostToolUse`(`Write` / `Edit` / `MultiEdit` の後):
 
+- `meme-workflow note` で書いたときは、CLI が印を最新にする。以下は、Edit などの道具で書いたときの動き
 - Claude が書き換えたファイルがそのセッション自身の Note なら、何も出さずに、渡し済みの印(`session-notes/.state/<セッション ID>` の SHA-256)だけを最新にする。これで、Claude が自分で書いた Note が、次の発言で送り返されない
 - 書き換えたファイルは `tool_input.file_path` で見る。`~`、相対パス(発言の `cwd` から見る)、シンボリックリンクは解決してから比べる
 - ほかのファイル(ほかのセッションの Note を含む)を書き換えたときは、何もしない。Claude の作業中に人間が外から Note を書き換えた分を、次の発言で渡すため
@@ -920,12 +1011,7 @@ Codex では、`~/.codex/hooks.json` に次のように書く(CLI と Desktop �
 
 - Codex は、確認の済んでいない hook を動かさない。CLI では `/hooks`、Desktop では設定の Hooks で、2つの hook を確認して信頼する。書き換えたときも、もう一度信頼する
 - 登録と信頼の後に、始めるか開き直した会話から効く
-- `sandbox_mode` が `workspace-write` なら、Note は作業フォルダの外にあるので、書くたびに承認か自動審査が入る。`~/.codex/config.toml` に足すと、入らなくなる
-
-  ```toml
-  [sandbox_workspace_write]
-  writable_roots = ["/Users/me/projects/meme-workflow/session-notes"]
-  ```
+- `meme-workflow note` は、状態の保存先と Note がサンドボックスの外にあるので、外で動かす。`skills install --codex-parent` の規則を入れていなければ、書くたびに承認か自動審査が入る
 
 ## 導入
 

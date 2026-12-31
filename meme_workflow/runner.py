@@ -28,10 +28,9 @@ def preamble(row, title):
     if row["task"] is not None:
         lines.append("- meme-gtd Task #%d。依頼と番号や対象が違えば進めず親に返す。" % row["task"]
                      + ("" if row["mode"] == "task" else
-                        "Task の照合・更新・再読は、親が Task の担当に任せる。自分では操作・再委任しない。"))
+                        "Task の照合・更新・再読は、親が行う。自分では操作・再委任しない。"))
         if row["mode"] == "edit":
-            lines.append("- Task 担当の next 再読報告を親が確認済み。外部リンク確認前に作業版の準備やマージに進まない。"
-                         "Task 番号や内容を公開しない。担当の終了だけで done にしない。")
+            lines.append("- next の再読は親が確認済み。Task 番号や内容を公開しない。")
     if row["mode"] == "task":
         lines += [
             "- Task の担当。最初に `meme-workflow skills get orchestration --reference task` を読み、依頼された段階だけを行う。",
@@ -42,15 +41,11 @@ def preamble(row, title):
         ]
     if row["mode"] == "edit":
         lines += [
-            "- PR 作成・レビューの依頼ではマージしない。新規・既存 PR の完全な URL、head SHA、head/base ブランチ、"
-            "変更点、検証結果、未確認・残件を親に返す。",
-            "- 作業版の準備を頼まれたら、マージせず許可範囲だけで本人が手元で試せるようにする。無関係な設定や並行中の環境を変更しない。"
+            "- 変更してテストし、作業ツリーに残したまま報告する。commit・push・PR の作成は親が行うので、依頼に書かれているときだけ行う"
+            "(衝突の修正の依頼では、書かれた手順で commit と push まで行う)。PR はマージしない(マージは、ユーザの許可を得た親だけが行う)。",
+            "- 作業版の準備を頼まれたら、許可範囲だけで本人が手元で試せるようにする。無関係な設定や並行中の環境を変更しない。"
             "本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・head SHA・確認箇所と操作・期待動作・実測結果・未確認点を返す。"
             "準備できない場合は理由を返し、本人の動作確認を代行しない。",
-            "- 親が同じ版での本人の動作確認結果、その後の本人の明示承認の回答と承認対象を示し、別途マージを依頼した場合だけマージする。"
-            "実行直前に PR を再取得し、OPEN であること、URL・head SHA・head/base・取り込み先が動作確認の対象・承認内容・依頼に一致することを確認。"
-            "マージは `gh pr merge URL --match-head-commit 承認済みSHA` で版を固定して行い、`--auto` や版を固定できない方法は使わない。失敗したら固定を外して再試行せず停止する。"
-            "本人の確認か承認がない場合や、不明・変更時はマージせず停止し、親に再確認を求める。実行後は URL と MERGED の証拠を返す。",
         ]
     else:
         lines.append("- ファイルは変更しない。PR はマージしない。")
@@ -75,13 +70,13 @@ def preamble(row, title):
         ]
     evidence = ["結論と根拠(ファイルと行、該当箇所の抜粋)"]
     if row["mode"] == "edit":
-        evidence.append("commit の SHA、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)")
+        evidence.append("変更の版(commit したなら SHA、していなければ元の commit と未 commit であること)、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)")
     if row["mode"] == "task":
         evidence.append("Task の番号、前後の状態、呼び出したツール、再読した結果")
     if row["mode"] in ("inspect", "edit"):
         evidence.append("実行したコマンドと結果の要約行(テストは件数と OK / 失敗)")
     evidence.append("依頼のうちやらなかったこと・依頼から外れたこと、残っていること")
-    lines.append("- 親は差分もファイルも開かず、報告だけで判断する。報告には次を必ず書き、無いものは「なし」と書く: %s。"
+    lines.append("- 親は報告と差分で判断し、自分では調べない。報告に出たファイルだけを開けるので、確かめてほしいファイルはパスで書く。報告には次を必ず書き、無いものは「なし」と書く: %s。"
                  % "、".join(evidence))
     return "\n".join(lines) + "\n\n# 依頼\n\n"
 

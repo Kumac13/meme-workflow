@@ -1,4 +1,5 @@
 """裏で同時に1つだけ動く処理。衝突を調べ(conflicts.sweep)、使い終わった worktree を片付け、再開したセッションの分を戻す。
+終わった会話が作ったシミュレータも消す(simulators)。
 
 一覧のプロセスが受け持つ。一覧が無い間は wake が代わる。どちらも Keeper をスレッドで動かし、ロック(watch.lock)を取れた1つだけが働く。
 画面にもユーザにも出さない。モデルは呼ばない。残した理由と失敗は、状態の保存先の watch.log に書く。
@@ -13,7 +14,7 @@ import threading
 import time
 from contextlib import closing
 
-from . import codex_threads, conflicts, data, store, workers, worktrees
+from . import codex_threads, conflicts, data, simulators, store, workers, worktrees
 
 EVERY = 30              # 調べる間隔(秒)
 RETRY = 60              # 消せなかった worktree をやり直す間隔。続けて失敗すると、倍にしていく
@@ -152,6 +153,7 @@ class Keeper:
         self.gone = set()       # 前の回に居なかったセッション
         self.failed = {}        # (worktree, 印) → (失敗した回数, 次にやり直す時刻)
         self.logged = {}        # 何について → 最後に書いた理由
+        self.devices, self.listed = [], None        # 印のあるシミュレータと、一覧を取った時刻
 
     def run(self) -> None:
         while True:
@@ -172,7 +174,7 @@ class Keeper:
             with closing(store.connect()) as db:
                 # 消す前に、衝突の側に worktree とブランチの対応を記録させる
                 now = self.look()
-                for name, job in (("conflicts", conflicts.sweep), ("clean", self.clean)):
+                for name, job in (("conflicts", conflicts.sweep), ("clean", self.clean), ("simulators", self.simulators)):
                     try:
                         job(db, now)
                         self.note(name, "")
@@ -245,6 +247,26 @@ class Keeper:
             tries = self.tried(key) or self.retry(key, "remove " + top, worktrees.remove, db, top, finished)
             waiting = waiting or 0 < tries < TRIES
         self.busy = waiting
+
+    def simulators(self, db, now) -> None:
+        """終わった会話が作ったシミュレータを消す。一覧は間隔を空けて取り、終わりは毎回調べる(2回続けて居ないことが要るため)。"""
+        if not simulators.available():
+            return
+        if self.listed is None or time.monotonic() - self.listed >= simulators.LIST_EVERY:
+            self.listed = time.monotonic()
+            self.attempt("simulator list", self.list_devices)
+        for device in list(self.devices):
+            udid = device["udid"]
+            if not simulators.due(db, device, now.ended, is_codex) or self.tried(("simulator", udid)):
+                continue
+
+            def still(fresh):
+                return simulators.due(db, fresh, Sessions().closed, is_codex)
+            if not self.retry(("simulator", udid), "simulator " + udid, simulators.remove, udid, still):
+                self.devices.remove(device)         # 残っていれば、次の一覧でまた入る
+
+    def list_devices(self) -> None:
+        self.devices = simulators.devices()
 
 
 def acquire():

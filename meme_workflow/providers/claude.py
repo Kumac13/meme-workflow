@@ -11,8 +11,8 @@ _COMMON = ["--print", "--output-format", "stream-json", "--verbose", "--permissi
            "--model", "--tools", "--strict-mcp-config", "--disallowedTools"]
 REQUIRED = {
     "read-only": _COMMON + ["--restricted", "dontAsk"],
-    "inspect": _COMMON + ['"auto"', "--allowedTools"],
-    "edit": _COMMON + ['"auto"', "--allowedTools"],
+    "inspect": _COMMON + ['"auto"', "--allowedTools", "--settings"],
+    "edit": _COMMON + ['"auto"', "--allowedTools", "--settings"],
     "task": _COMMON + ["--restricted", "dontAsk", "--allowedTools", "--mcp-config"],
 }
 # meme-workflow report / ask を実行できる mode。ほかは最終応答で返す
@@ -68,6 +68,7 @@ def connect(mode, cwd, folder):
 
 
 def command(mode, model, resume, connection=()):
+    from .. import data
     args = ["claude", "--print", "--verbose", "--output-format", "stream-json", "--strict-mcp-config", *connection]
     if mode == "task":
         # dontAsk は、--allowedTools に無いものをすべて拒否する
@@ -81,7 +82,8 @@ def command(mode, model, resume, connection=()):
         args.extend(["--restricted", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"])
     elif mode != "task":
         # acceptEdits は --print ではテストの実行も report も拒否する。auto は1つずつ判定して通す
-        args.extend(["--tools", _TOOLS[mode], "--permission-mode", "auto", "--allowedTools", *_REPORTING])
+        args.extend(["--tools", _TOOLS[mode], "--permission-mode", "auto", "--allowedTools", *_REPORTING,
+                     "--settings", str(data.worker_settings())])         # シミュレータの直接の作成を断る hook
     if model:
         args.extend(["--model", model])
     if resume:

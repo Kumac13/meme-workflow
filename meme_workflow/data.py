@@ -968,6 +968,18 @@ def parent_settings() -> Path:
     hook も、その時点の写しを置いて指す。checkout の中のファイルを指すと、それが無いブランチに切り替えたときに、
     開いている親の操作がすべて止まる。
     """
+    from . import parent_guard
+    return keep_settings("parent", parent_guard.settings)
+
+
+def worker_settings() -> Path:
+    """Claude の担当に渡す設定のファイル。"""
+    from . import parent_guard
+    return keep_settings("worker", parent_guard.worker_settings)
+
+
+def keep_settings(role, settings) -> Path:
+    """hook の写しを置き、settings(写しのパス) を書いたファイルを返す。"""
     from . import parent_guard, store
 
     def keep(name, content):
@@ -980,7 +992,7 @@ def parent_settings() -> Path:
         return path
 
     guard = keep("parent-guard-%s.py", Path(parent_guard.__file__).read_bytes())
-    return keep("parent-settings-%s.json", json.dumps(parent_guard.settings(guard), ensure_ascii=False, indent=1).encode("utf-8"))
+    return keep(role + "-settings-%s.json", json.dumps(settings(guard), ensure_ascii=False, indent=1).encode("utf-8"))
 
 
 def guide_env() -> dict:

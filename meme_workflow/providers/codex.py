@@ -94,6 +94,11 @@ def connect(mode, cwd, folder):
     return args, env
 
 
+def guard(folder):
+    """判定は、利用者が登録した hook(parent_guard.py --codex)が、環境変数の MEME_WORKFLOW_LIMITS を見て行う。"""
+    return []
+
+
 def command(mode, model, resume, connection=()):
     args = ["codex", "exec", "--json", "--config", 'approval_policy="never"']
     if mode == "task":

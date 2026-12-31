@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 
-from . import notice, providers, store, workers
+from . import limits, notice, providers, store, workers
 from .providers import gtd
 from .view import Screen, View, structured
 
@@ -44,7 +44,7 @@ def preamble(row, title):
             "- 変更してテストし、作業ツリーに残したまま報告する。commit・push・PR の作成は親が行うので、依頼に書かれているときだけ行う"
             "(衝突の修正の依頼では、書かれた手順で commit と push まで行う)。PR はマージしない(マージは、ユーザの許可を得た親だけが行う)。",
             "- 作業版の準備を頼まれたら、許可範囲だけで本人が手元で試せるようにする。無関係な設定や並行中の環境を変更しない。"
-            "本人が使う入口から版と変更動作を確かめ、試せる状態を保ち、場所・開き方・head SHA・確認箇所と操作・期待動作・実測結果・未確認点を返す。"
+            "本人が使う入口に対象の版が入ったことを確かめ、試せる状態を保ち、場所・開き方・head SHA・確認箇所と操作・期待動作・実測結果・未確認点を返す。"
             "準備できない場合は理由を返し、本人の動作確認を代行しない。",
         ]
     else:
@@ -139,10 +139,11 @@ def terminate(process):
 def execute(db, row, title, response, token, interrupted, screen):
     # Task の担当だけ、MCP の接続の設定を置くフォルダを作る
     with (tempfile.TemporaryDirectory(prefix="meme-workflow-") if row["mode"] == "task" else contextlib.nullcontext()) as folder:
-        return run(db, row, title, response, token, interrupted, screen, folder)
+        with limits.folder(row["id"]) as guarded:
+            return run(db, row, title, response, token, interrupted, screen, folder, guarded)
 
 
-def run(db, row, title, response, token, interrupted, screen, folder):
+def run(db, row, title, response, token, interrupted, screen, folder, guarded):
     adapter = providers.ADAPTERS[row["provider"]]
     env = dict(os.environ, MEME_WORKFLOW_DISPATCH=row["id"], MEME_WORKFLOW_TOKEN=token)
     project = store.project_by_id(db, row["project_id"])
@@ -154,7 +155,11 @@ def run(db, row, title, response, token, interrupted, screen, folder):
     if row["mode"] not in providers.probe(row["provider"])["modes"]:
         response.error = "unsupported"
         return None
+    minutes = limits.allowed_minutes(project)
     connection, extra = adapter.connect(row["mode"], row["cwd"], folder)
+    if guarded:
+        env["MEME_WORKFLOW_LIMITS"] = guarded
+        connection = [*connection, *(adapter.guard(guarded) if row["mode"] in ("inspect", "edit") else ())]
     args = prefix + adapter.command(row["mode"], row["model"], row["provider_id"], connection)
     env.update(extra)
     with db:
@@ -190,20 +195,23 @@ def run(db, row, title, response, token, interrupted, screen, folder):
             except (ValueError, TypeError, KeyError, AttributeError):
                 response.error = "invalid_output"
                 continue
+            with contextlib.suppress(Exception):            # 上限の計算の失敗で、担当は止めない
+                limit.event(event)
             screen.show("event", row["provider"], event)
         process.stdout.close()
 
     threads = [threading.Thread(target=f, daemon=True) for f in (read, write, stderr)]
     try:
-        for thread in threads:
-            thread.start()
-        while process.poll() is None:
-            if interrupted.wait(0.15):
-                response.error = "interrupted"
-                break
-            fresh = workers.attempt(db, row["id"])
-            if fresh["state"] == "stopping" and fresh["pid"] == os.getpid():
-                break
+        with limits.watching(guarded, row["provider"], row["mode"], row["user_said"], minutes, process.pid, row["cwd"]) as limit:
+            for thread in threads:
+                thread.start()
+            while process.poll() is None:
+                if interrupted.wait(0.15):
+                    response.error = "interrupted"
+                    break
+                fresh = workers.attempt(db, row["id"])
+                if fresh["state"] == "stopping" and fresh["pid"] == os.getpid():
+                    break
     finally:
         terminate(process)
     for thread in threads:

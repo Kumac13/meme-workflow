@@ -94,7 +94,7 @@ def project(db, name):
     for role in ("orchestrator", "worker"):
         result[role] = {k: v for k, v in result[role].items()
                         if (k in ("provider", "model", "max_parallel") and type(v) in (str, int))
-                        or (role == "worker" and k == "command_prefix")}
+                        or (role == "worker" and k in ("command_prefix", "command_minutes"))}
     return result
 
 

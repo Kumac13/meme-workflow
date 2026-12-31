@@ -1,6 +1,7 @@
 """Claude Code print and interactive command lines."""
 import json
 import os
+import sys
 from pathlib import Path
 
 from . import gtd
@@ -65,6 +66,16 @@ def connect(mode, cwd, folder):
     path.touch(0o600)
     path.write_text(json.dumps({"mcpServers": {gtd.SERVER: server}}), encoding="utf-8")
     return ["--mcp-config", str(path)], {}
+
+
+def guard(folder):
+    """担当のコマンドを判定する hook(worker_guard.py)を渡す引数。folder に、その写しがある。"""
+    path = Path(folder) / "settings.json"
+    hook = {"type": "command", "command": sys.executable, "args": ["-I", str(Path(folder) / "guard.py")], "timeout": 10}
+    # if に当てはまらない Read では、hook を起動しない
+    images = [dict(hook, **{"if": "Read(//**/*.%s)" % kind}) for kind in ("png", "jpg", "jpeg")]
+    path.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}, {"matcher": "Read", "hooks": images}]}}), encoding="utf-8")
+    return ["--settings", str(path)]
 
 
 def command(mode, model, resume, connection=()):

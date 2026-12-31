@@ -150,6 +150,36 @@ class WorkerRules(unittest.TestCase):
                 self.assertEqual(result["artifacts"], [{"ref": "file", "version": "v1"}])
             self.assertEqual(follow["title"], "続きを 調べる")
 
+    def test_screen_checks_need_the_users_words(self):
+        parent, said = str(uuid.uuid4()), "実機でも見て"
+        folder = self.home / "projects" / "p"
+        folder.mkdir(parents=True)
+        (folder / (parent + ".jsonl")).write_text(json.dumps(dict(type="user", origin=dict(kind="human"), message=dict(content=said + "ください"))))
+        for quote, session in (("画面を見てほしい", parent), (said, None), ("見て", parent)):
+            with self.refused("invalid", "user-said"):
+                self.call("start", "--context", self.cid, "--cwd", str(self.root), "--provider", "claude", "--mode", "inspect",
+                          "--request-id", "bad", "--user-said", quote, parent=session)
+        row = self.call("start", "--context", self.cid, "--cwd", str(self.root), "--provider", "claude", "--mode", "inspect",
+                        "--request-id", "good", "--user-said", said, parent=parent)
+        self.assertEqual(workers.attempt(self.db, row["dispatch_id"])["user_said"], said)
+        self.end(row)
+        again = self.send(row, "next", parent=parent)
+        self.assertIsNone(workers.attempt(self.db, again["dispatch_id"])["user_said"])         # 次の依頼には使い回さない
+
+    def test_limits_reach_the_worker(self):
+        self.configure(own=dict(command_minutes=9))
+        output = json.dumps(dict(type="result", result="ok", session_id="conversation")).encode()
+        for mode in ("read-only", "inspect"):
+            with patch.object(runner.limits, "Limits") as watched:
+                (args,), given = self.execute(self.start(mode, mode=mode), output)[0]
+            path = given["env"]["MEME_WORKFLOW_LIMITS"]
+            self.assertEqual(watched.call_args[0], (path, "claude", mode, None, 9, 1, str(self.root)))
+            self.assertEqual(sum(a.startswith("--settings") for a in args), mode == "inspect")      # 2つ付くと、後のものだけが効く
+            self.assertFalse(Path(path).exists())
+        self.configure(own=dict(command_minutes=0))
+        with self.refused("invalid", "command_minutes"):
+            self.start("wrong")
+
     def test_stopped_or_lost_runner(self):
         row = self.start("stopped")
         self.running(row)

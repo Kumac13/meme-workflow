@@ -73,6 +73,8 @@ def register(subparsers):
                        help="fresh verification entry of next for --task-next")
         add_text(p, "--prompt-file", "--prompt", "instructions")
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
+        p.add_argument("--user-said", metavar="QUOTE",
+                       help="exact words of the user asking for screen checks; refused unless found in the parent conversation")
         if action == "send":
             p.add_argument("worker_id")
         else:
@@ -106,7 +108,7 @@ def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
         # parents.provider が NULL の行は、前の版が書いた Claude Code の親。handoffs.thread が NULL の行は Claude Code
-        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree")),
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree", "user_said")),
                                                   ("parents", ("provider",)), ("handoffs", ("thread",)))
                 for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
                 for c in columns if c not in have]
@@ -367,6 +369,9 @@ def reserve(db, args, prompt, parent_session=None):
         key.append(args.task_next)
     if args.task_report is not None:
         key.append(args.task_report)
+    quote = getattr(args, "user_said", None)
+    if quote is not None:
+        key.append({"user_said": quote})
     digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
     def existing():
@@ -379,6 +384,9 @@ def reserve(db, args, prompt, parent_session=None):
     previous = existing()
     if previous:
         return previous, False
+    from . import limits, quotes
+    if quote is not None:
+        quotes.check(parent_session, quote)
     project = context_project(db, context)
     task = db.execute("SELECT task FROM contexts WHERE id=?", (context,)).fetchone()[0]
     if args.task_next is not None and (mode != "edit" or args.task_next != task):
@@ -409,6 +417,7 @@ def reserve(db, args, prompt, parent_session=None):
     if not info["path"] or not shutil.which("tmux"):
         raise Error("unavailable", "Install tmux and " + name)
     command_prefix(project, name)
+    limits.allowed_minutes(project)
     if mode not in providers.ADAPTERS[name].REQUIRED:
         raise Error("unsupported", "%s does not support --mode %s. Choose from: %s" % (
             name, mode, ", ".join(providers.ADAPTERS[name].REQUIRED)))
@@ -445,10 +454,10 @@ def reserve(db, args, prompt, parent_session=None):
                           VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
-                      checkout,parent_session,title,worktree,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting',
+                      checkout,parent_session,title,worktree,user_said,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?,'starting',
                       (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
                    (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
-                    headline(args.title, prompt), worktree, context))
+                    headline(args.title, prompt), worktree, quote, context))
         store.emit(db, context, dispatch, "starting", "starting")
         return attempt(db, dispatch), True
 

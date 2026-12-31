@@ -4,6 +4,7 @@
 data.guide_args() が --settings で渡す設定から、`python3 -I` で単体で動く。担当や、meme-workflow を通さずに
 開いた会話では動かない。標準ライブラリだけを使い、ほかのモジュールを import しない。
 `--codex` を付けると Codex 用に動く(judge_codex)。こちらは利用者が登録し、Codex のすべての会話に効く。
+Codex の担当では、続けて runner が置いた判定(worker_guard.py)も動かす。
 
 - シェル   : meme-workflow・git・gh だけを通す。つないだコマンドは1つずつ見る。解釈できない形は止める
 - 閲覧     : 文書、Note、保存された出力は通す。ほかは、担当の報告・変更の差分・ユーザの発言に出てきたものだけ通す
@@ -18,6 +19,7 @@ import ast
 import json
 import os
 import re
+import runpy
 import shlex
 import sqlite3
 import subprocess
@@ -1813,6 +1815,17 @@ def codex(payload_text, path):
     return ("deny", reason) if reason else (None, "")
 
 
+def worker_answer(payload_text):
+    """Codex の担当のときだけ、runner が置いた判定(worker_guard.py)の応答。担当でないか、判定できなければ None。"""
+    folder = os.environ.get("MEME_WORKFLOW_LIMITS")
+    if not folder or not os.environ.get("MEME_WORKFLOW_DISPATCH"):
+        return None
+    try:
+        return runpy.run_path(os.path.join(folder, "guard.py"))["run"](json.loads(payload_text), folder)
+    except Exception:
+        return None
+
+
 # ---------- 起動 ----------
 
 # どのモードでも確認が出るように、hook とは別に規則でも持つ。hook は書き方の違いまで見る。
@@ -1835,7 +1848,11 @@ def settings(script=__file__):
 
 def main(argv=()):
     if argv[:1] == ["--codex"]:
-        decision, reason = codex(sys.stdin.read(), argv[1] if argv[1:] else RULES)
+        text = sys.stdin.read()
+        decision, reason = codex(text, argv[1] if argv[1:] else RULES)
+        answer = None if decision else worker_answer(text)
+        if answer:
+            print(json.dumps(answer, ensure_ascii=False))
     else:
         try:
             decision, reason = judge(json.load(sys.stdin))

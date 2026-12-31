@@ -154,8 +154,8 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 | | `git reset --hard`、`git restore --` / `.`、`git clean -f`、`git checkout --` / `.` / `-f`、`git stash drop` / `clear`、`git worktree remove --force`、`git submodule update --force` |
 | | `git update-ref`、`git reflog expire` / `delete`、`git gc --prune=now`、`gh repo sync` / `delete`、`gh release delete` など |
 | `allow`(サンドボックスの外で、承認なしに動かす) | `meme-workflow` |
-| | `git` の `add` / `commit` / `fetch` / `push` / `rebase` / `stash` / `status` / `diff` / `log` / `show`、`git worktree add` / `list`、`git pull --ff-only`、`git restore --staged` |
-| | `gh pr` の `create` / `edit` / `view` / `list` / `diff` / `checks` / `status` |
+| | `git` の `add` / `commit` / `fetch` / `push` / `rebase` / `stash` / `status` / `diff` / `log` / `show` / `write-tree`、`git worktree add` / `list`、`git pull --ff-only`、`git restore --staged` |
+| | `gh pr` の `create` / `edit` / `view` / `list` / `diff` / `checks` / `status`、`gh run view` / `list` |
 
 - 普通の会話では、`prompt` は `config.toml` の `approvals_reviewer` の相手(人か自動審査)に回る。ほかの rules で許可していても、`prompt` が優先する
 - Codex の `edit` の担当は承認を求められない(`never`)ので、`prompt` に当たるコマンドは拒否される

@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,7 @@ def run(db, row, title, response, token, interrupted, screen, folder, guarded):
         process.stdout.close()
 
     threads = [threading.Thread(target=f, daemon=True) for f in (read, write, stderr)]
+    saved = row["provider_id"]          # 続きの依頼では、もう入っている
     try:
         with limits.watching(guarded, row["provider"], row["mode"], row["user_said"], minutes, process.pid, row["cwd"]) as limit:
             for thread in threads:
@@ -212,6 +214,12 @@ def run(db, row, title, response, token, interrupted, screen, folder, guarded):
                 fresh = workers.attempt(db, row["id"])
                 if fresh["state"] == "stopping" and fresh["pid"] == os.getpid():
                     break
+                if response.conversation and not saved:
+                    # 一覧が、動いている担当の会話を普通のセッションとして出さないように、終わりを待たずに保存する
+                    with contextlib.suppress(sqlite3.OperationalError):     # DB が混んでいれば、次の回か finish で保存する
+                        db.execute("UPDATE workers SET provider_id=? WHERE id=? AND provider_id IS NULL",
+                                   (response.conversation, row["worker_id"]))
+                        saved = response.conversation
     finally:
         terminate(process)
     for thread in threads:

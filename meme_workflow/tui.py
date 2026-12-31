@@ -30,7 +30,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import checkouts, codex_threads, data, handoffs, servers, sessions, shells, store, wake, watch, workers, worktrees
+from . import checkouts, codex_threads, data, handoffs, reads, servers, sessions, shells, store, wake, watch, workers, worktrees
 from .providers import codex
 
 MANAGER = "meme-workflow"
@@ -86,6 +86,9 @@ def help_parts(level, all_ended: bool, plain: bool, prefix: str = "prefix", serv
 # ---------- tmux ----------
 
 def tmux(*args) -> str:
+    found = reads.answer(args)
+    if found is not None:
+        return found
     try:
         out = subprocess.run(["tmux"] + list(args), capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
@@ -94,6 +97,7 @@ def tmux(*args) -> str:
 
 
 def tmux_ok(*args) -> bool:
+    reads.answer(args)
     try:
         return subprocess.run(["tmux"] + list(args), capture_output=True, timeout=5).returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -485,6 +489,7 @@ class Slot:
 
     def restore(self) -> None:
         """借りているペインを元の場所へ戻す。"""
+        reads.forget()
         if not self.ready():
             return
         if option("@mw_ui") != self.ui:
@@ -526,6 +531,7 @@ class Slot:
         """pane_id のペインを右に出す。空文字なら何も借りない。"""
         if not self.ready() or pane_id == self.borrowed:
             return
+        reads.forget()
         if self.swap(pane_id):
             return
         self.restore()
@@ -625,7 +631,9 @@ class Slot:
         """利用者がいま右にいるか。会話の隣のペインにいるときも含む。"""
         if not self.borrowed:
             return False
-        active = tmux("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id} #{@mw_owner}").split()
+        where = ("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id} #{@mw_owner}")
+        reads.forget(where)
+        active = tmux(*where).split()
         return self.borrowed in active
 
     def leave_placeholder(self) -> None:
@@ -635,8 +643,9 @@ class Slot:
         """
         if not self.ready() or self.borrowed:
             return
-        active = tmux("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id}").strip()
-        if active == self.placeholder:
+        where = ("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id}")
+        reads.forget(where)
+        if tmux(*where).strip() == self.placeholder:
             tmux("select-pane", "-t", self.ui)
 
 
@@ -1381,12 +1390,20 @@ class Screen:
     def tick(self):
         """キー入力が途切れたときに行う。右のペインの入れ替えと、利用者の居場所の確認。"""
         self.ticks += 1
+        with reads.together("reload" if self.ticks % RELOAD_TICKS == 0 else "tick"):
+            self.look()
+
+    def look(self):
         ui = self.slot.ui if self.slot.ready() else ""
         if ui:
             self.label(ui)
             self.fit(ui)
         self.adopt_strays(ui)
-        if not manager_visible():
+        visible = manager_visible()
+        if not visible or self.slot.borrowed != self.target_pane():
+            reads.forget()            # 右のペインを動かす前に、いまの居場所を読み直す
+            visible = manager_visible()
+        if not visible:
             self.slot.restore()       # 見ていない間は、借りたペインを元の場所に置いておく
         else:
             self.show_current()
@@ -1442,6 +1459,7 @@ class Screen:
         strays = [p for p in panes if p.session == MANAGER and p.pane_id not in known]
         if not strays:
             return
+        reads.forget()
         active = tmux("display-message", "-p", "-t", "=" + MANAGER + ":", "#{pane_id}").strip()
         right = tmux("display-message", "-p", "-t", slot.borrowed, "#{window_index} #{pane_left}").split()
         for pane in strays:

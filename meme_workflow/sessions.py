@@ -6,12 +6,15 @@ import subprocess
 import time
 import uuid
 
-from . import codex_threads, data, providers, wake, workers
+from . import codex_threads, data, providers, reads, wake, workers
 from .shells import SHELLS
 from .store import Error, project
 
 
 def tmux(*args) -> str:
+    found = reads.answer(args)
+    if found is not None:
+        return found
     try:
         out = subprocess.run(["tmux"] + list(args), capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
@@ -20,6 +23,7 @@ def tmux(*args) -> str:
 
 
 def tmux_ok(*args) -> bool:
+    reads.answer(args)
     try:
         return subprocess.run(["tmux"] + list(args), capture_output=True, timeout=5).returncode == 0
     except (OSError, subprocess.SubprocessError):

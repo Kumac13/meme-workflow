@@ -3,11 +3,15 @@ import shutil
 import subprocess
 
 from . import claude, codex
+from .. import reads
 
 ADAPTERS = {"claude": claude, "codex": codex}
 
 
 def output(*args, cwd=None):
+    found = reads.answer(args[1:]) if args[0] == "tmux" else None
+    if found is not None:
+        return found.strip()
     try:
         proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL,
                               timeout=8, text=True, errors="replace", cwd=cwd)

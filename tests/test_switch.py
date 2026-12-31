@@ -1,4 +1,5 @@
 """行を移した後の、右のペインの切り替え。時間ではなく、呼ばれた回数と tmux を起動した回数で確かめる。"""
+from concurrent.futures import ThreadPoolExecutor
 import curses
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import test_original_tui
-from meme_workflow import data, tui
+from meme_workflow import data, reads, tui
 
 TMUX = shutil.which("tmux")
 WAIT = object()        # キー入力の代わりに置くと、そこで待ちが時間切れになる
@@ -57,6 +58,12 @@ class Follow(unittest.TestCase):
         self.slot.show.side_effect = lambda pane: events.append(pane)
         self.press_only("G", WAIT)
         self.assertEqual(events, ["adopt", "%3"])
+
+    def test_place_is_read_again_before_hiding(self):
+        """まとめて読んだ後に、利用者が管理画面へ戻ってきた。"""
+        self.replace(tui, "manager_visible", side_effect=[False, True])
+        self.screen.look()
+        self.slot.restore.assert_not_called()
 
 
 @unittest.skipUnless(TMUX, "needs tmux")
@@ -162,6 +169,46 @@ class Swap(unittest.TestCase):
             self.assertEqual((self.homes().get(self.c), self.slot.borrowed, tui.option("@mw_borrowed")),
                              (tui.MANAGER, self.c, self.c))
             self.assertEqual(self.homes()[self.placeholder], "c")
+
+    def test_reads_are_sent_together(self):
+        def look():
+            with reads.together("test"):
+                return tui.raw_panes(), tui.option("@mw_borrowed")
+
+        def count(action):
+            with patch.object(tui.subprocess, "run", wraps=subprocess.run) as run:
+                return action(), run.call_count
+        first = look()
+        self.assertEqual(count(look), (first, 1))
+        tui.set_option("@mw_borrowed", "%9")                 # 前の回の答えは使わない
+        self.assertEqual(look()[1], "%9")
+
+        def change():
+            with reads.together("test"):
+                tui.set_option("@mw_borrowed", "%8")         # 書いた後は、読み直す
+                return tui.option("@mw_borrowed")
+        self.assertEqual(change(), "%8")
+
+        def focused():
+            with reads.together("focus"):
+                self.slot.borrowed = self.placeholder
+                before = self.slot.focused()
+            with reads.together("focus"):                    # まとめて読んだ後に、利用者が右へ移る
+                subprocess.run(["tmux", "select-pane", "-t", self.placeholder], check=True)
+                return before, self.slot.focused()
+        self.assertEqual(focused(), (False, True))
+
+        def gone():
+            with reads.together("gone"):
+                return tui.tmux("display-message", "-p", "-t", "=c:", "#{pane_id}").strip(), len(tui.raw_panes())
+        gone()
+        tui.tmux("kill-session", "-t", "=c")                 # 対象が無くなり、まとめた送信が途中で止まる
+        self.assertEqual(gone(), ("", 4))
+
+        look()
+        with reads.together("test"), ThreadPoolExecutor(1) as other:      # ほかのスレッドには渡さない
+            self.assertIsNone(other.submit(reads.answer, ("list-panes", "-a", "-F", data.PANE_FORMAT)).result())
+            self.assertIsNotNone(reads.answer(("list-panes", "-a", "-F", data.PANE_FORMAT)))
 
 
 if __name__ == "__main__":

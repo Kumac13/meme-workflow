@@ -20,6 +20,11 @@ def is_read(args) -> bool:
                                 or args[:2] == ("display-message", "-p"))
 
 
+def expect(name, commands) -> None:
+    """見直し name で最初に使う読み取りを、前の回が無くても1回にまとめられるよう、先に決めておく。"""
+    _used[name] = tuple(commands)
+
+
 def answer(args):
     """まとめて読んだ答え。無ければ None。tmux を起動する前に、いつも呼ぶ。"""
     answers = getattr(_now, "answers", None)
@@ -60,9 +65,10 @@ def fetch(name) -> dict:
 def together(name, answers=None, keep=False):
     """answers は、先に fetch した答え。keep なら、この回に使わなくても、答えの出た読み取りを次の回もまとめて読む。"""
     answers = fetch(name) if answers is None else answers
+    before = getattr(_now, "answers", None), getattr(_now, "used", None)      # 中で重ねて使えば、終わったら外の答えに戻す
     _now.answers, _now.used = answers, dict.fromkeys(answers) if keep else {}
     try:
         yield
     finally:
         _used[name] = tuple(_now.used)
-        _now.answers = None
+        _now.answers, _now.used = before

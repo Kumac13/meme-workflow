@@ -180,6 +180,30 @@
     "stderr": ""
    }
   },
+  "cli-project 0: ": {
+   "reason": "tmux の外の端末からも画面を開く。断るのは、端末でないときだけ",
+   "now": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "meme-flow: Run this in a terminal\n"
+   }
+  },
+  "cli-other 21: reload --json": {
+   "reason": "画面は、tmux の外からも開ける",
+   "now": {
+    "exit": 1,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"No manager. Run meme-flow to open it.\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 22: reload": {
+   "reason": "画面は、tmux の外からも開ける",
+   "now": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "meme-flow: No manager. Run meme-flow to open it.\n"
+   }
+  },
   "cli-other 20: doctor --json": {
    "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の入口は見ない。管理プロセス、モデルの設定、呼び出し元、結果の分からない操作、hook が入っているか、開いている親に届けられるかを足した",
    "now": {

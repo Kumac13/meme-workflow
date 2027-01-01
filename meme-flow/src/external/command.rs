@@ -1,6 +1,6 @@
 //! 製品の CLI を起動するコマンドの組み立て。ここでは何も動かさない。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{Provider, hook, product};
 use crate::config::{Paths, Project};
@@ -62,7 +62,8 @@ pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<Str
         Provider::Claude => Some([keep(paths, "guide", "md", &guide_text()?)?, keep(paths, "hooks", "json", &hook::settings())?]),
         Provider::Codex => None,
     };
-    Ok(through_shell(&std::env::var("SHELL").unwrap_or_default(), &line(&environment(paths, start)?, &argv(project, start, files.as_ref()))))
+    let line = reachable(&std::env::current_exe()?, &line(&environment(paths, start)?, &argv(project, start, files.as_ref())));
+    Ok(through_shell(&std::env::var("SHELL").unwrap_or_default(), &line))
 }
 
 /// 製品に渡す環境変数。シェルの関数を通すので env -u は使えない。消す代わりに空にする(どちらのコマンドも、空は無いものとして扱う)。
@@ -71,6 +72,12 @@ fn environment(paths: &Paths, start: &Start) -> Result<Vec<(&'static str, String
     let own = [(AGENT_ENV, start.agent.clone()), (RUN_ENV, start.run.clone()), (PROGRAM_ENV, program)];
     let places = paths.env()?.map(|(name, dir)| (name, dir.to_string_lossy().into_owned()));
     Ok(OTHERS.map(|name| (name, String::new())).into_iter().chain(own).chain(places).collect())
+}
+
+/// 中の AI が `meme-flow` の1語で動かせるよう、この実行ファイルのフォルダを PATH の最後に足す。先にあるものは隠さない。
+fn reachable(program: &Path, line: &str) -> String {
+    let folder = program.parent().unwrap_or(Path::new("/")).to_string_lossy();
+    format!("PATH=\"$PATH\":{} {line}", quote(&folder))
 }
 
 /// files は、Claude Code に渡す案内と、hook の設定。
@@ -166,8 +173,6 @@ pub fn which(name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     fn project(root: &Path) -> Project {
@@ -218,6 +223,18 @@ mod tests {
         for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
             let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).output().unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), given.join("|") + "|", "{shell}");
+        }
+        // PATH に無くても、中のコマンドから1語で動く。先にあるものが優先される
+        let folder = home.path().join("it's here");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["meme-flow", "ls"] {
+            std::os::unix::fs::symlink("/usr/bin/true", folder.join(name)).unwrap();
+        }
+        let line = reachable(&folder.join("meme-flow"), &self::line(&[("X", "1".into())], &["/bin/sh", "-c", "command -v meme-flow ls"].map(String::from)));
+        for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
+            let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).env("PATH", "/usr/bin:/bin").output().unwrap();
+            let found = String::from_utf8(out.stdout).unwrap();
+            assert!(found.starts_with(&*folder.join("meme-flow").to_string_lossy()) && !found.contains("here/ls"), "{shell}: {found}");
         }
         assert_eq!(through_shell("/usr/local/bin/nu", "x")[0], "/bin/sh");
     }

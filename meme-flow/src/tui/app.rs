@@ -679,7 +679,9 @@ impl App {
             KeyCode::Char('p') => self.open_parent(),
             KeyCode::Char('n') => self.start(),
             KeyCode::Char('N') => {
-                let folder = self.current().filter(|r| self.project.as_deref() == Some(OTHER) && !r.folder.is_empty()).map(|r| r.folder.clone());
+                // 最初の1つは、画面を開いたフォルダを入れておく
+                let first = self.records.as_ref().filter(|r| r.config.projects.is_empty()).and_then(|r| r.from.clone());
+                let folder = self.current().filter(|r| self.project.as_deref() == Some(OTHER) && !r.folder.is_empty()).map(|r| r.folder.clone()).or(first);
                 self.ask = Some(Ask::Form(Form::add(folder.as_deref())));
             }
             _ if self.level == Level::Projects => self.key_projects(key.code),

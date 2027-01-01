@@ -16,11 +16,15 @@ use crate::types::*;
 /// 終わった依頼と、実行と、ツールの履歴を出す数。残りの数も出す。
 const RECENT: usize = 20;
 
-/// 記録の外で、いま見えるもの。
+/// 製品の CLI で動く親の、記録と、いま見えた状態。
+pub type Sessions = HashMap<String, (External, Seen)>;
+
+/// いま見えるもの。
 pub struct Look {
     pub manager: Status,
-    /// 製品の CLI で動く親
-    pub sessions: HashMap<String, (External, Seen)>,
+    pub sessions: Sessions,
+    /// エージェントごとの Store::shown_state
+    pub states: HashMap<String, AgentState>,
 }
 
 impl Look {
@@ -33,7 +37,7 @@ impl Look {
         match self.session(agent).filter(|_| agent.transferred_to.is_none()).map(|(_, seen)| seen.status.agent()) {
             Some(AgentState::Idle) if agent.state == AgentState::Runnable => AgentState::Runnable,
             Some(state) => state,
-            None => agent.state,
+            None => self.states.get(&agent.id).copied().unwrap_or(agent.state),
         }
     }
 
@@ -56,7 +60,8 @@ impl Look {
             return vec!["resume"]; // 引き継ぎで作った後、まだ一度も開けていない
         }
         let mut out = vec![];
-        match state {
+        // 管理プロセスが居ない間の「実行中」は、unknown と見せるが、管理プロセスを起動すれば続く
+        match agent.state {
             AgentState::Stopped | AgentState::Failed | AgentState::Unknown => out.push("resume"),
             AgentState::Runnable if self.manager.running() => out.push("run"),
             AgentState::Runnable | AgentState::Running | AgentState::Idle => {}
@@ -267,7 +272,7 @@ mod tests {
                 launching: false, run: None, launched_at: 0, status, exit: None,
             };
             let seen = Seen { status, conversation: None, exit: None, place: None };
-            let look = Look { manager: Status { state: "stopped", pid: None, started_at: None }, sessions: HashMap::from([(id.clone(), (external, seen))]) };
+            let look = Look { manager: Status { state: "stopped", pid: None, started_at: None }, sessions: HashMap::from([(id.clone(), (external, seen))]), states: HashMap::new() };
             let shown = sent(&store, &stored, &look).unwrap();
             assert_eq!((&shown["status"], &shown["agent_state"]), (&json!("stored"), &json!(state)));
             assert_eq!((&shown["applies"], &shown["waiting_for"]), (&json!(applies), &json!([waiting])));

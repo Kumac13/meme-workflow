@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 pub use args::command;
 use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Session, Skills, USAGE};
 pub(crate) use caller::MARKS;
-use view::Look;
+use view::{Look, Sessions};
 
 use crate::config::{self, Auth, Config, Paths};
 use crate::external::command::{launch, which};
@@ -145,7 +145,12 @@ fn status(paths: &Paths, store: &Store) -> Result<Status> {
 }
 
 fn look(paths: &Paths, store: &Store) -> Result<Look> {
-    Ok(Look { manager: status(paths, store)?, sessions: external::observe(store)? })
+    seen(paths, store, external::observe(store)?)
+}
+
+fn seen(paths: &Paths, store: &Store, sessions: Sessions) -> Result<Look> {
+    let states = store.agents()?.iter().map(|a| Ok((a.id.clone(), store.shown_state(a)?))).collect::<Result<_>>()?;
+    Ok(Look { manager: status(paths, store)?, sessions, states })
 }
 
 fn read(paths: &Paths) -> Result<(Store, Look)> {
@@ -156,7 +161,8 @@ fn read(paths: &Paths) -> Result<(Store, Look)> {
 
 /// 記録を変えた後の姿。製品で動く親の状態も、記録に写す。
 fn settled(paths: &Paths, store: &mut Store) -> Result<Look> {
-    Ok(Look { sessions: external::sync(store)?, manager: status(paths, store)? })
+    let sessions = external::sync(store)?;
+    seen(paths, store, sessions)
 }
 
 /// 本文を、引数か UTF-8 のファイル(- は標準入力)から読む。
@@ -392,9 +398,11 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
     let by = || caller::writer(paths).map(|c| c.principal);
     // 製品の中の親の操作。記録は、いまの起動のものとして残る
     let act = |store: &mut Store, claim: &Claim, key: &str, act: &Act| -> Result<Out> {
-        let sent = store.act_external(claim, key, act)?;
+        let (sent, result) = store.act_external(claim, key, act)?;
         let look = settled(paths, store)?;
-        Ok(Out::Data(view::sent(store, &sent, &look)?))
+        let mut value = view::sent(store, &sent, &look)?;
+        value["result"] = result.into();
+        Ok(Out::Data(value))
     };
     // 無い ID を指定しても、記録の置き場は作らない
     let change = |id: &str| -> Result<Store> {

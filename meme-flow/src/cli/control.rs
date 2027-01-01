@@ -220,6 +220,8 @@ mod tests {
         // 承認する前に、何を待っているかと、対象・操作・版が見える
         let shown = |store: &Store| view::agent_detail(store, &store.agent(&id).unwrap(), &look(&paths, store).unwrap()).unwrap();
         let before = shown(&store);
+        // 管理プロセスが居ないので、実行中のままの記録は、動いているか分からない。起動すれば続く
+        assert_eq!((&before["state"], &before["waiting_for"]), (&json!("unknown"), &json!(["manager"])));
         let asked = before["approvals"][0]["event_id"].as_str().unwrap().to_string();
         assert_eq!(before["approvals"][0]["action"], "write_file");
         assert_eq!((&before["approvals"][0]["target"], &before["approvals"][0]["version"]), (&json!("/x"), &json!("v1")));

@@ -10,7 +10,7 @@ use meme_flow::external::process::Processes;
 use meme_flow::external::tmux::Place;
 use meme_flow::external::{Provider, Seen, Status};
 use meme_flow::store::external::{Act, Reserve};
-use meme_flow::store::{Claim, Limits, Op, Send, Sent, Store, Successor};
+use meme_flow::store::{Claim, Event, Limits, NewMaster, NewSub, Op, Send, Sent, Store, Successor};
 use meme_flow::types::*;
 use serde_json::{Value, json};
 
@@ -62,6 +62,20 @@ fn ask(store: &mut Store, to: &str, text: &str) -> (String, String) {
     (event.id, event.request_id.unwrap())
 }
 
+fn act(store: &mut Store, claim: &Claim, key: &str, act: &Act) -> Result<Sent> {
+    store.act_external(claim, key, act).map(|(sent, _)| sent)
+}
+
+/// いまの起動として書く権利。
+fn now(store: &Store, agent: &str) -> Claim {
+    store.external_claim(agent, &store.external(agent).unwrap().unwrap().run.unwrap()).unwrap()
+}
+
+/// agent に届いた、meme-flow からの知らせ。
+fn told(store: &Store, agent: &str) -> Vec<Event> {
+    store.events(agent, 0).unwrap().into_iter().filter(|e| e.kind == EventKind::Monitor && e.to_agent.as_deref() == Some(agent)).collect()
+}
+
 fn code<T: std::fmt::Debug>(result: Result<T>) -> &'static str {
     result.unwrap_err().code
 }
@@ -102,7 +116,7 @@ fn acts_for_its_own_requests() {
 
     // 読むまでは、依頼を始めていない。読めば受け取ったことになるが、終わりにはならない
     let (asked, mine) = ask(&mut store, &me, "調べる");
-    let unbound = store.act_external(&claim, "0", &to_other("画面で頼まれた", None)).unwrap();
+    let unbound = act(&mut store, &claim,"0", &to_other("画面で頼まれた", None)).unwrap();
     assert_eq!(purpose(&store, &unbound), None);
     store.external_read(&claim, ALL).unwrap();
     let delivery = store.event(&asked).unwrap().delivery.unwrap();
@@ -110,36 +124,36 @@ fn acts_for_its_own_requests() {
     assert_eq!(store.request(&mine).unwrap().state, RequestState::Working);
 
     // 開いている依頼が1つなら、それに結ぶ。送り直しは前の結果を返す
-    let sent = store.act_external(&claim, "1", &to_other("頼む", None)).unwrap();
+    let sent = act(&mut store, &claim,"1", &to_other("頼む", None)).unwrap();
     assert_eq!((sent.event.origin, sent.event.from_run.as_ref(), purpose(&store, &sent).as_ref()), (Origin::Agent, Some(&claim.run), Some(&mine)));
-    let again = store.act_external(&claim, "1", &to_other("頼む", None)).unwrap();
+    let again = act(&mut store, &claim,"1", &to_other("頼む", None)).unwrap();
     assert_eq!((&again.event.id, again.duplicate), (&sent.event.id, true));
-    assert_eq!(code(store.act_external(&claim, "1", &to_other("別", None))), "conflict");
+    assert_eq!(code(act(&mut store, &claim,"1", &to_other("別", None))), "conflict");
 
     // 2つ以上あれば、どれのためかを決めない
     let (second_event, second) = ask(&mut store, &me, "もう1つ");
     store.external_read(&claim, ALL).unwrap();
-    assert_eq!(code(store.act_external(&claim, "2", &to_other("どれ", None))), "invalid_input");
-    let for_second = store.act_external(&claim, "2", &to_other("どれ", Some(&second))).unwrap();
+    assert_eq!(code(act(&mut store, &claim,"2", &to_other("どれ", None))), "invalid_input");
+    let for_second = act(&mut store, &claim,"2", &to_other("どれ", Some(&second))).unwrap();
     assert_eq!(purpose(&store, &for_second).as_ref(), Some(&second));
 
     // 頼んだものを待っている間は答えられない。取り消せるのは、自分が頼んだものだけ
     let answer = Act::Reply { to_event: &asked, text: "済み" };
-    assert_eq!(code(store.act_external(&claim, "3", &answer)), "conflict");
-    assert_eq!(code(store.act_external(&claim, "4", &Act::Cancel { request: &second, text: "やめる" })), "forbidden");
+    assert_eq!(code(act(&mut store, &claim,"3", &answer)), "conflict");
+    assert_eq!(code(act(&mut store, &claim,"4", &Act::Cancel { request: &second, text: "やめる" })), "forbidden");
     let child = sent.event.request_id.clone().unwrap();
     for duplicate in [false, true] {
-        assert_eq!(store.act_external(&claim, "4", &Act::Cancel { request: &child, text: "やめる" }).unwrap().duplicate, duplicate);
+        assert_eq!(act(&mut store, &claim,"4", &Act::Cancel { request: &child, text: "やめる" }).unwrap().duplicate, duplicate);
     }
     assert_eq!(store.request(&child).unwrap().state, RequestState::Cancelled);
 
     // 読んでいない訂正があれば、答えにしない
     let fix = Send { to: me.clone(), key: new_id(), text: "こちらを調べる".into(), corrects: Some(asked.clone()), tasks: vec![] };
     let fixed = store.send(&Principal::Human, Channel::Cli, &fix).unwrap().event.id;
-    assert_eq!(code(store.act_external(&claim, "3", &answer)), "conflict");
+    assert_eq!(code(act(&mut store, &claim,"3", &answer)), "conflict");
     store.external_read(&claim, ALL).unwrap();
     for duplicate in [false, true] {
-        assert_eq!(store.act_external(&claim, "3", &answer).unwrap().duplicate, duplicate);
+        assert_eq!(act(&mut store, &claim,"3", &answer).unwrap().duplicate, duplicate);
     }
     assert_eq!(store.request(&mine).unwrap().state, RequestState::Done);
     for event in [&asked, &fixed] {
@@ -154,9 +168,9 @@ fn acts_for_its_own_requests() {
     store.act_with_key(&run, "k", &done).unwrap();
     store.external_read(&claim, ALL).unwrap();
     let back = store.events(&me, 0).unwrap().into_iter().rfind(|e| e.kind == EventKind::Reply && e.from_agent.as_ref() == Some(&other)).unwrap();
-    assert_eq!(code(store.act_external(&claim, "5", &Act::Reply { to_event: &back.id, text: "了解" })), "invalid_input");
+    assert_eq!(code(act(&mut store, &claim,"5", &Act::Reply { to_event: &back.id, text: "了解" })), "invalid_input");
     assert_eq!(store.request(&second).unwrap().state, RequestState::Working);
-    store.act_external(&claim, "6", &Act::Reply { to_event: &second_event, text: "済み" }).unwrap();
+    act(&mut store, &claim,"6", &Act::Reply { to_event: &second_event, text: "済み" }).unwrap();
     assert!(store.event(&back.id).unwrap().delivery.unwrap().handled_at.is_some());
 
     // 本人としては送れない。実行の権利を通さない入口も、エージェントを断る
@@ -174,13 +188,13 @@ fn old_launches_and_predecessors_cannot_write() {
     let (event, request) = ask(&mut store, &from, "調べる");
     let send = Act::Send { to: &to, for_request: None, corrects: None, text: "t" };
     seen(&mut store, &from, Status::Ended);
-    assert_eq!(code(store.act_external(&old, "1", &send)), "stale");
+    assert_eq!(code(act(&mut store, &old,"1", &send)), "stale");
     let new = launch(&mut store, &project, &from);
-    for refused in [store.external_read(&old, ALL), store.act_external(&old, "1", &send).map(drop), store.external_claim(&from, &old.run).map(drop)] {
+    for refused in [store.external_read(&old, ALL), act(&mut store, &old,"1", &send).map(drop), store.external_claim(&from, &old.run).map(drop)] {
         assert_eq!(code(refused), "stale");
     }
     store.external_read(&new, ALL).unwrap();
-    store.act_external(&new, "1", &send).unwrap();
+    act(&mut store, &new,"1", &send).unwrap();
 
     // 質問を持つ native の親からも、依頼と一緒に引き取れる。取り下げは、引き取った親ができる
     store.start_manager("m", 1).unwrap();
@@ -194,13 +208,13 @@ fn old_launches_and_predecessors_cannot_write() {
     let successor = store.external_claim(&to, &now).unwrap();
     store.external_read(&successor, ALL).unwrap();
     for duplicate in [false, true] {
-        assert_eq!(store.act_external(&successor, "w", &Act::Withdraw { question: &question }).unwrap().duplicate, duplicate);
+        assert_eq!(act(&mut store, &successor,"w", &Act::Withdraw { question: &question }).unwrap().duplicate, duplicate);
     }
     assert!(store.open_questions(&to).unwrap().is_empty());
     assert_eq!(store.request(&blocked).unwrap().state, RequestState::Working);
 
     store.transfer(&Principal::Human, &from, &to).unwrap();
-    let refused = store.act_external(&new, "2", &send).unwrap_err();
+    let refused = act(&mut store, &new,"2", &send).unwrap_err();
     assert!(refused.code == "stale" && refused.message.contains(&to), "{refused}");
     assert_eq!(code(store.external_read(&new, ALL)), "stale");
     seen(&mut store, &from, Status::Idle);
@@ -210,6 +224,137 @@ fn old_launches_and_predecessors_cannot_write() {
     let delivery = store.event(&event).unwrap().delivery.unwrap();
     assert_eq!((delivery.agent_id, delivery.original_agent, delivery.presented_run), (to, from, Some(now)));
     assert_eq!(store.request(&request).unwrap().state, RequestState::Working);
+}
+
+/// 管理プロセスが動かすエージェントと同じ決まり。読んでいない返事、深さの上限、止まった相手、キーの照合の順。
+#[test]
+fn the_same_rules_apply_inside_a_product() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.paths().config).unwrap();
+    std::fs::write(home.paths().config_file(), json!({"limits": {"depth": 1}}).to_string()).unwrap();
+    let (mut store, project) = (home.store(), project(&home));
+    store.start_manager("m", 1).unwrap();
+    let claim = launch(&mut store, &project, &new_id());
+    let me = claim.agent.id.clone();
+    let native = store.create_parent(&Principal::Human, &project, "m", &project.root, &[]).unwrap().id;
+    ask(&mut store, &native, "調べる");
+    let run = store.claim("m").unwrap().unwrap();
+    store.take_in(&run).unwrap();
+    store.act_with_key(&run, "a", &Op::Request { to: me.clone(), request: None, text: "頼む".into(), corrects: None, tasks: vec![] }).unwrap();
+    store.external_read(&claim, ALL).unwrap();
+    let mine = store.requests(&me).unwrap().remove(0);
+
+    // 深さの上限を超えたものは送られず、本人に1回だけ知らせる
+    let third = store.create_parent(&Principal::Human, &project, "m", &project.root, &[]).unwrap().id;
+    let deeper = Act::Send { to: &third, for_request: None, corrects: None, text: "さらに" };
+    for _ in 0..2 {
+        assert_eq!(code(act(&mut store, &claim, "1", &deeper)), "too_deep");
+    }
+    assert!(store.requests(&third).unwrap().is_empty());
+    let notices: Vec<Event> = store.events(&me, 0).unwrap().into_iter().filter(|e| e.kind == EventKind::Monitor && e.to_agent.is_none()).collect();
+    assert_eq!((notices.len(), notices[0].request_id.as_ref()), (1, Some(&mine.id)));
+
+    // 読んでいない返事があれば、訂正でなくても、答えにしない。キーの照合は、ほかの判定より先
+    let question = store.ask(&run, None, "s", "本人への質問").unwrap();
+    store.reply(&Principal::Human, Channel::Cli, &notices[0].id, "n", "そのまま続ける").unwrap();
+    let answer = Act::Reply { to_event: &mine.event_id, text: "済み" };
+    assert_eq!(code(act(&mut store, &claim, "2", &answer)), "conflict");
+    store.external_read(&claim, ALL).unwrap();
+    act(&mut store, &claim, "2", &answer).unwrap();
+    store.reply(&Principal::Human, Channel::Cli, &notices[0].id, "n2", "もう1つ").unwrap();
+    assert!(act(&mut store, &claim, "2", &answer).unwrap().duplicate);
+    assert_eq!(code(act(&mut store, &claim, "2", &Act::Reply { to_event: &question.id, text: "x" })), "conflict");
+
+    // 止まっている相手には、保存だけしたと返す
+    store.external_read(&claim, ALL).unwrap();
+    store.stop(&Principal::Human, &third).unwrap();
+    let (sent, text) = store.act_external(&claim, "3", &deeper).unwrap();
+    assert_eq!(sent.applies, Some(Applies::WaitingResume));
+    assert!(text.contains("will not read it until the user resumes it"), "{text}");
+}
+
+/// 製品が終わるか、本人が止めたら、頼んで待っているエージェントに1回だけ知らせる。依頼は開いたまま残る。
+#[test]
+fn askers_are_told_when_a_product_ends() {
+    let home = Home::new();
+    let (mut store, project) = (home.store(), project(&home));
+    store.start_manager("m", 1).unwrap();
+    let native = store.create_parent(&Principal::Human, &project, "m", &project.root, &[]).unwrap().id;
+    let (_, request) = ask(&mut store, &native, "調べる");
+    let run = store.claim("m").unwrap().unwrap();
+    store.take_in(&run).unwrap();
+    for (n, (exit, why)) in [(Some(3), "codex ended with status 3"), (Some(0), "Its codex session has ended"), (None, "The user stopped it")].into_iter().enumerate() {
+        let product = record(&mut store, &project);
+        seen(&mut store, &product, Status::Idle);
+        store.act_with_key(&run, &product, &Op::Request { to: product.clone(), request: None, text: "頼む".into(), corrects: None, tasks: vec![] }).unwrap();
+        if exit.is_none() {
+            store.stop(&Principal::Human, &product).unwrap();
+        }
+        let before = store.external(&product).unwrap().unwrap();
+        for _ in 0..2 {
+            store.observed(&product, &before, &Seen { status: Status::Ended, conversation: None, exit, place: None }).unwrap();
+        }
+        let told = told(&store, &native);
+        assert_eq!((told.len(), told[n].request_id.as_ref()), (n + 1, Some(&request)));
+        assert!(told[n].body.contains(why) && told[n].body.contains(&product), "{}", told[n].body);
+        assert_eq!(store.requests(&product).unwrap()[0].state, RequestState::Accepted);
+    }
+}
+
+/// 交代した後の親は、済んだ操作・質問・頼んだ依頼・担当を、届いたイベントで読める。native と製品のどちらからでも、動かす側は混ざらない。
+#[test]
+fn successors_read_what_was_done() {
+    let home = Home::new();
+    let (mut store, project) = (home.store(), project(&home));
+    store.start_manager("m", 1).unwrap();
+    let parent = |store: &mut Store| store.create_parent(&Principal::Human, &project, "m", &project.root, &[]).unwrap().id;
+    let record_of = |store: &Store, agent: &str| -> (Event, Value) {
+        let event = told(store, agent).pop().unwrap();
+        let value = serde_json::from_str(event.body.split_once("\n\n").unwrap().1).unwrap();
+        (event, value)
+    };
+    let (native, helper) = (parent(&mut store), parent(&mut store));
+    let (_, request) = ask(&mut store, &native, "書く");
+    let run = store.claim("m").unwrap().unwrap();
+    store.take_in(&run).unwrap();
+    let call = store.save_response(&run, &[Block::ToolCall { id: "1".into(), name: "write_file".into(), input: json!({}) }], 1, 1).unwrap().remove(0);
+    assert!(store.begin_call(&run, &call, "/done.txt", "v1").unwrap());
+    store.end_call(&call, Ok("written")).unwrap();
+    store.act_with_key(&run, "s", &Op::Request { to: helper.clone(), request: None, text: "調べて".into(), corrects: None, tasks: vec![] }).unwrap();
+    store.act_with_key(&run, "d", &Op::Delegate { request: None, sub: NewSub { title: "担当".into(), runner: "other".into(), text: "試す".into(), ..NewSub::default() } }).unwrap();
+    store.ask(&run, None, "書く前", "どちらですか").unwrap();
+
+    let product = record(&mut store, &project);
+    store.transfer(&Principal::Human, &native, &product).unwrap();
+    let claim = now(&store, &product);
+    store.external_read(&claim, ALL).unwrap();
+    let (event, left) = record_of(&store, &product);
+    assert!(event.delivery.unwrap().received_at.is_some() && event.body.contains(&request));
+    assert!(!event.body.contains("is not in this record"));
+    assert_eq!((&left["done"][0]["target"], &left["open_questions"][0]["question"]), (&json!("/done.txt"), &json!("どちらですか")));
+    assert_eq!((&left["sent_requests"][0]["agent_id"], &left["subs"][0]["title"]), (&json!(helper), &json!("担当")));
+    // 動かすのは、頼まれた native だけ。引き継いだ製品の親は、管理プロセスが動かさない
+    assert_eq!(store.claim("m").unwrap().unwrap().agent.id, helper);
+    assert!(store.claim("m").unwrap().is_none());
+
+    // 製品の中でしたことは、CLI で行ったものだけが記録にある
+    act(&mut store, &claim, "more", &Act::Send { to: &helper, for_request: None, corrects: None, text: "続き" }).unwrap();
+    let heir = parent(&mut store);
+    store.transfer(&Principal::Human, &product, &heir).unwrap();
+    let (event, left) = record_of(&store, &heir);
+    assert!(event.body.contains("is not in this record"));
+    let last = left["operations"].as_array().unwrap().last().unwrap();
+    assert_eq!((&last["agent_id"], &last["request_key"]), (&json!(product), &json!("more")));
+    assert_eq!(left["done"][0]["target"], "/done.txt");
+    assert_eq!(store.claim("m").unwrap().unwrap().agent.id, heir);
+
+    // Master は、管理プロセスが動かすものだけ。製品の親とは交代できない
+    let master = store.open_master(&Principal::Human, &NewMaster { project: project.clone(), model: "m".into() }).unwrap();
+    let other = record(&mut store, &project);
+    assert_eq!(master.runner, "native");
+    for (from, to) in [(&other, &master.id), (&master.id, &other)] {
+        assert_eq!(code(store.transfer(&Principal::Human, from, to)), "invalid_input");
+    }
 }
 
 /// 依頼のために頼んだものが返らず、相手もこちらを待っていれば、循環待ちになる。製品が動いている間は決めない。
@@ -223,7 +368,7 @@ fn waiting_for_each_other_is_found() {
     let other = store.create_parent(&Principal::Human, &project, "m", &project.root, &[]).unwrap().id;
     let (_, mine) = ask(&mut store, &me, "調べる");
     store.external_read(&claim, ALL).unwrap();
-    let sent = store.act_external(&claim, "1", &Act::Send { to: &other, for_request: None, corrects: None, text: "先にそちら" }).unwrap();
+    let sent = act(&mut store, &claim,"1", &Act::Send { to: &other, for_request: None, corrects: None, text: "先にそちら" }).unwrap();
     let run = store.claim("m").unwrap().unwrap();
     store.take_in(&run).unwrap();
     store.act_with_key(&run, "h", &Op::Hold { request: sent.event.request_id.unwrap(), on: mine.clone() }).unwrap();

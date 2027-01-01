@@ -10,8 +10,3 @@ CREATE TABLE IF NOT EXISTS external_sessions(
     launched_at INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL, exit_status INTEGER, observed_at INTEGER NOT NULL DEFAULT 0,   -- 最後に見た状態
     UNIQUE(provider,conversation_id));
-
--- 製品の中の親がした操作。同じキーの再送には、前の結果(event_id)を返す
-CREATE TABLE IF NOT EXISTS external_actions(
-    agent_id TEXT NOT NULL REFERENCES agents, key TEXT NOT NULL, digest TEXT NOT NULL,
-    event_id TEXT NOT NULL REFERENCES events(id), PRIMARY KEY(agent_id,key));

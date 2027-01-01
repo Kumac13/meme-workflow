@@ -4,9 +4,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
+use serde_json::json;
 
-use super::flow::{self, Draft, OPEN, Op};
-use super::{AGENT, Agent, Claim, Sent, Store, agent, agent_row, check_text, event, exists, not_agent, strings, unfinished};
+use super::flow::{self, OPEN, Op};
+use super::{AGENT, Agent, Claim, Sent, Store, agent, agent_row, event, exists, not_agent, unfinished};
 use crate::config::Project;
 use crate::external::command::Start;
 use crate::external::tmux::Place;
@@ -220,6 +221,7 @@ impl Store {
 
     /// 見えた状態を残す。before を見た後に開き直されていれば、何もしない。
     /// 止めたか交代した後に、前に見た「開いている」で、動いていることに戻さない。
+    /// 終わっていれば、頼んで待っているエージェントに知らせる。本人が止めたものは、Store::stop が知らせてある。
     pub fn observed(&mut self, id: &str, before: &External, seen: &Seen) -> Result<()> {
         let now = now_ms();
         let tx = self.tx()?;
@@ -250,6 +252,8 @@ impl Store {
                 (Status::Ended, Some(exit)) => ("failed", format!("{} ended with status {exit}", before.provider.as_str())),
                 _ => ("interrupted", String::new()),
             };
+            let why = if error.is_empty() { format!("Its {} session has ended", before.provider.as_str()) } else { format!("Its run failed: {error}") };
+            flow::tell_halted(&tx, id, &why, now)?;
             tx.execute("UPDATE runs SET state=?,error=?,ended_at=? WHERE id=? AND state='running'", params![state, error, now, before.run])?;
         } else {
             tx.execute("UPDATE runs SET observed_at=? WHERE id=? AND ?", params![now, before.run, seen.status.open()])?;
@@ -294,29 +298,31 @@ impl Store {
     }
 
     /// 製品の中の親の操作を、起動 claim のものとして行う。同じ key の同じ操作は1回だけ行い、2回目からは前の結果を返す。
-    pub fn act_external(&mut self, claim: &Claim, key: &str, act: &Act) -> Result<Sent> {
-        if key.trim().is_empty() {
-            return Err(Error::invalid("Empty request ID"));
-        }
-        let (now, digest) = (now_ms(), digest(serde_json::to_string(act)?.as_bytes()));
-        let tx = self.tx()?;
+    /// 決まりは、管理プロセスが動かすエージェントの操作と同じ。返すのは、結果のイベントと、操作の結果の文。
+    pub fn act_external(&mut self, claim: &Claim, key: &str, act: &Act) -> Result<(Sent, String)> {
+        let (now, deepest, me) = (now_ms(), self.depth, claim.agent.id.as_str());
+        let mut tx = self.tx()?;
         guard(&tx, claim)?;
-        let me = claim.agent.id.as_str();
-        let before: Option<(String, String)> = tx
-            .query_row("SELECT digest,event_id FROM external_actions WHERE agent_id=? AND key=?", [me, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        if let Some((before, id)) = before {
-            if before != digest {
-                return Err(Error::conflict("This request ID was already used with different content"));
-            }
-            return sent(&tx, &id, true);
+        let done = flow::once(&mut tx, claim, key, &json!(act), deepest, now, |db| {
+            Ok(match act {
+                Act::Send { to, for_request, corrects, text } => {
+                    Op::Request { to: to.to_string(), request: for_request.map(String::from), text: text.to_string(), corrects: corrects.map(String::from), tasks: vec![] }
+                }
+                Act::Reply { to_event, text } => Op::Complete { request: answerable(db, me, to_event)?, done: true, text: text.to_string() },
+                Act::Cancel { request, text } => Op::Cancel { request: request.to_string(), text: text.to_string() },
+                Act::Withdraw { question } => Op::Withdraw { question: question.to_string() },
+            })
+        });
+        if let Ok((_, false)) = done {
+            settle(&tx, me, now)?;
         }
-        let id = perform(&tx, claim, key, &digest, act, now)?;
-        tx.execute("INSERT INTO external_actions(agent_id,key,digest,event_id) VALUES(?,?,?,?)", params![me, key, digest, id])?;
-        settle(&tx, me, now)?;
-        let sent = sent(&tx, &id, false)?;
         tx.commit()?;
-        Ok(sent)
+        let (text, duplicate) = done?;
+        let id = match act {
+            Act::Withdraw { question } => question.to_string(),
+            _ => self.db.query_row("SELECT id FROM events WHERE from_agent=? AND request_key=?", [me, key], |r| r.get(0))?,
+        };
+        Ok((sent(&self.db, &id, duplicate)?, text))
     }
 }
 
@@ -341,46 +347,6 @@ fn guard(db: &Connection, claim: &Claim) -> Result<()> {
     Err(Error { message: "This session of the parent has ended or was opened again. Nothing was changed".into(), ..Error::stale() })
 }
 
-/// 操作を行い、結果になるイベントを返す。
-fn perform(db: &Connection, claim: &Claim, key: &str, digest: &str, act: &Act, now: i64) -> Result<String> {
-    let me = claim.agent.id.as_str();
-    let op = match act {
-        Act::Send { to, for_request, corrects, text } => {
-            check_text(key, text)?;
-            let to = flow::resolve(db, to)?;
-            flow::reachable(db, &claim.agent, &to)?;
-            let mine = purpose(db, me, *for_request, *corrects)?;
-            let from = Principal::Agent { id: me.into() };
-            let draft = Draft { run: Some(&claim.run), key: Some(key), digest, ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", text) };
-            return Ok(flow::deliver_request(db, draft, &to, *corrects, &[], mine.as_deref(), now)?.event.id);
-        }
-        Act::Reply { to_event, text } => Op::Complete { request: answerable(db, me, to_event)?, done: true, text: text.to_string() },
-        Act::Cancel { request, text } => Op::Cancel { request: request.to_string(), text: text.to_string() },
-        Act::Withdraw { question } => {
-            flow::perform(db, claim, key, &Op::Withdraw { question: question.to_string() }, now)?;
-            return Ok(question.to_string());
-        }
-    };
-    flow::perform(db, claim, key, &op, now)?;
-    Ok(db.query_row("SELECT id FROM events WHERE from_agent=? AND request_key=?", [me, key], |r| r.get(0))?)
-}
-
-/// 頼むものが、自分のどの依頼のためか。画面で本人に頼まれた仕事には、記録の依頼が無いことがある。
-fn purpose(db: &Connection, me: &str, asked: Option<&str>, corrects: Option<&str>) -> Result<Option<String>> {
-    if let (None, Some(original)) = (asked, corrects) {
-        // 訂正は、元が結んでいた依頼に結ぶ
-        let sql = format!(
-            "SELECT m.id FROM events e JOIN requests r ON r.id=e.request_id JOIN requests m ON m.id=r.for_request WHERE e.id=? AND m.agent_id=? AND m.state IN {OPEN}"
-        );
-        return Ok(db.query_row(&sql, [original, me], |r| r.get(0)).optional()?);
-    }
-    match flow::own_request(db, me, asked) {
-        Ok(id) => Ok(Some(id)),
-        Err(e) if asked.is_none() && e.code == "not_found" => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// to_event に答えると終わる、自分の依頼。頼んだものの答えへの返信で、自分の依頼を終わらせない。
 fn answerable(db: &Connection, me: &str, to_event: &str) -> Result<String> {
     let original = event(db, to_event)?;
@@ -395,16 +361,7 @@ fn answerable(db: &Connection, me: &str, to_event: &str) -> Result<String> {
     if starts != to_event && !matches!(original.kind, EventKind::Request | EventKind::Correction | EventKind::Question) {
         return Err(Error::invalid(format!("This event does not ask for an answer. To finish the request it belongs to, reply to event {starts}")));
     }
-    let unread = strings(
-        db,
-        "SELECT e.id FROM deliveries d JOIN events e ON e.id=d.event_id
-         WHERE d.agent_id=? AND d.moved_at IS NULL AND d.presented_run IS NULL AND e.request_id=? AND e.kind='correction' AND e.id<>? ORDER BY e.seq",
-        params![me, request, to_event],
-    )?;
-    match unread.first() {
-        Some(correction) => Err(Error::conflict(format!("This request was corrected by event {correction}, which you have not read. Read it with meme-flow events and decide again"))),
-        None => Ok(request),
-    }
+    Ok(request)
 }
 
 fn sent(db: &Connection, id: &str, duplicate: bool) -> Result<Sent> {

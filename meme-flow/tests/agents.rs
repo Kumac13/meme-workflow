@@ -143,7 +143,12 @@ fn parents_answer_each_other_while_working() {
                 call("complete_request", json!({"request_id": request_in(text, "幅は?"), "outcome": "done", "text": "幅は100"})),
                 call("ask_agent", json!({"to": a2, "question": "色は?", "step": "色"})),
             ],
-            (false, _) => vec![say(if text.contains("青です") { "B 終わり" } else { "色を待っています" })],
+            // 待っていると書いている間に、A の答えが届く
+            (false, 2) => {
+                wait("A answers B", || arrived(&paths, &b2, "青です"));
+                vec![say("色を待っています")]
+            }
+            (false, _) => vec![say(if text.contains("青です") { "B 終わり" } else { "答えを読んでいない" })],
         })
     });
     let (ra, rb) = (request_of(&to_a), request_of(&to_b));
@@ -156,7 +161,7 @@ fn parents_answer_each_other_while_working() {
     assert!(inputs[&b][1].contains("幅は?"));
     assert_eq!(fs::read_to_string(w.demo().join("out.txt")).unwrap(), "青");
     assert_eq!(w.heard(&a).pop().unwrap(), (EventKind::Reply, "A 終わり".to_string()));
-    assert_eq!(w.heard(&b).pop().unwrap(), (EventKind::Reply, "B 終わり".to_string()));
+    assert_eq!(w.heard(&b), [(EventKind::Progress, "色を待っています".to_string()), (EventKind::Reply, "B 終わり".to_string())]);
 }
 
 /// ツールの実行中、推論中、終了直前に届いたものが、それぞれ最初の取り込みで入力に入る。
@@ -265,7 +270,7 @@ fn restart_continues_without_repeating() {
     assert_eq!(w.store.agents().unwrap().iter().filter(|x| x.role == Role::Sub).count(), 1);
 }
 
-/// ふつうに待っているだけならモデルを呼ばず、循環待ちなら Master だけを1回動かす。
+/// ふつうに待っているだけならモデルを呼ばず、循環待ちなら Master だけを1回動かす。解けていなければ、本人に1回知らせる。
 #[test]
 fn master_runs_once_for_a_cycle() {
     let mut w = World::new();
@@ -291,6 +296,8 @@ fn master_runs_once_for_a_cycle() {
     let inputs = inputs.lock().unwrap();
     assert_eq!(inputs.iter().map(|(agent, seen)| (agent, seen.len())).collect::<Vec<_>>(), [(&masters[0].id, 1)]);
     assert!(inputs[&masters[0].id][0].contains("wait for each other"));
+    let kinds: Vec<EventKind> = w.heard(&masters[0].id).into_iter().map(|(kind, _)| kind).collect();
+    assert_eq!(kinds, [EventKind::Reply, EventKind::Monitor]);
 }
 
 /// 承認が要る操作は、本人が承認した後にだけ動く。

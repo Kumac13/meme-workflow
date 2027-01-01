@@ -113,9 +113,17 @@ CREATE TABLE handoffs(
     unfinished TEXT NOT NULL,                        -- そのとき引き継ぎ元に残っていたもの(JSON)。受け持ちは移さない
     created_at INTEGER NOT NULL);
 
--- Master に知らせた異常。同じ異常では、1回だけ起動する
+-- ツール呼び出しを通さない操作の結果。同じキーの再送には、依頼の状態を見ずに、これを返す
+CREATE TABLE operations(
+    agent_id TEXT NOT NULL REFERENCES agents, request_key TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL,
+    created_at INTEGER NOT NULL, PRIMARY KEY(agent_id,request_key));
+
+-- Master に知らせた異常。開いている間は、同じ異常で2回起動しない。解けたら閉じ、再発は新しい行になる
 CREATE TABLE incidents(
-    key TEXT PRIMARY KEY, kind TEXT NOT NULL, event_id TEXT NOT NULL REFERENCES events(id), created_at INTEGER NOT NULL);
+    key TEXT NOT NULL, kind TEXT NOT NULL, event_id TEXT NOT NULL REFERENCES events(id), created_at INTEGER NOT NULL,
+    told_at INTEGER,                                 -- Master が終えても残っていると、本人に知らせた
+    closed_at INTEGER);
+CREATE UNIQUE INDEX open_incident ON incidents(key) WHERE closed_at IS NULL;
 
 CREATE TABLE managers(
     id TEXT PRIMARY KEY, pid INTEGER NOT NULL, started_at INTEGER NOT NULL, stopped_at INTEGER,

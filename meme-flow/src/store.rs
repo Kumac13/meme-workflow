@@ -697,8 +697,12 @@ impl Store {
     pub fn begin_call(&mut self, claim: &Claim, call: &Call, target: &str, version: &str) -> Result<bool> {
         let tx = self.tx()?;
         guard(&tx, claim)?;
-        let going = !premise_changed(&tx, &claim.agent.id)?;
-        if going { start_call(&tx, call, target, version)? } else { hold_call(&tx, call)? }
+        let going = if premise_changed(&tx, &claim.agent.id)? {
+            hold_call(&tx, call)?;
+            false
+        } else {
+            !hold_blocked_write(&tx, call, target, version)? && start_call(&tx, call, target, version)?
+        };
         tx.commit()?;
         Ok(going)
     }
@@ -718,9 +722,12 @@ impl Store {
             tx.commit()?;
             return Ok(Begin::Held);
         }
+        if hold_blocked_write(&tx, call, target, version)? {
+            tx.commit()?;
+            return Ok(Begin::Held);
+        }
         let held = |reason: &str| -> Result<()> {
-            tx.execute("UPDATE tool_calls SET state='held',target=?,target_version=?,result=? WHERE seq=?", params![target, version, reason, call.seq])?;
-            Ok(())
+            hold_target_call(&tx, call, target, version, reason)
         };
         let named = call.input["request_id"].as_str().filter(|s| !s.is_empty());
         let request = match own_request(&tx, me, named) {
@@ -756,8 +763,10 @@ impl Store {
                  It can be asked for again only after the user corrects or replies to this request."
                 .to_string(),
             Some((event, state)) if state == "active" => {
+                if !start_call(&tx, call, target, version)? {
+                    return Ok(Begin::Held);
+                }
                 tx.execute("UPDATE approvals SET state='used',used_by=? WHERE event_id=?", params![call.seq, event])?;
-                start_call(&tx, call, target, version)?;
                 tx.commit()?;
                 return Ok(Begin::Started);
             }
@@ -795,14 +804,15 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// ツールの結果を残す。実行した事実は消えないので、途中で止められた実行からも受け付ける。
+    /// ツールの結果を残す。結果不明の書き込みも、成功を確認できれば確定する。
     pub fn end_call(&mut self, call: &Call, result: std::result::Result<&str, &str>) -> Result<()> {
         let (state, text) = match result {
             Ok(text) => (CallState::Succeeded, text),
             Err(text) => (CallState::Failed, text),
         };
         self.db.execute(
-            "UPDATE tool_calls SET state=?,result=?,ended_at=? WHERE seq=? AND state IN ('planned','started')",
+            "UPDATE tool_calls SET state=?1,result=?2,ended_at=?3 WHERE seq=?4
+             AND (state IN ('planned','started') OR (state='unknown' AND name='write_file' AND ?1='succeeded'))",
             params![state, text, now_ms(), call.seq],
         )?;
         Ok(())
@@ -866,7 +876,8 @@ impl Store {
 
     /// 管理プロセスを登録し、前の管理プロセスの中で動いていた実行を、続きから行えるようにする。ロックを取ってから呼ぶ。
     /// 外部の CLI で動く担当は、管理プロセスが落ちても動いているので、変えない。
-    /// 始めた後に結果が残っていない操作を返す。呼ぶ側は、どれにも end_call か lose_call をする。
+    /// 始めた後に結果が残っていない操作と、以前に結果不明だった書き込みを返す。
+    /// 呼ぶ側は、照合できた結果を end_call で確定し、照合できなかった操作を lose_call で不明のまま残す。
     pub fn start_manager(&mut self, id: &str, pid: u32) -> Result<Vec<(Call, String, String)>> {
         let now = now_ms();
         let tx = self.tx()?;
@@ -878,7 +889,10 @@ impl Store {
         )?;
         tx.execute("UPDATE agents SET state='runnable',state_since=? WHERE state='running' AND runner=?", params![now, NATIVE])?;
         let calls = {
-            let mut query = tx.prepare("SELECT seq,call_id,name,input,target,target_version FROM tool_calls WHERE state='started' ORDER BY seq")?;
+            let mut query = tx.prepare(
+                "SELECT seq,call_id,name,input,target,target_version FROM tool_calls
+                 WHERE state='started' OR (name='write_file' AND state='unknown') ORDER BY seq",
+            )?;
             let row = |r: &Row| {
                 let input: String = r.get(3)?;
                 let call = Call { seq: r.get(0)?, id: r.get(1)?, name: r.get(2)?, input: serde_json::from_str(&input).unwrap_or_default() };
@@ -1158,10 +1172,38 @@ fn received(db: &Connection, claim: &Claim, now: i64) -> Result<()> {
     Ok(())
 }
 
-fn start_call(db: &Connection, call: &Call, target: &str, version: &str) -> Result<()> {
-    db.execute(
+fn start_call(db: &Connection, call: &Call, target: &str, version: &str) -> Result<bool> {
+    Ok(db.execute(
         "UPDATE tool_calls SET state='started',target=?,target_version=?,started_at=? WHERE seq=? AND state='planned'",
         params![target, version, now_ms(), call.seq],
+    )? == 1)
+}
+
+/// 対象ごとに、開始の記録から版の確認・置換・結果の記録まで、他の書き込みを入れない。
+/// 判定と開始は同じ即時トランザクションで行う。結果が不明なら照合できるまで対象を空けない。
+fn hold_blocked_write(db: &Connection, call: &Call, target: &str, version: &str) -> Result<bool> {
+    if call.name != "write_file" {
+        return Ok(false);
+    }
+    let previous: Option<CallState> = db.query_row(
+        "SELECT state FROM tool_calls WHERE name='write_file' AND target=? AND state IN ('started','unknown')
+         ORDER BY state='unknown' DESC LIMIT 1",
+        [target],
+        |row| row.get(0),
+    ).optional()?;
+    let reason = match previous {
+        Some(CallState::Unknown) => "Not executed: a previous write to this file has an unknown result and must be reconciled before writing again.",
+        Some(CallState::Started) => "Not executed: another write to this file is in progress. Read it again after that write finishes.",
+        _ => return Ok(false),
+    };
+    hold_target_call(db, call, target, version, reason)?;
+    Ok(true)
+}
+
+fn hold_target_call(db: &Connection, call: &Call, target: &str, version: &str, reason: &str) -> Result<()> {
+    db.execute(
+        "UPDATE tool_calls SET state='held',target=?,target_version=?,result=? WHERE seq=? AND state='planned'",
+        params![target, version, reason, call.seq],
     )?;
     Ok(())
 }

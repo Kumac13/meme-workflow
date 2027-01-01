@@ -277,6 +277,7 @@ fn version_of(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// 書き込みは、呼び出し側が Store で対象を確保してから実行し、結果の記録まで確保を保つ。
 pub fn run(checked: &Checked) -> Result<String, String> {
     let path = &checked.target;
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());

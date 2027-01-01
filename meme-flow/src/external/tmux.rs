@@ -6,9 +6,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use super::command::{AGENT_ENV, OTHERS, RUN_ENV};
 use super::process::output;
-use crate::cli::MARKS;
 use crate::types::{Error, Result};
 
 /// 別の tmux サーバー(tmux -L の名前)で動かすときに使う。
@@ -16,6 +14,18 @@ pub const SOCKET_ENV: &str = "MEME_FLOW_TMUX_SOCKET";
 /// ペインに付ける、エージェントの ID。
 const MARK: &str = "@mflow_agent";
 const FORMAT: &str = "#{pane_id}|#{@mflow_agent}|#{pane_dead}|#{pane_dead_status}|#{pane_pid}|#{socket_path}|#{pane_title}";
+
+/// tmux に渡す環境変数。利用者・場所・端末・言語と、本人の鍵の代理や画面につなぐもの、製品の記録の置き場。
+/// ほかのものは、ペインのログインシェルが、利用者の設定から作る。
+const PASSED: [&str; 32] = [
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TZ", "LANG", "LANGUAGE", "TERM", "TERMINFO", "TERMINFO_DIRS", "COLORTERM", "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION", "TMUX", "TMUX_PANE", "TMUX_TMPDIR", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SSH_CONNECTION", "SSH_TTY", "DISPLAY",
+    "WAYLAND_DISPLAY", "WINDOWID", "XAUTHORITY", "KRB5CCNAME", "EDITOR", "VISUAL", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+];
+
+fn passes(name: &str) -> bool {
+    PASSED.contains(&name) || name.starts_with("LC_") || name.starts_with("XDG_")
+}
 
 /// 画面に出すペインの場所。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -58,10 +68,8 @@ impl Tmux {
         let mut tmux = Command::new("tmux");
         // -u が無いと、言語の設定が無い場所で、題の日本語が _ になる
         tmux.arg("-u").args(&self.0).args(args);
-        // このコマンドがサーバーを起動すると、環境変数が後から開くペインに残る。呼んだ AI の道具と、呼んだ親や担当のものは渡さない
-        for name in MARKS.into_iter().chain(OTHERS).chain([AGENT_ENV, RUN_ENV]) {
-            tmux.env_remove(name);
-        }
+        // このコマンドがサーバーを起動すると、環境変数が後から開くペインに残る。呼んだ AI の道具・親・担当のものと、資格が混ざらないように、渡すものだけを挙げる
+        tmux.env_clear().envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(passes)));
         tmux
     }
 
@@ -77,7 +85,7 @@ impl Tmux {
     /// 自分が印を付けたペイン。エージェントの ID で引く。見られなければ Err。
     pub fn panes(&self) -> Result<HashMap<String, Pane>> {
         match self.run(&["list-panes", "-a", "-F", FORMAT]) {
-            Ok(out) => Ok(out.lines().filter_map(parse).filter(|p| !p.agent.is_empty()).map(|p| (p.agent.clone(), p)).collect()),
+            Ok(out) => Ok(by_agent(&out)),
             Err(Failure::NoServer) => Ok(HashMap::new()),
             Err(Failure::Other(why)) => Err(Error::unavailable(format!("Could not read tmux panes: {why}"))),
         }
@@ -123,6 +131,13 @@ fn failed(e: Failure) -> Error {
     })
 }
 
+/// 印の付いたペイン。同じ親に、前に終わった出力だけのものが残っていれば、動いているほうを採る。
+fn by_agent(out: &str) -> HashMap<String, Pane> {
+    let mut panes: Vec<Pane> = out.lines().filter_map(parse).filter(|p| !p.agent.is_empty()).collect();
+    panes.sort_by_key(|p| !p.dead);
+    panes.into_iter().map(|p| (p.agent.clone(), p)).collect()
+}
+
 fn parse(line: &str) -> Option<Pane> {
     let fields: Vec<&str> = line.splitn(7, '|').collect();
     let [pane, agent, dead, exit, pid, socket, title] = fields[..] else { return None };
@@ -162,8 +177,6 @@ mod tests {
         let socket = temp.path().join("t").to_string_lossy().into_owned();
         let server = Server(Tmux(["-f", "/dev/null", "-S", &socket].map(String::from).to_vec()));
         let tmux = &server.0;
-        let removed: Vec<_> = tmux.command(&[]).get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
-        assert!(["CLAUDECODE", "MEME_WORKFLOW_PARENT_ID", "MEME_FLOW_AGENT"].iter().all(|n| removed.iter().any(|r| r == n)), "{removed:?}");
         assert!(tmux.panes().unwrap().is_empty(), "no server yet");
         let place = |first: &[&str]| tmux.run(&[first, &["-P", "-F", "#{pane_id}", "sleep", "60"]].concat()).ok().unwrap().trim().to_string();
         let kept = place(&["new-session", "-d", "-s", "mflow-demo"]);
@@ -180,8 +193,28 @@ mod tests {
         assert!(tmux.panes().unwrap().is_empty());
     }
 
+    /// 知らない名前の資格も、渡るものに入らない。試験を動かす側の環境を、そのまま渡してもいない。
+    #[test]
+    fn passes_only_listed_variables() {
+        let kept = ["PATH", "HOME", "SSH_AUTH_SOCK", "LC_ALL", "XDG_CONFIG_HOME", "CODEX_HOME"];
+        let dropped = [
+            "CLAUDECODE", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_MESSAGING_SOCKET", "MEME_WORKFLOW_TOKEN", "MEME_WORKFLOW_DISPATCH", "MEME_WORKFLOW_PARENT_ID",
+            "MEME_FLOW_AGENT", "MEME_FLOW_RUN", "MEME_FLOW_TOKEN", "ANTHROPIC_API_KEY", "GH_TOKEN", "SOMETHING_NEW",
+        ];
+        assert!(kept.iter().all(|n| passes(n)) && !dropped.iter().any(|n| passes(n)));
+        let command = Tmux(vec![]).command(&[]);
+        let given: Vec<_> = command.get_envs().map(|(name, value)| (name.to_str().unwrap(), value.is_some())).collect();
+        // cargo が、試験に必ず渡す
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !given.iter().any(|(name, _)| *name == "CARGO_MANIFEST_DIR"));
+        assert!(given.contains(&("PATH", true)) && given.iter().all(|(name, _)| passes(name)), "{given:?}");
+        // env_clear していなければ、挙げなかったものも引き継がれる
+        assert!(format!("{command:?}").starts_with("env -i "), "{command:?}");
+    }
+
     #[test]
     fn reads_ended_panes_and_names_sessions() {
+        let both = by_agent("%1|a|0||10|/s|now\n%2|a|1|3||/s|before\n%3|b|1|0||/s|\n%4||0||11|/s|");
+        assert_eq!((both.len(), both["a"].place.pane.as_str(), both["b"].dead), (2, "%1", true));
         let ended = parse("%3|a|1|3||/s|a | title").unwrap();
         assert_eq!((ended.agent.as_str(), ended.dead, ended.exit, ended.pid, ended.title.as_str()), ("a", true, Some(3), None, "a | title"));
         assert_eq!(["de.mo", "日本 語", ":"].map(session_name), ["mflow-de_mo", "mflow-日本_語", "mflow-project"]);

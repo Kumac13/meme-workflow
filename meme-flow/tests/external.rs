@@ -9,7 +9,7 @@ use meme_flow::external::command::Start;
 use meme_flow::external::tmux::Place;
 use meme_flow::external::{Provider, Seen, Status};
 use meme_flow::store::external::{Act, Reserve};
-use meme_flow::store::{Claim, Event, Limits, NewMaster, NewSub, Op, Send, Sent, Store, Successor};
+use meme_flow::store::{Claim, Event, Limits, NewMaster, NewSub, Op, Send, Sent, Store, Successor, WaitState};
 use meme_flow::types::*;
 use serde_json::{Value, json};
 
@@ -76,6 +76,12 @@ fn code<T: std::fmt::Debug>(result: Result<T>) -> &'static str {
 
 const ALL: i64 = i64::MAX;
 
+/// 届いたものを出して、全部読んだことにする。
+fn read(store: &mut Store, claim: &Claim) -> Result<()> {
+    store.external_show(claim, 0)?;
+    store.external_read(claim, ALL)
+}
+
 #[test]
 fn a_conversation_belongs_to_one_parent() {
     let home = Home::new();
@@ -95,6 +101,17 @@ fn a_conversation_belongs_to_one_parent() {
     store.reserve_external(&Principal::Human, &reserve).unwrap();
     assert_eq!(store.reserve_external(&Principal::Human, &reserve).unwrap_err().code, "busy");
     assert_eq!(store.reserve_external(&Principal::Agent { id: second }, &reserve).unwrap_err().code, "forbidden");
+
+    // 新しい会話で始めるときも、その ID が分かるまで、前の ID を残す
+    store.release_external(&first, &start.run, false).unwrap();
+    let before = store.external(&first).unwrap();
+    let fresh = self::start(&project, &first, None);
+    store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &fresh, before: before.as_ref(), last: false }).unwrap();
+    assert_eq!(store.external(&first).unwrap().unwrap().conversation.as_deref(), Some("same"));
+    // 遅れて、引き受けを失った起動は、記録されない
+    let place = Place { socket: "/nowhere".into(), pane: "%9".into() };
+    assert_eq!(code(store.launched(&first, &start.run, &place, None, "")), "conflict");
+    store.launched(&first, &fresh.run, &place, None, "").unwrap();
 }
 
 /// 送る・答える・取り消すは、その依頼のためのものとして残り、同じキーでは1回だけ行う。
@@ -112,7 +129,7 @@ fn acts_for_its_own_requests() {
     let (asked, mine) = ask(&mut store, &me, "調べる");
     let unbound = act(&mut store, &claim,"0", &to_other("画面で頼まれた", None)).unwrap();
     assert_eq!(purpose(&store, &unbound), None);
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     let delivery = store.event(&asked).unwrap().delivery.unwrap();
     assert_eq!((delivery.presented_run.as_ref(), delivery.received_at.is_some(), delivery.handled_at), (Some(&claim.run), true, None));
     assert_eq!(store.request(&mine).unwrap().state, RequestState::Working);
@@ -126,13 +143,13 @@ fn acts_for_its_own_requests() {
 
     // 2つ以上あれば、どれのためかを決めない
     let (second_event, second) = ask(&mut store, &me, "もう1つ");
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     assert_eq!(code(act(&mut store, &claim,"2", &to_other("どれ", None))), "invalid_input");
     let for_second = act(&mut store, &claim,"2", &to_other("どれ", Some(&second))).unwrap();
     assert_eq!(purpose(&store, &for_second).as_ref(), Some(&second));
 
     // 頼んだものを待っている間は答えられない。取り消せるのは、自分が頼んだものだけ
-    let answer = Act::Reply { to_event: &asked, text: "済み" };
+    let answer = Act::Reply { to_event: &asked, done: true, text: "済み" };
     assert_eq!(code(act(&mut store, &claim,"3", &answer)), "conflict");
     assert_eq!(code(act(&mut store, &claim,"4", &Act::Cancel { request: &second, text: "やめる" })), "forbidden");
     let child = sent.event.request_id.clone().unwrap();
@@ -145,7 +162,7 @@ fn acts_for_its_own_requests() {
     let fix = Send { to: me.clone(), key: new_id(), text: "こちらを調べる".into(), corrects: Some(asked.clone()), tasks: vec![] };
     let fixed = store.send(&Principal::Human, Channel::Cli, &fix).unwrap().event.id;
     assert_eq!(code(act(&mut store, &claim,"3", &answer)), "conflict");
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     for duplicate in [false, true] {
         assert_eq!(act(&mut store, &claim,"3", &answer).unwrap().duplicate, duplicate);
     }
@@ -160,11 +177,11 @@ fn acts_for_its_own_requests() {
     store.take_in(&run).unwrap();
     let done = Op::Complete { request: for_second.event.request_id.clone().unwrap(), done: true, text: "答え".into() };
     store.act_with_key(&run, "k", &done).unwrap();
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     let back = store.events(&me, 0).unwrap().into_iter().rfind(|e| e.kind == EventKind::Reply && e.from_agent.as_ref() == Some(&other)).unwrap();
-    assert_eq!(code(act(&mut store, &claim,"5", &Act::Reply { to_event: &back.id, text: "了解" })), "invalid_input");
+    assert_eq!(code(act(&mut store, &claim,"5", &Act::Reply { to_event: &back.id, done: true, text: "了解" })), "invalid_input");
     assert_eq!(store.request(&second).unwrap().state, RequestState::Working);
-    act(&mut store, &claim,"6", &Act::Reply { to_event: &second_event, text: "済み" }).unwrap();
+    act(&mut store, &claim,"6", &Act::Reply { to_event: &second_event, done: true, text: "済み" }).unwrap();
     assert!(store.event(&back.id).unwrap().delivery.unwrap().handled_at.is_some());
 
     // 本人としては送れない。実行の権利を通さない入口も、エージェントを断る
@@ -184,10 +201,10 @@ fn old_launches_and_predecessors_cannot_write() {
     seen(&mut store, &from, Status::Ended);
     assert_eq!(code(act(&mut store, &old,"1", &send)), "stale");
     let new = launch(&mut store, &project, &from);
-    for refused in [store.external_read(&old, ALL), act(&mut store, &old,"1", &send).map(drop), store.external_claim(&from, &old.run).map(drop)] {
+    for refused in [read(&mut store, &old), act(&mut store, &old,"1", &send).map(drop), store.external_claim(&from, &old.run).map(drop)] {
         assert_eq!(code(refused), "stale");
     }
-    store.external_read(&new, ALL).unwrap();
+    read(&mut store, &new).unwrap();
     act(&mut store, &new,"1", &send).unwrap();
 
     // 質問を持つ native の親からも、依頼と一緒に引き取れる。取り下げは、引き取った親ができる
@@ -200,7 +217,7 @@ fn old_launches_and_predecessors_cannot_write() {
     store.transfer(&Principal::Human, &native, &to).unwrap();
     let now = store.external(&to).unwrap().unwrap().run.unwrap();
     let successor = store.external_claim(&to, &now).unwrap();
-    store.external_read(&successor, ALL).unwrap();
+    read(&mut store, &successor).unwrap();
     for duplicate in [false, true] {
         assert_eq!(act(&mut store, &successor,"w", &Act::Withdraw { question: &question }).unwrap().duplicate, duplicate);
     }
@@ -210,14 +227,54 @@ fn old_launches_and_predecessors_cannot_write() {
     store.transfer(&Principal::Human, &from, &to).unwrap();
     let refused = act(&mut store, &new,"2", &send).unwrap_err();
     assert!(refused.code == "stale" && refused.message.contains(&to), "{refused}");
-    assert_eq!(code(store.external_read(&new, ALL)), "stale");
+    assert_eq!(code(read(&mut store, &new)), "stale");
     seen(&mut store, &from, Status::Idle);
     assert_eq!(store.agent(&from).unwrap().state, AgentState::Stopped);
     assert_eq!(store.event(&event).unwrap().delivery.unwrap().presented_run, None);
-    store.external_read(&successor, ALL).unwrap();
+    read(&mut store, &successor).unwrap();
     let delivery = store.event(&event).unwrap().delivery.unwrap();
     assert_eq!((delivery.agent_id, delivery.original_agent, delivery.presented_run), (to, from, Some(now)));
     assert_eq!(store.request(&request).unwrap().state, RequestState::Working);
+}
+
+/// 引き継いだ訂正は、読んだ位置より前の番号でも見せる。受け取ったことになるのは見せたものだけで、大きな番号で ack しても変わらない。
+#[test]
+fn only_what_was_shown_is_received() {
+    let home = Home::new();
+    let (mut store, project) = (home.store(), project(&home));
+    let from = launch(&mut store, &project, &new_id());
+    let (asked, _) = ask(&mut store, &from.agent.id, "赤で書く");
+    read(&mut store, &from).unwrap();
+    let fix = Send { to: from.agent.id.clone(), key: new_id(), text: "やはり青で".into(), corrects: Some(asked.clone()), tasks: vec![] };
+    let fix = store.send(&Principal::Human, Channel::Cli, &fix).unwrap().event;
+
+    let to = launch(&mut store, &project, &new_id());
+    let me = to.agent.id.clone();
+    let (_, other) = ask(&mut store, &me, "別の件");
+    read(&mut store, &to).unwrap();
+    let position = store.ack(&Principal::Agent { id: me.clone() }, &me, ALL).unwrap();
+    assert!(position > fix.seq);
+    store.transfer(&Principal::Human, &from.agent.id, &me).unwrap();
+
+    // 見せる前に、番号だけを進めても、受け取ったことにはならない
+    let received = |store: &Store, id: &str| store.event(id).unwrap().delivery.unwrap().received_at.is_some();
+    store.external_read(&to, ALL).unwrap();
+    assert!(!received(&store, &fix.id));
+    let shown: Vec<String> = store.external_show(&to, position).unwrap().into_iter().map(|e| e.id).collect();
+    assert!(shown.starts_with(&[asked.clone(), fix.id.clone()]), "{shown:?}");
+    // 見せただけで、読んだと言われるまでは、答えにしない。その後に届いたものは、まだ見せていない
+    let reply = Act::Reply { to_event: &asked, done: true, text: "赤で書いた" };
+    assert_eq!(code(act(&mut store, &to, "1", &reply)), "conflict");
+    let (late, _) = ask(&mut store, &me, "後から");
+    store.external_read(&to, ALL).unwrap();
+    assert!(received(&store, &fix.id) && !received(&store, &late));
+    act(&mut store, &to, "1", &reply).unwrap();
+    assert_eq!(store.external_show(&to, ALL).unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>(), [late]);
+
+    // できなかったと答えれば、依頼は失敗として終わる
+    let event = store.request(&other).unwrap().event_id;
+    let failed = act(&mut store, &to, "2", &Act::Reply { to_event: &event, done: false, text: "権限が無い" }).unwrap();
+    assert_eq!((failed.event.kind, store.request(&other).unwrap().state), (EventKind::Failed, RequestState::Failed));
 }
 
 /// 管理プロセスが動かすエージェントと同じ決まり。読んでいない返事、深さの上限、止まった相手、キーの照合の順。
@@ -235,7 +292,7 @@ fn the_same_rules_apply_inside_a_product() {
     let run = store.claim("m").unwrap().unwrap();
     store.take_in(&run).unwrap();
     store.act_with_key(&run, "a", &Op::Request { to: me.clone(), request: None, text: "頼む".into(), corrects: None, tasks: vec![] }).unwrap();
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     let mine = store.requests(&me).unwrap().remove(0);
 
     // 深さの上限を超えたものは送られず、本人に1回だけ知らせる
@@ -251,16 +308,16 @@ fn the_same_rules_apply_inside_a_product() {
     // 読んでいない返事があれば、訂正でなくても、答えにしない。キーの照合は、ほかの判定より先
     let question = store.ask(&run, None, "s", "本人への質問").unwrap();
     store.reply(&Principal::Human, Channel::Cli, &notices[0].id, "n", "そのまま続ける").unwrap();
-    let answer = Act::Reply { to_event: &mine.event_id, text: "済み" };
+    let answer = Act::Reply { to_event: &mine.event_id, done: true, text: "済み" };
     assert_eq!(code(act(&mut store, &claim, "2", &answer)), "conflict");
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     act(&mut store, &claim, "2", &answer).unwrap();
     store.reply(&Principal::Human, Channel::Cli, &notices[0].id, "n2", "もう1つ").unwrap();
     assert!(act(&mut store, &claim, "2", &answer).unwrap().duplicate);
-    assert_eq!(code(act(&mut store, &claim, "2", &Act::Reply { to_event: &question.id, text: "x" })), "conflict");
+    assert_eq!(code(act(&mut store, &claim, "2", &Act::Reply { to_event: &question.id, done: true, text: "x" })), "conflict");
 
     // 止まっている相手には、保存だけしたと返す
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     store.stop(&Principal::Human, &third).unwrap();
     let (sent, text) = store.act_external(&claim, "3", &deeper).unwrap();
     assert_eq!(sent.applies, Some(Applies::WaitingResume));
@@ -268,11 +325,11 @@ fn the_same_rules_apply_inside_a_product() {
 
     // 別の依頼の訂正は、答えを妨げない。その依頼の訂正なら、読むまで答えにしない
     let ((one, _), (two, second)) = (ask(&mut store, &me, "一つ"), ask(&mut store, &me, "二つ"));
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     let fix = Send { to: me.clone(), key: new_id(), text: "青で".into(), corrects: Some(two.clone()), tasks: vec![] };
     store.send(&Principal::Human, Channel::Cli, &fix).unwrap();
-    act(&mut store, &claim, "4", &Act::Reply { to_event: &one, text: "一つの答え" }).unwrap();
-    assert_eq!(code(act(&mut store, &claim, "5", &Act::Reply { to_event: &two, text: "二つの答え" })), "conflict");
+    act(&mut store, &claim, "4", &Act::Reply { to_event: &one, done: true, text: "一つの答え" }).unwrap();
+    assert_eq!(code(act(&mut store, &claim, "5", &Act::Reply { to_event: &two, done: true, text: "二つの答え" })), "conflict");
 
     // 同じ相手へ何度も送れば、本人に1回だけ知らせる
     for (n, times) in [0, 1, 1].into_iter().enumerate() {
@@ -317,6 +374,16 @@ fn askers_are_told_when_a_product_ends() {
     store.receive(&run).unwrap();
     store.finish(&run, "").unwrap();
     assert_eq!(store.agent(&native).unwrap().state, AgentState::Idle);
+    // 前の3つは止まっているので、取り消して、発言を待っている製品の親だけを待つ
+    for other in store.agents().unwrap().into_iter().filter(|a| a.runner == "codex" && a.id != product) {
+        let left = store.requests(&other.id).unwrap().remove(0).id;
+        store.cancel(&Principal::Human, Channel::Cli, &left, &left, "やめる").unwrap();
+    }
+    assert_eq!(store.waits().unwrap()[0].state, WaitState::NextInput, "no one is working on it");
+    let run = store.claim("m").unwrap().unwrap();
+    store.take_in(&run).unwrap();
+    store.receive(&run).unwrap();
+    store.finish(&run, "").unwrap();
     seen(&mut store, &product, Status::Ended);
     assert_eq!(store.agent(&native).unwrap().state, AgentState::Runnable);
     launch(&mut store, &project, &product);
@@ -351,7 +418,7 @@ fn successors_read_what_was_done() {
     let product = record(&mut store, &project);
     store.transfer(&Principal::Human, &native, &product).unwrap();
     let claim = now(&store, &product);
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     let (event, left) = record_of(&store, &product);
     assert!(event.delivery.unwrap().received_at.is_some() && event.body.contains(&request));
     assert!(!event.body.contains("is not in this record"));
@@ -397,7 +464,7 @@ fn waiting_for_each_other_is_found() {
     let me = claim.agent.id.clone();
     let other = store.create_parent(&Principal::Human, &project, "m", &project.root, &[]).unwrap().id;
     let (_, mine) = ask(&mut store, &me, "調べる");
-    store.external_read(&claim, ALL).unwrap();
+    read(&mut store, &claim).unwrap();
     let sent = act(&mut store, &claim,"1", &Act::Send { to: &other, for_request: None, corrects: None, text: "先にそちら" }).unwrap();
     let run = store.claim("m").unwrap().unwrap();
     store.take_in(&run).unwrap();

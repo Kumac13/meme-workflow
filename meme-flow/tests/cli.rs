@@ -93,6 +93,26 @@ fn sending_is_traceable() {
     assert_eq!((bad.exit, bad.json()["error"]["message"].clone()), (2, json!("Could not read UTF-8 input")));
 }
 
+/// 親の中だと言われて確かめられなければ、プログラムとして書かずに失敗にする。読むことはできる。
+#[test]
+fn an_unconfirmed_parent_cannot_write() {
+    let (home, id) = with_parent();
+    let sent = data(&home, &["agent", "send", "--to", &id, "--request-id", "k", "--text", "t"], "")["event_id"].as_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let out = home.command(&[args, &["--json"]].concat()).env("MEME_FLOW_AGENT", &id).stdin(Stdio::null()).output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for args in [
+        &["agent", "send", "--to", &id, "--request-id", "k2", "--text", "t"][..], &["agent", "stop", &id], &["events", "ack", "--agent", &id, "--through", "1"],
+        &["agent", "reply", "--in-reply-to", &sent, "--request-id", "k3", "--failed", "--text", "t"],
+    ] {
+        let error = run(args)["error"].clone();
+        assert_eq!((&error["code"], &error["retryable"]), (&json!("unavailable"), &json!(true)), "{args:?}");
+    }
+    assert_eq!(run(&["events", "--agent", &id])["data"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(home.store().agent(&id).unwrap().state.as_str(), "runnable");
+}
+
 #[test]
 fn reading_and_waiting() {
     let (home, id) = with_parent();

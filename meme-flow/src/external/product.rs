@@ -1,15 +1,19 @@
 //! 製品が自分で書く記録から、会話の ID と状態を読む。形は製品の版で変わりうるので、読めなければ「分からない」にする。
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 
+use super::command::which;
+use super::process::{Processes, output};
 use super::{Provider, Status};
-use super::process::Processes;
 use crate::config::expand;
+use crate::types::{Error, Result};
 
 pub const CODEX_TITLE: &str = "tui.terminal_title=[\"thread-id\",\"run-state\",\"activity\"]";
 
@@ -26,37 +30,94 @@ impl Homes {
     }
 
     /// 続きから始められる会話か。一度も発言していないものは、製品の記録に無い。
-    pub fn has(&self, provider: Provider, id: &str) -> bool {
-        match provider {
-            // 場所の名前の付け方は製品が決めるので、全部のフォルダから探す。読めなければ、あるものとして続きを頼む
-            Provider::Claude => match fs::read_dir(self.claude.join("projects")) {
-                Ok(folders) => folders.flatten().any(|f| f.path().join(format!("{id}.jsonl")).is_file()),
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            },
-            Provider::Codex => self.threads(id).is_ok_and(|found| !found.is_empty()),
+    /// 読めなければ、無いとは決めずに失敗にする。無いとみなすと、黙って新しい会話になる。
+    pub fn has(&self, provider: Provider, id: &str) -> Result<bool> {
+        let found = match provider {
+            Provider::Claude => self.claude_has(id).map_err(|e| e.to_string()),
+            Provider::Codex => self.threads(id).map(|found| !found.is_empty()).map_err(|e| e.to_string()),
+        };
+        found.map_err(|why| {
+            let text = format!("Whether the {} conversation {id} can be continued could not be read ({why}). Nothing was started, and the conversation is kept. Try again, or use --new", provider.as_str());
+            Error { retryable: true, ..Error::unavailable(text) }
+        })
+    }
+
+    /// 場所の名前の付け方は製品が決めるので、全部のフォルダから探す。
+    fn claude_has(&self, id: &str) -> std::io::Result<bool> {
+        let folders = match fs::read_dir(self.claude.join("projects")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            folders => folders?,
+        };
+        for folder in folders {
+            let folder = folder?.path();
+            if folder.is_dir() && folder.join(format!("{id}.jsonl")).try_exists()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 動いている Claude Code が書く、いまの会話の記録。
+    fn claude_sessions(&self) -> std::io::Result<Vec<Value>> {
+        match fs::read_dir(self.claude.join("sessions")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+            files => Ok(files?.flatten().filter_map(|f| serde_json::from_str(&fs::read_to_string(f.path()).ok()?).ok()).collect()),
         }
     }
 
-    fn claude_sessions(&self) -> Option<impl Iterator<Item = Value>> {
-        let files = fs::read_dir(self.claude.join("sessions")).ok()?;
-        Some(files.flatten().filter_map(|f| serde_json::from_str::<Value>(&fs::read_to_string(f.path()).ok()?).ok()))
+    /// その会話を、いま開いているプロセス。meme-workflow の一覧や手で、続きを開いていることがある。調べられなければ失敗にする。
+    pub fn opened_by(&self, provider: Provider, processes: Option<&Processes>, id: &str) -> Result<Option<u32>> {
+        let found = match provider {
+            Provider::Claude => match (processes, self.claude_sessions()) {
+                (None, _) => Err("the running processes could not be read".to_string()),
+                (_, Err(e)) => Err(e.to_string()),
+                (Some(processes), Ok(sessions)) => {
+                    let mut pids = sessions.iter().filter(|s| s["sessionId"] == id).filter_map(|s| u32::try_from(s["pid"].as_u64()?).ok());
+                    Ok(pids.find(|p| processes.get(*p).is_some()))
+                }
+            },
+            Provider::Codex => self.codex_lock(id),
+        };
+        found.map_err(|why| {
+            let text = format!("Whether the {} conversation {id} is open somewhere else could not be checked ({why}), so nothing was started. Try again, or use --new", provider.as_str());
+            Error { retryable: true, ..Error::unavailable(text) }
+        })
     }
 
-    /// その Claude Code の会話を、いま開いているプロセス。meme-workflow の一覧や手で、続きを開いていることがある。
-    pub fn claude_open(&self, processes: &Processes, id: &str) -> Option<u32> {
-        let mut pids = self.claude_sessions()?.filter(|s| s["sessionId"] == id).filter_map(|s| u32::try_from(s["pid"].as_u64()?).ok());
-        pids.find(|p| processes.get(*p).is_some())
+    /// Codex は、開いている会話のロックのファイルを開いたままにする。共有のデーモンは、画面を閉じた後も開いているので数えない。
+    fn codex_lock(&self, id: &str) -> std::result::Result<Option<u32>, String> {
+        let lock = self.codex.join("thread-writer-locks").join(format!("{id}.lock"));
+        if !lock.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let mut lsof = Command::new(which("lsof").unwrap_or_else(|| "/usr/sbin/lsof".into()));
+        lsof.args(["-nP", "-w", "-t", "--"]).arg(&lock);
+        // 開いているものが無いときも、失敗と同じ値を返す。本当の失敗なら、理由だけが出る
+        let (_, out, error) = output(lsof).ok_or("lsof could not be run, or did not answer")?;
+        let mut pids = out.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).peekable();
+        if pids.peek().is_none() && !error.trim().is_empty() {
+            return Err(error.trim().to_string());
+        }
+        let daemon = fs::read_to_string(self.codex.join("app-server-daemon/daemon.pid")).ok();
+        let daemon = daemon.and_then(|text| serde_json::from_str::<Value>(&text).ok()?["pid"].as_u64());
+        Ok(pids.find(|p| Some(u64::from(*p)) != daemon))
     }
 
-    /// root のプロセスの中で動いている Claude Code の会話。
+    /// root のプロセスの中で動いている Claude Code の会話。状態の書き方を知らなければ、「分からない」にする。
     pub fn claude_in(&self, processes: &Processes, root: u32) -> Option<(String, Status)> {
-        let inside = self.claude_sessions()?.filter(|s| {
+        let inside = self.claude_sessions().ok()?.into_iter().filter(|s| {
             let pid = s["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
             // 中から起動した、画面の無い claude は、この会話ではない
             s["kind"].as_str().is_none_or(|k| k == "interactive") && pid.is_some_and(|p| processes.get(p).is_some() && processes.inside(p, root))
         });
         let last = inside.max_by_key(|s| s["updatedAt"].as_i64().unwrap_or(0))?;
-        let status = if last["status"] == "busy" { Status::Busy } else { Status::Idle };
+        let status = match last["status"].as_str() {
+            Some("busy") => Status::Busy,
+            // shell は、裏の Bash だけが残っているとき
+            Some("idle" | "shell") => Status::Idle,
+            Some("waiting") => Status::Approval,
+            _ => Status::Unknown,
+        };
         Some((last["sessionId"].as_str()?.to_string(), status))
     }
 
@@ -127,9 +188,34 @@ mod tests {
             assert_eq!(homes.codex_in(&title(state)), Some((Some(ID.into()), status)));
         }
         assert_eq!(homes.codex_in("my-host.local"), None);
-        assert!(!homes.has(Provider::Codex, ID));
-        Connection::open(temp.path().join("state_5.sqlite")).unwrap().execute_batch(&format!("CREATE TABLE threads(id TEXT); INSERT INTO threads VALUES('{ID}')")).unwrap();
-        assert!(homes.has(Provider::Codex, ID));
+        // 読めないことを、無いことにしない
+        let has = |id: &str| homes.has(Provider::Codex, id).map_err(|e| (e.code, e.retryable));
+        assert_eq!(has(ID), Err(("unavailable", true)));
+        let db = Connection::open(temp.path().join("state_5.sqlite")).unwrap();
+        assert_eq!(has(ID), Err(("unavailable", true)), "no such table");
+        db.execute_batch(&format!("CREATE TABLE threads(id TEXT); INSERT INTO threads VALUES('{ID}')")).unwrap();
+        assert_eq!((has(ID), has("none")), (Ok(true), Ok(false)));
+    }
+
+    /// 会話のロックを開いているプロセスがあれば、もう1つは開かない。開くのは、この試験が作ったファイルだけ。
+    #[test]
+    fn codex_conversations_open_elsewhere() {
+        let temp = tempfile::tempdir().unwrap();
+        let homes = Homes { claude: temp.path().into(), codex: temp.path().into() };
+        let opened = || homes.opened_by(Provider::Codex, None, ID).unwrap();
+        assert_eq!(opened(), None);
+        for folder in ["thread-writer-locks", "app-server-daemon"] {
+            fs::create_dir(temp.path().join(folder)).unwrap();
+        }
+        let lock = fs::File::create(temp.path().join(format!("thread-writer-locks/{ID}.lock"))).unwrap();
+        let me = std::process::id();
+        assert_eq!(opened(), Some(me));
+        // 共有のデーモンは、画面を閉じた後も開いている
+        fs::write(temp.path().join("app-server-daemon/daemon.pid"), json!({"pid": me}).to_string()).unwrap();
+        assert_eq!(opened(), None);
+        fs::remove_file(temp.path().join("app-server-daemon/daemon.pid")).unwrap();
+        drop(lock);
+        assert_eq!(opened(), None);
     }
 
     #[test]
@@ -139,16 +225,27 @@ mod tests {
         let (processes, me) = (Processes::read().unwrap(), std::process::id());
         assert_eq!(homes.claude_in(&processes, me), None);
         fs::create_dir_all(temp.path().join("sessions")).unwrap();
-        fs::write(temp.path().join("sessions/1.json"), json!({"pid": me, "sessionId": "s", "status": "busy", "updatedAt": 2}).to_string()).unwrap();
         // ほかのプロセスの会話は、数えない
         fs::write(temp.path().join("sessions/2.json"), json!({"pid": 1, "sessionId": "other", "updatedAt": 9}).to_string()).unwrap();
-        assert_eq!(homes.claude_in(&processes, me), Some(("s".into(), Status::Busy)));
+        // 知らない書き方と、項目が無いものは、発言を待っていることにしない
+        for (said, status) in [
+            (json!("idle"), Status::Idle), (json!("shell"), Status::Idle), (json!("waiting"), Status::Approval), (json!("new"), Status::Unknown), (json!(null), Status::Unknown),
+            (json!("busy"), Status::Busy),
+        ] {
+            fs::write(temp.path().join("sessions/1.json"), json!({"pid": me, "sessionId": "s", "status": said, "updatedAt": 2}).to_string()).unwrap();
+            assert_eq!(homes.claude_in(&processes, me), Some(("s".into(), status)), "{said}");
+        }
         // 終わったプロセスの記録が残っていても、開いているとは数えない
         fs::write(temp.path().join("sessions/3.json"), json!({"pid": u32::MAX, "sessionId": "over"}).to_string()).unwrap();
-        assert_eq!(["s", "over", "none"].map(|id| homes.claude_open(&processes, id)), [Some(me), None, None]);
-        assert!(!homes.has(Provider::Claude, "s"));
+        assert_eq!(["s", "over", "none"].map(|id| homes.opened_by(Provider::Claude, Some(&processes), id).unwrap()), [Some(me), None, None]);
+        assert_eq!(homes.opened_by(Provider::Claude, None, "s").unwrap_err().code, "unavailable", "the processes could not be read");
+        let has = || homes.has(Provider::Claude, "s").map_err(|e| e.code);
+        assert_eq!(has(), Ok(false));
+        fs::write(temp.path().join("projects"), "").unwrap();
+        assert_eq!(has(), Err("unavailable"), "not readable as a folder");
+        fs::remove_file(temp.path().join("projects")).unwrap();
         fs::create_dir_all(temp.path().join("projects/-x")).unwrap();
         fs::write(temp.path().join("projects/-x/s.jsonl"), "").unwrap();
-        assert!(homes.has(Provider::Claude, "s"));
+        assert_eq!(has(), Ok(true));
     }
 }

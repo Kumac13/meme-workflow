@@ -22,7 +22,7 @@ pub struct Caller {
     pub reason: String,
     /// 製品の中の親なら、いまの起動として書く権利
     pub claim: Option<Claim>,
-    /// 古い起動か、交代した後の親。読めるが、書けない
+    /// 古い起動か、交代した後の親か、親だと確かめられないもの。読めるが、書けない
     refused: Option<Error>,
 }
 
@@ -70,7 +70,12 @@ pub fn identify(paths: &Paths) -> Caller {
 /// 渡された起動の ID が古ければ、プロセスを確かめられなくても、古いと分かる。プログラムとして書かせることもしない。
 fn agent(paths: &Paths, id: String) -> Caller {
     let program = |reason: String, refused| Caller { refused, ..Caller::new(Principal::Program, reason) };
-    let unknown = || program(format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent"), None);
+    // プログラムとして書かせると、読んだことにならず、同じキーの送り直しが2件になる
+    let unknown = || {
+        let reason = format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent");
+        let refused = Error { retryable: true, ..Error::unavailable(format!("{reason}. Nothing was changed. Try again, without running it in the background")) };
+        program(reason, Some(refused))
+    };
     let Ok(store) = Store::open_to_read(paths) else { return unknown() };
     let Ok(Some(session)) = store.external(&id) else { return unknown() };
     let inside = Processes::read().is_some_and(|all| external::calling(&store, &id, &all, std::process::id()));

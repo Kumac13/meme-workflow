@@ -201,6 +201,9 @@ pub enum Agent {
         /// The same key with the same content is accepted only once
         #[arg(long, value_name = "KEY")]
         request_id: String,
+        /// For a parent in a product: answer that it could not be done. The request ends as failed
+        #[arg(long)]
+        failed: bool,
         #[command(flatten)]
         body: Body,
     },

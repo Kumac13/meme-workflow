@@ -113,7 +113,7 @@ pub fn agent(agent: &Agent, look: &Look) -> Result<Value> {
     Ok(value)
 }
 
-/// 依頼と、その状態。返事待ちなら、誰の何を待っているか(waiting_on)と、待ちの種類(wait)を付ける。
+/// 依頼と、その状態。返事待ちなら、誰の何を待っているか(waiting_on)と、待ちの種類(wait)と、いつから待っているか(wait_since)を付ける。
 fn requests(store: &Store, found: &Agent, look: &Look, list: &[Request]) -> Result<Vec<Value>> {
     let (questions, approvals, waits) = (store.open_questions(&found.id)?, store.open_approvals(&found.id)?, store.waits()?);
     let mut out = vec![];
@@ -132,7 +132,7 @@ fn requests(store: &Store, found: &Agent, look: &Look, list: &[Request]) -> Resu
             state if state.finished() => vec![],
             _ => look.waiting_for(found),
         };
-        out.push(with(request, json!({"waiting_for": waiting, "questions": asked, "waiting_on": on, "wait": wait.map(|w| w.state)}))?);
+        out.push(with(request, json!({"waiting_for": waiting, "questions": asked, "waiting_on": on, "wait": wait.map(|w| w.state), "wait_since": wait.map(|w| w.since)}))?);
     }
     Ok(out)
 }

@@ -1,0 +1,550 @@
+//! 担当(Sub)。外部の製品の CLI に1つの依頼を任せ、終わりを見届けて、結果を親に返す。
+//!
+//! 試行ごとに、見届けるプロセス(run::supervise)を切り離して動かす。管理プロセスが止まっていても、終わりまで動く。
+//! 製品の出力はファイルに直接書かせるので、見届けるプロセスが落ちても製品は動き続け、後から reconcile が結果を拾う。
+
+mod process;
+pub mod providers;
+pub mod run;
+#[cfg(test)]
+mod tests;
+mod text;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::config::{Config, Paths, Project, expand, normalize};
+use crate::store::Store;
+use crate::store::worker::{Dispatch, DispatchState, Ending, Reservation};
+use crate::types::*;
+use process::Seen;
+use providers::{Probe, Provider};
+
+pub const MODES: [&str; 4] = ["read-only", "inspect", "edit", "task"];
+/// 担当に渡す資格。report と ask は、この2つで試行を確かめる。
+pub const DISPATCH_ENV: &str = "MEME_FLOW_DISPATCH";
+pub const TOKEN_ENV: &str = "MEME_FLOW_TOKEN";
+/// 作業は fable や astra にさせない(親のためのモデル)。名前にこれを含むモデルの担当は起動しない。
+const PARENT_ONLY_MODELS: [&str; 2] = ["fable", "astra"];
+/// 1つの親が同時に動かせる担当の数。config.json の一番上の階層の worker.max_parallel で変えられる。
+const MAX_PARALLEL: i64 = 5;
+/// 見届けるプロセスが、起動してから試行を引き受けるまでに待つ秒数。
+const STARTING: i64 = 30;
+/// 呼んだ側の会話のもの。担当に渡すと、担当が親の会話の一部として動く。
+const NOT_INHERITED: [&str; 12] = [
+    DISPATCH_ENV,
+    TOKEN_ENV,
+    "MEME_WORKFLOW_DISPATCH",
+    "MEME_WORKFLOW_TOKEN",
+    "MEME_WORKFLOW_PARENT_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SSE_PORT",
+    "CODEX_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "TMUX_PANE",
+];
+
+/// 失敗したときに、親が次に何をすればよいか。
+pub fn hint(error: &str) -> Option<&'static str> {
+    Some(match error {
+        "authentication" => {
+            "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、config.json の worker.command_prefix に同じものを書く\
+             (例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、その CLI のログインが切れている。直した後、新しい request-id で worker start する。"
+        }
+        "limit" => "利用上限に達している。回復を待つか、許された別の model / provider で新しく worker start する。",
+        "resume_failed" => "前の会話を再開できない。worker result で前の結果を読み、要点を添えて新しく worker start する。",
+        "launch_failed" => {
+            "担当の CLI を起動できなかった。CLI の場所と、config.json の worker.command_prefix を確かめる。Task の担当なら、meme-gtd の MCP の登録も確かめる。"
+        }
+        "runner_lost" => "担当を見届けるプロセスが途中で消え、担当も結果を残さずに終わった。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
+        _ => return None,
+    })
+}
+
+/// 呼んだ主体と、その親の会話。
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub principal: Principal,
+    pub session: Option<String>,
+    /// 担当の中から呼ばれた
+    pub nested: bool,
+}
+
+impl Caller {
+    /// 環境変数と --parent-session から決める。meme-flow の親は、常に自分の ID になる。
+    pub fn from_env(principal: Principal, explicit: Option<&str>) -> Result<Caller> {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        Self::new(principal, explicit, &var)
+    }
+
+    fn new(principal: Principal, explicit: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<Caller> {
+        // Codex は、実行するコマンドに根元の会話といまの会話を渡す。違えば、製品のサブエージェントの中
+        let (codex, thread) = (var("CODEX_SESSION_ID"), var("CODEX_THREAD_ID"));
+        let nested = var(DISPATCH_ENV).is_some() || (codex.is_some() && thread.is_some() && codex != thread);
+        let explicit = explicit.filter(|s| !s.is_empty());
+        let valid = |s: &str| s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if let Principal::Agent { id } = &principal {
+            if explicit.is_some_and(|s| s != id) {
+                return Err(Error::forbidden("An agent can only act as itself"));
+            }
+            return Ok(Caller { session: Some(id.clone()), principal, nested });
+        }
+        if explicit.is_some_and(|s| !valid(s)) {
+            return Err(Error::new("invalid", "Invalid parent session ID"));
+        }
+        let found = explicit.map(String::from).or_else(|| var("CLAUDE_CODE_SESSION_ID")).or(codex).or(thread);
+        Ok(Caller { principal, session: found.filter(|s| valid(s)), nested })
+    }
+
+    fn owns(&self, d: &Dispatch) -> bool {
+        !self.nested && (self.principal == Principal::Human || self.session == d.parent_session)
+    }
+}
+
+/// worker start か worker send の入力。worker_id があれば send で、担当の場所・製品・モデル・mode を引き継ぐ。
+#[derive(Debug, Clone, Default)]
+pub struct Order {
+    pub worker_id: Option<String>,
+    pub context: String,
+    pub cwd: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub mode: String,
+    pub request_id: String,
+    pub prompt: String,
+    pub title: Option<String>,
+    pub task_next: Option<i64>,
+    pub task_report: Option<String>,
+}
+
+/// 担当の操作。CLI も、meme-flow の親のツールも、ここを使う。
+pub struct Workers {
+    paths: Paths,
+    probe: fn(&Provider) -> Probe,
+    /// 見届けるプロセスの起動の仕方。後ろに worker supervise ID が付く
+    program: Vec<OsString>,
+}
+
+impl Workers {
+    pub fn new(paths: &Paths) -> Result<Workers> {
+        Ok(Workers { paths: paths.clone(), probe: Provider::probe, program: vec![std::env::current_exe()?.into()] })
+    }
+
+    /// 新しい担当か、同じ担当への続きを始める。同じキー・同じ内容なら、前に始めた試行を返す。
+    pub fn start(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
+        let (d, new) = self.reserve(store, caller, order)?;
+        if new && self.launch(&d).is_err() {
+            let failed = Ending { error: Some("launch_failed".into()), ..ending(&d, &Default::default(), None) };
+            store.end_dispatch(&d.id, None, &failed)?;
+        }
+        if !store.dispatch(&d.id)?.state.active() {
+            store.receive_dispatch(&d.id, caller.session.as_deref())?; // 起動の失敗などは、この応答で伝わる
+        }
+        let mut out = public(&store.dispatch(&d.id)?);
+        // 途中の推論には割り込めない。依頼は、担当の次の入力になる
+        out.insert("applies".into(), json!(Applies::NextInput));
+        Ok(Value::Object(out))
+    }
+
+    fn reserve(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
+        let invalid = |message: &str| Error::new("invalid", message);
+        if caller.nested {
+            return Err(Error::forbidden("Nested workers are not supported"));
+        }
+        if order.request_id.trim().is_empty() {
+            return Err(invalid("Empty request ID"));
+        }
+        if order.prompt.trim().is_empty() {
+            return Err(invalid("Empty input"));
+        }
+        let worker = order.worker_id.as_deref().map(|id| store.worker(id)).transpose()?;
+        let (context, provider, model, mode, path) = match &worker {
+            Some(w) => (&w.context_id, Some(w.provider.as_str()), Some(w.model.as_str()), &w.mode, &w.cwd),
+            None => (&order.context, order.provider.as_deref(), order.model.as_deref(), &order.mode, &order.cwd),
+        };
+        let mut key = vec![json!(order.worker_id), json!(order.prompt), json!(provider), json!(model), json!(mode), json!(std::path::absolute(expand(path))?)];
+        key.extend(order.task_next.map(|n| json!(n)));
+        key.extend(order.task_report.as_ref().map(|r| json!(r)));
+        let digest = digest(Value::Array(key).to_string().as_bytes());
+        if let Some(previous) = store.same_request(context, &order.request_id, &digest)? {
+            return Ok((previous, false));
+        }
+
+        let context = store.context(context)?;
+        let (project, settings) = self.project(store, &context.project_id)?;
+        if order.task_next.is_some() && (mode != "edit" || order.task_next != context.task) {
+            return Err(Error::conflict("--task-next must match the edit context's Task"));
+        }
+        if order.task_report.is_some() && order.task_next.is_none() {
+            return Err(invalid("--task-report requires --task-next"));
+        }
+        if mode == "edit" && context.task.is_some() && order.task_report.is_none() {
+            return Err(invalid("Read the Task to verify next, then pass --task-next NUMBER --task-report ENTRY_ID"));
+        }
+        let (cwd, checkout) = check_directory(&project, path)?;
+        if mode == "edit" {
+            check_editable(&checkout)?;
+        }
+        let default = settings.provider.as_deref().unwrap_or("claude");
+        let name = provider.unwrap_or(default);
+        let found = providers::find(name).ok_or_else(|| invalid("Invalid provider or max_parallel"))?;
+        let model = model.filter(|m| !m.is_empty()).or(settings.model.as_deref().filter(|_| name == default)).unwrap_or(found.default_model);
+        if PARENT_ONLY_MODELS.iter().any(|word| model.to_lowercase().contains(word)) {
+            return Err(invalid("Workers do not run on fable or astra. Choose another model"));
+        }
+        if settings.max_parallel < 1 {
+            return Err(invalid("Invalid provider or max_parallel"));
+        }
+        if model.starts_with('-') {
+            return Err(invalid("Invalid model"));
+        }
+        let probe = (self.probe)(found);
+        if probe.path.is_none() {
+            return Err(Error::unavailable(format!("Install {name}")));
+        }
+        settings.command_prefix(name)?;
+        if !found.modes().contains(&mode.as_str()) {
+            return Err(Error::new("unsupported", format!("{name} does not support --mode {mode}. Choose from: {}", found.modes().join(", "))));
+        }
+        if mode == "task" && !found.has_task_server(&cwd) {
+            return Err(Error::unavailable(format!("Task workers need the meme-gtd MCP server registered in {name}")));
+        }
+        if !probe.modes.contains(&mode.as_str()) || (worker.is_some() && !probe.resume) {
+            return Err(Error::new("unsupported", "CLI does not advertise required execution or permission flags"));
+        }
+        self.reconcile(store)?;
+        store.reserve(&Reservation {
+            by: &caller.principal,
+            context: &context,
+            worker: order.worker_id.as_deref(),
+            provider: name,
+            model,
+            mode,
+            cwd: &cwd.to_string_lossy(),
+            checkout: &checkout.to_string_lossy(),
+            request_id: &order.request_id,
+            digest: &digest,
+            prompt: &order.prompt,
+            title: text::headline(order.title.as_deref(), &order.prompt).as_deref(),
+            parent_session: caller.session.as_deref(),
+            task_report: order.task_report.as_deref(),
+            limit: settings.max_parallel,
+        })
+    }
+
+    /// 見届けるプロセスを、呼んだ側から切り離して起動する。予約した側が、1回だけ呼ぶ。
+    fn launch(&self, d: &Dispatch) -> Result<()> {
+        let folder = self.folder(&d.id);
+        DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
+        let log = process::private(&folder.join("supervisor.log"))?;
+        let (program, args) = self.program.split_first().ok_or_else(|| Error::unavailable("No supervisor"))?;
+        let mut command = Command::new(program);
+        command.args(args).args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&self.paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&self.paths.config)?);
+        for name in NOT_INHERITED {
+        command.env_remove(name);
+    }
+        // SAFETY: fork の後に呼んでよい setsid だけを使う
+        unsafe {
+            command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut child = command.spawn()?;
+        thread::spawn(move || child.wait()); // 呼んだ側が長く動くとき、終わったプロセスを残さない
+        Ok(())
+    }
+
+    fn folder(&self, dispatch: &str) -> PathBuf {
+        folder(&self.paths, dispatch)
+    }
+
+    fn project(&self, store: &Store, project_id: &str) -> Result<(Project, Settings)> {
+        project(&self.paths, &store.project_root(project_id)?)
+    }
+
+    /// 話題の担当。担当ごとに、最後の試行と、それまでの試行を返す。
+    pub fn list(&self, store: &mut Store, context: &str) -> Result<Value> {
+        store.context(context)?;
+        self.reconcile(store)?;
+        let all = store.dispatches(context)?;
+        let last: HashMap<&str, &str> = all.iter().map(|d| (d.worker.id.as_str(), d.id.as_str())).collect();
+        let workers = all.iter().filter(|d| last[d.worker.id.as_str()] == d.id).map(|d| {
+            let mut out = public(d);
+            out.insert("id".into(), json!(d.worker.id));
+            out.insert("role".into(), json!("worker"));
+            let attempts = all.iter().filter(|a| a.worker.id == d.worker.id);
+            let attempts = attempts.map(|a| json!({"dispatch_id": a.id, "state": a.state.as_str(), "title": a.title, "created_at": a.created_at}));
+            out.insert("attempts".into(), attempts.collect());
+            Value::Object(out)
+        });
+        Ok(json!({"workers": workers.collect::<Vec<_>>()}))
+    }
+
+    /// 1つの試行の結果。古い試行も読める。頼んだ親が読めば、受領を記録する。
+    pub fn result(&self, store: &mut Store, caller: &Caller, dispatch: &str) -> Result<Value> {
+        store.dispatch(dispatch)?;
+        self.reconcile(store)?;
+        self.receive(store, caller, dispatch)?;
+        let d = store.dispatch(dispatch)?;
+        let mut out = public(&d);
+        out.insert("result".into(), json!(d.result));
+        out.insert("question".into(), json!(d.question));
+        out.insert("exit_code".into(), json!(d.exit_code));
+        out.insert("artifacts".into(), store.artifacts(dispatch)?);
+        out.insert("handled_at".into(), json!(store.end_handled_at(&d)?));
+        Ok(Value::Object(out))
+    }
+
+    fn receive(&self, store: &mut Store, caller: &Caller, dispatch: &str) -> Result<()> {
+        if caller.nested { Ok(()) } else { store.receive_dispatch(dispatch, caller.session.as_deref()) }
+    }
+
+    /// どれかが終わるまで待つ。events なら、親に届いたものがあるときも返る。
+    pub fn wait(&self, store: &mut Store, caller: &Caller, dispatches: &[String], timeout: f64, events: bool) -> Result<Value> {
+        let limit = Duration::try_from_secs_f64(timeout).map_err(|_| Error::new("invalid", "Expected finite non-negative timeout"))?;
+        let parent = match &caller.session {
+            Some(session) if events && !caller.nested && store.is_parent(session)? => Some(session.as_str()),
+            _ if events => return Err(Error::new("invalid", "--include-events needs a meme-flow parent as --parent-session")),
+            _ => None,
+        };
+        let mut ids: Vec<&String> = vec![];
+        for id in dispatches {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let started = Instant::now();
+        let mut checked: Option<Instant> = None;
+        loop {
+            let rows = ids.iter().map(|id| store.dispatch(id)).collect::<Result<Vec<_>>>()?;
+            let done = rows.iter().find(|d| !d.state.active());
+            let answer = |d: &Dispatch, timed_out: bool| {
+                let mut out = public(d);
+                out.insert("timed_out".into(), json!(timed_out));
+                // まだ受け取っていない担当。続けて待つ相手。同時に終わったものも含める
+                if rows.len() > 1 {
+                    let waiting = rows.iter().filter(|d| done.is_none_or(|done| done.id != d.id));
+                    out.insert("waiting".into(), waiting.map(|d| json!(d.id)).collect());
+                }
+                out
+            };
+            if let Some(done) = done {
+                self.receive(store, caller, &done.id)?;
+                return Ok(Value::Object(answer(&store.dispatch(&done.id)?, false)));
+            }
+            let Some(first) = rows.first() else { return Err(Error::invalid("Give at least one dispatch ID")) };
+            if let Some(parent) = parent {
+                let events = store.arrivals(parent)?;
+                if !events.is_empty() {
+                    let mut out = answer(first, false);
+                    out.insert("events".into(), json!(events));
+                    return Ok(Value::Object(out));
+                }
+            }
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok(Value::Object(answer(first, true)));
+            }
+            if checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
+                self.reconcile(store)?;
+                checked = Some(Instant::now());
+            }
+            thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    /// 止めるよう頼む。返るのは頼んだ時点の状態で、終わったことは ended_at に別に残る。
+    pub fn stop(&self, store: &mut Store, caller: &Caller, dispatch: &str) -> Result<Value> {
+        let d = store.dispatch(dispatch)?;
+        if !caller.owns(&d) {
+            return Err(Error::forbidden("Only the parent that started this attempt, or the user, can stop it"));
+        }
+        let watched = d.pid.is_none() || process::holder(&self.folder(&d.id).join("lock")) == Seen::Alive;
+        if d.state == DispatchState::Unknown || (matches!(d.state, DispatchState::Starting | DispatchState::Running) && !watched) {
+            return Err(Error::new("unknown", "Cannot verify the process that watches this attempt"));
+        }
+        Ok(Value::Object(public(&store.stop_dispatch(dispatch)?)))
+    }
+
+    /// 終わっていない試行を、実際のプロセスと突き合わせる。見届けるプロセスが落ちていれば、残された出力から終わりを記録する。
+    /// 起動し直すことは無い。管理プロセスが定期的に呼んでよい。
+    pub fn reconcile(&self, store: &mut Store) -> Result<()> {
+        for (d, age) in store.active_dispatches()? {
+            let folder = self.folder(&d.id);
+            let lost = |error: &str| Ending { error: Some(error.into()), ..ending(&d, &Default::default(), None) };
+            if d.pid.is_none() {
+                if age > STARTING {
+                    store.end_dispatch(&d.id, None, &lost("runner_lost"))?;
+                }
+                continue;
+            }
+            match process::holder(&folder.join("lock")) {
+                Seen::Alive => store.observe_dispatch(&d, true)?,
+                Seen::Unclear => store.observe_dispatch(&d, false)?,
+                Seen::Gone => match run::recover(&folder, &d) {
+                    Some((response, code)) => {
+                        // 読んでいる間に届いた報告も入れる
+                        let now = store.dispatch(&d.id)?;
+                        if store.end_dispatch(&d.id, d.pid, &ending(&now, &response, code))? {
+                            run::clean(&folder);
+                        }
+                    }
+                    // 製品はまだ動いている。終わるまで、場所の予約を残す
+                    None => store.observe_dispatch(&d, false)?,
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 担当からの報告か質問。dispatch と token は、担当の環境変数の値。
+pub fn say(store: &mut Store, dispatch: &str, token: &str, question: bool, body: &str) -> Result<Value> {
+    if body.trim().is_empty() {
+        return Err(Error::new("invalid", "Empty input"));
+    }
+    store.worker_says(dispatch, token, question, body)?;
+    Ok(json!({"dispatch_id": dispatch, "recorded": true}))
+}
+
+/// 担当に届いたものが、いつ入力になるか。動いている途中には入らず、次の worker send で入る。
+/// 止まった・失敗した・確かめられない担当は、親が続けると決めるまで入らない。
+pub fn applies(state: DispatchState, resumable: bool) -> Applies {
+    match state {
+        DispatchState::Starting | DispatchState::Running => Applies::NextInput,
+        DispatchState::Succeeded | DispatchState::WaitingInput if resumable => Applies::NextInput,
+        _ => Applies::WaitingResume,
+    }
+}
+
+/// 現行と同じ形。pane は使わないので、いつも null。終わりの7つは meme-flow で足したもの。
+fn public(d: &Dispatch) -> Map<String, Value> {
+    let out = json!({
+        "dispatch_id": d.id, "worker_id": d.worker.id, "context_id": d.worker.context_id, "provider": d.worker.provider,
+        "provider_id": d.worker.provider_id, "state": d.state.as_str(), "mode": d.worker.mode, "cwd": d.worker.cwd, "model": d.worker.model,
+        "history_seq": d.history_seq, "pane": null, "pid": d.pid, "error": d.error, "parent_session": d.parent_session, "title": d.title,
+        "created_at": d.created_at, "updated_at": d.updated_at, "parent_agent": d.parent_agent, "stop_requested_at": d.stop_requested_at,
+        "ended_at": d.ended_at, "received_at": d.received_at, "applies": applies(d.state, d.worker.provider_id.is_some()),
+    });
+    let Value::Object(mut out) = out else { return Map::new() };
+    if let Some(hint) = d.error.as_deref().and_then(hint) {
+        out.insert("hint".into(), json!(hint));
+    }
+    out
+}
+
+/// 製品が返したものと、途中の報告から、終わりの記録を作る。
+fn ending(d: &Dispatch, response: &providers::Response, code: Option<i64>) -> Ending {
+    let data = text::structured(d.report.as_deref().or(response.text.as_deref()));
+    let text = |key: &str| data[key].as_str().filter(|t| !t.trim().is_empty()).map(String::from);
+    let artifact = |a: &Value| {
+        let version = match &a["version"] {
+            Value::Null => String::new(),
+            Value::String(version) => version.clone(),
+            other => other.to_string(),
+        };
+        Some((a["ref"].as_str()?.to_string(), version))
+    };
+    Ending {
+        conversation: response.conversation.clone(),
+        result: text("result"),
+        question: text("question"),
+        artifacts: data["artifacts"].as_array().into_iter().flatten().filter_map(artifact).collect(),
+        error: response.error.clone(),
+        complete: response.complete,
+        code,
+    }
+}
+
+fn folder(paths: &Paths, dispatch: &str) -> PathBuf {
+    paths.state.join("dispatches").join(dispatch)
+}
+
+/// config.json の worker の設定。Project のものが、一番上の階層のものより優先する。
+struct Settings {
+    provider: Option<String>,
+    model: Option<String>,
+    max_parallel: i64,
+    prefixes: Value,
+}
+
+impl Settings {
+    /// 担当の CLI の前に付けるコマンド。シェルの関数を通らない担当に、認証などのラッパーを付けるための設定。
+    fn command_prefix(&self, name: &str) -> Result<Vec<String>> {
+        let bad = || Error::new("invalid", "worker.command_prefix must look like {\"claude\": [\"wrapper\", \"--\"]}");
+        let value = match &self.prefixes {
+            Value::Null => return Ok(vec![]),
+            Value::Object(all) => all.get(name).cloned().unwrap_or(json!([])),
+            _ => return Err(bad()),
+        };
+        let mut prefix: Vec<String> = serde_json::from_value(value).map_err(|_| bad())?;
+        if prefix.iter().any(String::is_empty) {
+            return Err(bad());
+        }
+        if let Some(first) = prefix.first_mut() {
+            let path = expand(first).to_string_lossy().into_owned();
+            if process::which(&path).is_none() {
+                return Err(Error::unavailable(format!("worker.command_prefix not found: {first}")));
+            }
+            *first = path;
+        }
+        Ok(prefix)
+    }
+}
+
+fn project(paths: &Paths, root: &str) -> Result<(Project, Settings)> {
+    let gone = || Error::not_found("Project is no longer configured");
+    let project = Config::load(paths).projects.into_iter().find(|p| p.root == Path::new(root)).ok_or_else(gone)?;
+    let raw: Value = serde_json::from_str(&fs::read_to_string(paths.config_file())?)?;
+    let entry = raw["projects"].as_array().into_iter().flatten().find(|e| e["root"].as_str().is_some_and(|r| normalize(r.trim()) == project.root));
+    let entry = entry.unwrap_or(&Value::Null);
+    let setting = |key: &str| if entry["worker"][key].is_null() { raw["worker"][key].clone() } else { entry["worker"][key].clone() };
+    let text = |v: Value| v.as_str().filter(|t| !t.is_empty()).map(String::from);
+    let settings = Settings {
+        provider: text(setting("provider")).or_else(|| text(entry["orchestrator"]["provider"].clone())),
+        model: text(setting("model")),
+        // 親ごとの上限なので、Project では変えられない
+        max_parallel: if raw["worker"]["max_parallel"].is_null() { MAX_PARALLEL } else { raw["worker"]["max_parallel"].as_i64().unwrap_or(0) },
+        prefixes: setting("command_prefix"),
+    };
+    Ok((project, settings))
+}
+
+/// 作業フォルダが Project の中にあるか。リンクを解決した場所と、その checkout を返す。
+fn check_directory(project: &Project, path: &str) -> Result<(PathBuf, PathBuf)> {
+    let cwd = normalize(path);
+    let scope: Vec<PathBuf> = project.scope().iter().map(|p| normalize(&p.to_string_lossy())).collect();
+    let base = scope.iter().find(|base| cwd.starts_with(base)).filter(|_| cwd.is_dir());
+    let base = base.ok_or_else(|| Error::new("invalid", "Working directory outside project or missing"))?;
+    let checkout = cwd.ancestors().find(|p| p.join(".git").exists()).unwrap_or(base).to_path_buf();
+    Ok((cwd, checkout))
+}
+
+/// ファイルを変える担当は、git の本体の checkout では動かさない。git 管理外のフォルダは対象にしない。
+fn check_editable(checkout: &Path) -> Result<()> {
+    if !checkout.join(".git").exists() || linked_worktree(checkout) {
+        return Ok(());
+    }
+    let shown = checkout.display();
+    let here = text::quote(&checkout.to_string_lossy());
+    Err(Error::new(
+        "invalid",
+        format!("Edit workers do not run in the main checkout ({shown}). Create a worktree and pass it to --cwd: git -C {here} worktree add -b NAME .claude/worktrees/NAME"),
+    ))
+}
+
+/// リンク worktree の .git は、本体の側の置き場を指すファイルで、その置き場に commondir がある。
+fn linked_worktree(checkout: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(checkout.join(".git")) else { return false };
+    text.split_once("gitdir:").is_some_and(|(_, folder)| checkout.join(folder.trim()).join("commondir").is_file())
+}

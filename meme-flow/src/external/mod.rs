@@ -2,11 +2,13 @@
 
 pub mod command;
 pub mod hook;
+mod inbox;
 pub mod locks;
 pub mod process;
 pub mod product;
 pub mod succeed;
 pub mod tmux;
+mod wake;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -158,7 +160,7 @@ pub fn observe(store: &Store) -> Result<HashMap<String, (External, Seen)>> {
 }
 
 /// 管理プロセスが動いている間、別のスレッドで、製品の親の状態を記録に写し続ける。tmux の返事が遅くても、ほかの処理は待たない。
-/// 開いている親が無ければ、tmux もプロセスも見ない。モデルも製品も動かさない。
+/// 開いている親が無ければ、tmux もプロセスも見ない。新着のある、待機中の Claude Code の親には、そのことを知らせる。
 pub fn keep(paths: Paths, stopping: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut store = None;
@@ -183,7 +185,11 @@ fn keep_once(paths: &Paths, kept: &mut Option<Store>) -> Result<()> {
         Some(store) => store,
         None => kept.insert(Store::open(paths)?),
     };
-    keep_up(store)
+    if watched(&store.externals()?) {
+        let seen = sync(store)?;
+        wake::round(paths, store, &seen)?;
+    }
+    Ok(())
 }
 
 /// 開いている製品の親の、いまの状態を記録に写す。

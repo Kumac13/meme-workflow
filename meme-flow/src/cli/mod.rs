@@ -400,7 +400,7 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
 
 /// 製品の CLI で動く親なら、その製品。担当の runner も製品の名前になりうる。
 pub(crate) fn product(agent: &Found) -> Option<Provider> {
-    Provider::parse(&agent.runner).filter(|_| agent.role == Role::Parent)
+    Provider::parse(&agent.runner).filter(|_| agent.role != Role::Sub)
 }
 
 /// 製品の CLI で開く。起動してすぐ終わったものは、開けたことにしない。

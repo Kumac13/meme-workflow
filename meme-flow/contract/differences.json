@@ -2,28 +2,28 @@
  "about": "meme-flow と現行(meme-workflow)の、意図した違いと理由。tests/contract.rs が、ここに無い違いと、もう無い違いを失敗にする",
  "commands": {
   "adopt": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "dropped": true,
+   "reason": "meme-flow には持たせないと、本人が決めた"
   },
   "context": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "dropped": true,
+   "reason": "meme-flow には持たせないと、本人が決めた"
   },
   "path": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "dropped": true,
+   "reason": "meme-flow には持たせないと、本人が決めた"
   },
   "note": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "dropped": true,
+   "reason": "meme-flow には持たせないと、本人が決めた"
   },
   "server": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "dropped": true,
+   "reason": "meme-flow には持たせないと、本人が決めた"
   },
   "simulator": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "dropped": true,
+   "reason": "meme-flow には持たせないと、本人が決めた"
   }
  },
  "arguments": {
@@ -35,7 +35,8 @@
   "agent reply": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent cancel": "meme-flow で増えたコマンド。依頼の取消",
   "agent withdraw": "meme-flow で増えたコマンド。製品の中の親が、自分の質問を取り下げる",
-  "session handoff --provider": "後継を製品の CLI で開く指定。現行は、呼んだ会話と同じ製品(端末からは Claude Code)に決まる。meme-flow には管理プロセスが動かす親もあるので、選べるようにした",
+  "session handoff --provider": "後継を開く製品を選べるようにした。省けば現行と同じく、呼んだ会話と同じ製品(端末からは Claude Code)",
+  "parent open --provider": "既定は現行と同じ claude。使い方に出さない native(管理プロセスが動かす親)も、書けば受け付ける",
   "agent approve": "meme-flow で増えたコマンド。本人だけができる、操作1つの承認",
   "manager start": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager status": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
@@ -43,11 +44,11 @@
   "manager run": "meme-flow で増えたコマンド。manager start が内部で使う。ヘルプには出さない",
   "master open": "meme-flow で増えたコマンド。親どうしの調整をする Master を開く",
   "events --agent": "話題(context)ではなく、エージェントごとに読む",
-  "events --context": "meme-flow に持たせるかを、本人がまだ決めていない",
+  "events --context": "話題(context)は持たせないと、本人が決めた",
   "events --timeout": "events wait の待つ秒数",
   "events action": "wait を足した。見るだけで、配送の条件ではない",
-  "parent open --context": "話題(context)を持たせるかを、本人がまだ決めていない",
-  "skills install": "meme-flow に持たせるかを、本人がまだ決めていない",
+  "parent open --context": "話題(context)は持たせないと、本人が決めた",
+  "skills install": "まだ無い。後で作る",
   "worker start --context": "担当は話題(context)を持たない。Project は --cwd から決まる",
   "worker start --for": "親の、どの依頼かイベントのための作業かを結ぶ。依頼を取り消すと、そのための担当も止まる",
   "worker start --task": "照合の要らない、関連する Task の番号",
@@ -66,14 +67,6 @@
   "project clear": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ"
  },
  "outputs": {
-  "cli-project 0: ": {
-   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
-   "now": {
-    "exit": 1,
-    "stdout": "",
-    "stderr": "meme-flow: The manager screen is not in this build yet\n"
-   }
-  },
   "cli-project 15: project list --json": {
    "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、毎回の入力に入れる指示のファイル skills がある",
    "now": {
@@ -114,24 +107,8 @@
     "stderr": ""
    }
   },
-  "cli-project 29: session handoff --title t --prompt p --request-id r --json": {
-   "reason": "製品の CLI も tmux も起動しないので、要るのは config.json のモデルの設定になる",
-   "now": {
-    "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
-  "cli-project 30: parent open --project demo --json": {
-   "reason": "--provider を省くと、製品の CLI ではなく管理プロセスが動かす親になり、config.json のモデルの設定が要る。--provider を付ければ現行と同じく製品を探す",
-   "now": {
-    "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
   "cli-context 11: events --context {context} --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は持たせないと、本人が決めた。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -139,7 +116,7 @@
    }
   },
   "cli-context 12: events --context 00000000-0000-4000-8000-00000000dead --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は持たせないと、本人が決めた。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -147,7 +124,7 @@
    }
   },
   "cli-context 13: events --context {context} --after -1 --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は持たせないと、本人が決めた。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -155,7 +132,7 @@
    }
   },
   "cli-context 14: events ack --context {context} --through 9 --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は持たせないと、本人が決めた。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -163,10 +140,26 @@
    }
   },
   "cli-context 15: events ack --context {context} --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は持たせないと、本人が決めた。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 20: worker start --context 00000000-0000-4000-8000-00000000dead --cwd <HOME>/demo --prompt p --request-id r --json": {
+   "reason": "担当は話題(context)を持たない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 21: worker start --json": {
+   "reason": "担当は話題(context)を持たないので、--context を求めない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"the following arguments are required: --request-id, --cwd\", \"retryable\": false}}\n",
     "stderr": ""
    }
   },
@@ -179,7 +172,7 @@
    }
   },
   "cli-other 19: skills install --agent both --dry-run --json": {
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない",
+   "reason": "まだ無い。後で作る",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument action: invalid choice: 'install' (choose from 'list', 'get')\", \"retryable\": false}}\n",
@@ -193,26 +186,10 @@
     "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"default_model\": \"\", \"models\": {}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
     "stderr": ""
    }
-  },
-  "cli-other 21: reload --json": {
-   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
-   "now": {
-    "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unsupported\", \"message\": \"The manager screen is not in this build yet\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
-  "cli-other 22: reload": {
-   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
-   "now": {
-    "exit": 1,
-    "stdout": "",
-    "stderr": "meme-flow: The manager screen is not in this build yet\n"
-   }
   }
  },
  "beyond_captures": [
-  "worker start と send は、製品の起動に至るので、試験では動かさない。採った2件(話題を指定したものと、引数の無いもの)は、引数の解釈で断られることだけを確かめる。どちらも終了値は 2",
+  "worker start と send、parent open、session handoff は、製品の起動に至るので、引数で断られる形だけを試験で動かす。採ったもののうち、製品か tmux が無いときの応答(cli-project 29 と 30)と、無い担当への send(cli-context 27)は比べていない",
   "project add / assign / clear と list は、--json も受け付ける。現行は使い方を出して 2 で終わる",
   "project add --help などは、標準出力にヘルプを出して 0 で終わる。現行は標準エラーに使い方を出して 2 で終わる(project --help は現行と同じ)",
   "知らないコマンドに --json を付けると、JSON のエラーを返す。現行は使い方だけを標準エラーに出す",
@@ -229,7 +206,7 @@
   "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。導入の仕方を、本人がまだ決めていない",
   "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く",
   "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
-  "session handoff は、製品の中の親から呼べば同じ製品で、端末からは管理プロセスが動かす親で始める。現行は、端末からは Claude Code で始める。製品を省いたときにどれで始めるかは、parent open と同じく、本人に判断してもらう。管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",
+  "session handoff --provider native で作る、管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",
   "session handoff --provider は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"
  ]
 }

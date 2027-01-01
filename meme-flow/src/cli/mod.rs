@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 pub use args::command;
 use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Session, Skills, USAGE};
-pub(crate) use caller::MARKS;
-use view::{Look, Sessions};
+pub(crate) use caller::{MARKS, tool};
+pub(crate) use view::{Look, Sessions};
 
 use crate::config::{self, Auth, Config, Paths};
 use crate::external::command::{launch, which};
@@ -30,7 +30,7 @@ use crate::external::{self, Open, Opened, Provider, Which};
 use crate::manager::{self, Status};
 use crate::model;
 use crate::store::external::Act;
-use crate::store::{Agent as Found, Claim, Send, Store};
+use crate::store::{Agent as Found, Claim, Send, Sent, Store};
 use crate::types::*;
 
 /// 新しい親ができること。作業場所は Project のフォルダに限られる(tools::check)。
@@ -114,7 +114,7 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Project(action) => project(paths, action),
         Command::Manager(action) => manage(paths, action),
         Command::Master(Master::Open) => control::open_master(paths, &caller::writer(paths)?.principal),
-        Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider, new, model.as_deref()),
+        Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider.0, new, model.as_deref()),
         Command::Agent(action) => agent(paths, action),
         Command::Events(action) => events(paths, &action),
         Command::Session(action) => session(paths, action),
@@ -145,6 +145,12 @@ fn status(paths: &Paths, store: &Store) -> Result<Status> {
 
 fn look(paths: &Paths, store: &Store) -> Result<Look> {
     seen(paths, store, external::observe(store)?)
+}
+
+/// 送ったものが、いつ読まれるか。すぐ読まれるなら空。
+pub(crate) fn sent_note(paths: &Paths, store: &Store, sent: &Sent) -> Result<String> {
+    let value = view::sent(store, sent, &look(paths, store)?)?;
+    Ok(value["note"].as_str().unwrap_or_default().to_string())
 }
 
 fn seen(paths: &Paths, store: &Store, sessions: Sessions) -> Result<Look> {
@@ -273,6 +279,17 @@ fn here(config: &Config) -> Result<&config::Project> {
 fn assign(paths: &Paths, id: &str, name: Option<&str>) -> Result<Out> {
     let config = Config::load(paths);
     warn(&config);
+    let (agent, needed) = show_under(paths, &config, || Ok(caller::writer(paths)?.principal), id, name)?;
+    let text = match (needed, name) {
+        (Some(name), _) => format!("Session {id} is now shown under \"{name}\"\n"),
+        (None, Some(name)) => format!("Session {id} is already under \"{name}\" by its directory; no override is needed\n"),
+        (None, None) => format!("Removed the project override of session {id}\n"),
+    };
+    Ok(Out::Text(text, json!({"id": id, "project": agent.project, "shown_under": needed})))
+}
+
+/// 一覧で name の下に出す。元の所属と同じなら、上書きは要らない。返すのは、そのエージェントと、書いた名前。
+pub(crate) fn show_under<'a>(paths: &Paths, config: &Config, by: impl FnOnce() -> Result<Principal>, id: &str, name: Option<&'a str>) -> Result<(Found, Option<&'a str>)> {
     if let Some(name) = name.filter(|n| config.project(n).is_err()) {
         return Err(Error::not_found(format!("unknown project \"{name}\" (not in {})", paths.config_file().display())));
     }
@@ -282,13 +299,8 @@ fn assign(paths: &Paths, id: &str, name: Option<&str>) -> Result<Out> {
         return Err(Error::invalid("Delegated work is shown under its parent. Assign the parent instead"));
     }
     let needed = name.filter(|n| *n != agent.project);
-    Store::open(paths)?.show_under(&caller::writer(paths)?.principal, id, needed)?;
-    let text = match (needed, name) {
-        (Some(name), _) => format!("Session {id} is now shown under \"{name}\"\n"),
-        (None, Some(name)) => format!("Session {id} is already under \"{name}\" by its directory; no override is needed\n"),
-        (None, None) => format!("Removed the project override of session {id}\n"),
-    };
-    Ok(Out::Text(text, json!({"id": id, "project": agent.project, "shown_under": needed})))
+    Store::open(paths)?.show_under(&by()?, id, needed)?;
+    Ok((agent, needed))
 }
 
 // ---------- 管理プロセス ----------
@@ -343,7 +355,7 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     let by = caller::writer(paths)?.principal;
     let mut store = Store::open(paths)?;
     if let Some(provider) = provider {
-        let ask = Open { project, provider, which: if new { Which::New } else { Which::Last }, model: asked };
+        let ask = Open { project, provider, which: if new { Which::New } else { Which::Last }, model: asked, cwd: None };
         let opened = open_session(paths, &mut store, &by, &ask)?;
         let look = look(paths, &store)?;
         let mut value = view::agent(&opened.agent, &look)?;
@@ -352,7 +364,6 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
         value["manager"] = look.manager.state.into();
         return Ok(Out::Data(value));
     }
-    // 製品で動く親は、製品を指定したときだけ選ぶ
     let last = if new { None } else { store.last_parent_on(&project.root, "native")? };
     let (agent, created) = match last {
         Some(last) => {
@@ -378,12 +389,12 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
 }
 
 /// 製品の CLI で動く親なら、その製品。担当の runner も製品の名前になりうる。
-fn product(agent: &Found) -> Option<Provider> {
+pub(crate) fn product(agent: &Found) -> Option<Provider> {
     Provider::parse(&agent.runner).filter(|_| agent.role == Role::Parent)
 }
 
 /// 製品の CLI で開く。起動してすぐ終わったものは、開けたことにしない。
-fn open_session(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open) -> Result<Opened> {
+pub(crate) fn open_session(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open) -> Result<Opened> {
     let opened = external::open(store, by, ask, &|start| launch(paths, ask.project, start))?;
     if opened.seen.status.open() || opened.seen.status == external::Status::Unknown {
         return Ok(opened);
@@ -391,6 +402,30 @@ fn open_session(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open) ->
     let exit = opened.seen.exit.map(|n| format!(" with status {n}")).unwrap_or_default();
     let output = opened.seen.place.map(|p| format!(". Its output is in tmux pane {} ({})", p.pane, p.socket)).unwrap_or_default();
     Err(Error::unavailable(format!("{} ended{exit} right after it started{output}. The parent is {}", ask.provider.as_str(), opened.agent.id)))
+}
+
+/// 止める。製品の CLI で動く親なら、その画面を閉じる。
+pub(crate) fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
+    match store.external(id)? {
+        Some(_) => external::stop(store, by, id),
+        None => store.stop(by, id).map(drop),
+    }
+}
+
+/// 終わったものか、止めたものを続ける。製品の CLI で動く親なら、同じ会話で開き直す。
+pub(crate) fn resume(paths: &Paths, store: &mut Store, by: &Principal, id: &str) -> Result<Option<Opened>> {
+    let found = store.agent(id)?;
+    let Some(provider) = product(&found) else {
+        store.resume(by, id)?;
+        return Ok(None);
+    };
+    let config = Config::load(paths);
+    let ask = Open { project: config.project(&found.project)?, provider, which: Which::Agent(id), model: None, cwd: None };
+    let opened = open_session(paths, store, by, &ask)?;
+    if !opened.launched {
+        return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", provider.as_str(), opened.seen.status.as_str())));
+    }
+    Ok(Some(opened))
 }
 
 fn agent(paths: &Paths, action: Agent) -> Result<Out> {
@@ -420,25 +455,12 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
         }
         Agent::Stop { id } => {
             let mut store = change(&id)?;
-            match store.external(&id)? {
-                Some(_) => external::stop(&mut store, &by()?, &id)?,
-                None => drop(store.stop(&by()?, &id)?),
-            }
+            stop(&mut store, &by()?, &id)?;
             Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look(paths, &store)?)?))
         }
         Agent::Resume { id } => {
             let mut store = change(&id)?;
-            let found = store.agent(&id)?;
-            if let Some(provider) = product(&found) {
-                let config = Config::load(paths);
-                let ask = Open { project: config.project(&found.project)?, provider, which: Which::Agent(&id), model: None };
-                let opened = open_session(paths, &mut store, &by()?, &ask)?;
-                if !opened.launched {
-                    return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", provider.as_str(), opened.seen.status.as_str())));
-                }
-            } else {
-                store.resume(&by()?, &id)?;
-            }
+            resume(paths, &mut store, &by()?, &id)?;
             Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look(paths, &store)?)?))
         }
         Agent::Send { to, request_id, corrects, for_request, body } => {

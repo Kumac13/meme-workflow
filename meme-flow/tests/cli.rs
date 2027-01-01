@@ -132,9 +132,10 @@ fn projects_and_parents() {
     data(&home, &["project", "clear", &id], "");
     assert_eq!(data(&home, &["session", "list", "--project", "other"], "")["sessions"], json!([]));
 
-    let opened = data(&home, &["parent", "open", "--project", "demo"], "");
+    let native = ["parent", "open", "--project", "demo", "--provider", "native"];
+    let opened = data(&home, &native, "");
     assert_eq!((&opened["id"], &opened["created"]), (&json!(id), &json!(false)));
-    assert_eq!(refused(&home, &["parent", "open", "--project", "demo", "--new"]), (1, "unavailable".into()));
+    assert_eq!(refused(&home, &[&native[..], &["--new"]].concat()), (1, "unavailable".into()));
 }
 
 /// 中のファイルとフォルダすべての、場所・中身・更新時刻。
@@ -192,7 +193,7 @@ fn meme_workflow_is_left_alone() {
     raw["models"] = json!({"main": {"kind": "anthropic", "model": "none", "auth": {"env": "NOT_SET"}}});
     fs::write(&config, raw.to_string()).unwrap();
 
-    let parent = run(&["parent", "open", "--project", "demo"]);
+    let parent = run(&["parent", "open", "--project", "demo", "--provider", "native"]);
     let id = parent["id"].as_str().unwrap();
     let sent = run(&["agent", "send", "--to", id, "--request-id", "k", "--text", "t"]);
     assert_eq!(sent["origin"], "program");

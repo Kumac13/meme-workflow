@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::args::{Body, Handoff};
+use super::args::{Body, Handoff, Runs};
 use super::{Out, PARENT_PERMISSIONS, here, look, open_session, product, read_body, view};
 use crate::config::{self, Config, Paths};
 use crate::external::command::available;
@@ -53,7 +53,7 @@ pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
     }
     let text = read_body(args.prompt.prompt_file.as_deref(), args.prompt.prompt)?;
     let asked = args.cwd.as_deref().map(config::normalize);
-    let digest = digest(json!([text, args.project, asked, args.model, args.provider]).to_string().as_bytes());
+    let digest = digest(json!([text, args.project, asked, args.model, args.provider.map(Runs::as_str)]).to_string().as_bytes());
 
     let before = Store::open_to_read(paths)?;
     let done = match before.handoff_of(&args.request_id, &digest)? {
@@ -61,7 +61,8 @@ pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
         None => {
             let config = Config::load(paths);
             let source_agent = source.as_deref().map(|id| before.agent(id)).transpose()?;
-            let provider = args.provider.or(source_agent.as_ref().and_then(product));
+            let same = || source_agent.as_ref().and_then(product).unwrap_or(Provider::Claude);
+            let provider = args.provider.map_or_else(|| Some(same()), |runs| runs.0);
             if let Some(provider) = provider {
                 available(provider)?;
             }
@@ -122,7 +123,7 @@ fn open_successor(paths: &Paths, by: &Principal, agent: &Agent, provider: Provid
     }
     let config = Config::load(paths);
     let opened = config.project(&agent.project).and_then(|project| {
-        open_session(paths, &mut store, by, &Open { project, provider, which: Which::Agent(&agent.id), model: None })
+        open_session(paths, &mut store, by, &Open { project, provider, which: Which::Agent(&agent.id), model: None, cwd: None })
     });
     opened.map(drop).map_err(|e| Error {
         code: "launch_failed",
@@ -184,7 +185,7 @@ mod tests {
         store.send(&Principal::Human, Channel::Cli, &Send { to: id.clone(), key: "k".into(), text: "残り".into(), ..Send::default() }).unwrap();
         for duplicate in [false, true] {
             let prompt = crate::cli::args::Prompt { prompt_file: None, prompt: Some("続き".into()) };
-            let args = Handoff { title: "t".into(), prompt, project: None, cwd: None, provider: None, model: None, request_id: "r".into() };
+            let args = Handoff { title: "t".into(), prompt, project: None, cwd: None, provider: Some(Runs(None)), model: None, request_id: "r".into() };
             let out = data(handoff(&paths, Principal::Agent { id: id.clone() }, args));
             assert_eq!((&out["source_session"], &out["duplicate"], &out["provider"]), (&json!(id), &json!(duplicate), &Value::Null));
             assert_eq!(out["unfinished"]["requests"][0]["body"], "残り");

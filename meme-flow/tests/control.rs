@@ -45,7 +45,7 @@ fn text(value: &Value) -> &str {
 }
 
 fn open(home: &Home) -> String {
-    text(&data(home, &["parent", "open", "--project", "demo", "--new"])["id"]).to_string()
+    text(&data(home, &["parent", "open", "--project", "demo", "--provider", "native", "--new"])["id"]).to_string()
 }
 
 fn wait(what: &str, ready: impl Fn() -> bool) {
@@ -74,7 +74,7 @@ fn master_opens_without_running() {
 fn handoff_from_a_terminal() {
     let home = home();
     fs::create_dir(home.path().join("demo/part")).unwrap();
-    let base = ["session", "handoff", "--title", "集計の直し", "--request-id", "r", "--prompt"];
+    let base = ["session", "handoff", "--provider", "native", "--title", "集計の直し", "--request-id", "r", "--prompt"];
     let first = data(&home, &[&base[..], &["直す"]].concat());
     assert_eq!((&first["project"], &first["title"], &first["state"]), (&json!("demo"), &json!("集計の直し"), &json!("runnable")));
     assert_eq!((&first["status"], &first["waiting_for"], &first["source_session"]), (&json!("stored"), &json!(["manager"]), &json!(null)));
@@ -84,14 +84,14 @@ fn handoff_from_a_terminal() {
     assert_eq!(data(&home, &["agent", "list"])["agents"].as_array().unwrap().len(), 1);
     assert_eq!(data(&home, &["agent", "show", text(&first["session_id"])])["requests"][0]["body"], "直す");
 
-    let more = ["session", "handoff", "--title", "t", "--prompt", "p", "--request-id", "r2", "--project"];
+    let more = ["session", "handoff", "--provider", "native", "--title", "t", "--prompt", "p", "--request-id", "r2", "--project"];
     let outside = home.path().join("other");
     assert_eq!(refused(&home, &[&more[..], &["demo", "--cwd", outside.to_str().unwrap()]].concat()), "invalid_input");
     assert_eq!(refused(&home, &[&more[..], &["demo", "--model", "absent"]].concat()), "unavailable");
     let inside = home.path().join("demo/part");
     assert_eq!(data(&home, &[&more[..], &["demo", "--cwd", inside.to_str().unwrap()]].concat())["cwd"], json!(inside));
     // いまの場所が別の Project なら、渡す先のメインのフォルダで始める
-    let other = data(&home, &["session", "handoff", "--title", "t", "--prompt", "p", "--request-id", "r3", "--project", "other"]);
+    let other = data(&home, &["session", "handoff", "--provider", "native", "--title", "t", "--prompt", "p", "--request-id", "r3", "--project", "other"]);
     assert_eq!(other["cwd"], json!(outside));
 }
 

@@ -79,9 +79,11 @@ fn outputs() {
             if args.first().is_some_and(|a| elsewhere.contains_key(a)) {
                 continue;
             }
-            // 担当を始めるコマンドは、製品の起動に至るので動かさない。採ったのは引数で断られる形だけなので、そこだけを見る
-            if matches!(args[..], ["worker", "start" | "send", ..]) {
-                assert!(case["exit"] != 0 && meme_flow::cli::command().try_get_matches_from([&["meme-flow"], &args[..]].concat()).is_err(), "{args:?}");
+            // --json は、解析の前に取り除かれる
+            let words = ["meme-flow"].into_iter().chain(args.iter().copied().filter(|a| *a != "--json"));
+            let accepted = meme_flow::cli::command().try_get_matches_from(words).is_ok();
+            // 担当を始めるものと親を開くものは、製品の起動に至るので、引数で断られるときだけ動かす
+            if accepted && matches!(args[..], ["worker", "start" | "send", ..] | ["parent", "open", ..] | ["session", "handoff", ..]) {
                 continue;
             }
             if session.is_empty() && args.contains(&SID) {
@@ -187,19 +189,19 @@ fn coverage_lists_every_command() {
             at = at.and_then(|c| if c.has_subcommands() { c.find_subcommand(word).cloned() } else { Some(c) });
         }
         match status {
-            "同じ" | "違う" | "未対応" => assert!(at.is_some(), "{name}"),
-            "要判断" => assert!(at.is_none(), "{name}"),
+            "同じ" | "違う" => assert!(at.is_some(), "{name}"),
+            "未対応" | "持たない" => assert!(at.is_none(), "{name}"),
             other => panic!("{name}: {other}"),
         }
     }
 }
 
-/// 持たせるかが決まっていないコマンドは、引数の誤りとして断る。できたようには見せない。
+/// 持たせないコマンドは、引数の誤りとして断る。できたようには見せない。
 #[test]
-fn undecided_commands_are_refused() {
+fn dropped_commands_are_refused() {
     let home = Home::new();
     for (name, entry) in reasons(&load("differences.json"), "commands") {
-        if entry["undecided"] == true {
+        if entry["dropped"] == true {
             let done = home.run(&[name, "--json"], "");
             assert_eq!((done.exit, done.json()["ok"].clone()), (2, json!(false)), "{name}");
         }

@@ -45,6 +45,11 @@ impl Processes {
     pub fn inside(&self, pid: u32, root: u32) -> bool {
         pid == root || self.ancestors(pid).iter().any(|(p, _)| *p == root)
     }
+
+    /// root と、その子孫。
+    pub fn within(&self, root: u32) -> Vec<(u32, &Process)> {
+        self.0.iter().filter(|(pid, _)| self.inside(**pid, root)).map(|(pid, p)| (*pid, p)).collect()
+    }
 }
 
 /// `pid ppid 曜日 月 日 時刻 年 コマンド`。
@@ -91,5 +96,6 @@ mod tests {
         let now = Processes::read().unwrap();
         let (parent, _) = now.ancestors(std::process::id())[0];
         assert!(now.inside(std::process::id(), parent) && !now.inside(parent, std::process::id()));
+        assert!(now.within(parent).iter().any(|(pid, _)| *pid == std::process::id()));
     }
 }

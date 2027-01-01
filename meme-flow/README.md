@@ -4,9 +4,10 @@
 
 同じリポジトリの meme-workflow(Python)とは別のもので、並べて使える。記録・設定・tmux・ロックは共有せず、互いの記録も読まない。
 
-まだ作っている途中で、次のものは入っていない。呼ぶと `unsupported` のエラーになり、何も変えない。
+まだ作っている途中で、次のことはできない。
 
-- 画面(引数なし、`ui`、`placeholder`、`reload`)
+- 新しい依頼や担当の結果が届いても、製品の画面で動く親は自分からは動かない。次に入力があったときに読む
+- 手順を製品に入れる `skills install`
 
 ## 導入
 
@@ -16,7 +17,7 @@
 
 - Rust 1.89 以上(`cargo --version` で確かめる)。SQLite は一緒にビルドするので、C のコンパイラが要る(macOS では Xcode の Command Line Tools)
 - macOS。ほかの OS では確かめていない
-- 製品の CLI で親を開くときだけ、tmux と、Claude Code か Codex
+- 画面と親には tmux、親と担当には Claude Code か Codex
 - 初めてのビルドは、依存を crates.io から取る
 
 ### 2. 入れる
@@ -30,34 +31,18 @@ meme-flow doctor
 
 `~/.cargo/bin/meme-flow` に入る(`CARGO_HOME` を替えていれば、その `bin`)。見つからなければ、そこを `PATH` に足す。別の場所に入れるには `--root フォルダ` を付ける(`フォルダ/bin/meme-flow` に入る)。入れずに試すなら `cargo build --release --locked --manifest-path meme-flow/Cargo.toml` で、`meme-flow/target/release/meme-flow` にできる。
 
-### 3. Project とモデルを設定する
+### 3. Project を登録する
 
 ```sh
 meme-flow project add ~/work/demo
 ```
 
-`~/.config/meme-flow/config.json` に Project が入る。同じファイルに、`default_model` と `models` を書き足す。
+`~/.config/meme-flow/config.json` に入る。モデルは、製品の中のものを製品の認証で使うので、ここでは設定しない。
 
-```json
-{
-  "version": 1,
-  "default_model": "main",
-  "models": {
-    "main": {"kind": "anthropic", "model": "MODEL_ID", "auth": {"env": "NAME_OF_VARIABLE"}}
-  },
-  "projects": [
-    {"name": "demo", "root": "~/work/demo", "subdirs": [], "description": "", "default_model": "", "skills": []}
-  ]
-}
-```
-
-- `auth` には、認証情報そのものではなく、どこから取るかを書く。`{"env": "名前"}` か、標準出力に出すコマンド `{"command": ["program", "arg"]}`。環境変数は、管理プロセスを起動したときのものを使うので、変えたら管理プロセスを起動し直す
-- `skills` は、毎回の入力に入れる指示のファイル。`root` からの相対パスで書ける。会話の途中で変えると、変わった部分が次の実行で会話の後ろに足される
 - `limits` は省ける。`{"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}` が既定で、`running` は同時に動かす親の数、`per_project` は Project ごとの数、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる。`exchanges` は1つの依頼のために同じ相手へ頼んだり聞いたり訂正したりする回数で、超えると本人に1回知らせるだけで、止めはしない
 - `project add` は `projects` に足すだけで、ほかの項目は変えない
-- 製品の CLI で開く親だけを使うなら、`default_model` と `models` は要らない
 
-書いたら `meme-flow doctor` の `models` と `warnings` で確かめる。認証情報が正しいかは、親に最初の依頼を送るまで分からない。
+手で書いたら `meme-flow doctor` の `warnings` で確かめる。
 
 置き場は次のとおり。
 
@@ -70,11 +55,10 @@ meme-flow project add ~/work/demo
 
 ```sh
 meme-flow manager start
-meme-flow parent open --project demo
-meme-flow agent list
+meme-flow
 ```
 
-`manager start` は、裏で動く管理プロセスを1つ始める。端末を閉じても動き続け、Mac を再起動すると止まる(自動では始まらない)。画面はこの版にまだ無い。状態は `agent list`、`agent show`、`events` で見る。
+`manager start` は、裏で動く管理プロセスを1つ始める。端末を閉じても動き続け、Mac を再起動すると止まる(自動では始まらない)。`meme-flow` だけで画面を開く(tmux の中で動かす)。コマンドなら `agent list`、`agent show`、`events` で見る。
 
 ## 更新
 
@@ -149,16 +133,14 @@ meme-flow agent show AGENT_ID
 
 使い方の一覧は `meme-flow --help`、それぞれの引数は `meme-flow agent send --help` のように見る。
 
-`parent open` で開いた親は管理プロセスが動かし、Project のフォルダの中を読み書きできる(権限は `read` と `write`)。
-
-### 製品の CLI で親を開く
+### 親を開く
 
 ```sh
-meme-flow parent open --project demo --provider claude
+meme-flow parent open --project demo
 meme-flow parent open --project demo --provider codex --model MODEL
 ```
 
-Claude Code か Codex を、tmux のセッション `mflow-PROJECT名` で開く。meme-workflow の tmux のセッションとは別。画面の場所は、応答の `session.place`(tmux のソケットとペイン)。
+Claude Code(`--provider` を省いたとき)か Codex を、tmux のセッション `mflow-PROJECT名` で開く。meme-workflow の tmux のセッションとは別。画面の場所は、応答の `session.place`(tmux のソケットとペイン)。
 
 - 開いたものがあれば、それを選ぶ。終わっていれば、同じ会話を続ける。別に開くときは `--new`
 - `--model` は製品のモデル名。省けば、前と同じか、製品の設定のまま
@@ -173,7 +155,7 @@ Claude Code か Codex を、tmux のセッション `mflow-PROJECT名` で開く
 
 1回の起動が1つの実行になる。中の親の操作は、その実行のものとして残る(`run_id`)。閉じた後か開き直した後の前の画面と、交代した前の親から書こうとすると `stale` で断り、何も変えない。
 
-決まりは、管理プロセスが動かす親と同じ。その依頼についての、読んでいない訂正・返事・結果・知らせがあれば、答えを `conflict` で断る。別の依頼についてのものは妨げない。連なりが `limits.depth` より深い依頼は `too_deep` で送らない。製品が終わるか止められたら、頼んで待っているエージェントに知らせる。中の親への応答には、操作の結果の文が `result` に入る。
+その依頼についての、読んでいない訂正・返事・結果・知らせがあれば、答えを `conflict` で断る。別の依頼についてのものは妨げない。連なりが `limits.depth` より深い依頼は `too_deep` で送らない。製品が終わるか止められたら、頼んで待っているエージェントに知らせる。中の親への応答には、操作の結果の文が `result` に入る。
 
 ### AI に渡す手順
 
@@ -183,11 +165,11 @@ meme-flow skills get orchestration --current-project
 meme-flow skills get orchestration --reference delegation
 ```
 
-`orchestration` は、作業を頼まれた親が担当に任せて進める手順。`--full` で参照文書も全部出す。`--current-project` は、登録した Project の外と担当の中では何も出さない。製品に入れる `skills install` は無い。
+`orchestration` は、作業を頼まれた親が担当に任せて進める手順。`--full` で参照文書も全部出す。`--current-project` は、登録した Project の外と担当の中では何も出さない。
 
-- `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。開いただけではモデルを動かさない
+- `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。いまの Master はモデルの API を直接使う作りなので、config.json に `models` が無ければ開けない
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
-  - `--provider claude` か `--provider codex` で、後継を製品の CLI で開く。製品の中の親から呼んだときは、省いても同じ製品になる。最初の発言として、届いた依頼を読むように渡す
+  - `--provider claude` か `--provider codex` で、後継を開く製品を選ぶ。省けば、製品の中の親からは同じ製品、端末からは Claude Code になる。最初の発言として、届いた依頼を読むように渡す
   - 開けなければ `launch_failed`。依頼と後継の親は残るので、同じコマンドを同じ KEY で動かすか、`agent resume ID` でやり直す
 - `agent send --for REQUEST_ID`: 製品の中の親が、自分のどの依頼のために頼むかを結ぶ。開いている依頼が1つなら省ける
 - `agent withdraw --question EVENT_ID --request-id KEY`: 製品の中の親が、自分の質問を取り下げる
@@ -215,6 +197,22 @@ meme-flow skills get orchestration --reference delegation
 - 中を使っているプロセスがある(`lsof` で調べる)
 - Project のフォルダ、`git worktree lock` したもの、中に別のリポジトリや submodule があるもの
 - `MEME_FLOW_STATE_DIR` と別のボリュームにあり、移す必要がある
+
+### 画面
+
+tmux の中で、引数を付けずに `meme-flow` を動かすと、専用のセッションに一覧(左)と会話(右)を開く。キーは meme-workflow と同じで、左の下に出る。できないときは、理由を出す。`meme-flow reload` は、開いている画面をいまの版で起動し直す。
+
+- `n`: 始める製品(Claude Code・Codex)を選んで、新しい親を開く。フォルダが2つ以上あれば、場所も選ぶ。Enter は Claude Code
+- `p`: 選んでいる親を開く。Project の行では、最後に開いた Claude Code の親を開く。無ければ作る
+- `f` / `R`: モデルを選んで、会話を分ける / 受け持ちを新しい会話に移す。Master は1つだけなので、分けられない
+  - `f` は製品の会話を写せないので、元の記録の場所を伝える依頼から始める
+  - `R` は、元が終わったのを確かめてから後継を開く。確かめられなければ交代しない。後継を開けなかったときは、受け持ちは後継に移っているので、後継の行で `r` を押す
+- `m`: 一覧で出す Project を変える。`project assign` と `project clear` と同じ
+- 右で Tab: 承認・質問への返信・訂正・取消を切り替える
+
+製品の親では、右に製品の画面がそのまま出る。画面から製品へは、キーも文も送らない。届いたものは、左の下段(`e`)で読める。Codex の会話が Codex Desktop で開いていれば、右ではなく Desktop で開く。右に出せるのは、画面と同じ tmux サーバーで開いたものだけ。管理プロセスが止まっている間は、画面が製品の親の状態を記録へ写す。
+
+`ui` と `placeholder` は画面の本体で、端末の中でだけ動く。AI の道具の中から呼んでも、meme-workflow と同じく区別しない。
 
 ### 出力
 
@@ -251,7 +249,7 @@ meme-flow skills get orchestration --reference delegation
 送った人は、コマンドの接続元から決まる。本文や引数で名乗っても変わらない。
 
 - **human(本人)**: 標準エラーが端末につながっていて、AI の道具から呼ばれていないとき
-- **agent(親)**: `parent open --provider` で開いた製品の中から動かしたとき。起動時に渡した ID(`MEME_FLOW_AGENT`)と、呼び出し元のプロセスが記録したペインの中にあることの両方で確かめる
+- **agent(親)**: meme-flow が開いた製品の中から動かしたとき。起動時に渡した ID(`MEME_FLOW_AGENT`)と、呼び出し元のプロセスが記録したペインの中にあることの両方で確かめる
 - **program**: それ以外。スクリプトと、meme-flow が開いていない Claude Code や Codex などから動かしたコマンドが入る。親と名乗っても確かめられなければ、ここに入る
 
 AI の道具かは、その道具が渡す環境変数と、呼び出し元のプロセスの名前で見分ける。確かめられなければ program として扱う。いまの判定は `meme-flow doctor` の `caller` に理由と一緒に出る。本人宛ての質問には、program からは答えられない。
@@ -262,9 +260,11 @@ AI の道具かは、その道具が渡す環境変数と、呼び出し元の�
 
 ## 現行との違い
 
-CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べている。意図した違いは、理由と一緒に [contract/differences.json](contract/differences.json) に書く。コマンドごとの対応(同じ・違う・未対応・要判断)は [contract/coverage.md](contract/coverage.md) にある。そこに無い違いと、もう無い違いがあれば、試験が失敗する。
+CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べている。意図した違いは、理由と一緒に [contract/differences.json](contract/differences.json) に書く。コマンドごとの対応(同じ・違う・未対応・持たない)は [contract/coverage.md](contract/coverage.md) にある。そこに無い違いと、もう無い違いがあれば、試験が失敗する。
 
-meme-flow に持たせるかが決まっていないもの: `adopt`、`context`、`path`、`note`、`server`、`simulator`、`skills install`、`events` と `parent open` の `--context`、meme-workflow の設定と記録の読み取り。
+meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note`、`path`)、`server`、`simulator`、`adopt`。まだ決めていないもの: meme-workflow の設定の読み取り。
+
+管理プロセスがモデルの API を直接呼んで動かす親(native)のコードが残っているが、API は使わないので、画面からもコマンドの既定でも作らない。取り除く範囲は後で決める。`parent open --provider native` は、記録と配送の試験のために残してある。
 
 ## 試験
 
@@ -272,6 +272,6 @@ meme-flow に持たせるかが決まっていないもの: `adopt`、`context`�
 cargo test --locked -- --test-threads=1
 ```
 
-一時の置き場で動かす。モデルと製品の CLI は呼ばない。製品の CLI の確認(`--help`)・起動と、それを見届けるプロセスに至るコマンド(`parent open --provider`、製品の親の `session handoff` と `agent resume`、`worker start` と `send`)は、代役も立てずに試験から外し、引数の組み立て・記録・状態の判定を別々に確かめる。起動は本物で確かめる。
+一時の置き場で動かす。モデルと製品の CLI は呼ばない。製品の CLI の確認(`--help`)・起動と、それを見届けるプロセスに至るコマンド(`parent open`、製品の親の `session handoff` と `agent resume`、`worker start` と `send`)は、代役も立てずに試験から外し、引数の組み立て・記録・状態の判定を別々に確かめる。起動は本物で確かめる。
 
 `src/external/tmux.rs` の試験は tmux が要る。専用のサーバーで `sleep` などを動かし、終わりに止める。`src/worker/tests/worktree.rs` の試験は、一時の置き場に git リポジトリを作る。

@@ -516,8 +516,8 @@ fn fork_takes_over_nothing() {
     assert_eq!(w.store.begin_approved(&run, &call, "/x", "v1", "中身", "中身").unwrap(), Begin::NotApproved);
     w.store.save_results(&run).unwrap();
     w.plan(&run, "write_file", json!({}));
-    let f = w.store.fork(&Principal::Human, &a).unwrap();
-    assert_eq!((f.state, f.forked_from.as_deref()), (AgentState::Idle, Some(a.as_str())));
+    let f = w.store.fork(&Principal::Human, &a, "other").unwrap();
+    assert_eq!((f.state, f.forked_from.as_deref(), f.model.as_str()), (AgentState::Idle, Some(a.as_str()), "other"));
     assert!(w.store.requests(&f.id).unwrap().is_empty() && w.store.events(&f.id, 0).unwrap().is_empty());
     assert!(w.store.open_questions(&f.id).unwrap().is_empty() && w.store.open_approvals(&f.id).unwrap().is_empty());
     let messages = w.store.conversation(&f.id).unwrap();

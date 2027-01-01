@@ -48,6 +48,34 @@ impl Homes {
         pids.find(|p| processes.get(*p).is_some())
     }
 
+    /// 会話の記録のファイル。引き継ぐ相手に場所だけを伝えるためのもので、ここでは開かない。
+    pub fn transcript(&self, provider: Provider, id: &str) -> Option<PathBuf> {
+        let path = match provider {
+            Provider::Claude => fs::read_dir(self.claude.join("projects")).ok()?.flatten().map(|f| f.path().join(format!("{id}.jsonl"))).find(|p| p.is_file())?,
+            Provider::Codex => {
+                let db = Connection::open_with_flags(self.codex.join("state_5.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+                PathBuf::from(db.query_row("SELECT rollout_path FROM threads WHERE id=?", [id], |r| r.get::<_, String>(0)).ok()?)
+            }
+        };
+        path.is_file().then_some(path)
+    }
+
+    /// 新しい会話で選べる Codex のモデル。製品が保存している一覧の、系統(sol など)ごとに一番上のもの。読めなければ空。
+    pub fn codex_models(&self) -> Vec<String> {
+        let text = fs::read_to_string(self.codex.join("models_cache.json")).unwrap_or_default();
+        let all: Value = serde_json::from_str(&text).unwrap_or_default();
+        let listed = all["models"].as_array().into_iter().flatten().filter(|m| m["visibility"] == "list");
+        let mut found: Vec<(i64, &str)> = listed.filter_map(|m| Some((m["priority"].as_i64()?, m["slug"].as_str()?))).collect();
+        found.sort_by_key(|(priority, _)| *priority);
+        let mut families = vec![];
+        found.retain(|(_, slug)| {
+            let new = !families.contains(&family(slug));
+            families.push(family(slug));
+            new
+        });
+        found.into_iter().take(8).map(|(_, slug)| slug.to_string()).collect()
+    }
+
     /// root のプロセスの中で動いている Claude Code の会話。
     pub fn claude_in(&self, processes: &Processes, root: u32) -> Option<(String, Status)> {
         let inside = self.claude_sessions()?.filter(|s| {
@@ -91,6 +119,12 @@ impl Homes {
     }
 }
 
+/// モデルの系統。gpt-6.2-sol なら sol。系統の名前が無ければ、そのまま。
+fn family(slug: &str) -> &str {
+    let named = slug.strip_prefix("gpt-").and_then(|rest| rest.split_once('-'));
+    named.and_then(|(_, rest)| rest.split('-').next()).filter(|n| !n.is_empty()).unwrap_or(slug)
+}
+
 fn read_title(title: &str) -> Option<(String, Status)> {
     let parts: Vec<&str> = title.split('|').map(str::trim).collect();
     let id = parts.iter().map(|p| p.trim_end_matches(['.', '…'])).find(|p| is_id_start(p))?;
@@ -130,6 +164,17 @@ mod tests {
         assert!(!homes.has(Provider::Codex, ID));
         Connection::open(temp.path().join("state_5.sqlite")).unwrap().execute_batch(&format!("CREATE TABLE threads(id TEXT); INSERT INTO threads VALUES('{ID}')")).unwrap();
         assert!(homes.has(Provider::Codex, ID));
+    }
+
+    #[test]
+    fn codex_models_are_one_per_family() {
+        let temp = tempfile::tempdir().unwrap();
+        let homes = Homes { claude: temp.path().into(), codex: temp.path().into() };
+        assert!(homes.codex_models().is_empty());
+        let model = |slug: &str, priority: i64, visibility: &str| json!({"slug": slug, "priority": priority, "visibility": visibility});
+        let all = json!({"models": [model("gpt-6.1-sol", 5, "list"), model("gpt-6.2-sol", 1, "list"), model("gpt-6.2-luna", 2, "list"), model("gpt-6.2-x", 0, "hide"), model("gpt-5.5", 9, "list")]});
+        fs::write(temp.path().join("models_cache.json"), all.to_string()).unwrap();
+        assert_eq!(homes.codex_models(), ["gpt-6.2-sol", "gpt-6.2-luna", "gpt-5.5"]);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use super::skills::GUIDES;
 use super::worker;
 use crate::external::Provider;
+use crate::store::NATIVE;
 
 /// 現行に合わせて、--help と、知らないコマンドのときに標準エラーへ出す。
 pub const USAGE: &str = "Usage:
@@ -24,7 +25,7 @@ pub const USAGE: &str = "Usage:
                               the process that runs agents; without it, messages are only stored
   meme-flow master open
   meme-flow parent open --project NAME [--provider claude|codex] [--new] [--model MODEL]
-                              --provider opens it in the CLI of that product, in tmux
+                              open it in Claude Code (the default) or Codex, in tmux
   meme-flow agent list | show ID | stop ID | resume ID
   meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
   meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT
@@ -147,22 +148,32 @@ pub enum Parent {
         /// Always make a new parent
         #[arg(long)]
         new: bool,
-        /// Open it in the CLI of this product, in tmux. Without it, the manager runs the parent
-        #[arg(long)]
-        provider: Option<Provider>,
-        /// Name in models of config.json. With --provider, a model name of that product
+        /// The product to open it in, in tmux
+        #[arg(long, default_value = "claude")]
+        provider: Runs,
+        /// A model name of that product (default: the one it used last, or its own default)
         #[arg(long)]
         model: Option<String>,
     },
 }
 
-impl ValueEnum for Provider {
+/// 新しい親を動かすもの。None は、管理プロセスが動かす親(native)。モデルの API を使うので、書いたときだけ作り、使い方には出さない。
+#[derive(Clone, Copy)]
+pub struct Runs(pub Option<Provider>);
+
+impl Runs {
+    pub fn as_str(self) -> &'static str {
+        self.0.map_or(NATIVE, Provider::as_str)
+    }
+}
+
+impl ValueEnum for Runs {
     fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Claude, Self::Codex]
+        &[Self(Some(Provider::Claude)), Self(Some(Provider::Codex)), Self(None)]
     }
 
     fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(self.as_str()))
+        Some(PossibleValue::new(self.as_str()).hide(self.0.is_none()))
     }
 }
 
@@ -298,13 +309,13 @@ pub struct Handoff {
     /// Default: the project of the current directory
     #[arg(long)]
     pub project: Option<String>,
-    /// Default: the current directory if it is in the project, else the main folder. Without a product, it must be in the project
+    /// Default: the current directory if it is in the project, else the main folder
     #[arg(long)]
     pub cwd: Option<String>,
-    /// Open the new parent in the CLI of this product. Default: the product this runs in, else the manager runs the parent
+    /// The product to open the new parent in. Default: the product this runs in, else claude
     #[arg(long)]
-    pub provider: Option<Provider>,
-    /// Name in models of config.json. In a product, a model name of that product
+    pub provider: Option<Runs>,
+    /// A model name of that product
     #[arg(long)]
     pub model: Option<String>,
     /// The same ID never starts a second session

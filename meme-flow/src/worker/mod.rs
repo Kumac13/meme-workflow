@@ -458,7 +458,7 @@ impl Workers {
         let log = process::private(&folder.join("supervisor.log"))?;
         let mut command = Command::new(&self.program);
         command.args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&self.paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&self.paths.config)?);
+        command.envs(self.paths.env()?);
         for name in not_inherited() {
             command.env_remove(name);
         }

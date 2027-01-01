@@ -21,6 +21,7 @@ mod flow;
 mod oversight;
 mod prefix;
 mod query;
+pub mod view;
 pub mod worker;
 pub mod worktree;
 

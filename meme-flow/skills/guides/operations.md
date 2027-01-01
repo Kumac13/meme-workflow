@@ -6,8 +6,7 @@
 
 - `meme-flow project current --json` の `reason` を確かめる。`parent` は、meme-flow が開いた製品の画面の中から呼んだとき。`parent_id` が自分の ID。`cwd` は、いまのフォルダから決めたもの。決まらない場合は `meme-flow project list --json` から候補を絞り、必要なら最初だけ人に確認する。
 - 親は `meme-flow parent open --project NAME` で開く。前に選んだ親があれば、それを続ける。別に作るときだけ `--new`。
-  - `--provider` を省くと、管理プロセスが動かす親になる。`--model` は config.json の models の名前
-  - `--provider claude` か `--provider codex` は、その製品の CLI を専用の tmux のセッションで開く。`--model` は製品のモデル名
+  - Claude Code を専用の tmux のセッションで開く。Codex なら `--provider codex`。`--model` は製品のモデル名
 - `meme-flow session list --project NAME --json` と `meme-flow agent show AGENT_ID --json` で、親と状態を見る。表示上の所属変更で Project のアクセス範囲は広がらない。
 
 親を開く・止める・続ける操作は、製品の中の親からはできない(`forbidden`)。ユーザの依頼で要るときは、ユーザに伝える。

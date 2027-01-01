@@ -17,14 +17,21 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
+const STATE_ENV: &str = "MEME_FLOW_STATE_DIR";
+const CONFIG_ENV: &str = "MEME_FLOW_CONFIG_DIR";
+
 impl Paths {
-    /// MEME_FLOW_STATE_DIR と MEME_FLOW_CONFIG_DIR があれば、それを使う。
+    /// 環境変数があれば、それを使う。
     pub fn from_env() -> Result<Self> {
         let place = |name: &str, default: &str| match env::var_os(name).filter(|v| !v.is_empty()) {
             Some(dir) => Ok(PathBuf::from(dir)),
             None => home().map(|h| h.join(default)).ok_or_else(|| Error::unavailable("HOME is not set")),
         };
-        Ok(Paths { state: place("MEME_FLOW_STATE_DIR", ".local/state/meme-flow")?, config: place("MEME_FLOW_CONFIG_DIR", ".config/meme-flow")? })
+        Ok(Paths { state: place(STATE_ENV, ".local/state/meme-flow")?, config: place(CONFIG_ENV, ".config/meme-flow")? })
+    }
+    /// ほかのプロセスに、同じ置き場を使わせる環境変数。
+    pub fn env(&self) -> std::io::Result<[(&'static str, PathBuf); 2]> {
+        Ok([(STATE_ENV, std::path::absolute(&self.state)?), (CONFIG_ENV, std::path::absolute(&self.config)?)])
     }
     pub fn db(&self) -> PathBuf {
         self.state.join("flow.db")

@@ -64,13 +64,9 @@ pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<Str
 
 /// 製品に渡す環境変数。シェルの関数を通すので env -u は使えない。消す代わりに空にする(どちらのコマンドも、空は無いものとして扱う)。
 fn environment(paths: &Paths, start: &Start) -> Result<Vec<(&'static str, String)>> {
-    let own = [
-        (AGENT_ENV, start.agent.clone()),
-        (RUN_ENV, start.run.clone()),
-        ("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?.to_string_lossy().into_owned()),
-        ("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?.to_string_lossy().into_owned()),
-    ];
-    Ok(OTHERS.map(|name| (name, String::new())).into_iter().chain(own).collect())
+    let own = [(AGENT_ENV, start.agent.clone()), (RUN_ENV, start.run.clone())];
+    let places = paths.env()?.map(|(name, dir)| (name, dir.to_string_lossy().into_owned()));
+    Ok(OTHERS.map(|name| (name, String::new())).into_iter().chain(own).chain(places).collect())
 }
 
 fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {

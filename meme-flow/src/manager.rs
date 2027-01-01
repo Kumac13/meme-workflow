@@ -80,7 +80,7 @@ pub fn start(paths: &Paths, store: &Store) -> Result<(Status, bool)> {
     let log = OpenOptions::new().create(true).append(true).open(paths.log())?;
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["manager", "run"]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?);
+    command.envs(paths.env()?);
     // SAFETY: fork の後に呼んでよい setsid だけを使う。端末を閉じても止まらないようにする
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });

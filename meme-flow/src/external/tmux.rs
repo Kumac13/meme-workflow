@@ -13,9 +13,12 @@ use crate::types::{Error, Result};
 
 /// 別の tmux サーバー(tmux -L の名前)で動かすときに使う。
 pub const SOCKET_ENV: &str = "MEME_FLOW_TMUX_SOCKET";
-/// ペインに付ける、エージェントの ID。
-const MARK: &str = "@mflow_agent";
-const FORMAT: &str = "#{pane_id}|#{@mflow_agent}|#{pane_dead}|#{pane_dead_status}|#{pane_pid}|#{socket_path}|#{pane_title}";
+/// ペインに付ける、エージェントの ID。画面(src/tui)も、これで製品のペインを見つける。
+pub const MARK: &str = "@mflow_agent";
+
+fn format() -> String {
+    format!("#{{pane_id}}|#{{{MARK}}}|#{{pane_dead}}|#{{pane_dead_status}}|#{{pane_pid}}|#{{socket_path}}|#{{pane_title}}")
+}
 
 /// 画面に出すペインの場所。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -76,7 +79,7 @@ impl Tmux {
 
     /// 自分が印を付けたペイン。エージェントの ID で引く。見られなければ Err。
     pub fn panes(&self) -> Result<HashMap<String, Pane>> {
-        match self.run(&["list-panes", "-a", "-F", FORMAT]) {
+        match self.run(&["list-panes", "-a", "-F", &format()]) {
             Ok(out) => Ok(out.lines().filter_map(parse).filter(|p| !p.agent.is_empty()).map(|p| (p.agent.clone(), p)).collect()),
             Err(Failure::NoServer) => Ok(HashMap::new()),
             Err(Failure::Other(why)) => Err(Error::unavailable(format!("Could not read tmux panes: {why}"))),
@@ -99,7 +102,7 @@ impl Tmux {
         let start = ["set-option", "-p", "-t", &pane, MARK, agent, ";", "set-option", "-p", "-t", &pane, "remain-on-exit", "on", ";"];
         let start = [&start[..], &["respawn-pane", "-k", "-t", &pane, "-c", &cwd]].concat();
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let opened = self.run(&[&start[..], &argv].concat()).and_then(|_| self.run(&["list-panes", "-a", "-F", FORMAT]));
+        let opened = self.run(&[&start[..], &argv].concat()).and_then(|_| self.run(&["list-panes", "-a", "-F", &format()]));
         match opened {
             Ok(out) => out.lines().filter_map(parse).find(|p| p.place.pane == pane).ok_or_else(|| Error::unavailable("The new tmux pane disappeared")),
             Err(e) => {

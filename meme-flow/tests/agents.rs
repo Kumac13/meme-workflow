@@ -363,8 +363,7 @@ fn what_was_sent_stays_the_same() {
     assert!(first.system.contains("色は青") && !last(&first).contains("instructions have changed"));
 
     // 別のモデルの分岐
-    let f = w.store.fork(&Principal::Human, &a).unwrap().id;
-    db.execute("UPDATE agents SET model='another' WHERE id=?", [&f]).unwrap();
+    let f = w.store.fork(&Principal::Human, &a, "another").unwrap().id;
     fs::write(&skill, "色は赤").unwrap();
     let forked = next(&mut w, &f);
     assert_eq!((&forked.system, &forked.tools), (&first.system, &first.tools));

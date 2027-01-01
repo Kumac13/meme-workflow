@@ -101,7 +101,7 @@ fn decide(terminal: bool, mark: Option<&str>, ancestors: impl FnOnce() -> Option
 }
 
 /// コマンド行が AI の道具なら、その名前。スクリプトとして動くものは、2つ目の語で見分ける。
-fn tool(command: &str) -> Option<&'static str> {
+pub fn tool(command: &str) -> Option<&'static str> {
     let name = |word: &str| word.rsplit('/').next().unwrap_or_default().trim_start_matches('-').to_string();
     let mut words = command.split_whitespace();
     let first = words.next()?;

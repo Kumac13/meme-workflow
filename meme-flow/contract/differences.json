@@ -185,7 +185,7 @@
    "now": {
     "exit": 1,
     "stdout": "",
-    "stderr": "meme-flow: Run this in a terminal\n"
+    "stderr": "meme-flow: There is no terminal here to show the screen in. Open a terminal, then run: meme-flow\n"
    }
   },
   "cli-other 21: reload --json": {

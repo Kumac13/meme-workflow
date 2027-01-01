@@ -65,11 +65,14 @@ const VIEW: &str = "tui";
 /// 管理プロセスが止まっていれば、起動する。起動できなくても画面は開き、閉じた後の端末に理由を出す。
 pub fn open(paths: &Paths) -> Result<()> {
     let tmux = Tmux::here();
-    if tmux.outside() {
-        terminal_only()?;
+    if tmux.outside() && terminal_only().is_err() {
+        return Err(Error::forbidden("There is no terminal here to show the screen in. Open a terminal, then run: meme-flow"));
     }
     if which("tmux").is_none() {
         return Err(Error::unavailable("tmux is not installed. Install it (brew install tmux), then run meme-flow again"));
+    }
+    if !tmux.outside() && !tmux.shown() {
+        return Err(Error::unavailable("No terminal is showing the tmux this was run from, so there is no screen to switch. Open a terminal, then run: meme-flow"));
     }
     // 記録を開けなければ、画面を作る前に、この端末に理由を出す
     let store = Store::open(paths).map_err(|e| Error { message: format!("Could not open {}: {}. Repair or move the file, then run meme-flow again", paths.db().display(), e.message), ..e })?;

@@ -6,7 +6,7 @@
 //! キーは、このセッションだけが使う表(TABLE)に割り当てる。root と prefix の表は、利用者とほかのプログラムのものなので変えない。
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -226,13 +226,27 @@ pub fn list_width(window: usize) -> usize {
     (window / 4).clamp(44, 72)
 }
 
+/// tmux の外から打たれたか。under は、自分がそのサーバーから始まったか(読めなければ None)。
+///
+/// TMUX があっても、そのサーバーから始まっていない端末は、外とみなす。tmux の中から開いたエディタなどの端末は、
+/// TMUX だけを引き継いでいて、画面を切り替えても本人には見えない。
+/// 端末を持たないとき(Claude Code の ! など)は、親が先に終わっていてサーバーまでたどれないことがある。
+/// 映す先は TMUX の示す端末しか無いので、TMUX だけで決める。
+fn is_outside(given: &str, terminal: bool, under: impl FnOnce(u32) -> Option<bool>) -> bool {
+    given.is_empty() || (terminal && given.split(',').nth(1).and_then(|pid| pid.parse().ok()).and_then(under) == Some(false))
+}
+
 impl Tmux {
-    /// いまの端末から見た tmux。TMUX があっても、そのサーバーから始まった端末でなければ、外とみなす。
-    /// tmux の中から開いたエディタなどの端末は、TMUX だけを引き継いでいて、画面を切り替えても本人には見えない。
+    /// いまの端末から見た tmux。
     pub fn here() -> Tmux {
-        let Some(given) = std::env::var("TMUX").ok().filter(|t| !t.is_empty()) else { return Tmux { outside: true } };
-        let server = given.split(',').nth(1).and_then(|pid| pid.parse().ok());
-        Tmux { outside: server.zip(Processes::read()).is_some_and(|(server, all)| !all.inside(std::process::id(), server)) }
+        let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+        let under = |server| Processes::read().map(|all| all.inside(std::process::id(), server));
+        Tmux { outside: is_outside(&std::env::var("TMUX").unwrap_or_default(), terminal, under) }
+    }
+
+    /// tmux の中から打たれたとき、その tmux を映している端末があるか。無ければ、切り替える画面が無い。
+    pub fn shown(&self) -> bool {
+        self.run(&["list-clients", "-F", "#{client_name}"]).is_some_and(|clients| !clients.trim().is_empty())
     }
 
     pub fn outside(&self) -> bool {
@@ -627,7 +641,7 @@ impl Tmux {
             let done = self.command().stdin(Stdio::inherit()).args(["attach-session", "-t", &format!("={SESSION}")]).status();
             return if done.is_ok_and(|s| s.success()) { Ok(()) } else { Err(unavailable("The screen was closed by tmux. Run meme-flow again to open it")) };
         }
-        self.run(&["switch-client", "-t", &format!("={SESSION}")]).map(drop).ok_or_else(|| unavailable("Could not switch to the meme-flow session"))
+        self.run(&["switch-client", "-t", &format!("={SESSION}")]).map(drop).ok_or_else(|| unavailable("Could not switch this tmux to the meme-flow session. Open a terminal, then run: meme-flow"))
     }
 
     /// このセッションのキー。利用者の root の割り当て(マウスなど)を写し、その上に画面のキーを重ねる。
@@ -751,6 +765,24 @@ pub fn changed_files(top: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_terminal_only_the_given_tmux_decides() {
+        let given = "/tmp/tmux-501/default,1211,0";
+        let cases = [
+            ("", true, None, true),
+            ("", false, None, true),
+            (given, true, Some(true), false),
+            // エディタの端末が、TMUX だけを引き継いでいる
+            (given, true, Some(false), true),
+            (given, true, None, false),
+            // Claude Code の ! などで、親が先に終わっている
+            (given, false, Some(false), false),
+        ];
+        for (given, terminal, under, expected) in cases {
+            assert_eq!(is_outside(given, terminal, |server| under.filter(|_| server == 1211)), expected, "{given} {terminal} {under:?}");
+        }
+    }
 
     #[test]
     fn a_layout_is_read_from_where_the_panes_are() {

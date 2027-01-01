@@ -604,6 +604,10 @@ pub(super) fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects:
     let id = insert(db, &Draft { to: Some(to), about: &agent, kind, request: Some(&request), corrects, ..draft }, now)?;
     if fresh {
         new_request(db, &request, &agent, &id, previous.as_deref(), mine, now)?;
+    } else if corrects.is_some() {
+        // 訂正前の依頼を前提とした承認は、まだ使っていないものも、答えを待っているものも取り消す。
+        revoke_approvals(db, &request)?;
+        release(db, &request, now)?;
     }
     for task in tasks {
         db.execute("INSERT OR IGNORE INTO event_tasks VALUES(?,?)", params![id, task])?;
@@ -803,7 +807,7 @@ pub(super) fn cancel(db: &Connection, draft: Draft, one: &Work, tell: bool, now:
 /// 依頼を終わった状態にする。この依頼のための質問・承認・下請けも閉じ、これを待っていた依頼を動けるようにする。
 pub(super) fn close(db: &Connection, one: &Work, state: RequestState, result: Option<&str>, now: i64) -> Result<()> {
     db.execute("UPDATE requests SET state=?,result_event=?,updated_at=? WHERE id=?", params![state, result, now, one.id])?;
-    db.execute("UPDATE approvals SET state='revoked' WHERE request_id=? AND state IN ('requested','active')", [&one.id])?;
+    revoke_approvals(db, &one.id)?;
     let children = ids(db, &format!("SELECT id FROM requests WHERE for_request=? AND state IN {OPEN}"), &one.id)?;
     for child in children {
         let text = "The request this was for has ended.";
@@ -880,6 +884,12 @@ pub(super) fn own_request(db: &Connection, agent: &str, asked: Option<&str>) -> 
             Err(Error::invalid(format!("You have more than one open request. Give request_id: {ids}")))
         }
     }
+}
+
+/// この依頼の承認待ちと、まだ使っていない承認を取り消す。
+fn revoke_approvals(db: &Connection, request: &str) -> Result<()> {
+    db.execute("UPDATE approvals SET state='revoked' WHERE request_id=? AND state IN ('requested','active')", [request])?;
+    Ok(())
 }
 
 /// ほかの人の返事か、下請けか、承認を待っているか。

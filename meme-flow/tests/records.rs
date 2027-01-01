@@ -605,6 +605,47 @@ fn approval_covers_one_exact_operation() {
     w.act(&run, complete(&request, "書きました")).unwrap();
 }
 
+/// 同じ依頼への訂正で、以前の承認と承認待ちが失効する。別件の承認は、同じ操作でも維持する。
+#[test]
+fn correction_revokes_approvals_for_only_its_request() {
+    let mut w = World::new();
+    let a = w.parent_in("demo", &["write:approval"]);
+    let first = w.say(&a, "ファイルを書いて");
+    let request = request_of(&first);
+    let other = request_of(&w.say(&a, "別件で同じファイルを書いて"));
+    let run = w.begin(&a);
+    let pending = |w: &World, request: &str| {
+        w.store.open_approvals(&a).unwrap().into_iter().find(|approval| approval.request_id.as_deref() == Some(request)).unwrap().event_id
+    };
+    let prepare = |w: &mut World, request: &str| {
+        assert_eq!(write_approved(w, &run, request, "v1", "中身"), Begin::NotApproved);
+        let granted = pending(w, request);
+        let key = w.key();
+        w.store.approve(&Principal::Human, Channel::Tui, &granted, &key, true).unwrap();
+        w.store.take_in(&run).unwrap();
+        assert_eq!(write_approved(w, &run, request, "v2", "中身"), Begin::NotApproved);
+        (granted, pending(w, request))
+    };
+    let (granted, waiting) = prepare(&mut w, &request);
+    let (other_granted, other_waiting) = prepare(&mut w, &other);
+
+    assert_eq!(request_of(&w.correct(&a, &first.event.id, "編集禁止。書き込まないで")), request);
+    let state = w.request_state(&a, &request);
+    let approval_state = |w: &World, id: &str| w.store.approval(id).unwrap().unwrap().state;
+    let (granted_state, waiting_state) = (approval_state(&w, &granted), approval_state(&w, &waiting));
+    w.store.take_in(&run).unwrap();
+    assert_eq!(write_approved(&mut w, &run, &request, "v1", "中身"), Begin::NotApproved);
+    assert_eq!(state, RequestState::Working);
+    assert_ne!(pending(&w, &request), granted);
+    assert_eq!((granted_state.as_str(), waiting_state.as_str()), ("revoked", "revoked"));
+    let key = w.key();
+    assert_eq!(code(w.store.approve(&Principal::Human, Channel::Tui, &waiting, &key, true)), "conflict");
+
+    assert_eq!(pending(&w, &other), other_waiting);
+    assert_eq!(approval_state(&w, &other_granted), "active");
+    assert_eq!(write_approved(&mut w, &run, &other, "v1", "中身"), Begin::Started);
+}
+
 /// N5・X3。断られた操作は、その依頼への本人の訂正か返信があるまで、版や中身を変えても求め直せない。親が交代しても同じ。
 #[test]
 fn refused_operation_needs_the_user_to_speak_again() {

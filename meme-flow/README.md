@@ -40,6 +40,7 @@ cargo build --release --locked
 
 - `auth` には、認証情報そのものではなく、どこから取るかを書く。`{"env": "名前"}` か、標準出力に出すコマンド `{"command": ["program", "arg"]}`。環境変数は、管理プロセスを起動したときのものを使う
 - `skills` は、毎回の入力に入れる指示のファイル。`root` からの相対パスで書ける
+- `limits` は省ける。`{"running": 4, "per_project": 2, "depth": 8}` が既定で、`running` は同時に動かす親の数、`per_project` は Project ごとの数、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる
 - `project add` は `projects` に足すだけで、ほかの項目は変えない
 
 ## 使う

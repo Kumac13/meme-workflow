@@ -33,6 +33,13 @@ impl World {
         World { dir, paths, store, keys: 0 }
     }
 
+    /// 設定を書き換える。
+    pub fn configure(&self, change: impl FnOnce(&mut Value)) {
+        let mut config: Value = serde_json::from_str(&fs::read_to_string(self.paths.config_file()).unwrap()).unwrap();
+        change(&mut config);
+        fs::write(self.paths.config_file(), config.to_string()).unwrap();
+    }
+
     pub fn demo(&self) -> PathBuf {
         self.dir.path().join("demo").canonicalize().unwrap()
     }

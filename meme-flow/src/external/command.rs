@@ -103,7 +103,7 @@ fn line(env: &[(&str, String)], argv: &[String]) -> String {
 }
 
 /// sh と fish のどちらでも、同じ1つの語になる書き方。fish は '' の中の \ も読むので、外に出す。
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         return word.to_string();

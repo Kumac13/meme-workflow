@@ -17,8 +17,20 @@ use super::product::Homes;
 /// 発言を待っている状態。shell は、裏の Bash だけが残っているとき。承認や質問の画面は、別の名前になる。
 const WAITING: [&str; 2] = ["idle", "shell"];
 
-/// root のプロセスの中で動いている、この会話の受け口。発言を待っていると確かめられなければ None。
+pub struct Inbox {
+    /// 発言を待っていると確かめられた
+    pub waiting: bool,
+    /// 自分の利用者の socket
+    pub path: Option<PathBuf>,
+}
+
+/// この会話の受け口。発言を待っていると確かめられなければ None。
 pub fn waiting(homes: &Homes, processes: &Processes, root: u32, conversation: &str) -> Option<PathBuf> {
+    find(homes, processes, root, conversation).filter(|i| i.waiting)?.path
+}
+
+/// root のプロセスの中で動いている、この会話。1つに決まらなければ None。
+pub fn find(homes: &Homes, processes: &Processes, root: u32, conversation: &str) -> Option<Inbox> {
     let files = fs::read_dir(homes.claude.join("sessions")).ok()?;
     let sessions = files.flatten().filter_map(|f| serde_json::from_str::<Value>(&fs::read_to_string(f.path()).ok()?).ok());
     let mut mine = sessions.filter(|s| {
@@ -26,14 +38,16 @@ pub fn waiting(homes: &Homes, processes: &Processes, root: u32, conversation: &s
         s["sessionId"] == conversation && s["kind"].as_str().is_none_or(|k| k == "interactive") && pid.is_some_and(|p| processes.get(p).is_some() && processes.inside(p, root))
     });
     let (found, more) = (mine.next()?, mine.next());
-    if more.is_some() || !found["status"].as_str().is_some_and(|s| WAITING.contains(&s)) {
+    if more.is_some() {
         return None;
     }
-    let path = PathBuf::from(found["messagingSocketPath"].as_str()?);
     // SAFETY: 自分の利用者の番号を読むだけ
     let me = unsafe { libc::getuid() };
-    let ours = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == me);
-    (path.is_absolute() && ours).then_some(path)
+    let ours = |path: &PathBuf| path.is_absolute() && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == me);
+    Some(Inbox {
+        waiting: found["status"].as_str().is_some_and(|s| WAITING.contains(&s)),
+        path: found["messagingSocketPath"].as_str().map(PathBuf::from).filter(ours),
+    })
 }
 
 /// つなぐ。会話が閉じていれば None。

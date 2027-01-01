@@ -37,6 +37,8 @@ pub const USAGE: &str = "Usage:
   meme-flow session handoff --title TITLE --prompt-file FILE --request-id KEY
   meme-flow worker ... | report ... | ask ...
   meme-flow skills list | get NAME [--full | --reference GUIDE]
+  meme-flow skills install --agent claude|codex|both [--dry-run] [--remove]
+                              the hooks that give new events to parents, and the skills
   meme-flow doctor
   meme-flow reload            restart the manager screen in place
 
@@ -330,6 +332,17 @@ pub enum Skills {
         /// Print nothing outside registered projects and in delegated work
         #[arg(long)]
         current_project: bool,
+    },
+    /// Put the hooks and the skill entries into Claude Code or Codex
+    Install {
+        #[arg(long, value_parser = ["claude", "codex", "both"])]
+        agent: String,
+        /// Only show what would change
+        #[arg(long)]
+        dry_run: bool,
+        /// Take them out again
+        #[arg(long)]
+        remove: bool,
     },
 }
 

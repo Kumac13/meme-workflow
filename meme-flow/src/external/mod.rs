@@ -215,6 +215,23 @@ pub fn sync(store: &mut Store) -> Result<HashMap<String, (External, Seen)>> {
     Ok(seen)
 }
 
+/// doctor に出す。開いている親ごとに、hook が動いたことがあるかと、待機中に知らせを送れるか。つながずに、受け口があるかだけを見る。
+pub fn delivery(store: &Store, sessions: &HashMap<String, (External, Seen)>) -> Result<Vec<serde_json::Value>> {
+    let open: Vec<&(External, Seen)> = sessions.values().filter(|(_, seen)| seen.status.open()).collect();
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
+    let (homes, processes, unreached) = (Homes::from_env(), Processes::read(), store.unreached()?);
+    let mut out = vec![];
+    for (e, _) in open {
+        let found = processes.as_ref().zip(e.pid).zip(e.conversation.as_deref()).is_some_and(|((all, root), c)| inbox::find(&homes, all, root, c).is_some_and(|i| i.path.is_some()));
+        let inbox = if e.provider == Provider::Codex { "next_input" } else if found { "available" } else { "missing" };
+        out.push(serde_json::json!({"id": e.agent, "provider": e.provider, "hooked": store.has_hooked(&e.agent)?, "inbox": inbox, "unreached": unreached.contains(&e.agent)}));
+    }
+    out.sort_by_key(|v| v["id"].to_string());
+    Ok(out)
+}
+
 /// 画面の右に出すペイン。製品で動く親でないか、ペインが無ければ None。
 pub fn place(store: &Store, agent: &str) -> Result<Option<Place>> {
     Ok(store.external(agent)?.and_then(|e| Observer::new().look(&e).place))

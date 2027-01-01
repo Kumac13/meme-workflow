@@ -3,6 +3,7 @@
 mod args;
 mod caller;
 mod control;
+mod install;
 mod screen;
 mod skills;
 mod view;
@@ -134,6 +135,10 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Skills(Skills::Get { name, full, reference, current_project }) => {
             let text = skills::get(paths, &name, full, reference.as_deref(), current_project)?;
             Ok(Out::Text(text.clone(), text.into()))
+        }
+        Command::Skills(Skills::Install { agent, dry_run, remove }) => {
+            let agents = Provider::parse(&agent).map_or(vec![Provider::Claude, Provider::Codex], |one| vec![one]);
+            Ok(Out::Data(install::install(&agents, remove, dry_run)?))
         }
         Command::Doctor => doctor(paths),
         Command::Reload => screen::reload(paths).map(|()| Out::Silent),
@@ -621,6 +626,7 @@ fn doctor(paths: &Paths) -> Result<Out> {
         "default_model": config.default_model, "models": models, "warnings": config.warnings,
         "tmux": {"path": which("tmux")},
         "providers": {"claude": {"path": which("claude")}, "codex": {"path": which("codex")}},
+        "hooks": install::status(), "delivery": external::delivery(&store, &look.sessions)?,
         "agents": stuck, "unknown": store.unknown_calls()?,
     })))
 }

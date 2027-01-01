@@ -73,7 +73,28 @@ Claude Code か Codex を、tmux のセッション `mflow-PROJECT名` で開く
 - `agent stop ID` で画面を閉じる。会話は製品の記録に残り、`agent resume ID` で続けられる
 - 別の tmux サーバー(`tmux -L` の名前)で動かすときは `MEME_FLOW_TMUX_SOCKET`
 
-送ったものは保存するだけで、**製品の画面には何も打ち込まず、知らせも出ない**。中の親が、次に入力があったときに `meme-flow events` で読む。Claude Code には、起動時にその案内を渡す。Codex には渡していないので、画面で頼む。
+### 製品の親に新着を渡す
+
+```sh
+meme-flow skills install --agent both --dry-run
+meme-flow skills install --agent both
+meme-flow doctor
+```
+
+hook を Claude Code の `settings.json` と Codex の `hooks.json` に、skill の入口を製品の skill の置き場に入れる。ほかの設定と hook は変えない。`--remove` で外す。設定が JSON として読めなければ、直さずに `conflict` にする。hook は meme-flow が開いた親の中だけで働き、ほかの会話では何も起動しない。Codex は、入れた後に本人が `/hooks` で信頼するまで hook を動かさない。入れる前から開いていた親は、開き直す。
+
+| 親の状態 | Claude Code | Codex |
+| --- | --- | --- |
+| 動作中 | 次のツールの後に渡す | 同じ |
+| 終わる直前 | 新着があれば、渡して続けさせる。続けて4回まで | 同じ |
+| 待機中 | 管理プロセスが、新着があることと ID だけを会話の受け口(socket)に送る。本文は、それで始まる発言のときに渡す | 動かさない。次の入力のときに渡す |
+| 閉じている | 保存だけ。勝手に開き直さない | 同じ |
+
+- **画面の入力欄には何も打ち込まない**。許可の確認も飛ばさない
+- 知らせが届いたことは、始まった発言の hook で確かめる。確かめられなければ、1分後と5分後に送り直し、それでも届かなければ本人に知らせてやめる。承認待ち・動作中・確かめられない会話と、hook がまだ動いていない会話には送らない
+- 同時に動かす数(`limits` の `running` と `per_project`)は、管理プロセスが動かした発言で数える。本人が始めた発言と、開いているだけの会話は数えない
+- 長いものは切って、全文の読み方を添える。入りきらなかったものは、次の区切りで渡す
+- `doctor` の `hooks` に、hook が入っているか、`delivery` に、開いている親ごとに、hook が動いたか(`hooked`)と受け口があるか(`inbox`)が出る
 
 `session.status` は、`starting`、`idle`、`busy`、`approval`(画面で人の承認か返事を待っている)、`ended`(終わった)、`gone`(見届ける前にペインが消えた)、`unknown`(確かめられない。終わったとは限らない)。製品が自分で書く記録とペインの題から読むので、製品の版が変わると `unknown` になることがある。管理プロセスが動いている間は、開いている製品の親の状態を3秒ごとに記録へ写す。製品もモデルも動かさない。
 
@@ -89,7 +110,7 @@ meme-flow skills get orchestration --current-project
 meme-flow skills get orchestration --reference delegation
 ```
 
-`orchestration` は、作業を頼まれた親が担当に任せて進める手順。`--full` で参照文書も全部出す。`--current-project` は、登録した Project の外と担当の中では何も出さない。製品に入れる `skills install` は無い。
+`orchestration` は、作業を頼まれた親が担当に任せて進める手順。`--full` で参照文書も全部出す。`--current-project` は、登録した Project の外と担当の中では何も出さない。
 
 - `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。開いただけではモデルを動かさない
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
@@ -126,14 +147,14 @@ tmux の中で、引数を付けずに `meme-flow` を動かすと、専用の�
 | --- | --- |
 | `stored` | 保存済み。まだ読まれていない |
 | `presented` | 実行 `run_id` の入力に入れた |
-| `received` | それを読んだモデルの答えが返った。製品で動く親では、その親が `events ack` した |
+| `received` | それを読んだモデルの答えが返った。製品で動く親では、渡した後に次の hook が動いたか、その親が答えたか `events ack` した(Codex のツールの後の hook だけでは、読んだと言えないので含めない) |
 | `handled` | 処理を終えた |
 
 | `waiting_for` | 進むために要ること |
 | --- | --- |
 | `manager` | 管理プロセスが止まっている。保存済みで、実行を待っている。`manager start` で始まる |
 | `resume` | 止めてあるか、失敗しているか、製品が終わっている。`agent resume ID` で続ける |
-| `next_input` | 製品の画面で、次に入力があったときに読まれる |
+| `next_input` | 製品の次の区切りか、次に入力があったときに読まれる。待機中の Claude Code は、管理プロセスが知らせて動かす |
 | `observe` | 製品が開いているかを確かめられない |
 | `run` | 順番か、次の区切りを待っている。することは無い |
 | `reply` | 本人の返事を待っている。`agent reply` で答える |
@@ -164,7 +185,7 @@ AI の道具かは、その道具が渡す環境変数と、呼び出し元の�
 
 CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べている。意図した違いは、理由と一緒に [contract/differences.json](contract/differences.json) に書く。コマンドごとの対応(同じ・違う・未対応・要判断)は [contract/coverage.md](contract/coverage.md) にある。そこに無い違いと、もう無い違いがあれば、試験が失敗する。
 
-meme-flow に持たせるかが決まっていないもの: `adopt`、`context`、`path`、`note`、`server`、`simulator`、`skills install`、`events` と `parent open` の `--context`、meme-workflow の設定と記録の読み取り。
+meme-flow に持たせるかが決まっていないもの: `adopt`、`context`、`path`、`note`、`server`、`simulator`、`events` と `parent open` の `--context`、meme-workflow の設定と記録の読み取り。
 
 ## 試験
 

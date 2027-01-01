@@ -119,6 +119,13 @@ fn steps(
         if output.blocks.is_empty() {
             return Ok(End::Failed("The model returned nothing".into()));
         }
+        if output.stop == Stop::Summarized {
+            store.return_summarized(claim, &output.blocks, output.input_tokens, output.output_tokens)?;
+            if stopping.load(Ordering::Relaxed) {
+                return Ok(End::Interrupted);
+            }
+            continue;
+        }
         let calls = store.save_response(claim, &output.blocks, output.input_tokens, output.output_tokens)?;
         if calls.is_empty() {
             match store.finish(claim, &text_of(&output.blocks))? {
@@ -126,10 +133,7 @@ fn steps(
                 Finish::MoreInput => continue,
             }
         }
-        if output.stop == Stop::Summarized {
-            store.hold_summarized(claim, &calls)?;
-        }
-        for call in calls.iter().filter(|_| output.stop != Stop::Summarized) {
+        for call in &calls {
             if stopping.load(Ordering::Relaxed) {
                 return Ok(End::Interrupted);
             }

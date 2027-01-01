@@ -653,27 +653,33 @@ impl Store {
 
     /// モデルが返したものを残す。ツール呼び出しは、実行する前に「予定」として記録する。
     pub fn save_response(&mut self, claim: &Claim, blocks: &[Block], input_tokens: i64, output_tokens: i64) -> Result<Vec<Call>> {
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let calls = record_response(&tx, claim, blocks, input_tokens, output_tokens, now_ms())?;
+        tx.commit()?;
+        Ok(calls)
+    }
+
+    /// 要約後に原文を読まずに出した応答と、再判断を促す入力を同時に残す。
+    /// 応答だけで保存すると、再開時にその文を返事として確定しうる。
+    pub fn return_summarized(&mut self, claim: &Claim, blocks: &[Block], input_tokens: i64, output_tokens: i64) -> Result<()> {
         let now = now_ms();
         let tx = self.tx()?;
         guard(&tx, claim)?;
-        let message = append(&tx, claim, "assistant", blocks, &[], now)?;
-        let mut calls = vec![];
-        for block in blocks {
-            if let Block::ToolCall { id, name, input } = block {
-                tx.execute(
-                    "INSERT INTO tool_calls(run_id,agent_id,message_seq,call_id,name,input,state) VALUES(?,?,?,?,?,?,'planned')",
-                    params![claim.run, claim.agent.id, message, id, name, input.to_string()],
-                )?;
-                calls.push(Call { seq: tx.last_insert_rowid(), id: id.clone(), name: name.clone(), input: input.clone() });
+        let calls = record_response(&tx, claim, blocks, input_tokens, output_tokens, now)?;
+        if calls.is_empty() {
+            let text = concat!(
+                "[meme-flow] Your last text was held because the conversation had been summarized before you answered. ",
+                "Read the exact words of what is still open, then answer again."
+            ).into();
+            append(&tx, claim, "user", &[Block::Text { text }], &[], now)?;
+        } else {
+            for call in &calls {
+                tx.execute("UPDATE tool_calls SET state='held',result=? WHERE seq=?", params![SUMMARIZED, call.seq])?;
             }
+            close_calls(&tx, &claim.run, &claim.agent.id, now)?;
         }
-        received(&tx, claim, now)?;
-        tx.execute(
-            "UPDATE runs SET partial='',observed_at=?,input_tokens=input_tokens+?,output_tokens=output_tokens+? WHERE id=?",
-            params![now, input_tokens, output_tokens, claim.run],
-        )?;
-        tx.commit()?;
-        Ok(calls)
+        Ok(tx.commit()?)
     }
 
     /// 提示したものを、相手が受け取ったと記録する。外部の CLI が入力を受け取ったときに使う。モデルの応答を残すときは要らない。
@@ -791,16 +797,6 @@ impl Store {
         held(&reason)?;
         tx.commit()?;
         Ok(Begin::NotApproved)
-    }
-
-    /// 会話が要約された後、原文を読まずに決めた操作を、どれも動かさずに返す。
-    pub fn hold_summarized(&mut self, claim: &Claim, calls: &[Call]) -> Result<()> {
-        let tx = self.tx()?;
-        guard(&tx, claim)?;
-        for call in calls {
-            tx.execute("UPDATE tool_calls SET state='held',result=? WHERE seq=? AND state='planned'", params![SUMMARIZED, call.seq])?;
-        }
-        Ok(tx.commit()?)
     }
 
     /// ツールの結果を残す。実行した事実は消えないので、途中で止められた実行からも受け付ける。
@@ -1283,6 +1279,27 @@ fn conversation(db: &Connection, agent: &str) -> Result<Vec<Message>> {
         }
     }
     Ok(out)
+}
+
+/// 応答と、応答に含まれる操作の予定を記録する。
+fn record_response(db: &Transaction<'_>, claim: &Claim, blocks: &[Block], input_tokens: i64, output_tokens: i64, now: i64) -> Result<Vec<Call>> {
+    let message = append(db, claim, "assistant", blocks, &[], now)?;
+    let mut calls = vec![];
+    for block in blocks {
+        if let Block::ToolCall { id, name, input } = block {
+            db.execute(
+                "INSERT INTO tool_calls(run_id,agent_id,message_seq,call_id,name,input,state) VALUES(?,?,?,?,?,?,'planned')",
+                params![claim.run, claim.agent.id, message, id, name, input.to_string()],
+            )?;
+            calls.push(Call { seq: db.last_insert_rowid(), id: id.clone(), name: name.clone(), input: input.clone() });
+        }
+    }
+    received(db, claim, now)?;
+    db.execute(
+        "UPDATE runs SET partial='',observed_at=?,input_tokens=input_tokens+?,output_tokens=output_tokens+? WHERE id=?",
+        params![now, input_tokens, output_tokens, claim.run],
+    )?;
+    Ok(calls)
 }
 
 /// エージェント自身の会話を、古い順の番号の範囲で、1件ずつ JSON の行にして返す。長ければ offset 文字目から切り、続きの読み方を付ける。

@@ -13,6 +13,13 @@ use crate::worker::task::{Completion, Reading};
 const ACTIVE: &str = "('starting','running','stopping','unknown')";
 pub(crate) const INPUTS_CHANGED: &str = "worker_inputs_changed";
 const UNLAUNCHED: &str = "state='failed' AND error='launch_failed' AND exit_code IS NULL";
+// 起動できなかった試行を挟んでも、非ゼロ終了で止まった依頼は明示的な続行を待つ。
+const AFTER_NONZERO_EXIT: &str = "coalesce((
+    SELECT state='failed' AND error='nonzero_exit' AND exit_code<>0 FROM dispatches
+    WHERE request=r.id AND worker_id=r.agent_id
+      AND NOT (state='failed' AND error IS 'launch_failed' AND exit_code IS NULL)
+    ORDER BY rowid DESC LIMIT 1
+),false)";
 const LAUNCH_RETRY: &str = "launch-retry:";
 
 /// 試行の状態。
@@ -361,9 +368,18 @@ impl Store {
         let (for_event, mine) = origin.unzip();
         let mine = mine.flatten();
         let mine = mine.as_deref().map(|request| Mine { request, caps });
+        let resume = match (r.pending, r.worker, &mine) {
+            (None, Some(worker), Some(mine)) => {
+                let sql = format!("SELECT r.id {UNREAD} AND r.for_request=?2 AND e.kind='correction'
+                    AND {AFTER_NONZERO_EXIT} ORDER BY e.seq DESC LIMIT 1");
+                tx.query_row(&sql, params![worker, mine.request], |row| row.get::<_, String>(0)).optional()?
+            }
+            _ => None,
+        };
         // 質問への答えは、新しい依頼を作らない
-        let answers = r.worker.map(|id| open_question(&tx, id)).transpose()?.flatten().is_some();
-        if let (Some(mine), Some(parent), None, false) = (&mine, parent, r.pending, answers)
+        let asked = r.worker.map(|id| open_question(&tx, id)).transpose()?.flatten()
+            .filter(|q| resume.as_deref().map_or(!q.waits_for_send, |request| q.request == request));
+        if let (Some(mine), Some(parent), None, None) = (&mine, parent, r.pending.or(resume.as_deref()), &asked)
             && let Some(e) = refuse_deep(&tx, parent, mine, now)?
         {
             tx.commit()?;
@@ -390,7 +406,7 @@ impl Store {
         let (request, asked) = match (r.pending, parent) {
             (Some(request), _) => (Some(work(&tx, request)?.id), None),
             (None, Some(_)) => {
-                let (request, event) = ask_worker(&tx, r, &worker, mine, now)?;
+                let (request, event) = ask_worker(&tx, r, &worker, mine, resume.as_deref(), asked.as_ref(), now)?;
                 (Some(request), Some(event))
             }
             (None, None) => (None, None),
@@ -470,7 +486,7 @@ impl Store {
             let sql = format!("WITH pending AS (
                 SELECT r.id AS request,e.id AS event,e.body,e.kind,e.seq,coalesce((
                     SELECT {UNLAUNCHED} FROM dispatches WHERE request=r.id AND worker_id=?1 ORDER BY rowid DESC LIMIT 1
-                ),false) AS unlaunched {UNREAD}
+                ),false) AS unlaunched {UNREAD} AND NOT {AFTER_NONZERO_EXIT}
             ) SELECT request,event,body,CASE WHEN unlaunched THEN '{LAUNCH_RETRY}' ELSE 'pending:' END || event AS key
             FROM pending p WHERE NOT unlaunched OR (kind='correction'
                 AND seq=(SELECT max(seq) FROM pending WHERE request=p.request AND kind='correction')
@@ -552,7 +568,7 @@ impl Store {
     /// 親のツールが、どの依頼のために担当を使うか。省けるのは、開いている依頼が1つのときか、担当の質問に答えるとき。
     pub fn request_of_call(&self, parent: &str, asked: Option<&str>, worker: Option<&str>) -> Result<Option<String>> {
         match own_request(&self.db, parent, asked) {
-            Err(e) if asked.is_none() => match worker.map(|id| open_question(&self.db, id)).transpose()?.flatten() {
+            Err(e) if asked.is_none() => match worker.map(|id| open_question(&self.db, id)).transpose()?.flatten().filter(|q| !q.waits_for_send) {
                 Some(question) => Ok(question.theirs),
                 None => Err(e),
             },
@@ -703,8 +719,13 @@ impl Store {
         }
         // 動いている間に、同じ依頼への訂正が届いていれば、この結果は前の前提で書かれている。依頼は開いたままにして、続きで終わらせる
         let more = state == DispatchState::Succeeded && unread(&tx, &d.worker.id, d.request.as_deref())?;
-        // 起動できなかったと確定していれば、未提示に戻った訂正を同じ依頼に残す。
-        let correction_waits = state == DispatchState::Failed && error.as_deref() == Some("launch_failed") && end.code.is_none()
+        // 起動失敗で未提示に戻った訂正と、非ゼロ終了まで入力に入らなかった訂正は同じ依頼に残す。
+        let correction_waits = state == DispatchState::Failed
+            && match error.as_deref() {
+                Some("launch_failed") => end.code.is_none(),
+                Some("nonzero_exit") => d.for_request.is_some(),
+                _ => false,
+            }
             && tx.query_row(&format!("SELECT EXISTS(SELECT 1 {UNREAD} AND r.id=?2 AND e.kind='correction')"), params![d.worker.id, d.request], |r| r.get::<_, bool>(0))?;
         let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more || correction_waits, caps, now)?;
         tx.execute("UPDATE dispatches SET end_event=? WHERE id=?", params![told, id])?;
@@ -1097,20 +1118,20 @@ fn create_agent(db: &Connection, r: &Reservation, worker: &str, parent: &str, no
 
 /// 担当への依頼を記録する。返すのは (担当の側の依頼, イベント)。mine は、頼んだ親の依頼。
 /// 質問で止まっていた担当への続きは、その質問への答えになり、質問した依頼の続きになる。
-fn ask_worker(db: &Connection, r: &Reservation, worker: &str, mine: Option<Mine>, now: i64) -> Result<(String, String)> {
-    let asked = open_question(db, worker)?;
-    let request = asked.as_ref().map_or_else(new_id, |q| q.request.clone());
+fn ask_worker(db: &Connection, r: &Reservation, worker: &str, mine: Option<Mine>, resume: Option<&str>, asked: Option<&Open>, now: i64) -> Result<(String, String)> {
+    let request = resume.or_else(|| asked.map(|q| q.request.as_str())).map_or_else(new_id, str::to_owned);
     let channel = if agent_id(r.by).is_some() { Channel::Runtime } else { Channel::Cli };
     let draft = Draft {
         to: Some(worker),
         request: Some(&request),
-        reply_to: asked.as_ref().map(|q| q.event.as_str()),
+        reply_to: asked.map(|q| q.event.as_str()),
         digest: r.digest,
         ..Draft::new(r.by, channel, if asked.is_some() { EventKind::Reply } else { EventKind::Request }, worker, r.prompt)
     };
     let id = insert(db, &draft, now)?;
-    match &asked {
-        None => new_request(db, &request, worker, &id, None, mine, now)?,
+    match asked {
+        None if resume.is_none() => new_request(db, &request, worker, &id, None, mine, now)?,
+        None => {}
         Some(q) => {
             db.execute("UPDATE questions SET state='answered',answer_event=? WHERE event_id=?", params![id, q.event])?;
             // 親の側では、質問に答える依頼が終わる
@@ -1131,11 +1152,14 @@ struct Open {
     request: String,
     /// 質問に答える、親の側の依頼
     theirs: Option<String>,
+    waits_for_send: bool,
 }
 
 fn open_question(db: &Connection, worker: &str) -> Result<Option<Open>> {
-    let sql = "SELECT q.event_id,q.request_id,e.request_id FROM questions q JOIN events e ON e.id=q.event_id WHERE q.asker=? AND q.state='open' ORDER BY q.rowid DESC LIMIT 1";
-    Ok(db.query_row(sql, [worker], |r| Ok(Open { event: r.get(0)?, request: r.get(1)?, theirs: r.get(2)? })).optional()?)
+    let sql = format!("SELECT q.event_id,q.request_id,e.request_id,{AFTER_NONZERO_EXIT}
+        FROM questions q JOIN events e ON e.id=q.event_id JOIN requests r ON r.id=q.request_id
+        WHERE q.asker=? AND q.state='open' ORDER BY q.rowid DESC LIMIT 1");
+    Ok(db.query_row(&sql, [worker], |r| Ok(Open { event: r.get(0)?, request: r.get(1)?, theirs: r.get(2)?, waits_for_send: r.get(3)? })).optional()?)
 }
 
 /// 担当の依頼を終わらせる。途中で取り消されて、もう終わっていることもある。まだ読んでいないものも、もう担当の入力にはしない。
@@ -1157,7 +1181,7 @@ const UNREAD: &str = "FROM deliveries d JOIN events e ON e.id=d.event_id JOIN re
     AND r.state IN ('accepted','working','waiting_reply') AND e.kind NOT IN ('progress','cancel')";
 
 fn unread(db: &Connection, worker: &str, request: Option<&str>) -> Result<bool> {
-    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 {UNREAD} AND (?2 IS NULL OR r.id=?2))"), params![worker, request], |r| r.get(0))?)
+    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 {UNREAD} AND (?2 IS NULL OR r.id=?2) AND NOT {AFTER_NONZERO_EXIT})"), params![worker, request], |r| r.get(0))?)
 }
 
 fn unlaunched(db: &Connection, worker: &str, request: Option<&str>) -> Result<bool> {
@@ -1316,7 +1340,11 @@ fn tell_end(
         _ => {
             let error = error.unwrap_or_default();
             let hint = crate::worker::hint(error).unwrap_or_default();
-            let note = if more { "\n\nThe request stays open with its unread correction." } else { "" };
+            let note = match (more, error) {
+                (true, "nonzero_exit") => "\n\nThe unread correction stays open for worker send on this worker and parent request.",
+                (true, _) => "\n\nThe request stays open with its unread correction.",
+                (false, _) => "",
+            };
             tell(db, d, EventKind::Failed, None, format!("{head}: {error}\n\n{hint}{note}").trim_end(), true, now)
         }
     }

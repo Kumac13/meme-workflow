@@ -96,18 +96,22 @@ fn print(to: &mut impl Write, text: &str) {
 }
 
 fn finish(result: Result<Out>, as_json: bool) -> i32 {
+    write_result(result, as_json, &mut stdout(), &mut stderr())
+}
+
+fn write_result(result: Result<Out>, as_json: bool, out: &mut impl Write, err: &mut impl Write) -> i32 {
     let code = result.as_ref().err().map_or(0, Error::exit_code);
     match result {
         Ok(Out::Silent) => {}
-        Err(e) if !as_json => print(&mut stderr(), &format!("meme-flow: {e}\n")),
-        Ok(Out::Text(text, _)) if !as_json => print(&mut stdout(), &text),
-        Ok(Out::Data(data)) if !as_json => print(&mut stdout(), &format!("{data:#}\n")),
+        Err(e) if !as_json => print(err, &format!("meme-flow: {e}\n")),
+        Ok(Out::Text(text, _)) if !as_json => print(out, &text),
+        Ok(Out::Data(data)) if !as_json => print(out, &format!("{data:#}\n")),
         result => {
             let data = result.map(|out| match out {
                 Out::Data(data) | Out::Text(_, data) => data,
                 Out::Silent => Value::Null,
             });
-            print(&mut stdout(), &(view::one_line(&envelope(&data)) + "\n"));
+            print(out, &(view::one_line(&envelope(&data)) + "\n"));
         }
     }
     code
@@ -193,6 +197,13 @@ fn read(paths: &Paths) -> Result<(Store, Look)> {
     let store = Store::open_to_read(paths)?;
     let look = look(paths, &store)?;
     Ok((store, look))
+}
+
+fn show_detail(paths: &Paths, id: &str, unknown: &str) -> Result<Out> {
+    let (store, look) = read(paths)?;
+    let agent = store.agent(id).map_err(|e| if e.code == "not_found" { Error::not_found(unknown) } else { e })?;
+    caller::identify(paths).check_conversation()?;
+    Ok(Out::Data(view::agent_detail(&store, &agent, &look)?))
 }
 
 /// 記録を変えた後の姿。製品で動く親の状態も、記録に写す。
@@ -541,10 +552,7 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
             let agents = store.agents()?.iter().map(|a| view::agent(a, &look)).collect::<Result<Vec<_>>>()?;
             Ok(Out::Data(json!({"agents": agents, "manager": look.manager.state})))
         }
-        Agent::Show { id } => {
-            let (store, look) = read(paths)?;
-            Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look)?))
-        }
+        Agent::Show { id } => show_detail(paths, &id, "Unknown agent"),
         Agent::Stop { id } => {
             let mut store = change(&id)?;
             stop(&mut store, &by()?, &id)?;
@@ -619,7 +627,7 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
         return Ok(Out::Data(json!({"ack": ack})));
     }
     let mut caller = caller::identify(paths);
-    caller.check_events()?;
+    caller.check_conversation()?;
     if args.through.is_some() || args.after.is_some_and(|n| n < 0) {
         return Err(Error::invalid("Use --after N to read or events ack --through N to acknowledge"));
     }
@@ -676,11 +684,7 @@ fn session(paths: &Paths, action: Session) -> Result<Out> {
             let sessions = tops.flat_map(|top| tree(&agents, top, 0)).map(|(a, _)| view::agent(a, &look)).collect::<Result<Vec<_>>>()?;
             Ok(Out::Data(json!({"sessions": sessions})))
         }
-        Session::Show { id } => {
-            let (store, look) = read(paths)?;
-            let agent = store.agent(&id).map_err(|e| if e.code == "not_found" { Error::not_found("Unknown session") } else { e })?;
-            Ok(Out::Data(view::agent_detail(&store, &agent, &look)?))
-        }
+        Session::Show { id } => show_detail(paths, &id, "Unknown session"),
         Session::Handoff(_) if caller::delegated() => Err(Error::forbidden("Workers cannot hand work off to a new session")),
         Session::Handoff(args) => control::handoff(paths, caller::writer(paths)?.principal, args),
     }

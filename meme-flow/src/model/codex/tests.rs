@@ -217,6 +217,48 @@ fn calls_made_after_a_summary_wait_for_the_exact_words() {
     }
 }
 
+/// 最終文も原文を読まずに出たなら保留し、原文を一度だけ渡して答え直させる。
+#[test]
+fn final_answer_after_summary_requires_the_exact_words() {
+    fn reply(_: usize, line: &Value) -> Vec<Value> {
+        if line["method"] != "turn/start" {
+            return react(1, line);
+        }
+        let entered = note("item/started", json!({"item": {"type": "userMessage", "clientId": line["params"]["clientUserMessageId"]}}));
+        let summary = note("item/completed", json!({"item": {"type": "contextCompaction"}}));
+        let end = vec![said("はい"), complete(), ended("completed", Value::Null)];
+        let events = match line["params"]["input"][0]["text"].as_str().unwrap() {
+            "要約の後に入った" => [vec![summary, entered], end].concat(),
+            "完了前に要約" => [vec![entered, summary], end].concat(),
+            "完了直後に要約" => [vec![entered], end, vec![summary]].concat(),
+            _ => [vec![entered], end].concat(),
+        };
+        [vec![json!({"id": line["id"], "result": {"turn": {"id": "u"}}})], events].concat()
+    }
+
+    let cases = ["要約の後に入った", "完了前に要約", "完了直後に要約"];
+    let observed = cases.map(|original| {
+        let (mut connection, log) = connect(|_| Box::new(Codex::new("")), reply);
+        let mut infer = |messages| connection.infer(&Input { originals: vec![original.into()], ..input(messages) }, &mut |_| true).unwrap();
+        let first = user(vec![say(original)]);
+        let answer = infer(vec![first.clone()]);
+        assert_eq!(answer.blocks, [say("はい")]);
+        let next = infer(vec![first, model(answer.blocks), user(vec![say("答え直す")])]);
+        let log = log.lock().unwrap();
+        let turns: Vec<_> = log.iter().filter(|(_, line)| line["method"] == "turn/start").collect();
+        assert_eq!(turns.len(), 2);
+        let (connection, line) = turns[1];
+        let text = line["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(*connection == 1 && text.ends_with("答え直す"), "{text}");
+        (original, answer.stop, text.matches(original).count(), next.stop)
+    });
+    assert_eq!(observed, [
+        (cases[0], Stop::End, 0, Stop::End),
+        (cases[1], Stop::Summarized, 1, Stop::End),
+        (cases[2], Stop::Summarized, 1, Stop::End),
+    ]);
+}
+
 /// 分離とログインを確かめられなければ、会話を渡さずに失敗する。
 #[test]
 fn nothing_is_told_before_the_isolation_is_confirmed() {

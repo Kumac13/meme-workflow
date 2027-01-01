@@ -226,7 +226,7 @@ impl Model for Connection {
             match Connection::turn(&mut live, input, steps, continued, on)? {
                 Turn::Done(mut output) => {
                     let mut going = true;
-                    if output.stop == Stop::Tools {
+                    if matches!(output.stop, Stop::End | Stop::Tools) {
                         // 要約の知らせが、答えの完了と並んで届いていることがある
                         going = live.catch_up(input).is_some();
                         if live.compacted && !input.originals.is_empty() {

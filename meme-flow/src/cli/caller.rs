@@ -38,7 +38,7 @@ impl Caller {
         Caller { principal, reason: reason.into(), claim: None, conversation: None, refused: None }
     }
 
-    pub fn check_events(&self) -> Result<()> {
+    pub fn check_conversation(&self) -> Result<()> {
         match &self.refused {
             Some(Refusal::Conversation(error)) => Err(error.clone()),
             _ => Ok(()),
@@ -68,6 +68,10 @@ pub fn writer(paths: &Paths) -> Result<Caller> {
 }
 
 pub fn identify(paths: &Paths) -> Caller {
+    #[cfg(test)]
+    if let Some(caller) = tests::NEXT_CALLER.take() {
+        return caller;
+    }
     if delegated() {
         return Caller::new(Principal::Program, "called from delegated work");
     }
@@ -178,11 +182,120 @@ pub fn tool(command: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Project;
+    use std::cell::Cell;
+
+    use clap::Parser;
+    use serde_json::{Value, json};
+
+    use crate::config::{Project, add_project};
     use crate::external::{Provider, Seen, Status, command::Start, tmux::Place};
     use crate::store::external::{Act, Reserve};
     use crate::store::Send;
     use crate::types::Channel;
+
+    thread_local! {
+        // CLI の実行中に製品や tmux を起動せず、接続元は試験のスレッドだけで差し替える。
+        pub(super) static NEXT_CALLER: Cell<Option<Caller>> = const { Cell::new(None) };
+    }
+
+    fn command(paths: &Paths, args: &[&str], caller: Caller) -> (i32, String, Value) {
+        let command = super::super::Cli::try_parse_from(std::iter::once("meme-flow").chain(args.iter().copied())).unwrap().command;
+        NEXT_CALLER.set(Some(caller));
+        let result = super::super::run(paths, command);
+        NEXT_CALLER.take();
+        let (mut out, mut err) = (vec![], vec![]);
+        let exit = super::super::write_result(result, true, &mut out, &mut err);
+        assert!(err.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&err));
+        let out = String::from_utf8(out).unwrap();
+        let value = serde_json::from_str(&out).unwrap();
+        (exit, out, value)
+    }
+
+    #[test]
+    fn cli_details_require_the_calling_panes_conversation() {
+        const BODY: &str = "request for A\nrequest body for A";
+        const DETAIL: &str = "request body for A";
+        const OTHER_BODY: &str = "request for B\nrequest body for B";
+        for provider in [Provider::Claude, Provider::Codex] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let paths = Paths { state: root.join("state"), config: root.join("config") };
+            let project = add_project(&paths, root.to_str().unwrap(), Some("demo")).unwrap();
+            let mut store = Store::open(&paths).unwrap();
+            for (id, conversation) in [("a", "a-thread"), ("b", "b-thread")] {
+                let start = Start { agent: id.into(), run: format!("run-{id}"), cwd: root.clone(), provider, conversation: Some(conversation.into()), resume: false, model: String::new(), prompt: None };
+                store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
+                // 実際のペインにはつながない。呼び出し元は A の起動のまま、観測した会話だけを変える。
+                let place = Place { socket: String::new(), pane: "%1".into() };
+                store.launched(id, &start.run, &place, None, "").unwrap();
+            }
+            let a = store.external("a").unwrap().unwrap();
+            let [request, other] = [("a", BODY), ("b", OTHER_BODY)].map(|(id, body)| {
+                let send = Send { to: id.into(), key: format!("ask-{id}"), text: body.into(), ..Send::default() };
+                store.send(&Principal::Human, Channel::Cli, &send).unwrap().event
+            });
+            let through = request.seq.to_string();
+            let delivery = || [&request.id, &other.id].map(|id| serde_json::to_value(store.event(id).unwrap().delivery.unwrap()).unwrap());
+            let original_delivery = delivery();
+            for record in &original_delivery {
+                assert!(record["presented_at"].is_null() && record["received_at"].is_null() && record["handled_at"].is_null());
+            }
+
+            for (mode, active, reason) in [
+                ("switched", Some("b-thread"), Some("conflict")),
+                ("unobservable", None, Some("unavailable")),
+                ("matched", Some("a-thread"), None),
+                ("human", Some("b-thread"), None),
+                ("program", Some("b-thread"), None),
+            ] {
+                let pane = || in_session(&store, &a, a.run.clone(), true, || active.map(String::from));
+                let caller = || match mode {
+                    "human" => decide(true, None, || Some(vec!["/bin/zsh".into()])),
+                    "program" => decide(false, None, || None),
+                    _ => pane(),
+                };
+                if let Some(reason) = reason {
+                    for args in [&["events", "--agent", "a"][..], &["events", "ack", "--agent", "a", "--through", &through]] {
+                        let (exit, out, value) = command(&paths, args, caller());
+                        assert_eq!((exit, &value["error"]["code"], out.contains(DETAIL)), (1, &json!(reason), false), "{provider:?} {mode} {args:?}: {out}");
+                    }
+                }
+                for (group, unknown) in [("agent", "Unknown agent"), ("session", "Unknown session")] {
+                    let (exit, out, value) = command(&paths, &[group, "show", "a"], caller());
+                    let correct = match reason {
+                        Some(reason) => exit == 1 && value["error"]["code"] == reason && value["error"]["retryable"] == true && value["data"].is_null() && !out.contains(DETAIL),
+                        None => exit == 0 && value["data"]["requests"][0]["body"] == BODY,
+                    };
+                    assert!(correct, "{provider:?} {mode} {group} show a: exit={exit}, {out}");
+                    if mode == "matched" {
+                        let matched = caller();
+                        assert_eq!(matched.principal, Principal::Agent { id: "a".into() });
+                        assert!(matched.claim.is_some());
+                        let (exit, out, value) = command(&paths, &[group, "show", "b"], matched);
+                        assert_eq!((exit, &value["data"]["id"], &value["data"]["requests"][0]["body"]), (0, &json!("b"), &json!(OTHER_BODY)), "{provider:?} {group} show b: {out}");
+
+                        let (exit, out, value) = command(&paths, &[group, "show", "missing"], caller());
+                        let error = json!({"code": "not_found", "message": unknown, "retryable": false});
+                        assert_eq!((exit, &value["error"]), (1, &error), "{provider:?} {group} show missing: {out}");
+                    }
+                }
+                for (args, list) in [(&["agent", "list"][..], "agents"), (&["session", "list", "--project", "demo"], "sessions")] {
+                    let (exit, out, value) = command(&paths, args, caller());
+                    assert_eq!(exit, 0, "{out}");
+                    let agents = value["data"][list].as_array().unwrap();
+                    assert!(agents.iter().any(|agent| agent["id"] == "a" && agent["title"] == "request for A"));
+                    assert!(agents.iter().any(|agent| agent["id"] == "b"));
+                    assert!(!out.contains(DETAIL));
+                }
+                assert_eq!(delivery(), original_delivery, "{provider:?} {mode}");
+                for reader in [Principal::Agent { id: "a".into() }, Principal::Human, Principal::Program] {
+                    for id in ["a", "b"] {
+                        assert_eq!(store.cursor(&reader, id).unwrap(), 0, "{provider:?} {mode} {reader:?} {id}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn product_conversation_mismatch_refuses_delivery_and_writes() {
@@ -211,17 +324,17 @@ mod tests {
             for session in [&a, &new] {
                 let mismatch = in_session(&store, session, session.run.clone(), true, || switched.conversation.clone());
                 assert!(mismatch.claim.is_none());
-                assert_eq!(mismatch.check_events().unwrap_err().code, "conflict");
+                assert_eq!(mismatch.check_conversation().unwrap_err().code, "conflict");
                 assert_eq!(mismatch.check_write().err().unwrap().code, "conflict");
             }
             let unknown = in_session(&store, &a, a.run.clone(), true, || None);
             assert!(unknown.claim.is_none());
-            assert_eq!(unknown.check_events().unwrap_err().code, "unavailable");
+            assert_eq!(unknown.check_conversation().unwrap_err().code, "unavailable");
             let delivery = store.event(&request.id).unwrap().delivery.unwrap();
             assert!(delivery.presented_at.is_none() && delivery.received_at.is_none() && delivery.handled_at.is_none());
 
             let matched = in_session(&store, &a, a.run.clone(), true, || a.conversation.clone());
-            matched.check_events().unwrap();
+            matched.check_conversation().unwrap();
             let claim = matched.check_write().ok().unwrap().claim.unwrap();
             assert!(store.external_show(&claim, 0).unwrap().iter().any(|event| event.id == request.id));
             store.external_read(&claim, request.seq).unwrap();

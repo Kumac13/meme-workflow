@@ -11,6 +11,7 @@ use super::providers::Response;
 use super::*;
 use crate::store::{Call, Claim, Event, Op};
 
+mod after_exit;
 mod worktree;
 
 const TOKEN: &str = "secret";

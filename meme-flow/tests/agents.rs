@@ -530,7 +530,11 @@ impl Model for Summarized {
     fn infer(&mut self, input: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
         let mut seen = self.0.lock().unwrap();
         seen.push(input.clone());
-        let (blocks, stop) = if seen.len() == 1 { (vec![write("赤"), write("青")], Stop::Summarized) } else { (vec![say("終わり")], Stop::End) };
+        let (blocks, stop) = match seen.len() {
+            1 => (vec![write("赤"), write("青")], Stop::Summarized),
+            2 => (vec![write("確定")], Stop::Tools),
+            _ => (vec![say("終わり")], Stop::End),
+        };
         Ok(Output { blocks, stop, input_tokens: 1, output_tokens: 1 })
     }
 }
@@ -540,15 +544,73 @@ impl Model for Summarized {
 fn calls_made_after_a_summary_do_not_run() {
     let mut w = native();
     let a = w.parent();
-    w.say(&a, "書く");
+    let sent = w.say(&a, "書く");
     let seen = Arc::new(Mutex::new(vec![]));
     let log = seen.clone();
     let connect: Arc<Connect> = Arc::new(move |_: &_| Ok(Box::new(Summarized(log.clone())) as Box<dyn Model>));
     assert_eq!(run(&mut w, &connect), End::Idle);
-    assert!(!w.demo().join("out.txt").exists());
+    let calls = w.store.calls(&a, 3).unwrap();
+    assert_eq!((&calls[0]["state"], &calls[1]["state"], &calls[2]["state"]), (&json!("held"), &json!("held"), &json!("succeeded")));
+    assert!(calls[0]["started_at"].is_null() && calls[1]["started_at"].is_null() && !calls[2]["started_at"].is_null());
+    assert_eq!(fs::read_to_string(w.demo().join("out.txt")).unwrap(), "確定");
+    assert_eq!(w.heard(&a), [(EventKind::Reply, "終わり".into())]);
+    assert_eq!(w.request_state(&a, &request_of(&sent)), RequestState::Done);
     let seen = seen.lock().unwrap();
     let held = seen[1].messages[2].blocks.iter().filter(|b| matches!(b, Block::ToolResult { text, error: true, .. } if text.contains("had been summarized")));
     assert_eq!((held.count(), seen[1].originals.len()), (2, 1));
+}
+
+struct SummarizedAnswer(Arc<Mutex<Vec<Input>>>);
+
+impl Model for SummarizedAnswer {
+    fn infer(&mut self, input: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        let turn = {
+            let mut seen = self.0.lock().unwrap();
+            seen.push(input.clone());
+            seen.len()
+        };
+        let (text, stop) = match turn {
+            1 => ("訂正前の答え", Stop::Summarized),
+            2 => std::panic::resume_unwind(Box::new("再判断の途中で停止")),
+            3 => ("訂正後の答え", Stop::End),
+            _ => panic!("unexpected model turn {turn}"),
+        };
+        Ok(Output { blocks: vec![say(text)], stop, input_tokens: 1, output_tokens: 1 })
+    }
+}
+
+/// 答え直す途中で実行を失い、DB から続けても、保留した文を返信として確定しない。
+#[test]
+fn final_answer_after_summary_is_reconsidered_after_restart() {
+    let mut w = native();
+    let a = w.parent();
+    let sent = w.say(&a, "赤について答える");
+    w.correct(&a, &sent.event.id, "青について答える");
+    let request = request_of(&sent);
+    let seen = Arc::new(Mutex::new(vec![]));
+    let log = seen.clone();
+    let connect: Arc<Connect> = Arc::new(move |_: &_| Ok(Box::new(SummarizedAnswer(log.clone())) as Box<dyn Model>));
+    let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut w, &connect)))
+        .map_err(|error| error.downcast_ref::<&str>().copied());
+    w.store = Store::open(&w.paths).unwrap();
+    assert_eq!(
+        (before, w.request_state(&a, &request), w.heard(&a), w.store.calls(&a, 1).unwrap()),
+        (Err(Some("再判断の途中で停止")), RequestState::Working, vec![], json!([])),
+    );
+    assert!(w.store.start_manager("m1", 2).unwrap().is_empty());
+    let claim = w.store.claim("m1").unwrap().unwrap();
+    let workers = Workers::new(&w.paths).unwrap();
+    let end = runtime::run(&mut w.store, &Config::load(&w.paths), &Pool::new(connect), &workers, &claim, &AtomicBool::new(false)).unwrap();
+    assert_eq!((end, w.request_state(&a, &request), w.heard(&a)), (End::Idle, RequestState::Done, vec![(EventKind::Reply, "訂正後の答え".into())]));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].messages, seen[2].messages);
+    assert_eq!(seen[2].originals, seen[0].originals);
+    let [request, correction] = &seen[2].originals[..] else { panic!("{:?}", seen[2].originals) };
+    assert!(request.contains("\n\n赤について答える\n\n") && correction.contains("\n\n青について答える\n\n"));
+    let last = seen[2].messages.last().unwrap();
+    assert!(!last.assistant && !last.blocks.is_empty());
 }
 
 /// 自分の会話を、番号の範囲で読み返せる。長ければ切れ、示されたとおりに呼べば続きが読める。ほかの親のものは出ない。

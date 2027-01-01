@@ -16,6 +16,8 @@ from . import notice, providers, store, workers
 from .providers import gtd
 from .view import Screen, View, structured
 
+BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")       # 担当にだけ見せるコマンド
+
 
 def preamble(row, title):
     """依頼の前に付ける、担当への説明。保存する依頼の本文には含めない。"""
@@ -148,6 +150,8 @@ def execute(db, row, title, response, token, interrupted, screen):
 def run(db, row, title, response, token, interrupted, screen, folder):
     adapter = providers.ADAPTERS[row["provider"]]
     env = dict(os.environ, MEME_WORKFLOW_DISPATCH=row["id"], MEME_WORKFLOW_TOKEN=token)
+    if shutil.which("xcodebuild"):
+        env["PATH"] = BIN + os.pathsep + env.get("PATH", os.defpath)
     project = store.project_by_id(db, row["project_id"])
     prefix = workers.command_prefix(project, row["provider"])
     prompt = preamble(row, title) + row["prompt"]

@@ -372,6 +372,7 @@ AI が人間の発言を整理した記録には元発言への参照を付け�
 `task` の担当が使える MCP は、meme-gtd の決まったツールだけ。接続の設定は、製品に登録した `meme-gtd` を使う(Claude Code は `~/.claude.json`、Codex は `codex mcp get meme-gtd`)。登録が無ければ起動しない。使えるツールは [gtd.py](meme_workflow/providers/gtd.py) にある。
 ほかの mode では、Claude Code の担当は MCP を使わない。Codex の担当は制限せず、`edit` は利用者の Codex の設定(登録した MCP、ChatGPT の連携、plugins)のまま、`read-only` は `config.toml` を読まずに動く。
 mode を強制できない環境では起動を拒否する。`auto` は Claude Code がコマンドを1つずつ判定する mode で、権限の確認を無効にするものではない。inspect は Edit / Write を持たないが、Bash からの書き込みを OS で止めるものではない。
+担当の `PATH` の先頭には [bin/xcodebuild](meme_workflow/bin/xcodebuild) を置く。テストに `-collect-test-diagnostics` の指定が無ければ `never` を足して、本物に置き換わる。失敗した後の診断の収集で止まるのを防ぐためで、集めたいときは `on-failure` を指定する。Codex の担当では効かないことがある(コマンドをログインシェルで動かすので、`/etc/zprofile` が `/usr/bin` を前に戻す)。
 担当に渡す依頼の先頭には、担当であること、dispatch_id と話題、道具の使い分け(Claude のみ)、テストの流し方と worktree でサーバーを起動しないこと(`inspect` と `edit` のみ)、質問と報告の返し方、報告に入れる証拠を付ける。保存する依頼の本文は元のまま。
 `edit` は、git の本体の checkout では起動を拒否する。worktree を作って `--cwd` に渡す(エラーにコマンドの形が出る)。前に本体で動かした edit の担当への `worker send` も同じ。git 管理外のフォルダでは、そのまま動く。`read-only` と `inspect` は本体でも動く。
 同一 Git 作業ツリーでの並行編集はできない。表示先の変更はアクセス範囲を変えない。

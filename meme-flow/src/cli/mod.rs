@@ -417,7 +417,7 @@ pub(crate) fn retired() -> Error {
 
 /// 製品の CLI で開く。起動してすぐ終わったものは、開けたことにしない。
 pub(crate) fn open_session(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open) -> Result<Opened> {
-    let opened = external::open(store, by, ask, &|start| launch(paths, ask.project, start))?;
+    let opened = external::open(paths, store, by, ask, &|start| launch(paths, ask.project, start))?;
     if opened.seen.status.open() || opened.seen.status == external::Status::Unknown {
         return Ok(opened);
     }

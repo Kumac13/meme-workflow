@@ -504,12 +504,24 @@ impl Store {
         Ok(for_id.map(|id| origin(&self.db, id, Some(parent))).transpose()?.and_then(|(_, request)| request))
     }
 
-    /// 製品を起動した。この時点で、依頼と届いていたものが担当の入力になる。
-    pub fn worker_presented(&mut self, d: &Dispatch, inputs: &[String]) -> Result<()> {
-        let now = now_ms();
+    /// これから製品を起動する。依頼と届いていたものを、担当の入力に入れたことにする。返すのは、ここで新しく入れたもの。
+    pub fn worker_presented(&mut self, d: &Dispatch, inputs: &[String]) -> Result<Vec<String>> {
+        let (now, mut new) = (now_ms(), vec![]);
         let tx = self.tx()?;
         for event in inputs.iter().chain(&d.request_event) {
-            tx.execute("UPDATE deliveries SET presented_at=? WHERE event_id=? AND agent_id=? AND presented_at IS NULL", params![now, event, d.worker.id])?;
+            if tx.execute("UPDATE deliveries SET presented_at=? WHERE event_id=? AND agent_id=? AND presented_at IS NULL", params![now, event, d.worker.id])? == 1 {
+                new.push(event.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// 起動できなかった。worker_presented で入れたことにしたものを戻す。
+    pub fn worker_not_presented(&mut self, d: &Dispatch, events: &[String]) -> Result<()> {
+        let tx = self.tx()?;
+        for event in events {
+            tx.execute("UPDATE deliveries SET presented_at=NULL WHERE event_id=? AND agent_id=?", params![event, d.worker.id])?;
         }
         Ok(tx.commit()?)
     }

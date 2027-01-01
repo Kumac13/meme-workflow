@@ -137,6 +137,7 @@ mod tests {
     struct Desk {
         _temp: tempfile::TempDir,
         store: Store,
+        paths: Paths,
         project: Project,
         socket: String,
     }
@@ -146,8 +147,8 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
-            let store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
-            Desk { _temp: temp, store, project, socket: root.join("no-tmux").to_string_lossy().into_owned() }
+            let paths = Paths { state: root.join("state"), config: root.join("config") };
+            Desk { _temp: temp, store: Store::open(&paths).unwrap(), paths, project, socket: root.join("no-tmux").to_string_lossy().into_owned() }
         }
         /// 開いたことにした親。ペインは、どこにも無い。
         fn parent(&mut self, id: &str, pid: Option<u32>) -> String {
@@ -160,7 +161,7 @@ mod tests {
         /// もう一度開こうとする。断られれば、起動の手前で終わる。
         fn reopen(&mut self, id: &str) -> Result<()> {
             let ask = Open { project: &self.project, provider: Provider::Codex, which: Which::Agent(id), model: None, cwd: None };
-            super::super::open(&mut self.store, &Principal::Human, &ask, &|_| Err(Error::new("reached", "launch"))).map(drop)
+            super::super::open(&self.paths, &mut self.store, &Principal::Human, &ask, &|_| Err(Error::new("reached", "launch"))).map(drop)
         }
     }
 

@@ -315,7 +315,7 @@ pub struct Handoff {
     /// The product whose CLI runs the new parent. Default: the product this runs in, else claude
     #[arg(long)]
     pub provider: Option<Provider>,
-    /// A model name of that product
+    /// A model name of that product. Default: the model registered for the project (Claude Code only), else the setting of the product
     #[arg(long)]
     pub model: Option<String>,
     /// The same ID never starts a second session

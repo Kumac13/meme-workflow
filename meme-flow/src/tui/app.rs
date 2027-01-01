@@ -12,7 +12,7 @@ use super::text::clip;
 use super::tmux::{Layout, Pane, Target};
 use crate::cli::DEFAULT;
 use crate::config::{Paths, Project};
-use crate::external::Provider;
+use crate::external::{Provider, registered};
 use crate::external::command::available;
 use crate::external::product::Homes;
 use crate::store::view::{Situation, Talk};
@@ -28,11 +28,6 @@ pub const MOVE_KEYS: &str = "123456789abcdefghijklmnopqrstuvwxyz";
 const CLAUDE_MODELS: [&str; 3] = ["fable", "opus", "sonnet"];
 
 const NO_SUCCESSOR: &str = "Only a Claude Code or Codex session can be forked or rotated";
-
-/// Project に登録したモデル。現行と同じく、Claude Code のものなので、Codex では空にする。
-fn registered(project: &Project, provider: Provider) -> String {
-    if provider == Provider::Claude { project.default_model.clone() } else { String::new() }
-}
 
 /// この端末に何があるか。ファイルがあるかを見るだけで、製品は動かさない。
 pub struct Machine {

@@ -71,7 +71,7 @@ impl Workers {
     }
 
     /// path が、片付けた worktree の中なら戻す。返すロックを持っている間は、片付けが始まらない。
-    pub(super) fn hold_tree(&self, store: &mut Store, path: &str) -> Result<Option<File>> {
+    pub(crate) fn hold_tree(&self, store: &mut Store, path: &str) -> Result<Option<File>> {
         let path = normalize(path);
         // 無いフォルダのリンクは解決できないので、あるところまでを解決する
         let real = path.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(path.strip_prefix(a).ok()?))).unwrap_or(path);

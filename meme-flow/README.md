@@ -176,6 +176,7 @@ Master も、ほかの親と同じに扱う。
 - 知らせが届いたことは、始まった発言の hook で確かめる。確かめられなければ、1分後と5分後に送り直し、それでも届かなければ本人に知らせてやめる。承認待ち・動作中・確かめられない会話と、hook がまだ動いていない会話には送らない
 - 同時に動かす数(`limits` の `running` と `per_project`)は、管理プロセスが動かした発言で数える。本人が始めた発言と、開いているだけの会話は数えない
 - 長いものは切って、全文の読み方を添える。入りきらなかったものは、次の区切りで渡す
+- Codex のツールの後の hook は、モデルが読む前にも動く。そこで渡したものは、親が案内のとおりに `events ack` するか、そのターンが終わるまで `received` にならず、それが関わる依頼に答えると `conflict` になる
 - 途中までしか渡していないものは、親が `events` で全文を出して `events ack` するまで `received` にならず、その依頼に答えると `conflict` になる
 - `doctor` の `hooks` に、hook が入っているか(`at_launch` は、入れていないが、開くときに渡す。`disabled` は、利用者の設定の `disableAllHooks` で止まっている)、`delivery` に、開いている親ごとに、hook が動いたか(`hooked`)と受け口があるか(`inbox`)が出る
 
@@ -183,7 +184,7 @@ Master も、ほかの親と同じに扱う。
 
 1回の起動が1つの実行になる。中の親の操作は、その実行のものとして残る(`run_id`)。閉じた後か開き直した後の前の画面と、交代した前の親から書こうとすると `stale` で断り、何も変えない。
 
-親が自分の `events` を読むと、まだ受け取っていないものは、番号が `--after` より前でも全部出る。`events ack` で受け取ったことになるのは、出したものだけ。その依頼についての、`events` で出しただけで ack していない訂正・返事・結果・知らせがあれば、答えを `conflict` で断る(hook が全文を渡したものは妨げない)。できなかったときは `agent reply --failed` で答え、依頼は `failed` で終わる。別の依頼についてのものは妨げない。連なりが `limits.depth` より深い依頼は `too_deep` で送らない。製品が終わるか止められたら、頼んで待っているエージェントに知らせる。中の親への応答には、操作の結果の文が `result` に入る。
+親が自分の `events` を読むと、まだ受け取っていないものは、番号が `--after` より前でも全部出る。`events ack` で受け取ったことになるのは、出したものだけ。その依頼についての、`events` で出しただけで ack していない訂正・返事・結果・知らせがあれば、答えを `conflict` で断る(hook が全文を渡したものは妨げない。Codex のツールの後の hook だけは、`events ack` が要る)。できなかったときは `agent reply --failed` で答え、依頼は `failed` で終わる。別の依頼についてのものは妨げない。連なりが `limits.depth` より深い依頼は `too_deep` で送らない。製品が終わるか止められたら、頼んで待っているエージェントに知らせる。中の親への応答には、操作の結果の文が `result` に入る。
 
 ### AI に渡す手順
 
@@ -198,6 +199,7 @@ meme-flow skills get orchestration --reference delegation
 - `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。`--provider claude` か `--provider codex` で製品を選ぶ(省けば Claude Code か、前に開いた製品)。ふだんは開かない。依頼が互いに待ち合って進めなくなると、Master 宛てに1回だけ知らせを残し、閉じていれば、画面とコマンドにそう出す。自動では開かない
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
   - `--provider claude` か `--provider codex` で、後継を開く製品を選ぶ。省けば、製品の中の親からは同じ製品、端末からは Claude Code になる。最初の発言として、届いた依頼を読むように渡す
+  - `--model` を省けば、Claude Code では Project に登録した Model、無ければ製品の設定のまま。Codex では製品の設定のまま
   - 開けなければ `launch_failed`。依頼と後継の親は残るので、同じコマンドを同じ KEY で動かすか、`agent resume ID` でやり直す
 - `agent send --for REQUEST_ID`: 製品の中の親が、自分のどの依頼のために頼むかを結ぶ。開いている依頼が1つなら省ける
 - `agent withdraw --question EVENT_ID --request-id KEY`: 製品の中の親が、自分の質問を取り下げる
@@ -254,7 +256,7 @@ meme-flow skills get orchestration --reference delegation
 | --- | --- |
 | `stored` | 保存済み。まだ読まれていない |
 | `presented` | 実行 `run_id` の入力に入れた |
-| `received` | それを読んだモデルの答えが返った。製品で動く親では、hook で渡した後に次の hook が動いたか、その親が答えたか、見せたものを `events ack` した(Codex のツールの後の hook だけでは、読んだと言えないので含めない) |
+| `received` | それを読んだモデルの答えが返った。製品で動く親では、hook で渡した後に次の hook が動いたか、その親が答えたか、見せたものを `events ack` した(Codex のツールの後の hook だけでは、読んだと言えない。`events ack` するか、そのターンが終わったとき) |
 | `handled` | 処理を終えた |
 
 | `waiting_for` | 進むために要ること |

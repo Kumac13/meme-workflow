@@ -23,6 +23,7 @@ use crate::config::{Paths, Project};
 use crate::store::external::{External, Reserve};
 use crate::store::{Agent, Store};
 use crate::types::*;
+use crate::worker::Workers;
 use command::Start;
 use process::Processes;
 use product::Homes;
@@ -56,6 +57,11 @@ macro_rules! named {
 }
 
 named!(Provider { Claude = "claude", Codex = "codex" });
+
+/// Project に登録したモデル。現行と同じく、Claude Code のものなので、Codex では空にする。
+pub fn registered(project: &Project, provider: Provider) -> String {
+    if provider == Provider::Claude { project.default_model.clone() } else { String::new() }
+}
 
 named!(
     /// 製品の会話の、いまの状態。
@@ -339,7 +345,7 @@ pub struct Opened {
 pub type Launch<'a> = dyn Fn(&Start) -> Result<Vec<String>> + 'a;
 
 /// 親を開く。開いていればそのまま選び、終わっていれば同じ会話を続ける。同じ親を二重に起動しない。
-pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> Result<Opened> {
+pub fn open(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> Result<Opened> {
     // もう開いている親を選ぶだけでも、本人が最後に選んだ親が変わる
     if matches!(by, Principal::Agent { .. }) {
         return Err(Error::forbidden("Agents cannot open, stop or resume agents"));
@@ -396,6 +402,8 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
         None => false,
     };
     let start = plan(ask, &observer.homes, before.as_ref(), known.as_ref().and_then(|(e, _)| e.conversation.clone()), handed)?;
+    // 片付けた worktree なら、元の場所に戻す。開いたことが記録に残るまで、片付けを始めさせない
+    let _tree = if moved { None } else { Workers::new(paths)?.hold_tree(store, &start.cwd.to_string_lossy())? };
     if moved || !start.cwd.is_dir() {
         return Err(Error::unavailable("Project root changed or missing. Check settings or use --new"));
     }

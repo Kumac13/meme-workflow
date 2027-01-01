@@ -117,7 +117,7 @@ impl Place {
         let lock = process::hold(&folder.join("lock"), Duration::ZERO).unwrap().unwrap();
         let d = run::take(&mut self.store, &d.id, TOKEN).unwrap().unwrap();
         let inputs = self.prepare(&d).unwrap().1;
-        self.store.worker_presented(&d, &inputs).unwrap();
+        run::begin(&mut self.store, &d, &inputs, || Ok(())).unwrap();
         Running { d, prompt: fs::read_to_string(folder.join("prompt.txt")).unwrap(), lock }
     }
 
@@ -691,6 +691,67 @@ fn parent_without_write_cannot_continue_an_editor() {
     assert!(told.kind == EventKind::Failed && told.body.contains("cannot write"), "{}", told.body);
     p.ask(&d.worker.id, "本人から");
     assert_eq!(p.go_on().len(), 1);
+}
+
+/// 提示は、起動より先に残る。残せなければ起動せず、起動できなければ提示を取り消す。どちらも、依頼は失敗として親に伝わり、もう一度は動かない。
+#[test]
+fn input_is_recorded_before_the_launch() {
+    let presented = |p: &Place, d: &Dispatch| p.db.query_row("SELECT presented_at IS NOT NULL FROM deliveries WHERE agent_id=?", [&d.worker.id], |r| r.get::<_, bool>(0)).unwrap();
+    let refusing = "CREATE TRIGGER broken BEFORE UPDATE OF presented_at ON deliveries BEGIN SELECT RAISE(ABORT,'broken'); END";
+    for stage in ["launched", "unrecorded", "unlaunched"] {
+        let mut p = Place::new();
+        let (d, _) = p.reserve(&p.order("one")).unwrap();
+        let d = run::take(&mut p.store, &d.id, TOKEN).unwrap().unwrap();
+        if stage == "unrecorded" {
+            p.db.execute_batch(refusing).unwrap();
+        }
+        let (mut store, mut launched) = (Store::open(&p.workers.paths).unwrap(), false);
+        let begun = run::begin(&mut store, &d, &[], || {
+            launched = true;
+            assert!(presented(&p, &d), "{stage}"); // この直後に落ちても、同じ依頼では動かない
+            if stage == "unlaunched" { Err(Error::unavailable("no CLI")) } else { Ok(()) }
+        });
+        assert_eq!((launched, begun.is_ok(), presented(&p, &d)), (stage != "unrecorded", stage == "launched", stage == "launched"), "{stage}");
+        let _ = p.db.execute_batch("DROP TRIGGER broken");
+        let response = if begun.is_ok() { answer("done") } else { Response { conversation: None, ..broken("launch_failed") } };
+        let folder = p.workers.folder(&d.id);
+        fs::create_dir_all(&folder).unwrap();
+        run::conclude(&mut p.store, &d, &folder, &response, begun.is_ok().then_some(0)).unwrap();
+        let (state, kind) = if begun.is_ok() { (DispatchState::Succeeded, EventKind::Completed) } else { (DispatchState::Failed, EventKind::Failed) };
+        assert_eq!((p.state(&d).0, p.told_kinds()), (state, vec![kind]), "{stage}");
+        assert!(p.store.pending_workers().unwrap().is_empty(), "{stage}");
+    }
+}
+
+/// 2つのプロセスが同時に回収しても、片方が読んでいる間は、もう片方は何も決めない。
+#[test]
+fn only_one_process_recovers_an_attempt() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut p = Place::new();
+    let (d, _) = p.reserve(&p.order("one")).unwrap();
+    let (running, folder) = (p.run(&d), p.workers.folder(&d.id));
+    drop(running.lock);
+    // 読む側が来るまで開けず、書く側が閉じるまで読み終わらない出力
+    let output = folder.join("output.jsonl");
+    fs::remove_file(&output).unwrap();
+    assert!(Command::new("mkfifo").arg(&output).status().unwrap().success());
+    let (workers, mut store) = (p.workers.clone(), Store::open(&p.workers.paths).unwrap());
+    let first = thread::spawn(move || workers.reconcile(&mut store));
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut pipe = loop {
+        match File::options().write(true).custom_flags(libc::O_NONBLOCK).open(&output) {
+            Ok(pipe) => break pipe,
+            Err(e) => assert!(Instant::now() < until, "{e}"),
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    fs::remove_file(&output).unwrap(); // 先に回収した側は、読んだものを消す
+    p.workers.reconcile(&mut p.store).unwrap();
+    pipe.write_all(br#"{"type":"result","subtype":"success","session_id":"c1","result":"done"}"#).unwrap();
+    drop(pipe);
+    first.join().unwrap().unwrap();
+    assert_eq!(p.state(&d), (DispatchState::Succeeded, None));
 }
 
 /// 終わりを記録できないまま落ちても、依頼や接続の設定は残らず、結果は後から記録される。

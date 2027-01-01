@@ -577,18 +577,25 @@ impl Workers {
         match process::holder(&folder.join("lock")) {
             Seen::Alive => store.observe_dispatch(d, true, self.patience.unknown),
             Seen::Unclear => store.observe_dispatch(d, false, self.patience.unknown),
-            Seen::Gone => match run::recover(&folder, d) {
-                Some((response, code)) => {
-                    // 読んでいる間に届いた報告も入れる
-                    let now = store.dispatch(&d.id)?;
-                    if store.end_dispatch(&d.id, d.pid, &ending(&now, &response, code))? {
-                        run::clean(&folder);
-                    }
-                    Ok(())
+            Seen::Gone => {
+                // 読んで、記録して、消すまでを、1つのプロセスだけが行う。ほかが回収していれば任せる
+                let Some(_lock) = process::hold(&folder.join("lock"), Duration::ZERO)? else { return Ok(()) };
+                if !store.dispatch(&d.id)?.state.active() {
+                    return Ok(());
                 }
-                // 製品はまだ動いている。終わるまで、場所の予約を残す
-                None => store.observe_dispatch(d, false, self.patience.unknown),
-            },
+                match run::recover(&folder, d) {
+                    Some((response, code)) => {
+                        // 読んでいる間に届いた報告も入れる
+                        let now = store.dispatch(&d.id)?;
+                        if store.end_dispatch(&d.id, d.pid, &ending(&now, &response, code))? {
+                            run::clean(&folder);
+                        }
+                        Ok(())
+                    }
+                    // 製品はまだ動いている。終わるまで、場所の予約を残す
+                    None => store.observe_dispatch(d, false, self.patience.unknown),
+                }
+            }
         }
     }
 }

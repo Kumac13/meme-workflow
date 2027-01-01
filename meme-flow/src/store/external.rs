@@ -364,8 +364,8 @@ impl Store {
                     if push::cut_short(db, me, &request)? {
                         return Err(Error::conflict("Not answered: input about this request was shown only in part. Read all of it with meme-flow events, run events ack, and decide again"));
                     }
-                    if shown_only(db, claim, &request)? {
-                        return Err(Error::conflict("Not answered: input about this request was shown but not acknowledged. Read it, run events ack, and decide again"));
+                    if let Some(seq) = shown_only(db, claim, &request)? {
+                        return Err(Error::conflict(format!("Not answered: input about this request was shown but not acknowledged. Read it, run meme-flow events ack --agent {me} --through {seq}, and decide again")));
                     }
                     Op::Complete { request, done: *done, text: text.to_string() }
                 }
@@ -424,14 +424,14 @@ fn answerable(db: &Connection, me: &str, to_event: &str) -> Result<String> {
     Ok(request)
 }
 
-/// 依頼 request に答える前に読むべきものが、見せただけで、読んだとはまだ言われていないか。見せてもいないものは、flow が断る。
-/// この起動の hook が全文を見せたものは、モデルの入力に入っているので、答えを妨げない。
-fn shown_only(db: &Connection, claim: &Claim, request: &str) -> Result<bool> {
+/// 依頼 request に答える前に読むべきもので、見せただけで、読んだとはまだ言われていないものの、最後の seq。見せてもいないものは、flow が断る。
+/// この起動の hook が全文を見せたものは、モデルの入力に入っているので、答えを妨げない。Codex のツールの後の hook だけは、external_unproven に残る。
+fn shown_only(db: &Connection, claim: &Claim, request: &str) -> Result<Option<i64>> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
+        "SELECT max(e.seq) FROM deliveries d JOIN events e ON d.event_id=e.id
          WHERE d.agent_id=?1 AND d.moved_at IS NULL AND d.presented_run IS NOT NULL AND d.received_at IS NULL AND d.handled_at IS NULL
          AND e.kind NOT IN ('progress','request','question') AND (e.request_id IS NULL OR e.request_id=?2)
-         AND (d.presented_run<>?3 OR EXISTS(SELECT 1 FROM external_unproven u WHERE u.event_id=d.event_id AND u.agent_id=?1)))",
+         AND (d.presented_run<>?3 OR EXISTS(SELECT 1 FROM external_unproven u WHERE u.event_id=d.event_id AND u.agent_id=?1))",
         [&claim.agent.id, request, &claim.run],
         |r| r.get(0),
     )?)

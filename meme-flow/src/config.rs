@@ -77,7 +77,7 @@ pub struct Project {
     pub name: String,
     pub root: PathBuf,
     pub subdirs: Vec<String>,
-    /// 画面の n / f / R で始める Claude Code のモデル。空なら、製品の設定のまま。Codex には使わない
+    /// 画面の n / f / R と session handoff で始める Claude Code のモデル。空なら、製品の設定のまま。Codex には使わない
     pub default_model: String,
     pub description: String,
 }

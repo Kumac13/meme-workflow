@@ -139,6 +139,55 @@ fn codex_is_told_who_speaks() {
     assert_eq!(desk.progress(&first), (true, true));
 }
 
+/// Codex のツールの後の hook で見せた訂正は、読んだと分かるまで、受領にも答えにもしない。案内のとおりに記録すれば答えられる。
+#[test]
+fn codex_answers_only_after_it_has_read() {
+    let mut desk = Desk::new();
+    let c = desk.open(Provider::Codex, "c", Some("t"));
+    let hook = |desk: &Desk, event: &str| {
+        let out = desk.hook(Provider::Codex, &c, json!({"session_id": "t", "hook_event_name": event}))?;
+        Some(out["reason"].as_str().or(out["hookSpecificOutput"]["additionalContext"].as_str()).unwrap().to_string())
+    };
+    // 文の中の `events ack` を、そのとおりに行う
+    let follow = |desk: &mut Desk, text: &str| {
+        let through = text.split("events ack --agent c --through ").nth(1).unwrap_or_else(|| panic!("no next step: {text}"));
+        let through: String = through.chars().take_while(char::is_ascii_digit).collect();
+        desk.store.external_read(&c, through.parse().unwrap()).unwrap();
+    };
+    let reply = |desk: &mut Desk, to: &str, key: &str| desk.store.act_external(&c, key, &Act::Reply { to_event: to, done: true, text: "済み" });
+
+    let (first, other) = (desk.say("c", "青で", None), desk.say("c", "別の依頼", None));
+    hook(&desk, "UserPromptSubmit").unwrap();
+    let fix = desk.say("c", "やはり赤で", Some(&first));
+    let shown = hook(&desk, "PostToolUse").unwrap();
+    // 並んだツールで、読む前に決めていた返信
+    let refused = reply(&mut desk, &first, "1").unwrap_err();
+    assert_eq!((refused.code, desk.progress(&fix), desk.store.requests("c").unwrap()[0].state), ("conflict", (true, false), RequestState::Working));
+    reply(&mut desk, &other, "other").unwrap(); // 別の依頼は妨げない
+    follow(&mut desk, &shown);
+    reply(&mut desk, &first, "1").unwrap();
+    assert_eq!(desk.progress(&fix), (true, true));
+
+    // 断られたときの文だけでも進める。`events` で出し直しても、ターンの終わりまで来ていても、止まらない
+    for way in ["refusal", "events", "turn", "long"] {
+        let first = desk.say("c", "頼む", None);
+        hook(&desk, "UserPromptSubmit").unwrap();
+        desk.say("c", &if way == "long" { "長".repeat(9_000) } else { "直す".into() }, Some(&first));
+        let shown = hook(&desk, "PostToolUse").unwrap();
+        let refused = reply(&mut desk, &first, way).unwrap_err();
+        assert_eq!(refused.code, "conflict", "{way}");
+        match way {
+            "turn" => assert_eq!(hook(&desk, "Stop"), None),
+            "refusal" => follow(&mut desk, &refused.message),
+            _ => {
+                desk.store.external_show(&c, 0).unwrap();
+                follow(&mut desk, &shown);
+            }
+        }
+        reply(&mut desk, &first, way).unwrap();
+    }
+}
+
 /// 同じ時点の hook が2つ動いても、見せるのは1回。
 #[test]
 fn the_same_moment_shows_once() {

@@ -10,7 +10,7 @@ use super::args::{Body, Handoff};
 use super::{DEFAULT, Out, look, no_project, open_session, product, read_body, view};
 use crate::config::{self, Config, Paths};
 use crate::external::command::available;
-use crate::external::{Open, Provider, Which};
+use crate::external::{Open, Provider, Which, registered};
 use crate::store::{Agent, Store, Successor};
 use crate::types::*;
 
@@ -81,7 +81,7 @@ fn successor(config: &Config, source: Option<&Agent>, here: PathBuf, title: &str
         None => project.root.clone(),
     };
     // 製品の権限は、製品の側で決まる
-    let model = args.model.clone().unwrap_or_default();
+    let model = args.model.clone().unwrap_or_else(|| registered(project, provider));
     Ok((provider, Successor { title: title.into(), project: project.clone(), model, cwd, permissions: vec![] }))
 }
 
@@ -149,7 +149,7 @@ mod tests {
         }
         let paths = Paths { state: root.join("state"), config: root.join("config") };
         std::fs::create_dir_all(&paths.config).unwrap();
-        let projects = json!([{"name": "demo", "root": root.join("demo")}, {"name": "other", "root": root.join("other")}]);
+        let projects = json!([{"name": "demo", "root": root.join("demo"), "default_model": "opus"}, {"name": "other", "root": root.join("other")}]);
         std::fs::write(paths.config_file(), json!({"version": 1, "projects": projects}).to_string()).unwrap();
         let config = Config::load(&paths);
         let plan = |source: Option<&Agent>, here: &str, project: Option<&str>, cwd: Option<&str>, provider| {
@@ -167,6 +167,9 @@ mod tests {
         assert_eq!(place(plan(None, "demo", Some("demo"), Some("other"), codex).unwrap()), expect(codex, "demo", "other"));
         // 端末から製品を省けば、現行と同じく Claude Code
         assert_eq!(place(plan(None, "demo", None, None, None).unwrap()), expect(Some(Provider::Claude), "demo", "demo"));
+        // モデルを省けば、Project に登録したもの。Claude Code のものなので、Codex には渡さない
+        let model = |provider| plan(None, "demo", None, None, provider).unwrap().1.model;
+        assert_eq!((model(None), model(codex)), ("opus".into(), String::new()));
         assert_eq!(plan(None, "", None, None, codex).err().unwrap().code, "not_found");
         assert_eq!(plan(None, "demo", None, Some("missing"), codex).err().unwrap().code, "invalid_input");
 

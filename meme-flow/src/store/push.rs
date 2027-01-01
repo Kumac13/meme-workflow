@@ -22,6 +22,10 @@ pub const ACCEPT_MS: i64 = 20_000;
 const PENDING: &str = "d.agent_id=?1 AND d.moved_at IS NULL AND d.handled_at IS NULL
     AND (d.presented_run IS NULL OR (d.presented_run<>?2 AND d.received_at IS NULL))";
 
+/// external_unproven の whole の値。Codex のツールの後の hook が、全文を見せたもの。並んだツールの hook は、モデルが読む前に動く。
+/// 次の発言か、ターンの終わりの hook が動けば、もう読んである。
+const UNREAD_YET: i64 = 2;
+
 /// hook が動いた時点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moment {
@@ -81,14 +85,14 @@ fn has_push(db: &Connection) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='external_unproven')", [], |r| r.get(0))?)
 }
 
-/// まだ受け取っていないものを、`events` で全文出す。この起動の hook が全文を見せたものは、そのままにする。
+/// まだ受け取っていないものを、`events` で全文出す。この起動の hook が全文を見せたものは、そのままにする(UNREAD_YET も、ターンが終われば読んだと言える)。
 pub(super) fn shown_whole(db: &Connection, claim: &Claim) -> Result<()> {
     db.execute(
         "INSERT INTO external_unproven(event_id,agent_id,whole) SELECT d.event_id,d.agent_id,1 FROM deliveries d
          WHERE d.agent_id=?1 AND d.moved_at IS NULL AND d.received_at IS NULL
          AND (d.presented_run IS NOT ?2 OR EXISTS(SELECT 1 FROM external_unproven u WHERE u.event_id=d.event_id AND u.agent_id=?1))
-         ON CONFLICT DO UPDATE SET whole=1",
-        params![claim.agent.id, claim.run],
+         ON CONFLICT DO UPDATE SET whole=1 WHERE whole<>?3",
+        params![claim.agent.id, claim.run, UNREAD_YET],
     )?;
     Ok(())
 }
@@ -145,8 +149,8 @@ impl Store {
         if hook.read_before {
             tx.execute(
                 "UPDATE deliveries SET received_at=?1 WHERE agent_id=?2 AND moved_at IS NULL AND received_at IS NULL AND presented_run=?3
-                 AND event_id NOT IN (SELECT event_id FROM external_unproven WHERE agent_id=?2)",
-                params![now, me, claim.run],
+                 AND event_id NOT IN (SELECT event_id FROM external_unproven WHERE agent_id=?2 AND whole<>?4)",
+                params![now, me, claim.run, UNREAD_YET],
             )?;
             settle(&tx, me, now)?;
         }
@@ -301,6 +305,8 @@ fn present(db: &Connection, claim: &Claim, hook: &Hook, now: i64) -> Result<Show
             }
             text = cut(e, me, hook);
             db.execute("INSERT INTO external_unproven VALUES(?,?,0) ON CONFLICT DO UPDATE SET whole=0", params![e.id, me])?;
+        } else if hook.moment == Moment::Working && !hook.read_before {
+            db.execute("INSERT INTO external_unproven VALUES(?,?,?) ON CONFLICT DO UPDATE SET whole=excluded.whole", params![e.id, me, UNREAD_YET])?;
         } else {
             db.execute("DELETE FROM external_unproven WHERE event_id=? AND agent_id=?", params![e.id, me])?;
         }

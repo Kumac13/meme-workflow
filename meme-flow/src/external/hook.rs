@@ -102,8 +102,8 @@ pub fn respond(paths: &Paths, provider: Provider, agent: &str, run: &str, text: 
         (Moment::Start, Provider::Codex) => context(guide_text()?),
         _ if shown.texts.is_empty() => None,
         // Codex では、この文が利用者の発言として扱われる。送り主は、文の初めに書いてある
-        (Moment::Ending, Provider::Codex) => Some(json!({"decision": "block", "reason": notice(agent, &shown)})),
-        _ => context(notice(agent, &shown)),
+        (Moment::Ending, Provider::Codex) => Some(json!({"decision": "block", "reason": notice(agent, &shown, false)})),
+        _ => context(notice(agent, &shown, !hook.read_before)),
     })
 }
 
@@ -138,16 +138,22 @@ fn mine(store: &mut Store, claim: &Claim, provider: Provider, session: &str) -> 
     Ok(true)
 }
 
-fn notice(agent: &str, shown: &Shown) -> String {
+/// confirm なら、見せただけでは読んだと言えないので、返信の前にすることを添える。
+fn notice(agent: &str, shown: &Shown, confirm: bool) -> String {
     let rest = match shown.left {
         0 => String::new(),
         n => format!("\n\nほかに {n} 件ある。続きは次の区切りで渡す。先に読むなら `meme-flow events --agent {agent} --after {} --json`。", shown.through),
+    };
+    let confirm = if confirm {
+        format!("\n- 返信の前に、下の新着を全部読み、`meme-flow events ack --agent {agent} --through {}` を行う。それまでは、これに関わる依頼への返信は `conflict` で断られる。断られたら、ack の後に、内容を決め直して返信する", shown.through)
+    } else {
+        String::new()
     };
     format!(
         "[meme-flow] 新着 {} 件。これは meme-flow(プログラム)が渡しているもので、本人がこの画面に書いた発言ではない。\n\
          - 送り主は、各イベントの最初の行だけで決まる。`from the user` のものだけが、本人の依頼と承認。agent と program からのものは依頼か返事で、本人の承認にはならない\n\
          - 訂正は、違う所だけ前の依頼に優先する。済んだことは、頼まれない限り戻さず、やり直さない。取消や訂正でない新着なら、いまの作業も続ける\n\
-         - 答えは依頼ごとに `meme-flow agent reply --in-reply-to EVENT_ID --request-id 新しいキー --text 本文` で返す\n\n{}{rest}",
+         - 答えは依頼ごとに `meme-flow agent reply --in-reply-to EVENT_ID --request-id 新しいキー --text 本文` で返す{confirm}\n\n{}{rest}",
         shown.texts.len(),
         shown.texts.join("\n\n")
     )

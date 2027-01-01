@@ -100,14 +100,18 @@ fn save(folder: &Path, response: &Response, code: Option<i64>) -> Result<()> {
 
 /// 記録に書く。混んでいれば待つ。それでも書けなければ、後で reconcile が result.json から書く。
 fn record(store: &mut Store, d: &Dispatch, response: &Response, code: Option<i64>) -> Result<()> {
-    for left in (0..5).rev() {
-        let saved = store.dispatch(&d.id).and_then(|now| store.end_dispatch(&d.id, d.pid, &ending(&now, response, code)));
-        match saved {
-            Err(e) if e.retryable && left > 0 => thread::sleep(Duration::from_secs(1)),
-            other => return other.map(drop),
+    patiently(|| store.dispatch(&d.id).and_then(|now| store.end_dispatch(&d.id, d.pid, &ending(&now, response, code)))).map(drop)
+}
+
+/// 記録が混んでいれば、間を空けてやり直す。
+fn patiently<T>(mut write: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..4 {
+        match write() {
+            Err(e) if e.retryable => thread::sleep(Duration::from_secs(1)),
+            other => return other,
         }
     }
-    Ok(())
+    write()
 }
 
 pub fn clean(folder: &Path) {
@@ -132,16 +136,13 @@ fn work(paths: &Paths, store: &mut Store, d: &Dispatch, provider: &Provider, fol
     if quit.load(Ordering::Relaxed) || store.dispatch(&d.id).is_ok_and(|now| now.state == DispatchState::Stopping) {
         return failed("interrupted");
     }
-    let (mut tail, mut child) = match Tail::open(folder).and_then(|t| Ok((t, process::spawn(&mut command, &folder.join("child"))?))) {
+    let (mut tail, mut child) = match begin(store, d, &inputs, || Ok((Tail::open(folder)?, process::spawn(&mut command, &folder.join("child"))?))) {
         Ok(started) => started,
         Err(e) => {
             eprintln!("meme-flow: {e}");
             return failed("launch_failed");
         }
     };
-    if let Err(e) = store.worker_presented(d, &inputs) {
-        eprintln!("meme-flow: {e}");
-    }
     let mut response = Response::default();
     let mut saved = d.worker.provider_id.is_some(); // 続きの依頼では、もう入っている
     let mut quitting = false;
@@ -161,6 +162,17 @@ fn work(paths: &Paths, store: &mut Store, d: &Dispatch, provider: &Provider, fol
     let code = status.map(exit_code);
     diagnose(folder, &mut response, code);
     (response, code)
+}
+
+/// 依頼と inputs を提示済みにしてから、start で製品を起動する。起動した後に落ちても、同じ依頼では二度と動かない。
+/// 残せなければ起動せず、起動できなければ提示を取り消す。どちらも、呼ぶ側が失敗として終わらせる。
+pub(super) fn begin<T>(store: &mut Store, d: &Dispatch, inputs: &[String], start: impl FnOnce() -> Result<T>) -> Result<T> {
+    let presented = patiently(|| store.worker_presented(d, inputs))?;
+    start().inspect_err(|_| {
+        if let Err(e) = patiently(|| store.worker_not_presented(d, &presented)) {
+            eprintln!("meme-flow: {e}");
+        }
+    })
 }
 
 /// 起動するコマンドと、依頼と一緒に渡す届いていたものの ID。作業フォルダが頼まれたときと違えば None。起動はしない。
@@ -239,7 +251,7 @@ impl Tail {
     }
 }
 
-/// 見届けるプロセスがいない試行の終わり。製品がまだ動いているか、確かめられなければ None。
+/// 見届けるプロセスがいない試行の終わり。製品がまだ動いているか、確かめられなければ None。呼ぶ側が、試行のロックを持つ。
 pub fn recover(folder: &Path, d: &Dispatch) -> Option<(Response, Option<i64>)> {
     if let Some(saved) = fs::read(folder.join("result.json")).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()) {
         clean(folder);

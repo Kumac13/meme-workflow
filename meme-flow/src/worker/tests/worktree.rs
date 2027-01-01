@@ -4,6 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use super::*;
+use crate::external::{self, Open, Provider, Which, command::Start, tmux::Place as Pane};
+use crate::store::external::Reserve;
 use crate::store::worktree::{NewTree, Tree};
 
 fn git(folder: &Path, args: &[&str]) -> String {
@@ -130,6 +132,35 @@ fn changes_survive_the_end_of_the_parent() {
     assert_eq!(p.tidy(), "");
     assert_eq!(look(&top), before);
     assert!(!p.parked(&t).exists() && git(&p.root, &["for-each-ref", "refs/meme-flow"]).is_empty());
+}
+
+/// 片付けた worktree を作業場所にする製品の親を再開すると、製品を始める前に元の場所へ戻り、始めるまで片付かない。
+#[test]
+fn a_parent_reopens_in_the_worktree_that_was_put_away() {
+    let (mut p, claim) = Place::with_repository();
+    let top = p.add(&claim, "fix");
+    fs::write(top.join("kept.txt"), "two\n").unwrap();
+    fs::write(top.join("new.txt"), "new\n").unwrap();
+    let before = look(&top);
+    let project = Config::load(&p.workers.paths).projects.remove(0);
+    let start = Start { agent: "a".into(), run: new_id(), cwd: top.clone(), provider: Provider::Codex, conversation: None, resume: false, model: String::new(), prompt: None };
+    p.store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
+    let nowhere = p.root.join("no-tmux").to_string_lossy().into_owned();
+    p.store.launched("a", &start.run, &Pane { socket: nowhere, pane: "%1".into() }, None, "").unwrap();
+    external::stop(&mut p.store, &Principal::Human, "a").unwrap();
+    p.stop_parent();
+    assert_eq!(p.tidy(), "");
+    assert!(!top.exists() && p.parked(&p.tree(&top)).join("new.txt").exists());
+
+    // 起動の手前で断り、製品は動かさない
+    let ask = Open { project: &project, provider: Provider::Codex, which: Which::Agent("a"), model: None, cwd: None };
+    let (paths, workers) = (p.workers.paths.clone(), p.workers.clone());
+    let opened = external::open(&paths, &mut p.store, &Principal::Human, &ask, &|start| {
+        workers.tidy(&mut Store::open(&paths)?)?;
+        assert_eq!((&start.cwd, look(&top)), (&top, before.clone()));
+        Err(Error::new("reached", "launch"))
+    });
+    assert_eq!(code(opened), "reached");
 }
 
 /// git には commit だけに見えても、中身ごと残す。reflog にしか無い commit、フィルターや設定で見えない変更、書けないフォルダも戻る。

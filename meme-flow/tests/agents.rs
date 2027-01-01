@@ -1,6 +1,6 @@
 //! Runtime と管理プロセスを通す。モデルは、プロセス内の決まった応答を返す模擬のもの。
 
-mod common;
+mod world;
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -10,15 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::*;
 use meme_flow::config::{Config, Paths};
+use meme_flow::manager;
 use meme_flow::model::{Connect, Failure, Input, Model, OnSignal, Output, Stop};
 use meme_flow::runtime::{self, End};
 use meme_flow::store::{NewSub, Op, Send, Store};
 use meme_flow::types::*;
-use meme_flow::manager;
 use meme_flow::worker::Workers;
 use serde_json::{Value, json};
+use world::*;
 
 type Inputs = Arc<Mutex<HashMap<String, Vec<String>>>>;
 type Answer = std::result::Result<Vec<Block>, Failure>;

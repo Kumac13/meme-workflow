@@ -1,0 +1,345 @@
+//! 引数の形と、合わなかったときの文。文は、現行(Python の argparse)に合わせる。
+
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+
+/// 現行に合わせて、--help と、知らないコマンドのときに標準エラーへ出す。
+pub const USAGE: &str = "Usage:
+  meme-flow                   open the manager screen
+  meme-flow list              print projects and their agents as text
+  meme-flow project add MAIN_FOLDER [--name NAME]
+                              register one main folder for the project in config.json
+  meme-flow project assign SESSION_ID PROJECT
+                              show a session under a project (its work folder and permissions stay)
+  meme-flow project clear SESSION_ID
+                              remove that override
+  meme-flow project list | show NAME | current
+
+  meme-flow manager start | status | stop
+                              the process that runs agents; without it, messages are only stored
+  meme-flow master open
+  meme-flow parent open --project NAME [--new] [--model MODEL]
+  meme-flow agent list | show ID | stop ID | resume ID
+  meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
+  meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT
+  meme-flow agent cancel --request REQUEST_ID --request-id KEY --text REASON
+  meme-flow agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]
+                              agent show lists what waits for an approval
+  meme-flow events --agent ID [--after N]
+  meme-flow events ack --agent ID --through N
+  meme-flow events wait --agent ID --after N --timeout SECONDS
+  meme-flow session list --project NAME | show ID
+  meme-flow session handoff --title TITLE --prompt-file FILE --request-id KEY
+  meme-flow worker ... | report ... | ask ...
+  meme-flow skills list | get NAME
+  meme-flow doctor
+  meme-flow reload            restart the manager screen in place
+
+Use --json for machine-readable output, and --help after a command for its options.
+";
+
+#[derive(Parser)]
+#[command(name = "meme-flow", args_override_self = true, disable_help_subcommand = true)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Print projects and their agents as text
+    List,
+    #[command(subcommand, about = "Projects in config.json")]
+    Project(Project),
+    #[command(subcommand, about = "The process that runs agents")]
+    Manager(Manager),
+    #[command(subcommand, about = "The agent that coordinates parents")]
+    Master(Master),
+    #[command(subcommand, about = "Parent agents")]
+    Parent(Parent),
+    #[command(subcommand, about = "Send to agents and control them")]
+    Agent(Agent),
+    /// Read events of an agent, mark them as read, or wait for new ones
+    Events(Events),
+    #[command(subcommand, about = "Agents seen as sessions of a project")]
+    Session(Session),
+    /// Run delegated work
+    Worker(Rest),
+    /// Report the result of delegated work
+    Report(Rest),
+    /// Ask the parent from delegated work
+    Ask(Rest),
+    #[command(subcommand, about = "Guides for agents that use this command")]
+    Skills(Skills),
+    /// Show places, settings and things that need attention
+    Doctor,
+    /// Restart the manager screen in place
+    Reload,
+    /// Draw the manager screen in this terminal
+    Ui,
+    /// Fill the work area while no agent is shown
+    Placeholder,
+}
+
+/// 担当の実行(worker.rs)が自分で読む引数。
+#[derive(Args)]
+#[command(disable_help_flag = true)]
+pub struct Rest {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Project {
+    List,
+    Show { name: String },
+    /// The project of the current directory
+    Current,
+    /// Register a main folder
+    Add {
+        #[arg(value_name = "MAIN_FOLDER")]
+        path: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Show a session under another project
+    Assign {
+        #[arg(value_name = "SESSION_ID")]
+        id: String,
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        project: Option<String>,
+        /// Same as project clear
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Remove the override made by assign
+    Clear {
+        #[arg(value_name = "SESSION_ID")]
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Manager {
+    /// Start it in the background
+    Start,
+    Status,
+    /// Stop it. Unfinished work continues after the next start
+    Stop,
+    /// Run it in this process (used by start)
+    #[command(hide = true)]
+    Run,
+}
+
+#[derive(Subcommand)]
+pub enum Master {
+    Open,
+}
+
+#[derive(Subcommand)]
+pub enum Parent {
+    /// Open the last parent of the project, or make one
+    Open {
+        #[arg(long)]
+        project: String,
+        /// Always make a new parent
+        #[arg(long)]
+        new: bool,
+        /// Name in models of config.json
+        #[arg(long)]
+        model: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Agent {
+    List,
+    /// Show its state, requests, questions, runs and tool calls
+    Show { id: String },
+    /// Stop it. Events sent to it are stored until it is resumed
+    Stop { id: String },
+    /// Let a stopped, failed or unknown agent continue
+    Resume { id: String },
+    /// Send a request, or a correction of an earlier event
+    Send {
+        #[arg(long, value_name = "AGENT_ID")]
+        to: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
+        /// The event this message corrects
+        #[arg(long, value_name = "EVENT_ID")]
+        corrects: Option<String>,
+        #[command(flatten)]
+        body: Body,
+    },
+    /// Answer an event
+    Reply {
+        #[arg(long, value_name = "EVENT_ID")]
+        in_reply_to: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
+        #[command(flatten)]
+        body: Body,
+    },
+    /// Cancel a request and everything asked for it. What was already done stays done
+    Cancel {
+        /// The request to cancel (requests in agent show)
+        #[arg(long, value_name = "REQUEST_ID")]
+        request: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
+        #[command(flatten)]
+        body: Body,
+    },
+    /// Approve one operation an agent asked for. Only the user can, from a terminal
+    Approve {
+        /// The event that asks (approvals in agent show, with the action, target, version and content)
+        #[arg(long, value_name = "EVENT_ID")]
+        in_reply_to: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
+        /// Refuse it instead
+        #[arg(long)]
+        refuse: bool,
+    },
+}
+
+#[derive(Args)]
+#[command(group = ArgGroup::new("body").required(true).args(["text", "file"]))]
+pub struct Body {
+    #[arg(long, allow_hyphen_values = true)]
+    pub text: Option<String>,
+    /// UTF-8 file; - reads standard input
+    #[arg(long)]
+    pub file: Option<String>,
+}
+
+#[derive(Args)]
+#[command(group = ArgGroup::new("prompts").required(true).args(["prompt_file", "prompt"]))]
+pub struct Prompt {
+    /// Instructions; - reads standard input
+    #[arg(long, value_name = "FILE")]
+    pub prompt_file: Option<String>,
+    /// Instructions, given directly
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Args)]
+pub struct Events {
+    pub action: Option<EventsAction>,
+    #[arg(long, value_name = "AGENT_ID")]
+    pub agent: String,
+    /// Mark events up to this seq as read
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    pub through: Option<i64>,
+    /// Only events after this seq (default: after the ones marked as read)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    pub after: Option<i64>,
+    /// Seconds to wait
+    #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
+    pub timeout: Option<f64>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum EventsAction {
+    Ack,
+    Wait,
+}
+
+#[derive(Subcommand)]
+pub enum Session {
+    List {
+        #[arg(long)]
+        project: String,
+    },
+    Show { id: String },
+    /// Start a new session on the given instructions
+    Handoff(Handoff),
+}
+
+#[derive(Args)]
+pub struct Handoff {
+    #[arg(long)]
+    pub title: String,
+    #[command(flatten)]
+    pub prompt: Prompt,
+    /// Default: the project of the current directory
+    #[arg(long)]
+    pub project: Option<String>,
+    /// A folder of the project. Default: the current directory if it is one, else the main folder
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// Name in models of config.json
+    #[arg(long)]
+    pub model: Option<String>,
+    /// The same ID never starts a second session
+    #[arg(long)]
+    pub request_id: String,
+}
+
+#[derive(Subcommand)]
+pub enum Skills {
+    List,
+    Get {
+        #[arg(value_parser = ["operations"])]
+        name: String,
+    },
+}
+
+/// 引数の形。現行との比較にも使う。
+pub fn command() -> clap::Command {
+    Cli::command()
+}
+
+/// 合わなかった引数を、現行と同じ文にする。
+pub fn explain(e: &clap::Error, args: &[String]) -> String {
+    let strings = |kind| match e.get(kind) {
+        Some(ContextValue::String(s)) => vec![s.clone()],
+        Some(ContextValue::Strings(s)) => s.clone(),
+        _ => vec![],
+    };
+    let one = |kind| strings(kind).into_iter().next().unwrap_or_default();
+    let (argument, value) = (label(&one(ContextKind::InvalidArg)), one(ContextKind::InvalidValue));
+    let choose = |from: Vec<String>| format!("(choose from {})", from.iter().map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", "));
+    match e.kind() {
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            format!("the following arguments are required: {}", if args.is_empty() { "command" } else { "action" })
+        }
+        ErrorKind::MissingRequiredArgument => {
+            let (groups, single): (Vec<_>, Vec<_>) = strings(ContextKind::InvalidArg).into_iter().partition(|a| a.starts_with("<--"));
+            match groups.first() {
+                Some(group) if single.is_empty() => {
+                    let options: Vec<&str> = group.split(['<', '>', '|', ' ']).filter(|w| w.starts_with("--")).collect();
+                    format!("one of the arguments {} is required", options.join(" "))
+                }
+                _ => format!("the following arguments are required: {}", single.iter().map(|a| label(a)).collect::<Vec<_>>().join(", ")),
+            }
+        }
+        ErrorKind::InvalidValue if value.is_empty() => format!("argument {argument}: expected one argument"),
+        ErrorKind::InvalidValue => format!("argument {argument}: invalid choice: '{value}' {}", choose(strings(ContextKind::ValidValue))),
+        ErrorKind::ValueValidation => format!("argument {argument}: invalid number: '{value}'"),
+        ErrorKind::InvalidSubcommand => {
+            let wrong = one(ContextKind::InvalidSubcommand);
+            let (mut at, mut depth) = (command(), 0);
+            while let Some(next) = args.get(depth).and_then(|a| at.find_subcommand(a)).cloned() {
+                (at, depth) = (next, depth + 1);
+            }
+            let known = at.get_subcommands().filter(|c| !c.is_hide_set()).map(|c| c.get_name().to_string()).collect();
+            format!("argument {}: invalid choice: '{wrong}' {}", if depth == 0 { "command" } else { "action" }, choose(known))
+        }
+        ErrorKind::ArgumentConflict => format!("argument {argument}: not allowed with argument {}", label(&one(ContextKind::PriorArg))),
+        ErrorKind::UnknownArgument => format!("unrecognized arguments: {argument}"),
+        _ => e.to_string().lines().next().unwrap_or_default().trim_start_matches("error: ").to_string(),
+    }
+}
+
+/// `--project <PROJECT>` を `--project` に、`<NAME>` を `name` にする。
+fn label(argument: &str) -> String {
+    let word = argument.split(' ').next().unwrap_or_default();
+    if word.starts_with('-') { word.to_string() } else { word.trim_matches(['<', '>', '[', ']', '.']).to_lowercase() }
+}

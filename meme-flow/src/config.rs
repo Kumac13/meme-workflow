@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::store::write_whole;
 use crate::types::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -218,7 +219,13 @@ pub fn add_project(paths: &Paths, path: &str, name: Option<&str>) -> Result<Proj
     if !root.is_dir() {
         return Err(Error::unavailable(format!("not a directory: {path}")));
     }
+    fs::create_dir_all(&paths.config)?;
+    // 同時に足しても、片方が消えないようにする。閉じれば外れる
+    let lock = fs::File::open(&paths.config)?;
+    lock.lock()?;
+    // リンクなら、リンクを残して元のファイルを書き換える
     let file = paths.config_file();
+    let file = file.canonicalize().unwrap_or(file);
     let broken = || Error::unavailable(format!("{} cannot be read as JSON; fix it first", file.display()));
     let mut raw = match fs::read_to_string(&file) {
         Ok(text) => serde_json::from_str::<Value>(&text).map_err(|_| broken())?,
@@ -237,9 +244,6 @@ pub fn add_project(paths: &Paths, path: &str, name: Option<&str>) -> Result<Proj
         }
     }
     entries.push(json!({"name": name, "root": short_path(&root)}));
-    fs::create_dir_all(&paths.config)?;
-    let draft = file.with_extension("json.new");
-    fs::write(&draft, serde_json::to_string_pretty(&raw)? + "\n")?;
-    fs::rename(draft, file)?;
+    write_whole(&file, (serde_json::to_string_pretty(&raw)? + "\n").as_bytes())?;
     Ok(Project { name, root, subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] })
 }

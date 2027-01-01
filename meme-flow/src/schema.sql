@@ -104,6 +104,15 @@ CREATE TABLE tool_calls(
     target_version TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '', started_at INTEGER, ended_at INTEGER);
 CREATE INDEX calls ON tool_calls(agent_id,seq);
 
+-- 新しい親への引き継ぎ。同じ request_key では、親を2つ作らない
+CREATE TABLE handoffs(
+    agent_id TEXT PRIMARY KEY REFERENCES agents,     -- 後継の親。作業場所は agents.cwd
+    request_key TEXT NOT NULL UNIQUE, digest TEXT NOT NULL,
+    event_id TEXT NOT NULL REFERENCES events(id),    -- 渡した依頼
+    source_agent TEXT REFERENCES agents,             -- 引き継ぎ元。端末から始めたものは NULL
+    unfinished TEXT NOT NULL,                        -- そのとき引き継ぎ元に残っていたもの(JSON)。受け持ちは移さない
+    created_at INTEGER NOT NULL);
+
 -- Master に知らせた異常。同じ異常では、1回だけ起動する
 CREATE TABLE incidents(
     key TEXT PRIMARY KEY, kind TEXT NOT NULL, event_id TEXT NOT NULL REFERENCES events(id), created_at INTEGER NOT NULL);

@@ -81,6 +81,9 @@ pub fn hint(error: &str) -> Option<&'static str> {
         "launch_failed" => {
             "担当の CLI を起動できなかった。CLI の場所と、config.json の worker.command_prefix を確かめる。Task の担当なら、meme-gtd の MCP の登録も確かめる。"
         }
+        "too_deep" => {
+            "依頼の連なりが深さの上限(config.json の limits.depth)に達したので、担当の質問を届けられなかった。worker result の question を読み、答えを添えて worker send で頼み直す。"
+        }
         "runner_lost" => "担当を見届けるプロセスが途中で消え、担当も結果を残さずに終わった。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
         _ => return None,
     })
@@ -361,8 +364,10 @@ impl Workers {
                 w.owner.as_ref()
             }
         };
+        // 続きの所有者は担当から決まる。親が交代しても、送り直しは前の依頼と同じものとみなす
+        let asker = owner.filter(|_| worker.is_none()).map(Owner::id);
         let key = json!([
-            order.worker_id, order.prompt, provider, model, mode, std::path::absolute(expand(path))?, owner.map(Owner::id),
+            order.worker_id, order.prompt, provider, model, mode, std::path::absolute(expand(path))?, asker,
             order.for_id, order.tasks, order.task_next, order.task_report,
         ]);
         let (sender, digest) = (caller.sender(), digest(key.to_string().as_bytes()));

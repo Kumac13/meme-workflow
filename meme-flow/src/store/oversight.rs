@@ -84,8 +84,10 @@ struct Node {
 
 impl Store {
     /// 返事を待っている依頼と、その理由。循環待ち、単なる待ち、観測できないものを分ける。
+    /// 管理プロセスが居ない間は、実行中と記録されたものも、観測できないものに入れる。
     pub fn waits(&self) -> Result<Vec<Wait>> {
         let nodes = graph(&self.db)?;
+        let watched = self.watched()?;
         let stuck: HashSet<String> = cycles(&nodes).into_iter().flat_map(|c| c.requests).map(|(r, _)| r).collect();
         let mut out: Vec<Wait> = nodes
             .iter()
@@ -95,7 +97,7 @@ impl Store {
                 let any = |check: &dyn Fn(&Node) -> bool| ahead.iter().filter_map(|a| nodes.get(a)).any(check);
                 let state = if stuck.contains(id) {
                     WaitState::Cycle
-                } else if any(&|n| n.state == AgentState::Unknown) {
+                } else if any(&|n| n.state == AgentState::Unknown || (n.state == AgentState::Running && !watched)) {
                     WaitState::Unobservable
                 } else if any(&|n| matches!(n.state, AgentState::Stopped | AgentState::Failed)) {
                     WaitState::Stopped
@@ -179,37 +181,93 @@ impl Store {
         let tx = self.tx()?;
         let id = match master(&tx)? {
             Some(id) => id,
-            None => create_master(&tx, &project, new, now_ms())?,
+            None => {
+                let id = new_id();
+                create_master(&tx, &id, &project, new, now_ms())?;
+                id
+            }
         };
         tx.commit()?;
         self.agent(&id)
     }
 
-    /// 循環待ちを Master に知らせて、動けるようにする。同じ循環では1回だけで、2回目からは false を返す。
+    /// いまの Master(from)を、新しく作る Master に交代する。引き継ぐものは transfer と同じ。
+    /// 交代と作成は1つのトランザクションなので、Master が2つになることも、居なくなることも無い。
+    /// from がもう Master でなければ競合にするので、送り直しても、もう一度は交代しない。
+    pub fn replace_master(&mut self, by: &Principal, from: &str, new: &NewMaster) -> Result<Agent> {
+        not_agent(by)?;
+        let project = self.project_id(&new.project)?;
+        let (id, now) = (new_id(), now_ms());
+        let tx = self.tx()?;
+        if master(&tx)?.as_deref() != Some(from) {
+            return Err(Error::conflict("This agent is not the current Master"));
+        }
+        // 先に前の Master を外してから、移る先を作る
+        tx.pragma_update(None, "defer_foreign_keys", true)?;
+        tx.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![id, from])?;
+        create_master(&tx, &id, &project, new, now)?;
+        hand_over(&tx, from, &id, now)?;
+        tx.commit()?;
+        self.agent(&id)
+    }
+
+    /// 知らせた循環待ちを見直す。解けていれば閉じ、再発したときに改めて知らせられるようにする。
+    /// Master が受け持ちを終えたか止まっているのに残っていれば、本人に1回だけ知らせる。
+    ///
+    /// Master の指示で誰かが動いている間も、待ちの輪が切れるまでは閉じない。
+    pub fn settle_cycles(&mut self) -> Result<()> {
+        let now = now_ms();
+        let tx = self.tx()?;
+        let open = open_incidents(&tx)?;
+        if open.is_empty() {
+            return Ok(());
+        }
+        let nodes = graph(&tx)?;
+        let (tied, stuck) = (loops(&nodes), cycles(&nodes));
+        for incident in open {
+            if !tied.iter().any(|group| incident.within(group)) {
+                tx.execute("UPDATE incidents SET closed_at=? WHERE rowid=?", params![now, incident.row])?;
+                continue;
+            }
+            let Some(master) = incident.given_up.filter(|_| !incident.told) else { continue };
+            let Some(cycle) = stuck.iter().find(|c| incident.requests.iter().all(|r| c.requests.iter().any(|(id, _)| id == r))) else { continue };
+            let text = format!(
+                "The Master stopped working on this, but these requests still wait for each other and none of them can go on. Answer one of these agents, or cancel one of the requests:\n{}",
+                describe(&tx, cycle)?
+            );
+            insert(&tx, &Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, &master, &text), now)?;
+            tx.execute("UPDATE incidents SET told_at=? WHERE rowid=?", params![now, incident.row])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// 循環待ちを Master に知らせて、動けるようにする。知らせた循環が解けるまでは1回だけで、2回目からは false を返す。
     /// Master も、作る材料も無ければ、本人にだけ知らせる。
     pub fn raise_cycle(&mut self, cycle: &Cycle, new: Option<&NewMaster>) -> Result<bool> {
-        let key = format!("cycle:{}", cycle.requests.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>().join(","));
+        let requests: BTreeSet<String> = cycle.requests.iter().map(|(r, _)| r.clone()).collect();
+        let key = format!("cycle:{}", requests.iter().map(String::as_str).collect::<Vec<_>>().join(","));
         let project = match new {
             Some(new) => Some(self.project_id(&new.project)?),
             None => None,
         };
         let now = now_ms();
         let tx = self.tx()?;
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM incidents WHERE key=?)", [&key], |r| r.get(0))? {
+        // 質問が増えて輪が大きくなっても、同じ異常の続き
+        if open_incidents(&tx)?.iter().any(|i| i.within(&requests)) {
             return Ok(false);
         }
         // 見つけてから知らせるまでに、解けているかもしれない
         if !cycles(&graph(&tx)?).contains(cycle) {
             return Ok(false);
         }
-        let mut text = "These requests wait for each other and none of them can go on:\n".to_string();
-        for (request, agent) in &cycle.requests {
-            let body: String = tx.query_row("SELECT e.body FROM requests r JOIN events e ON r.event_id=e.id WHERE r.id=?", [request], |r| r.get(0))?;
-            text += &format!("\n- request {request}, held by agent {agent}: {}", body.chars().take(300).collect::<String>());
-        }
+        let mut text = format!("These requests wait for each other and none of them can go on:\n{}", describe(&tx, cycle)?);
         let master = match (master(&tx)?, new, &project) {
             (Some(id), ..) => Some(id),
-            (None, Some(new), Some(project)) => Some(create_master(&tx, project, new, now)?),
+            (None, Some(new), Some(project)) => {
+                let id = new_id();
+                create_master(&tx, &id, project, new, now)?;
+                Some(id)
+            }
             _ => None,
         };
         let from = Principal::Program;
@@ -235,6 +293,7 @@ impl Store {
 
     /// 親を交代する。終わっていない依頼・質問・担当と、返事の届け先を to に移す。元の宛先は配送に残る。
     /// 前の親に出ていた承認は、移さずに無効にする。
+    /// 済んだ操作・結果の分からない操作・待っているものは、記録から ID 付きで新しい親の入力に入れる。
     pub fn transfer(&mut self, by: &Principal, from: &str, to: &str) -> Result<Agent> {
         not_agent(by)?;
         let now = now_ms();
@@ -246,39 +305,7 @@ impl Store {
         if old.transferred_to.is_some() || new.transferred_to.is_some() {
             return Err(Error::conflict("One of these agents was already transferred"));
         }
-        let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [from], |r| r.get(0))?;
-        if busy {
-            return Err(Error { code: "busy", message: "A call of this agent is still running".into(), retryable: true });
-        }
-        tx.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, from])?;
-        set_state(&tx, from, AgentState::Stopped, "", now)?;
-        tx.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![to, from])?;
-        // 終わっていない依頼に結んだものと、まだ読んでいないものを、新しい親の入力に入れ直す
-        let moving = strings(
-            &tx,
-            &format!(
-                "SELECT d.event_id FROM deliveries d JOIN events e ON d.event_id=e.id LEFT JOIN requests r ON e.request_id=r.id
-                 WHERE d.agent_id=? AND d.moved_at IS NULL AND d.handled_at IS NULL AND (r.state IN {OPEN} OR d.received_at IS NULL) ORDER BY e.seq"
-            ),
-            [from],
-        )?;
-        for event in &moving {
-            let original: String =
-                tx.query_row("SELECT original_agent FROM deliveries WHERE event_id=? AND agent_id=? AND moved_at IS NULL", params![event, from], |r| r.get(0))?;
-            tx.execute("UPDATE deliveries SET moved_at=? WHERE event_id=? AND agent_id=?", params![now, event, from])?;
-            deliver(&tx, event, to, &original, true, now)?;
-        }
-        tx.execute("UPDATE requests SET agent_id=?,returned=0,state=CASE state WHEN 'working' THEN 'accepted' ELSE state END WHERE agent_id=? AND state IN ('accepted','working','waiting_reply')", params![to, from])?;
-        tx.execute("UPDATE questions SET asker=? WHERE asker=? AND state='open'", params![to, from])?;
-        tx.execute("UPDATE questions SET answerer=? WHERE answerer=? AND state='open'", params![to, from])?;
-        tx.execute("UPDATE agents SET owner_id=? WHERE owner_id=?", params![to, from])?;
-        let waiting = ids(&tx, "SELECT request_id FROM approvals WHERE agent_id=? AND state='requested' AND request_id IS NOT NULL", from)?;
-        tx.execute("UPDATE approvals SET state='revoked' WHERE agent_id=? AND state IN ('requested','active')", [from])?;
-        for request in waiting {
-            flow::release(&tx, &request, now)?;
-        }
-        let text = format!("Transferred to agent {to}");
-        insert(&tx, &Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, from, &text), now)?;
+        hand_over(&tx, from, to, now)?;
         tx.commit()?;
         self.agent(to)
     }
@@ -318,6 +345,135 @@ impl Store {
     }
 }
 
+/// from の受け持ちを、すべて to に移す。
+fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
+    let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [from], |r| r.get(0))?;
+    if busy {
+        return Err(Error { code: "busy", message: "A call of this agent is still running".into(), retryable: true });
+    }
+    db.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, from])?;
+    set_state(db, from, AgentState::Stopped, "", now)?;
+    db.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![to, from])?;
+    // 終わっていない依頼に結んだものと、まだ読んでいないものを、新しい親の入力に入れ直す
+    let moving = strings(
+        db,
+        &format!(
+            "SELECT d.event_id FROM deliveries d JOIN events e ON d.event_id=e.id LEFT JOIN requests r ON e.request_id=r.id
+             WHERE d.agent_id=? AND d.moved_at IS NULL AND d.handled_at IS NULL AND (r.state IN {OPEN} OR d.received_at IS NULL) ORDER BY e.seq"
+        ),
+        [from],
+    )?;
+    for event in &moving {
+        let original: String =
+            db.query_row("SELECT original_agent FROM deliveries WHERE event_id=? AND agent_id=? AND moved_at IS NULL", params![event, from], |r| r.get(0))?;
+        db.execute("UPDATE deliveries SET moved_at=? WHERE event_id=? AND agent_id=?", params![now, event, from])?;
+        deliver(db, event, to, &original, true, now)?;
+    }
+    let moved = ids(db, &format!("SELECT id FROM requests WHERE agent_id=? AND state IN {OPEN} ORDER BY rowid"), from)?;
+    db.execute(
+        &format!("UPDATE requests SET agent_id=?,returned=0,state=CASE state WHEN 'working' THEN 'accepted' ELSE state END WHERE agent_id=? AND state IN {OPEN}"),
+        params![to, from],
+    )?;
+    db.execute("UPDATE questions SET asker=? WHERE asker=? AND state='open'", params![to, from])?;
+    db.execute("UPDATE questions SET answerer=? WHERE answerer=? AND state='open'", params![to, from])?;
+    db.execute("UPDATE agents SET owner_id=? WHERE owner_id=?", params![to, from])?;
+    let waiting = ids(db, "SELECT request_id FROM approvals WHERE agent_id=? AND state='requested' AND request_id IS NOT NULL", from)?;
+    db.execute("UPDATE approvals SET state='revoked' WHERE agent_id=? AND state IN ('requested','active')", [from])?;
+    for request in waiting {
+        flow::release(db, &request, now)?;
+    }
+    let record = taken_over(db, from, to, &moved)?;
+    let holds = |key: &str| record[key].as_array().is_some_and(|list| !list.is_empty());
+    if !moved.is_empty() || holds("subs") || holds("worktrees") {
+        let requests = if moved.is_empty() { "none".into() } else { moved.join(", ") };
+        let text = format!(
+            "You took over these open requests from agent {from}: {requests}. The record below says what that agent had already done and what is still waiting. \
+             Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply. \
+             The subs listed are yours now: their results and questions come to you, so do not start the same work again. \
+             worktree_add for the same request gives you the worktree listed for it.\n\n{record:#}"
+        );
+        let draft = Draft { to: Some(to), ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
+        let event = insert(db, &draft, now)?;
+        // 終わっていない依頼が無ければ、次に動くときに読めばよい
+        deliver(db, &event, to, to, !moved.is_empty(), now)?;
+    }
+    let text = format!("Transferred to agent {to}");
+    insert(db, &Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, from, &text), now)?;
+    Ok(())
+}
+
+/// 交代した親に渡す記録。requests は移した依頼。前の親が書いた文ではなく、記録にある操作と待ちだけを入れる。
+/// 操作は、移した依頼のうち最も古いものを受けてからの、前の担い手すべてのもの。どの依頼のための操作かは、記録に無い。
+fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Result<Value> {
+    let list = |sql: &str, params: &[&dyn rusqlite::ToSql], row: fn(&Row) -> rusqlite::Result<Value>| -> Result<Vec<Value>> {
+        Ok(db.prepare(sql)?.query_map(params, row)?.collect::<rusqlite::Result<_>>()?)
+    };
+    let requests = json!(requests).to_string();
+    let calls = |state: &str| {
+        list(
+            &format!(
+                "SELECT seq,agent_id,name,target,target_version,substr(result,1,300),input FROM tool_calls
+                 WHERE agent_id IN {LINE} AND state=?2 AND name NOT IN ('read_file','list_files','list_agents')
+                 AND started_at>=(SELECT min(created_at) FROM requests WHERE id IN (SELECT value FROM json_each(?3))) ORDER BY seq"
+            ),
+            &[&from, &state, &requests],
+            |r| {
+                let input: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+                let mut call = json!({"call": r.get::<_, i64>(0)?, "agent_id": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "result": r.get::<_, String>(5)?});
+                for (key, value) in [("target", r.get::<_, String>(3)?), ("version", r.get(4)?)] {
+                    if !value.is_empty() {
+                        call[key] = json!(value);
+                    }
+                }
+                if let Some(request) = input["request_id"].as_str() {
+                    call["request_id"] = json!(request);
+                }
+                Ok(call)
+            },
+        )
+    };
+    Ok(json!({
+        "done": calls("succeeded")?,
+        "result_unknown": calls("unknown")?,
+        "open_questions": list(
+            "SELECT q.event_id,q.request_id,q.answerer,q.step,e.body FROM questions q JOIN events e ON q.event_id=e.id WHERE q.asker=? AND q.state='open' ORDER BY e.seq",
+            &[&to],
+            |r| {
+                let asked = r.get::<_, Option<String>>(2)?.map_or("the user".into(), |a| format!("agent {a}"));
+                Ok(json!({"event_id": r.get::<_, String>(0)?, "for_request": r.get::<_, String>(1)?, "asked": asked, "step": r.get::<_, String>(3)?, "question": r.get::<_, String>(4)?}))
+            },
+        )?,
+        "sent_requests": list(
+            &format!(
+                "SELECT r.id,r.event_id,r.for_request,r.agent_id,r.state,e.body FROM requests r JOIN events e ON r.event_id=e.id
+                 WHERE r.for_request IN (SELECT value FROM json_each(?)) AND e.kind<>'question' AND r.state IN {OPEN} ORDER BY e.seq"
+            ),
+            &[&requests],
+            |r| {
+                Ok(json!({"request_id": r.get::<_, String>(0)?, "event_id": r.get::<_, String>(1)?, "for_request": r.get::<_, String>(2)?,
+                    "agent_id": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "text": r.get::<_, String>(5)?}))
+            },
+        )?,
+        "subs": list(
+            "SELECT a.id,a.title,a.state,a.cwd,d.id,d.state FROM agents a
+             LEFT JOIN dispatches d ON d.rowid=(SELECT max(rowid) FROM dispatches WHERE worker_id=a.id) WHERE a.owner_id=? ORDER BY a.rowid",
+            &[&to],
+            |r| {
+                let mut sub = json!({"agent_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?, "cwd": r.get::<_, String>(3)?});
+                if let Some(dispatch) = r.get::<_, Option<String>>(4)? {
+                    sub["dispatch_id"] = json!(dispatch);
+                    sub["dispatch_state"] = json!(r.get::<_, String>(5)?);
+                }
+                Ok(sub)
+            },
+        )?,
+        "worktrees": list(&format!("SELECT path,branch,main,request_id FROM worktrees WHERE agent_id IN {LINE} ORDER BY rowid"), &[&to], |r| {
+            let branch: String = r.get(1)?;
+            Ok(json!({"path": r.get::<_, String>(0)?, "branch": branch.trim_start_matches("refs/heads/"), "main": r.get::<_, String>(2)?, "for_request": r.get::<_, String>(3)?}))
+        })?,
+    }))
+}
+
 fn handed(db: &Connection, key: &str, digest: &str) -> Result<Option<Handoff>> {
     let found = db
         .query_row("SELECT digest,agent_id,event_id,source_agent,unfinished FROM handoffs WHERE request_key=?", [key], |r| {
@@ -352,14 +508,52 @@ fn master(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row("SELECT id FROM agents WHERE role='master' AND transferred_to IS NULL", [], |r| r.get(0)).optional()?)
 }
 
-fn create_master(db: &Connection, project: &str, new: &NewMaster, now: i64) -> Result<String> {
-    let id = new_id();
+fn create_master(db: &Connection, id: &str, project: &str, new: &NewMaster, now: i64) -> Result<()> {
     db.execute(
         "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
          VALUES(?,?,'master','Master',?,?,?,'[]','idle',?,?,?)",
         params![id, project, NATIVE, new.model, new.project.root.to_string_lossy(), now, now, now],
     )?;
-    Ok(id)
+    Ok(())
+}
+
+/// 知らせてあり、まだ解けていない循環待ち。
+struct Incident {
+    row: i64,
+    requests: Vec<String>,
+    /// Master が依頼を終えたか、止まっているときの、その Master
+    given_up: Option<String>,
+    told: bool,
+}
+
+impl Incident {
+    fn within(&self, group: &BTreeSet<String>) -> bool {
+        self.requests.iter().all(|r| group.contains(r))
+    }
+}
+
+fn open_incidents(db: &Connection) -> Result<Vec<Incident>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT i.rowid,substr(i.key,length('cycle:')+1),i.told_at IS NOT NULL,
+            CASE WHEN r.state NOT IN {OPEN} OR a.state IN ('stopped','failed') THEN r.agent_id END
+         FROM incidents i LEFT JOIN requests r ON r.event_id=i.event_id LEFT JOIN agents a ON r.agent_id=a.id
+         WHERE i.kind='cycle' AND i.closed_at IS NULL ORDER BY i.rowid"
+    ))?;
+    let row = |r: &Row| {
+        let requests = r.get::<_, String>(1)?.split(',').map(String::from).collect();
+        Ok(Incident { row: r.get(0)?, requests, told: r.get(2)?, given_up: r.get(3)? })
+    };
+    Ok(query.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// 循環している依頼と、その担い手と、本文の初め。
+fn describe(db: &Connection, cycle: &Cycle) -> Result<String> {
+    let mut text = String::new();
+    for (request, agent) in &cycle.requests {
+        let body: String = db.query_row("SELECT e.body FROM requests r JOIN events e ON r.event_id=e.id WHERE r.id=?", [request], |r| r.get(0))?;
+        text += &format!("\n- request {request}, held by agent {agent}: {}", body.chars().take(300).collect::<String>());
+    }
+    Ok(text)
 }
 
 /// 終わっていない依頼と、それが待っている依頼。
@@ -410,24 +604,25 @@ fn reach(nodes: &HashMap<String, Node>, id: &str) -> BTreeSet<String> {
     found
 }
 
-/// 互いにたどり着く依頼のうち、どれも待ち状態で、本人の返事も、読んでいない入力も、動いている実行も無いもの。
-fn cycles(nodes: &HashMap<String, Node>) -> Vec<Cycle> {
+/// 互いにたどり着く依頼のまとまり。動いているかどうかは見ない。
+fn loops(nodes: &HashMap<String, Node>) -> BTreeSet<BTreeSet<String>> {
     let ahead: HashMap<&String, BTreeSet<String>> = nodes.keys().map(|id| (id, reach(nodes, id))).collect();
-    let mut seen = BTreeSet::new();
+    let tied = ahead.iter().filter(|(id, mine)| mine.contains(**id));
+    tied.map(|(id, mine)| mine.iter().filter(|other| ahead[other].contains(*id)).cloned().collect()).collect()
+}
+
+/// 互いにたどり着く依頼のうち、どれも待ち状態で、本人の返事も、読んでいない入力も、動いている実行も無いもの。
+/// まとまりの外で待っている先が進めるなら、その答えで動くので含めない。その先が止まれば、次の判定で含む。
+fn cycles(nodes: &HashMap<String, Node>) -> Vec<Cycle> {
+    let moving = |n: &Node| !n.waiting || n.user || n.pending || n.state != AgentState::Idle;
     let mut out = vec![];
-    for (id, mine) in &ahead {
-        if !mine.contains(*id) {
-            continue;
-        }
-        let group: Vec<String> = mine.iter().filter(|other| ahead[other].contains(*id)).cloned().collect();
-        let stuck = group.iter().all(|r| {
-            let n = &nodes[r];
-            n.waiting && !n.user && !n.pending && n.state == AgentState::Idle
-        });
-        if stuck && seen.insert(group.clone()) {
+    for group in loops(nodes) {
+        let ahead = group.first().map(|id| reach(nodes, id)).unwrap_or_default();
+        let outside = ahead.iter().filter(|r| !group.contains(*r)).map(|r| &nodes[r]);
+        let way_out = outside.into_iter().any(|n| moving(n) && !matches!(n.state, AgentState::Stopped | AgentState::Failed));
+        if !way_out && !group.iter().any(|r| moving(&nodes[r])) {
             out.push(Cycle { requests: group.into_iter().map(|r| (r.clone(), nodes[&r].agent.clone())).collect() });
         }
     }
-    out.sort_by(|a, b| a.requests.cmp(&b.requests));
     out
 }

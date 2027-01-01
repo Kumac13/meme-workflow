@@ -230,6 +230,13 @@ fn what_is_in_use_or_not_ours_stays() {
     p.store.transfer(&Principal::Human, &me, &next).unwrap();
     assert_eq!(p.store.agent(&me).unwrap().state, AgentState::Stopped);
     assert!(p.tidy().is_empty() && top.exists());
+    // 交代先には、引き継いだ worktree が伝わり、同じ依頼では同じものを使う
+    let tree = &taken_over(&p, &next)["worktrees"][0];
+    let request = p.store.requests(&next).unwrap().remove(0).id;
+    assert_eq!(tree, &json!({"path": top, "branch": "使用中", "main": p.root, "for_request": request}));
+    let claim = p.begin(&next);
+    let again = p.tool(&claim, "worktree_add", json!({"name": "other"})).unwrap();
+    assert_eq!((&again["path"], &again["created"]), (&tree["path"], &json!(false)));
     p.store.stop(&Principal::Human, &next).unwrap();
 
     // 同じ場所に人が作り直したものは、もう meme-flow のものではない

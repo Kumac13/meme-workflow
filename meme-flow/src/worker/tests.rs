@@ -786,6 +786,121 @@ fn only_a_cancelled_request_stops_its_worker() {
     assert_eq!((p.told().last().unwrap().kind, p.store.agent(&me).unwrap().state), (EventKind::Completed, AgentState::Runnable));
 }
 
+/// 担当が止まったことは、止め方によらず、頼んだ親に1回だけ伝わる。
+#[test]
+fn stopped_worker_is_told_once() {
+    for how in ["agent stop", "worker stop", "cancel", "waiting"] {
+        let mut p = Place::new();
+        let me = p.parent.clone();
+        p.ask(&me, "仕事");
+        let claim = p.begin(&me);
+        let d = p.employ(&claim, "worker_start", work()).unwrap();
+        let running = p.run(&d);
+        // いま進めている依頼とは別に、次の依頼も待たせておく
+        p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "次".into(), corrects: None, tasks: vec![] });
+        let requests = p.store.requests(&d.worker.id).unwrap();
+        let (now, next) = (requests[0].id.clone(), requests[1].id.clone());
+        let about = |p: &Place, event: &str| p.told().into_iter().filter(|e| e.body.contains(event) || e.reply_to.as_deref() == Some(event)).map(|e| e.kind).collect::<Vec<_>>();
+        let expected = match how {
+            "agent stop" => {
+                p.store.stop(&Principal::Human, &d.worker.id).unwrap();
+                p.workers.reconcile(&mut p.store).unwrap(); // 見回りが、プロセスに止まるよう頼む
+                assert_eq!(p.finish(running, Response::default()).state, DispatchState::Cancelled);
+                EventKind::Monitor
+            }
+            "worker stop" => {
+                p.workers.stop(&mut p.store, &human(), &d.id).unwrap();
+                p.finish(running, Response::default());
+                EventKind::Monitor
+            }
+            "cancel" => {
+                p.store.cancel(&Principal::Human, Channel::Cli, &now, "c", "やめる").unwrap();
+                p.finish(running, Response::default());
+                EventKind::Failed
+            }
+            _ => {
+                // 答えを待って休んでいる担当。動いていないので、基盤の知らせだけが届く
+                p.finish(running, answer(WHICH));
+                assert_eq!(about(&p, &requests[0].event_id), [EventKind::Question]);
+                p.store.stop(&Principal::Human, &d.worker.id).unwrap();
+                assert_eq!(about(&p, &requests[0].event_id), [EventKind::Question, EventKind::Monitor]);
+                continue;
+            }
+        };
+        assert_eq!(about(&p, &requests[0].event_id), [expected], "{how}");
+        assert_eq!(p.request_state(&d.worker.id, &now), RequestState::Cancelled, "{how}");
+        // 止めた担当が読まないままの依頼は開いていて、そのことも1回伝わる。取り消しただけなら、続きとして進む
+        let told = if how == "cancel" { vec![] } else { vec![EventKind::Monitor] };
+        assert_eq!((p.request_state(&d.worker.id, &next), about(&p, &requests[1].event_id)), (RequestState::Accepted, told), "{how}");
+    }
+}
+
+/// 動いている間に訂正が届いていれば、終わっても依頼を閉じず、訂正を入力にして続ける。本人が止めていれば、待っていることを伝える。
+#[test]
+fn correction_while_running_keeps_the_request_open() {
+    for stopped in [false, true] {
+        let mut p = Place::new();
+        let me = p.parent.clone();
+        p.ask(&me, "仕事");
+        let claim = p.begin(&me);
+        let d = p.employ(&claim, "worker_start", work()).unwrap();
+        let running = p.run(&d);
+        let asked = p.store.requests(&d.worker.id).unwrap().remove(0);
+        p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "青で".into(), corrects: Some(asked.event_id), tasks: vec![] });
+        if stopped {
+            p.store.stop(&Principal::Human, &d.worker.id).unwrap();
+        }
+        assert_eq!(p.finish(running, answer("赤で作った")).state, DispatchState::Succeeded);
+        assert_eq!(p.request_state(&d.worker.id, &asked.id), RequestState::Working);
+        let told = p.told().pop().unwrap();
+        assert_eq!((told.kind, told.body.contains("stopped this worker")), (if stopped { EventKind::Monitor } else { EventKind::Progress }, stopped));
+        if stopped {
+            assert!(p.go_on().is_empty());
+            p.store.resume(&Principal::Human, &d.worker.id).unwrap();
+        }
+        let next = p.go_on().remove(0);
+        let running = p.run(&next);
+        assert!(running.prompt.contains("青で"));
+        p.finish(running, answer("青で作った"));
+        assert_eq!((p.request_state(&d.worker.id, &asked.id), p.told().pop().unwrap().kind), (RequestState::Done, EventKind::Completed));
+    }
+}
+
+/// 担当に頼むことも、担当の質問も、依頼の連なりの深さに数える。超えれば何も始めず、本人に1回知らせる。
+#[test]
+fn workers_count_toward_the_depth_limit() {
+    let mut p = Place::new();
+    let config = p.workers.paths.config_file();
+    let mut limited: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    limited["limits"] = json!({"depth": 1});
+    fs::write(&config, limited.to_string()).unwrap();
+    p.store = Store::open(&p.workers.paths).unwrap();
+    let warned = |p: &Place, agent: &str| p.store.events(agent, 0).unwrap().iter().filter(|e| e.kind == EventKind::Monitor && e.to_agent.is_none() && e.body.contains("1 deep")).count();
+
+    let me = p.parent.clone();
+    let (_, request) = p.ask(&me, "仕事");
+    let claim = p.begin(&me);
+    let d = p.employ(&claim, "worker_start", work()).unwrap();
+    let running = p.run(&d);
+    for _ in 0..2 {
+        assert_eq!(code(say(&mut p.store, &d.id, TOKEN, true, "which?")), "too_deep");
+    }
+    // 終わりの応答で聞いても、待たせずに失敗として返す。質問は読める
+    let done = p.finish(running, answer(WHICH));
+    assert_eq!((done.state, done.error.as_deref(), done.question.as_deref()), (DispatchState::Failed, Some("too_deep"), Some("which?")));
+    assert_eq!((p.told().pop().unwrap().kind, warned(&p, &d.worker.id)), (EventKind::Failed, 1));
+
+    // 別の親の依頼のために動く親は、もう担当に頼めない
+    let other = p.another_parent().owner.unwrap().id().to_string();
+    p.store.take_in(&claim).unwrap();
+    p.act(&claim, Op::Request { to: other.clone(), request: Some(request), text: "調べて".into(), corrects: None, tasks: vec![] });
+    let deep = p.begin(&other);
+    for _ in 0..2 {
+        assert_eq!(p.employ(&deep, "worker_start", work()).unwrap_err().code, "too_deep");
+    }
+    assert_eq!((warned(&p, &other), p.store.dispatches(None, Some(&other)).unwrap().len()), (1, 0));
+}
+
 /// 交代した後の結果と質問は新しい親に届き、新しい親は、引き継いだイベントのために担当を頼める。
 #[test]
 fn successor_gets_the_results_and_questions() {
@@ -799,6 +914,10 @@ fn successor_gets_the_results_and_questions() {
     let next = p.another_parent();
     let new = next.owner.as_ref().unwrap().id().to_string();
     p.store.transfer(&Principal::Human, &old, &new).unwrap();
+    // 引き継いだ担当が、何をしているかまで分かる
+    let record = taken_over(&p, &new);
+    let subs: Vec<_> = record["subs"].as_array().unwrap().iter().map(|s| (s["agent_id"].clone(), s["dispatch_id"].clone(), s["dispatch_state"].clone())).collect();
+    assert_eq!(subs, made.each_ref().map(|d| (json!(d.worker.id), json!(d.id), json!("running"))));
     for (running, text) in running.into_iter().zip(["done", WHICH]) {
         p.finish(running, answer(text));
     }
@@ -811,6 +930,20 @@ fn successor_gets_the_results_and_questions() {
     let (d, _) = p.reserve_as(&next, &order).unwrap();
     assert_eq!(d.for_request.as_ref(), Some(&request));
     assert_eq!(code(p.workers.stop(&mut p.store, &agent(&old), &made[0].id)), "forbidden");
+
+    // 本人が続きを頼んだ後に、また交代しても、送り直しは前の試行を返す
+    let follow = Order { worker_id: Some(made[0].worker.id.clone()), request_id: "follow".into(), prompt: "続き".into(), ..Order::default() };
+    let (first, _) = p.reserve_as(&human(), &follow).unwrap();
+    let last = p.another_parent().owner.unwrap().id().to_string();
+    p.store.transfer(&Principal::Human, &new, &last).unwrap();
+    let (again, fresh) = p.reserve_as(&human(), &follow).unwrap();
+    assert!(again.id == first.id && !fresh);
+}
+
+/// 交代した親の入力にある、引き継いだものの記録。
+fn taken_over(p: &Place, parent: &str) -> Value {
+    let told = p.store.events(parent, 0).unwrap().into_iter().find(|e| e.body.starts_with("You took over")).unwrap().body;
+    serde_json::from_str(&told[told.find("\n\n{").unwrap()..]).unwrap()
 }
 
 /// 担当の質問も、待ちの一部になる。答えを、担当の終わりまで止めれば循環する。

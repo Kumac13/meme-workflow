@@ -4,7 +4,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde_json::{Value, json};
 
-use super::flow::{accepted, cancel, close, deliver_request, new_request, own_request, work};
+use super::flow::{Mine, TOO_DEEP, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
 use super::{Draft, Event, Sent, Store, agent_id, deliver, event, event_row, exists, insert, render, set_state};
 use crate::types::*;
 use crate::worker::task::Reading;
@@ -286,7 +286,7 @@ impl Store {
 
     /// 試行を予約する。確かめと予約は、1つのトランザクションで行う。新しく作ったら true。
     pub fn reserve(&mut self, r: &Reservation) -> Result<(Dispatch, bool)> {
-        let now = now_ms();
+        let (now, deepest) = (now_ms(), self.depth);
         let tx = self.tx()?;
         if let Some(previous) = same_request(&tx, r.sender, r.request_id, r.digest)? {
             return Ok((previous, false));
@@ -330,6 +330,17 @@ impl Store {
         if active >= r.limit {
             return Err(busy("Parent session parallel limit reached"));
         }
+        let (for_event, mine) = origin.unzip();
+        let mine = mine.flatten();
+        let mine = mine.as_deref().map(|request| Mine { request, deepest });
+        // 質問への答えは、新しい依頼を作らない
+        let answers = r.worker.map(|id| open_question(&tx, id)).transpose()?.flatten().is_some();
+        if let (Some(mine), Some(parent), None, false) = (&mine, parent, r.pending, answers)
+            && let Some(e) = refuse_deep(&tx, parent, mine, now)?
+        {
+            tx.commit()?;
+            return Err(e);
+        }
         let worker = match r.worker {
             Some(id) => id.to_string(),
             None => {
@@ -348,11 +359,10 @@ impl Store {
                 id
             }
         };
-        let (for_event, mine) = origin.unzip();
         let (request, asked) = match (r.pending, parent) {
             (Some(request), _) => (Some(work(&tx, request)?.id), None),
             (None, Some(_)) => {
-                let (request, event) = ask_worker(&tx, r, &worker, mine.flatten().as_deref(), now)?;
+                let (request, event) = ask_worker(&tx, r, &worker, mine, now)?;
                 (Some(request), Some(event))
             }
             (None, None) => (None, None),
@@ -453,16 +463,23 @@ impl Store {
     /// 手動で止められている担当への依頼を、保存だけする。本人が再開した後に、担当の入力になる。
     #[allow(clippy::too_many_arguments)]
     pub fn save_for_worker(&mut self, by: &Principal, worker: &str, key: &str, digest: &str, text: &str, tasks: &[i64], for_id: Option<&str>) -> Result<Sent> {
-        let now = now_ms();
+        let (now, deepest) = (now_ms(), self.depth);
         let tx = self.tx()?;
         let key = saved_key(key);
         if let Some(sent) = accepted(&tx, by, &key, digest)? {
             return Ok(sent);
         }
         let mine = for_id.map(|id| origin(&tx, id, agent_id(by))).transpose()?.and_then(|(_, request)| request);
+        let mine = mine.as_deref().map(|request| Mine { request, deepest });
+        if let (Some(mine), Some(parent)) = (&mine, agent_id(by))
+            && let Some(e) = refuse_deep(&tx, parent, mine, now)?
+        {
+            tx.commit()?;
+            return Err(e);
+        }
         let channel = if agent_id(by).is_some() { Channel::Runtime } else { Channel::Cli };
         let draft = Draft { key: Some(&key), digest, ..Draft::new(by, channel, EventKind::Request, "", text) };
-        let sent = deliver_request(&tx, draft, worker, None, tasks, mine.as_deref(), now)?;
+        let sent = deliver_request(&tx, draft, worker, None, tasks, mine, now)?;
         tx.commit()?;
         Ok(sent)
     }
@@ -511,7 +528,7 @@ impl Store {
 
     /// 担当からの報告か質問。実行中の試行の資格を持つものだけを受け付け、親への知らせにする。
     pub fn worker_says(&mut self, id: &str, token: &str, question: bool, body: &str) -> Result<()> {
-        let now = now_ms();
+        let (now, deepest) = (now_ms(), self.depth);
         let tx = self.tx()?;
         let refused = || Error::forbidden("This report requires the active runner's credentials");
         let d = dispatch(&tx, id).map_err(|e| if e.code == "not_found" { refused() } else { e })?;
@@ -522,9 +539,13 @@ impl Store {
         let (field, before) = if question { ("question", &d.question) } else { ("report", &d.report) };
         // 同じ内容の送り直しは、1回だけ伝える
         if before.as_deref() != Some(body) {
+            if question && let Some(e) = too_deep_to_ask(&tx, &d, deepest, now)? {
+                tx.commit()?;
+                return Err(e);
+            }
             tx.execute(&format!("UPDATE dispatches SET {field}=? WHERE id=?"), params![body, id])?;
             if question {
-                ask(&tx, &d, body, now)?;
+                ask(&tx, &d, body, deepest, now)?;
             } else if let Some(event) = tell(&tx, &d, EventKind::Progress, None, &format!("{}\n\n{body}", heading(&d, "reported")), false, now)? {
                 tx.execute("UPDATE dispatches SET report_event=? WHERE id=?", params![event, id])?;
             }
@@ -537,9 +558,10 @@ impl Store {
     pub fn stop_dispatch(&mut self, id: &str, manual: bool) -> Result<Dispatch> {
         let tx = self.tx()?;
         if ask_to_stop(&tx, "id=?", id)? && manual {
-            let worker = dispatch(&tx, id)?.worker.id;
+            let (worker, now) = (dispatch(&tx, id)?.worker.id, now_ms());
             if external(&tx, &worker)? {
-                set_state(&tx, &worker, AgentState::Stopped, "", now_ms())?;
+                tell_halted(&tx, &worker, "The user stopped it", now)?;
+                set_state(&tx, &worker, AgentState::Stopped, "", now)?;
             }
         }
         let d = dispatch(&tx, id)?;
@@ -550,7 +572,7 @@ impl Store {
     /// 終わりを記録し、親に知らせる。pid は、この終わりを見たときの見届けるプロセス。
     /// すでに終わっているか、見届けるプロセスが替わっていれば、何もせずに false。
     pub fn end_dispatch(&mut self, id: &str, pid: Option<i64>, end: &Ending) -> Result<bool> {
-        let now = now_ms();
+        let (now, deepest) = (now_ms(), self.depth);
         let tx = self.tx()?;
         let d = dispatch(&tx, id)?;
         if !d.state.active() || d.pid != pid {
@@ -566,6 +588,10 @@ impl Store {
             _ => {}
         }
         let (mut result, mut question) = (end.result.clone(), d.question.clone().or(end.question.clone()));
+        // 深すぎて届けられない質問は、答えを待たせず、失敗として親に返す。質問の文は試行に残る
+        if d.state != DispatchState::Stopping && question.is_some() && d.question_event.is_none() && too_deep_to_ask(&tx, &d, deepest, now)?.is_some() {
+            error = error.or(Some(TOO_DEEP.into()));
+        }
         let state = if d.state == DispatchState::Stopping {
             (error, result, question) = (None, None, None);
             DispatchState::Cancelled
@@ -593,7 +619,7 @@ impl Store {
         }
         // 動いている間に、同じ依頼への訂正が届いていれば、この結果は前の前提で書かれている。依頼は開いたままにして、続きで終わらせる
         let more = state == DispatchState::Succeeded && unread(&tx, &d.worker.id, d.request.as_deref())?;
-        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more, now)?;
+        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more, deepest, now)?;
         tx.execute("UPDATE dispatches SET end_event=? WHERE id=?", params![told, id])?;
         let request = match state {
             _ if more => None,
@@ -774,7 +800,7 @@ fn create_agent(db: &Connection, r: &Reservation, worker: &str, parent: &str, no
 
 /// 担当への依頼を記録する。返すのは (担当の側の依頼, イベント)。mine は、頼んだ親の依頼。
 /// 質問で止まっていた担当への続きは、その質問への答えになり、質問した依頼の続きになる。
-fn ask_worker(db: &Connection, r: &Reservation, worker: &str, mine: Option<&str>, now: i64) -> Result<(String, String)> {
+fn ask_worker(db: &Connection, r: &Reservation, worker: &str, mine: Option<Mine>, now: i64) -> Result<(String, String)> {
     let asked = open_question(db, worker)?;
     let request = asked.as_ref().map_or_else(new_id, |q| q.request.clone());
     let channel = if agent_id(r.by).is_some() { Channel::Runtime } else { Channel::Cli };
@@ -850,6 +876,11 @@ pub(super) fn external(db: &Connection, agent: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN workers w ON w.id=a.id WHERE a.id=?)", [agent], |r| r.get(0))?)
 }
 
+/// 終わっていない試行が、この依頼を進めているか。終わりは、その試行の知らせとして親に届く。
+pub(super) fn in_progress(db: &Connection, request: &str) -> Result<bool> {
+    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM dispatches WHERE request=? AND state IN {ACTIVE})"), [request], |r| r.get(0))?)
+}
+
 /// 取り消された依頼のために動いている試行に、止まるよう頼む。終わったことは、見届けるプロセスが別に記録する。
 pub(super) fn stop_cancelled(db: &Connection, request: &str) -> Result<()> {
     ask_to_stop(db, "request=?", request).map(drop)
@@ -905,8 +936,16 @@ fn tell(db: &Connection, d: &Dispatch, kind: EventKind, reply_to: Option<&str>, 
     Ok(Some(id))
 }
 
+/// 担当が親に質問すると、依頼の連なりが深すぎるか。そうなら本人に1回知らせて、そのエラーを返す。
+fn too_deep_to_ask(db: &Connection, d: &Dispatch, deepest: usize, now: i64) -> Result<Option<Error>> {
+    match (&d.worker.owner, &d.request) {
+        (Some(Owner::Agent(_)), Some(request)) if work(db, request).is_ok() => refuse_deep(db, &d.worker.id, &Mine { request, deepest }, now),
+        _ => Ok(None),
+    }
+}
+
 /// 担当の質問を、親の側の依頼として届ける。親がその依頼に答えると、担当の続きの入力になる。前の質問は、新しいものに替える。
-fn ask(db: &Connection, d: &Dispatch, body: &str, now: i64) -> Result<Option<String>> {
+fn ask(db: &Connection, d: &Dispatch, body: &str, deepest: usize, now: i64) -> Result<Option<String>> {
     let mut text = format!("{}\n\n{body}", heading(d, "asks"));
     if d.worker.mode == "edit" && !d.tasks.is_empty() {
         text += "\n\n[meme-flow] This worker edits files for a Task. Read the Task again, then answer with worker_send (worker send in the CLI) and task_next.";
@@ -923,7 +962,7 @@ fn ask(db: &Connection, d: &Dispatch, body: &str, now: i64) -> Result<Option<Str
     }
     let theirs = new_id();
     let event = insert(db, &Draft { request: Some(&theirs), ..draft(d, &from, parent, EventKind::Question, Some(&mine.event), &text) }, now)?;
-    new_request(db, &theirs, parent, &event, None, Some(&mine.id), now)?;
+    new_request(db, &theirs, parent, &event, None, Some(Mine { request: &mine.id, deepest }), now)?;
     deliver(db, &event, parent, parent, true, now)?;
     db.execute(
         "INSERT INTO questions(event_id,request_id,asker,answerer,step,state) VALUES(?,?,?,?,'continue','open')",
@@ -944,6 +983,7 @@ fn tell_end(
     result: Option<&str>,
     question: Option<&str>,
     more: bool,
+    deepest: usize,
     now: i64,
 ) -> Result<Option<String>> {
     let head = heading(d, state.as_str());
@@ -954,15 +994,27 @@ fn tell_end(
                 Some(event) if d.report.as_deref() == result => (Some(event.as_str()), format!("The report is event {event}.")),
                 _ => (None, result.unwrap_or_default().to_string()),
             };
-            let (kind, note) = if more { (EventKind::Progress, "\n\nIt goes on with the input that arrived meanwhile.") } else { (EventKind::Completed, "") };
-            tell(db, d, kind, reply_to, &format!("{head}\n\n{body}{note}"), !more, now)
+            // 本人が止めていれば、続きは再開を待つ。ほかに知らせるものが無いので、親を起こす
+            let halted = more && exists(db, &d.worker.id)? == AgentState::Stopped;
+            let (kind, note) = match (more, halted) {
+                (false, _) => (EventKind::Completed, ""),
+                (true, false) => (EventKind::Progress, "\n\nIt goes on with the input that arrived meanwhile."),
+                (true, true) => (EventKind::Monitor, "\n\nMore input arrived meanwhile, but the user stopped this worker. The request stays open until the user resumes it."),
+            };
+            tell(db, d, kind, reply_to, &format!("{head}\n\n{body}{note}"), !more || halted, now)
         }
         DispatchState::WaitingInput => match &d.question_event {
             // 質問は、もう届いている
             Some(event) => tell(db, d, EventKind::Monitor, Some(event), &format!("{head}\n\nIt ended with the question in event {event}."), false, now),
-            None => ask(db, d, question.unwrap_or_default(), now),
+            None => ask(db, d, question.unwrap_or_default(), deepest, now),
         },
         DispatchState::Cancelled => {
+            // 本人が依頼を取り消したことは、そのときに親へ伝えてある。終わったことは、試行の記録に残る
+            let sql = "SELECT EXISTS(SELECT 1 FROM events e JOIN requests r ON r.event_id=e.reply_to
+                WHERE r.id=? AND r.state='cancelled' AND e.kind='failed' AND e.origin='program')";
+            if db.query_row(sql, [&d.request], |r| r.get(0))? {
+                return Ok(None);
+            }
             // 依頼を取り消した側は、もう知っている
             let open = d.request.as_deref().is_some_and(|id| work(db, id).is_ok());
             tell(db, d, EventKind::Monitor, None, &head, open, now)

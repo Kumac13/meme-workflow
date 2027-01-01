@@ -7,7 +7,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 
-use super::{APPLICATION, Store, VERSION, not_agent};
+use super::{APPLICATION, Limits, Store, VERSION, not_agent};
 use crate::config::Paths;
 use crate::types::*;
 
@@ -28,7 +28,7 @@ impl Store {
             // 別のプロセスが、いま作っている
             0 => Self::empty(),
             _ if number("application_id")? != APPLICATION => Err(Error::new("unsupported", "This is not a meme-flow database")),
-            VERSION => Ok(Store { db }),
+            VERSION => Ok(Store { db, lock: Some(paths.lock()), depth: Limits::default().depth }),
             n if n > VERSION => Err(Error::new("unsupported", "State was written by a newer meme-flow")),
             _ => Err(Error::new("unsupported", "State was written by an older meme-flow. Run manager start to update it")),
         }
@@ -38,7 +38,7 @@ impl Store {
         let db = Connection::open_in_memory()?;
         db.execute_batch(include_str!("../schema.sql"))?;
         db.execute_batch(include_str!("../worker/schema.sql"))?;
-        Ok(Store { db })
+        Ok(Store { db, lock: None, depth: Limits::default().depth })
     }
 
     /// 登録してある Project の ID。まだ使っていなければ None。

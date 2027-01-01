@@ -600,9 +600,8 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
         }
         return Ok(Out::Data(json!({"ack": ack})));
     }
-    let caller = caller::identify(paths);
-    // 製品の中の親が、自分に届いたものを読む。見せたことを残し、ack で受け取ったことにする
-    let own = caller.claim.as_ref().filter(|c| c.agent.id == id);
+    let mut caller = caller::identify(paths);
+    caller.check_events()?;
     if args.through.is_some() || args.after.is_some_and(|n| n < 0) {
         return Err(Error::invalid("Use --after N to read or events ack --through N to acknowledge"));
     }
@@ -616,6 +615,8 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
     };
     let began = Instant::now();
     loop {
+        // 製品の中の親が、自分に届いたものを読む。見せたことを残し、ack で受け取ったことにする
+        let own = caller.claim.as_ref().filter(|c| c.agent.id == id);
         // 毎回開き直す。待っている間に、記録が初めて作られることがある
         let mut store = if own.is_some() { Store::open(paths)? } else { Store::open_to_read(paths)? };
         let ack = store.cursor(&caller.principal, id)?;
@@ -627,6 +628,9 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
         let left = wait.map(|w| w.saturating_sub(began.elapsed()));
         if let Some(left) = left.filter(|l| found.is_empty() && !l.is_zero()) {
             std::thread::sleep(left.min(POLL));
+            if caller.claim.is_some() {
+                caller = caller::writer(paths)?; // 待っている間に、別の会話に切り替わりうる
+            }
             continue;
         }
         let look = look(paths, &store)?;

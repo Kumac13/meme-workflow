@@ -108,6 +108,24 @@ pub struct Seen {
     pub place: Option<Place>,
 }
 
+impl Seen {
+    pub(crate) fn different_conversation(&self, external: &External) -> bool {
+        self.conversation.is_some() && self.conversation != external.conversation
+    }
+}
+
+pub(crate) const DIFFERENT_CONVERSATION: &str = "This pane has a different conversation open. Switch back to the parent's conversation";
+
+fn check_pane_conversation(store: &Store, external: &External, seen: &Seen) -> Result<()> {
+    if !matches!(seen.status, Status::Ended | Status::Gone)
+        && let Some(conversation) = seen.conversation.as_deref()
+        && store.another_parent_has(external, conversation)?
+    {
+        return Err(Error { retryable: true, ..Error::conflict(DIFFERENT_CONVERSATION) });
+    }
+    Ok(())
+}
+
 /// 1回の観測で使うもの。tmux とプロセスの一覧を、親ごとに読み直さない。
 struct Observer {
     homes: Homes,
@@ -186,6 +204,16 @@ impl Observer {
             Some((id, status)) => seen(status, id),
             None => seen(if starting { Status::Starting } else { Status::Unknown }, None),
         }
+    }
+
+    /// 呼び出した起動のペインがまだ生きていて、そこで開かれている会話が分かるときだけ返す。
+    fn calling_conversation(&mut self, session: &External) -> Option<String> {
+        let seen = self.look(session);
+        let place = seen.place?;
+        if matches!(seen.status, Status::Ended | Status::Gone) || place.socket != session.socket || Some(&place.pane) != session.pane.as_ref() {
+            return None;
+        }
+        seen.conversation
     }
 }
 
@@ -346,6 +374,7 @@ pub fn open(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open, launch
         None => None,
     };
     if let (Some(agent), Some((external, seen))) = (&before, &mut known) {
+        check_pane_conversation(store, external, seen)?;
         let unreadable = seen.status == Status::Unknown && seen.place.is_none();
         if unreadable {
             return Err(Error { retryable: true, ..Error::unavailable("The running state cannot be observed, so nothing was started. Check tmux, or use --new") });
@@ -459,6 +488,7 @@ pub fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
     let mut observer = Observer::new();
     let external = catch_up(store, &mut observer, external)?;
     let mut seen = observer.look(&external);
+    check_pane_conversation(store, &external, &seen)?;
     if seen.status == Status::Unknown && seen.place.is_none() {
         return Err(Error { retryable: true, ..Error::unavailable("The running state cannot be observed, so nothing was stopped") });
     }
@@ -478,6 +508,10 @@ pub fn calling(store: &Store, id: &str, processes: &Processes, pid: u32) -> bool
     let Ok(Some(e)) = store.external(id) else { return false };
     let Some(root) = e.pid.filter(|_| !e.pid_started.is_empty()) else { return false };
     processes.get(root).is_some_and(|p| p.started == e.pid_started) && processes.inside(pid, root)
+}
+
+pub(crate) fn calling_conversation(session: &External, processes: Processes) -> Option<String> {
+    Observer { homes: Homes::from_env(), processes: Some(processes), panes: HashMap::new() }.calling_conversation(session)
 }
 
 /// 起動はせず、決めた値と、見えたものからの判定だけを確かめる。tmux も、利用者の製品の記録も見ない。
@@ -606,6 +640,37 @@ mod tests {
     /// 作った ps の文から読む、プロセスの一覧。20 の中に 21 と 22 がある。
     fn listed(day: &str) -> Processes {
         Processes::listed(&["20 1", "21 20", "22 21", "30 1"].map(|p| format!("{p} {day} 10:00:00 2026 x")).join("\n"))
+    }
+
+    #[test]
+    fn product_conversation_mismatch_uses_the_live_provider_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut store, mut start) = reserved(&temp.path().canonicalize().unwrap());
+        let ids = ["0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001", "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0002"];
+        let root = &start.cwd;
+        let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        fs::create_dir_all(homes(root).claude.join("sessions")).unwrap();
+        let place = Place { socket: "s".into(), pane: "%1".into() };
+        for provider in [Provider::Claude, Provider::Codex] {
+            start.provider = provider;
+            for (id, conversation) in [ids[0], ids[1]].into_iter().enumerate() {
+                start.agent = format!("{}-{id}", provider.as_str());
+                start.run = format!("run-{}-{id}", provider.as_str());
+                start.conversation = Some(conversation.into());
+                store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
+                store.launched(&start.agent, &start.run, &place, Some(20), "Thu Dec 31 10:00:00 2026").unwrap();
+            }
+            let session = store.external(&format!("{}-0", provider.as_str())).unwrap().unwrap();
+            for (id, active) in ids.into_iter().enumerate() {
+                fs::write(homes(root).claude.join("sessions/21.json"), json!({"pid": 21, "sessionId": active, "kind": "interactive", "status": "idle"}).to_string()).unwrap();
+                let pane = Pane { place: place.clone(), agent: session.agent.clone(), dead: false, exit: None, pid: Some(20), title: format!("{active} | Ready") };
+                let panes = HashMap::from([(session.agent.clone(), pane)]);
+                let mut observer = Observer { homes: homes(root), processes: Some(listed("Thu Dec 31")), panes: HashMap::from([(place.socket.clone(), Ok(panes))]) };
+                assert_eq!(observer.calling_conversation(&session).as_deref(), Some(active));
+                let seen = observer.look(&session);
+                assert_eq!(check_pane_conversation(&store, &session, &seen).is_err(), id != 0);
+            }
+        }
     }
 
     /// ペインを開いてから記録するまでの間に落ちた起動を、印の付いたペインから引き取る。始まった時刻を取れなかったものは、後から埋める。

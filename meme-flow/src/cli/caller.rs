@@ -6,6 +6,7 @@ use crate::config::Paths;
 use crate::external::command::{AGENT_ENV, RUN_ENV};
 use crate::external::process::Processes;
 use crate::external;
+use crate::store::external::External;
 use crate::store::{Claim, Store};
 use crate::types::{Error, Principal, Result};
 use crate::worker::DISPATCH_ENV;
@@ -21,13 +22,33 @@ pub struct Caller {
     pub reason: String,
     /// 製品の中の親なら、いまの起動として書く権利
     pub claim: Option<Claim>,
-    /// 古い起動か、交代した後の親か、親だと確かめられないもの。読めるが、書けない
-    refused: Option<Error>,
+    refused: Option<Refusal>,
+}
+
+enum Refusal {
+    /// 古い起動など。通常の履歴は読める。
+    Write(Error),
+    /// 製品のペインの中にいるが、会話が対応していると確かめられない。依頼も見せない。
+    Conversation(Error),
 }
 
 impl Caller {
     fn new(principal: Principal, reason: impl Into<String>) -> Caller {
         Caller { principal, reason: reason.into(), claim: None, refused: None }
+    }
+
+    pub fn check_events(&self) -> Result<()> {
+        match &self.refused {
+            Some(Refusal::Conversation(error)) => Err(error.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_write(self) -> Result<Self> {
+        match self.refused {
+            Some(Refusal::Write(error) | Refusal::Conversation(error)) => Err(error),
+            None => Ok(self),
+        }
     }
 }
 
@@ -42,11 +63,7 @@ pub fn delegated() -> bool {
 
 /// 記録を変えるコマンドを動かした人。古い起動と、交代した後の親なら、何も変えずに失敗にする。
 pub fn writer(paths: &Paths) -> Result<Caller> {
-    let caller = identify(paths);
-    match caller.refused {
-        Some(e) => Err(e),
-        None => Ok(caller),
-    }
+    identify(paths).check_write()
 }
 
 pub fn identify(paths: &Paths) -> Caller {
@@ -68,22 +85,43 @@ pub fn identify(paths: &Paths) -> Caller {
 /// 製品で動く親の中か。親とみなすのは、いまの起動のプロセスの中にいるときだけ。
 /// 渡された起動の ID が古ければ、プロセスを確かめられなくても、古いと分かる。プログラムとして書かせることもしない。
 fn agent(paths: &Paths, id: String) -> Caller {
-    let program = |reason: String, refused| Caller { refused, ..Caller::new(Principal::Program, reason) };
+    let Ok(store) = Store::open_to_read(paths) else { return unknown_agent() };
+    let Ok(Some(session)) = store.external(&id) else { return unknown_agent() };
+    let inside = Processes::read().filter(|all| external::calling(&store, &id, all, std::process::id()));
+    in_session(&store, &session, set(RUN_ENV), inside.is_some(), || inside.and_then(|all| external::calling_conversation(&session, all)))
+}
+
+fn refused(error: Error, refusal: impl FnOnce(Error) -> Refusal) -> Caller {
+    Caller { refused: Some(refusal(error.clone())), ..Caller::new(Principal::Program, error.message) }
+}
+
+fn unknown_agent() -> Caller {
     // プログラムとして書かせると、読んだことにならず、同じキーの送り直しが2件になる
-    let unknown = || {
-        let reason = format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent");
-        let refused = Error { retryable: true, ..Error::unavailable(format!("{reason}. Nothing was changed. Try again, without running it in the background")) };
-        program(reason, Some(refused))
-    };
-    let Ok(store) = Store::open_to_read(paths) else { return unknown() };
-    let Ok(Some(session)) = store.external(&id) else { return unknown() };
-    let inside = Processes::read().is_some_and(|all| external::calling(&store, &id, &all, std::process::id()));
-    let given = set(RUN_ENV);
-    let Some(run) = given.or(session.run.filter(|_| inside)) else { return unknown() };
-    match store.external_claim(&id, &run) {
-        Err(e) => program(e.message.clone(), Some(e)),
+    let reason = format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent");
+    let error = Error { retryable: true, ..Error::unavailable(format!("{reason}. Nothing was changed. Try again, without running it in the background")) };
+    Caller { refused: Some(Refusal::Write(error)), ..Caller::new(Principal::Program, reason) }
+}
+
+fn in_session(store: &Store, session: &External, given: Option<String>, inside: bool, observe: impl FnOnce() -> Option<String>) -> Caller {
+    if inside {
+        let checked = match observe() {
+            Some(active) if session.conversation.as_ref() == Some(&active) => Ok(()),
+            Some(active) if session.conversation.is_none() => store.another_parent_has(session, &active).and_then(|other| {
+                if other { Err(Error::conflict(external::DIFFERENT_CONVERSATION)) } else { Ok(()) }
+            }),
+            Some(_) => Err(Error::conflict(external::DIFFERENT_CONVERSATION)),
+            None => Err(Error::unavailable("The conversation open in this pane could not be confirmed. Try again")),
+        };
+        if let Err(error) = checked {
+            return refused(Error { retryable: true, ..error }, Refusal::Conversation);
+        }
+    }
+    let id = &session.agent;
+    let Some(run) = given.as_ref().or(session.run.as_ref().filter(|_| inside)) else { return unknown_agent() };
+    match store.external_claim(id, run) {
+        Err(e) => refused(e, Refusal::Write),
         Ok(claim) if inside => Caller { claim: Some(claim), ..Caller::new(Principal::Agent { id: id.clone() }, format!("started inside agent {id}")) },
-        Ok(_) => unknown(),
+        Ok(_) => unknown_agent(),
     }
 }
 
@@ -138,6 +176,60 @@ pub fn tool(command: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Project;
+    use crate::external::{Provider, Seen, Status, command::Start, tmux::Place};
+    use crate::store::external::{Act, Reserve};
+    use crate::store::Send;
+    use crate::types::Channel;
+
+    #[test]
+    fn product_conversation_mismatch_refuses_delivery_and_writes() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let project = Project { name: "demo".into(), root: root.into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+            let mut store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
+            for (id, conversation) in [("a", Some("a-thread")), ("b", Some("b-thread")), ("new", None)] {
+                let start = Start { agent: id.into(), run: format!("run-{id}"), cwd: root.into(), provider, conversation: conversation.map(String::from), resume: false, model: String::new(), prompt: None };
+                let place = Place { socket: "unused".into(), pane: "%1".into() };
+                store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
+                store.launched(id, &start.run, &place, Some(20), "then").unwrap();
+            }
+
+            let a = store.external("a").unwrap().unwrap();
+            let send = Send { to: "a".into(), key: "ask-a".into(), text: "for a".into(), ..Send::default() };
+            let request = store.send(&Principal::Human, Channel::Cli, &send).unwrap().event;
+            let switched = Seen { status: Status::Approval, conversation: Some("b-thread".into()), exit: None, place: None };
+            store.observed("a", &a, &switched).unwrap();
+            assert_eq!(store.external("a").unwrap().unwrap().status, a.status);
+            assert_eq!(store.external("a").unwrap().unwrap().conversation, a.conversation);
+            assert_eq!(store.external("b").unwrap().unwrap().conversation.as_deref(), Some("b-thread"));
+
+            let new = store.external("new").unwrap().unwrap();
+            for session in [&a, &new] {
+                let mismatch = in_session(&store, session, session.run.clone(), true, || switched.conversation.clone());
+                assert!(mismatch.claim.is_none());
+                assert_eq!(mismatch.check_events().unwrap_err().code, "conflict");
+                assert_eq!(mismatch.check_write().err().unwrap().code, "conflict");
+            }
+            let unknown = in_session(&store, &a, a.run.clone(), true, || None);
+            assert!(unknown.claim.is_none());
+            assert_eq!(unknown.check_events().unwrap_err().code, "unavailable");
+            let delivery = store.event(&request.id).unwrap().delivery.unwrap();
+            assert!(delivery.presented_at.is_none() && delivery.received_at.is_none() && delivery.handled_at.is_none());
+
+            let matched = in_session(&store, &a, a.run.clone(), true, || a.conversation.clone());
+            matched.check_events().unwrap();
+            let claim = matched.check_write().ok().unwrap().claim.unwrap();
+            assert!(store.external_show(&claim, 0).unwrap().iter().any(|event| event.id == request.id));
+            store.external_read(&claim, request.seq).unwrap();
+            store.act_external(&claim, "reply-a", &Act::Reply { to_event: &request.id, done: true, text: "done" }).unwrap();
+            let delivery = store.event(&request.id).unwrap().delivery.unwrap();
+            assert!(delivery.presented_at.is_some() && delivery.received_at.is_some() && delivery.handled_at.is_some());
+
+            assert!(in_session(&store, &new, new.run.clone(), true, || Some("unused-thread".into())).claim.is_some());
+        }
+    }
 
     fn origin(terminal: bool, mark: Option<&str>, ancestors: Option<&[&str]>) -> Principal {
         decide(terminal, mark, || ancestors.map(|a| a.iter().map(|s| s.to_string()).collect())).principal

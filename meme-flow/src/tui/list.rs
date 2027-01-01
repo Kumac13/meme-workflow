@@ -54,6 +54,7 @@ pub struct Product {
     pub approval: bool,
     pub place: Option<Place>,
     pub conversation: Option<String>,
+    pub mismatch: bool,
     /// 届いたものが、いつ読まれるか。言葉は CLI と同じ
     pub waiting: Vec<&'static str>,
     pub note: String,
@@ -63,6 +64,7 @@ impl Product {
     pub fn of(agent: &Agent, look: &Look) -> Option<Product> {
         let provider = product(agent)?;
         let (external, seen) = look.sessions.get(&agent.id).map(|(e, s)| (e, s)).unzip();
+        let mismatch = external.zip(seen).is_some_and(|(e, s)| s.different_conversation(e));
         let mut waiting = look.waiting_for(agent);
         let closed = waiting.contains(&"resume");
         if waiting.is_empty() && agent.transferred_to.is_none() {
@@ -71,9 +73,10 @@ impl Product {
         Some(Product {
             provider,
             closed,
-            approval: seen.is_some_and(|s| s.status == Status::Approval),
-            place: seen.and_then(|s| s.place.clone()),
-            conversation: seen.and_then(|s| s.conversation.clone()).or_else(|| external.and_then(|e| e.conversation.clone())),
+            approval: !mismatch && seen.is_some_and(|s| s.status == Status::Approval),
+            place: seen.filter(|_| !mismatch).and_then(|s| s.place.clone()),
+            conversation: external.and_then(|e| e.conversation.clone()),
+            mismatch,
             note: look.note(agent, &waiting),
             waiting,
         })
@@ -300,7 +303,7 @@ fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Opti
         tone: tone_of(a.state),
         state: Some(a.state),
         ended,
-        pane: pane.map(|p| p.id.clone()),
+        pane: pane.filter(|_| !product.is_some_and(|p| p.mismatch)).map(|p| p.id.clone()),
         product: product.cloned(),
         folder: a.cwd.clone(),
     }

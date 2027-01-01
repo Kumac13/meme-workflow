@@ -585,6 +585,10 @@ impl App {
     /// 選んでいる行の中へ入る。製品の親で右に出せるペインが無ければ、理由を出す。
     fn go_in(&mut self, row: &Row) {
         let (target, product) = (self.target(), row.product.as_ref());
+        if product.is_some_and(|p| p.mismatch) {
+            self.message = crate::external::DIFFERENT_CONVERSATION.into();
+            return;
+        }
         let refused = match product {
             _ if row.ended => Some("Session has ended. Press r to resume".to_string()),
             Some(p) if p.closed => Some("Session is not open. Press r to resume".into()),
@@ -791,6 +795,9 @@ impl App {
         }
         match (code, agent) {
             (KeyCode::Enter | KeyCode::Char('i'), _) => self.go_in(row),
+            (KeyCode::Char('x' | 'o' | 'r' | 'R'), _) if row.product.as_ref().is_some_and(|p| p.mismatch && !row.ended) => {
+                self.message = crate::external::DIFFERENT_CONVERSATION.into();
+            }
             (KeyCode::Char('x'), _) if row.ended => self.message = "Session has already ended".into(),
             (KeyCode::Char('x'), _) => {
                 let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };

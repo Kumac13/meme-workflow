@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Value, json};
 
-use crate::external::{Seen, Status as Session};
+use crate::external::{DIFFERENT_CONVERSATION, Seen, Status as Session};
 use crate::manager::Status;
 use crate::store::external::External;
 use crate::store::{Agent, Event, Request, Sent, Store};
@@ -34,7 +34,7 @@ impl Look {
 
     /// 製品で動く親は、記録より、いま見える状態を優先する。
     pub fn state(&self, agent: &Agent) -> AgentState {
-        match self.session(agent).filter(|_| agent.transferred_to.is_none()).map(|(_, seen)| seen.status.agent()) {
+        match self.session(agent).filter(|_| agent.transferred_to.is_none()).map(|(external, seen)| parent_status(external, seen).agent()) {
             Some(AgentState::Idle) if agent.state == AgentState::Runnable => AgentState::Runnable,
             Some(state) => state,
             None => self.states.get(&agent.id).copied().unwrap_or(agent.state),
@@ -48,9 +48,10 @@ impl Look {
         if agent.transferred_to.is_some() {
             return vec![];
         }
-        if let Some((_, seen)) = self.session(agent) {
+        if let Some((external, seen)) = self.session(agent) {
             return match seen.status {
                 Session::Ended | Session::Gone => vec!["resume"],
+                _ if seen.different_conversation(external) => vec!["switch_conversation"],
                 Session::Unknown => vec!["observe"],
                 _ if state == AgentState::Runnable => vec!["next_input"],
                 _ => vec![],
@@ -83,11 +84,16 @@ impl Look {
                 "resume" => Some(format!("the agent is {state}. Resume it with: meme-flow agent resume {id}")),
                 "next_input" => Some(format!("it is not given to {} automatically. It is read when that parent runs: meme-flow events --agent {id}", agent.runner)),
                 "observe" => Some(format!("whether the {} session is open cannot be observed now", agent.runner)),
+                "switch_conversation" => Some(DIFFERENT_CONVERSATION.to_string()),
                 _ => None,
             })
             .collect();
         if steps.is_empty() { String::new() } else { format!("Stored and waiting to run: {}", steps.join("; ")) }
     }
+}
+
+fn parent_status(external: &External, seen: &Seen) -> Session {
+    if !matches!(seen.status, Session::Ended | Session::Gone) && seen.different_conversation(external) { Session::Unknown } else { seen.status }
 }
 
 fn with(base: impl Serialize, more: Value) -> Result<Value> {
@@ -102,11 +108,11 @@ pub fn agent(agent: &Agent, look: &Look) -> Result<Value> {
     let mut value = with(agent, json!({"state": look.state(agent), "waiting_for": look.waiting_for(agent)}))?;
     if let Some((external, seen)) = look.session(agent) {
         value["session"] = json!({
-            "provider": external.provider, "conversation_id": external.conversation, "status": seen.status,
-            "exit_status": seen.exit, "place": seen.place,
+            "provider": external.provider, "conversation_id": external.conversation, "status": parent_status(external, seen),
+            "exit_status": seen.exit, "place": seen.place.as_ref().filter(|_| !seen.different_conversation(external)),
         });
         // 製品の中で、ほかの親の会話に切り替えている
-        if seen.conversation.is_some() && seen.conversation != external.conversation {
+        if seen.different_conversation(external) {
             value["session"]["open_conversation"] = json!(seen.conversation);
         }
     }

@@ -363,7 +363,7 @@ fn starting_asks_what_it_asked() {
 }
 
 fn open(provider: Provider, conversation: Option<&str>) -> Product {
-    Product { provider, closed: false, approval: false, place: Some(Place { socket: "s".into(), pane: "%7".into() }), conversation: conversation.map(String::from), waiting: vec!["next_input"], note: String::new() }
+    Product { provider, closed: false, approval: false, place: Some(Place { socket: "s".into(), pane: "%7".into() }), conversation: conversation.map(String::from), mismatch: false, waiting: vec!["next_input"], note: String::new() }
 }
 
 /// a1 を製品で動く親にし、そのペインが tmux にある画面。その行を選んである。
@@ -382,6 +382,36 @@ fn with_product(product: Product, pane: bool) -> App {
     }
     app.todo.clear();
     app
+}
+
+#[test]
+fn product_conversation_mismatch_blocks_pane_actions() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        for (active, mismatch) in [("a-thread", false), ("b-thread", true)] {
+            let mut agent = records().seen[0].agent.clone();
+            agent.runner = provider.as_str().into();
+            let place = Place { socket: "s".into(), pane: "%7".into() };
+            let external = External {
+                agent: agent.id.clone(), provider, conversation: Some("a-thread".into()), socket: place.socket.clone(), pane: Some(place.pane.clone()),
+                pid: Some(1), pid_started: "then".into(), launching: false, run: Some("run".into()), launched_at: NOW, status: Status::Approval, exit: None,
+            };
+            let seen = external::Seen { status: Status::Approval, conversation: Some(active.into()), place: Some(place), exit: None };
+            let look = Look { manager: manager::Status { state: "stopped", pid: None, started_at: None }, sessions: [(agent.id.clone(), (external, seen))].into(), states: Default::default() };
+            let product = Product::of(&agent, &look).unwrap();
+            assert_eq!(product.conversation.as_deref(), Some("a-thread"));
+            assert_eq!(product.approval, !mismatch);
+            assert_eq!(product.waiting.contains(&"switch_conversation"), mismatch);
+            let mut app = with_product(product, true);
+            assert_eq!(app.current().unwrap().pane.is_none(), mismatch);
+            let actions = press(&mut app, &["Enter"]);
+            assert_eq!(actions.iter().any(|d| matches!(d, Do::Enter(_) | Do::Codex { .. })), !mismatch);
+            if mismatch {
+                assert!(app.message.contains("different conversation"));
+                press(&mut app, &["x"]);
+                assert!(app.ask.is_none());
+            }
+        }
+    }
 }
 
 #[test]

@@ -99,6 +99,10 @@ impl Store {
         Ok(query.query_map([], external_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn another_parent_has(&self, external: &External, conversation: &str) -> Result<bool> {
+        another_parent_has(&self.db, external, conversation)
+    }
+
     /// Project で最後に選んだ、runner(native か製品の名前)の親。native は、止めたものを含めない。製品のものは、終わっていても続けられるので含める。
     pub fn last_parent_on(&self, root: &Path, runner: &str) -> Result<Option<Agent>> {
         let sql = format!(
@@ -248,6 +252,14 @@ impl Store {
     pub fn observed(&mut self, id: &str, before: &External, seen: &Seen) -> Result<()> {
         let now = now_ms();
         let tx = self.tx()?;
+        let ended = matches!(seen.status, Status::Ended | Status::Gone);
+        if !ended && let Some(conversation) = seen.conversation.as_deref()
+            && Some(conversation) != before.conversation.as_deref()
+            && another_parent_has(&tx, before, conversation)?
+        {
+            // その会話の状態で、この親を動かしたり、配送を進めたりしない。
+            return Ok(());
+        }
         let current = tx.execute(
             "UPDATE external_sessions SET status=?,exit_status=?,observed_at=? WHERE agent_id=? AND pane IS ? AND pid IS ? AND launched_at=?",
             params![seen.status.as_str(), seen.exit, now, id, before.pane, before.pid, before.launched_at],
@@ -255,7 +267,6 @@ impl Store {
         if current == 0 {
             return Ok(());
         }
-        let ended = matches!(seen.status, Status::Ended | Status::Gone);
         let running: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND state='running')", [&before.run], |r| r.get(0))?;
         let moved = agent(&tx, id)?.transferred_to.is_some();
         if moved || !(running || ended) {
@@ -379,6 +390,14 @@ impl Store {
         };
         Ok((sent(&self.db, &id, duplicate)?, text))
     }
+}
+
+fn another_parent_has(db: &Connection, external: &External, conversation: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM external_sessions WHERE provider=? AND conversation_id=? AND agent_id<>?)",
+        params![external.provider.as_str(), conversation, external.agent],
+        |r| r.get(0),
+    )?)
 }
 
 /// claim が、いま開いている起動か。製品が発言を待っている間も書けるので、エージェントの状態は見ない。

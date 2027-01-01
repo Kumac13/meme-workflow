@@ -3,10 +3,11 @@
 //! ここにはエージェントと実行の権利を置く。イベントと依頼の流れは flow、待ち・Master・交代は oversight。
 
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -17,12 +18,13 @@ use crate::types::*;
 
 mod flow;
 mod oversight;
+mod query;
 pub mod view;
 
 pub use flow::{NewSub, Op};
-pub use oversight::{Cycle, NewMaster, Wait, WaitState};
+pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
 
-use flow::{Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed};
+use flow::{Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed, tell_halted};
 
 const VERSION: i64 = 1;
 /// "mflw"。ほかのプログラムの DB を開かない
@@ -31,9 +33,17 @@ const APPLICATION: i64 = 0x6d66_6c77;
 pub const NATIVE: &str = "native";
 /// 一時的な失敗の後、次に始めるまでの間隔(ミリ秒)。使い切ったら失敗にする
 const RETRY: [i64; 4] = [5_000, 20_000, 60_000, 180_000];
+/// ほかのプロセスが書いている間、待つ時間。
+const BUSY: Duration = Duration::from_secs(10);
+/// そのエージェントと、交代してここへ移ってきた前の担い手。?1 にエージェントの ID を渡す。
+const LINE: &str = "(WITH RECURSIVE line(id) AS (SELECT ?1 UNION SELECT a.id FROM agents a JOIN line ON a.transferred_to=line.id) SELECT id FROM line)";
 
 pub struct Store {
     db: Connection,
+    /// 管理プロセスが動いている間だけ持つロックのファイル。記録がまだ無ければ None
+    lock: Option<PathBuf>,
+    /// 依頼の連なりの深さの上限。開いたときの設定を使う
+    depth: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +106,8 @@ pub struct Delivery {
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
     pub id: String,
+    /// いま引き受けているエージェント
+    pub agent_id: String,
     pub event_id: String,
     pub parent_id: Option<String>,
     pub for_request: Option<String>,
@@ -115,10 +127,14 @@ pub struct Question {
     pub body: String,
 }
 
-/// 本人に求めている承認。
+/// 本人に求めた承認。
 #[derive(Debug, Clone, Serialize)]
 pub struct Approval {
     pub event_id: String,
+    /// この承認を待っている依頼
+    pub request_id: Option<String>,
+    /// requested / active / refused / used / revoked
+    pub state: String,
     pub action: String,
     pub target: String,
     pub version: String,
@@ -179,7 +195,7 @@ pub enum Begin {
     NotApproved,
 }
 
-/// 同時に動かす親の数。担当は数えない。
+/// 同時に動かす親の数と、依頼の連なりの深さ。担当は、親の数に入れない。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
     pub running: usize,
@@ -187,11 +203,13 @@ pub struct Limits {
     pub per_project: usize,
     /// 名前ごとに変えたもの
     pub projects: HashMap<String, usize>,
+    /// 依頼や質問のために、さらに頼んだり聞いたりできる深さ。本人の依頼から直接頼むものが 1
+    pub depth: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { running: 4, per_project: 2, projects: HashMap::new() }
+        Limits { running: 4, per_project: 2, projects: HashMap::new(), depth: 8 }
     }
 }
 
@@ -265,6 +283,38 @@ fn event_row(r: &Row) -> rusqlite::Result<Event> {
     })
 }
 
+const REQUEST: &str = "SELECT r.*, e.body FROM requests r JOIN events e ON r.event_id=e.id";
+
+fn request_row(r: &Row) -> rusqlite::Result<Request> {
+    Ok(Request {
+        id: r.get("id")?,
+        agent_id: r.get("agent_id")?,
+        event_id: r.get("event_id")?,
+        parent_id: r.get("parent_id")?,
+        for_request: r.get("for_request")?,
+        waits_on: r.get("waits_on")?,
+        state: r.get("state")?,
+        body: r.get("body")?,
+        result_event: r.get("result_event")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+const APPROVAL: &str = "SELECT a.*, e.body FROM approvals a JOIN events e ON a.event_id=e.id";
+
+fn approval_row(r: &Row) -> rusqlite::Result<Approval> {
+    Ok(Approval {
+        event_id: r.get("event_id")?,
+        request_id: r.get("request_id")?,
+        state: r.get("state")?,
+        action: r.get("action")?,
+        target: r.get("target")?,
+        version: r.get("version")?,
+        body: r.get("body")?,
+    })
+}
+
 impl Store {
     pub fn open(paths: &Paths) -> Result<Store> {
         DirBuilder::new().recursive(true).mode(0o700).create(&paths.state)?;
@@ -272,26 +322,23 @@ impl Store {
         // SQLite が作る -wal と -shm は、この権限を引き継ぐ
         OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
         let mut db = Connection::open(&path)?;
-        db.busy_timeout(Duration::from_secs(10))?;
+        db.busy_timeout(BUSY)?;
         db.pragma_update(None, "foreign_keys", true)?;
-        let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
-        if version(&db)? == 0 {
-            db.pragma_update(None, "journal_mode", "wal")?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if version(&tx)? == 0 {
-                tx.execute_batch(include_str!("schema.sql"))?;
-                tx.pragma_update(None, "application_id", APPLICATION)?;
-                tx.pragma_update(None, "user_version", VERSION)?;
+        // WAL への切り替えは、busy_timeout の間も待たずに混雑を返すことがある
+        let until = Instant::now() + BUSY;
+        let found = loop {
+            match prepare(&mut db) {
+                Err(e) if e.retryable && Instant::now() < until => thread::sleep(Duration::from_millis(10)),
+                done => break done?,
             }
-            tx.commit()?;
-        }
+        };
         if db.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))? != APPLICATION {
             return Err(Error::new("unsupported", "This is not a meme-flow database"));
         }
-        if version(&db)? > VERSION {
+        if found > VERSION {
             return Err(Error::new("unsupported", "State was written by a newer meme-flow"));
         }
-        Ok(Store { db })
+        Ok(Store { db, lock: Some(paths.lock()), depth: crate::manager::limits(paths).depth })
     }
 
     fn tx(&mut self) -> Result<Transaction<'_>> {
@@ -350,12 +397,32 @@ impl Store {
         Ok(query.query_map([], agent_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// 手動で止める。実行中なら、その実行の権利も無くなる。
+    /// 画面に出す状態。見ている管理プロセスが居ない間の「実行中」は、動いているか分からない。
+    pub fn shown_state(&self, agent: &Agent) -> Result<AgentState> {
+        Ok(if agent.state == AgentState::Running && !self.watched()? { AgentState::Unknown } else { agent.state })
+    }
+
+    /// 管理プロセスが動いているか。pid ではなく、ロックで確かめる。
+    fn watched(&self) -> Result<bool> {
+        let Some(path) = &self.lock else { return Ok(false) };
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// 手動で止める。実行中なら、その実行の権利も無くなる。頼んで待っているエージェントには、止まったと知らせる。
     pub fn stop(&mut self, by: &Principal, id: &str) -> Result<Agent> {
         not_agent(by)?;
         let now = now_ms();
         let tx = self.tx()?;
-        exists(&tx, id)?;
+        tell_halted(&tx, id, "The user stopped it", now)?;
         tx.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, id])?;
         set_state(&tx, id, AgentState::Stopped, "", now)?;
         tx.commit()?;
@@ -418,22 +485,12 @@ impl Store {
     }
 
     pub fn requests(&self, agent: &str) -> Result<Vec<Request>> {
-        let mut query = self.db.prepare_cached("SELECT r.*, e.body FROM requests r JOIN events e ON r.event_id=e.id WHERE r.agent_id=? ORDER BY e.seq")?;
-        let row = |r: &Row| {
-            Ok(Request {
-                id: r.get("id")?,
-                event_id: r.get("event_id")?,
-                parent_id: r.get("parent_id")?,
-                for_request: r.get("for_request")?,
-                waits_on: r.get("waits_on")?,
-                state: r.get("state")?,
-                body: r.get("body")?,
-                result_event: r.get("result_event")?,
-                created_at: r.get("created_at")?,
-                updated_at: r.get("updated_at")?,
-            })
-        };
-        Ok(query.query_map([agent], row)?.collect::<rusqlite::Result<_>>()?)
+        let mut query = self.db.prepare_cached(&format!("{REQUEST} WHERE r.agent_id=? ORDER BY e.seq"))?;
+        Ok(query.query_map([agent], request_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn request(&self, id: &str) -> Result<Request> {
+        self.db.query_row(&format!("{REQUEST} WHERE r.id=?"), [id], request_row).optional()?.ok_or_else(|| Error::not_found("Unknown request"))
     }
 
     /// 本人の返事を待っている質問。
@@ -448,26 +505,30 @@ impl Store {
 
     /// 本人の承認を待っている操作。
     pub fn open_approvals(&self, agent: &str) -> Result<Vec<Approval>> {
-        let mut query = self.db.prepare_cached(
-            "SELECT a.event_id,a.action,a.target,a.version,e.body FROM approvals a JOIN events e ON a.event_id=e.id
-             WHERE a.agent_id=? AND a.state='requested' ORDER BY e.seq",
-        )?;
-        let row = |r: &Row| Ok(Approval { event_id: r.get(0)?, action: r.get(1)?, target: r.get(2)?, version: r.get(3)?, body: r.get(4)? });
-        Ok(query.query_map([agent], row)?.collect::<rusqlite::Result<_>>()?)
+        let mut query = self.db.prepare_cached(&format!("{APPROVAL} WHERE a.agent_id=? AND a.state='requested' ORDER BY e.seq"))?;
+        Ok(query.query_map([agent], approval_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 承認を求めたイベントなら、その操作・対象・版と、いまの状態。
+    pub fn approval(&self, event: &str) -> Result<Option<Approval>> {
+        Ok(self.db.query_row(&format!("{APPROVAL} WHERE a.event_id=?"), [event], approval_row).optional()?)
     }
 
     // ---------- 実行 ----------
 
     /// 実行できる親(か Master)を1つ選び、実行の権利を取る。同時実行数は見ない。
     pub fn claim(&mut self, manager: &str) -> Result<Option<Claim>> {
-        self.claim_within(manager, &Limits { running: usize::MAX, per_project: usize::MAX, projects: HashMap::new() })
+        self.claim_within(manager, &Limits { running: usize::MAX, per_project: usize::MAX, ..Limits::default() })
     }
 
     /// 同時実行数の中で、実行できる親(か Master)を1つ選び、実行の権利を取る。最後に動いたのが古いものから選ぶ。
     pub fn claim_within(&mut self, manager: &str, limits: &Limits) -> Result<Option<Claim>> {
         let tx = self.tx()?;
         let mut busy: HashMap<String, usize> = HashMap::new();
-        for project in strings(&tx, "SELECT p.name FROM agents a JOIN projects p ON a.project_id=p.id WHERE a.state='running' AND a.role<>'sub'", params![])? {
+        // 止めた親の操作も、終わるまでは動いている
+        let active = "SELECT p.name FROM agents a JOIN projects p ON a.project_id=p.id WHERE a.role<>'sub'
+             AND (a.state='running' OR EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=a.id AND state='started'))";
+        for project in strings(&tx, active, params![])? {
             *busy.entry(project).or_default() += 1;
         }
         if busy.values().sum::<usize>() >= limits.running {
@@ -621,6 +682,8 @@ impl Store {
 
     /// 本人の承認が要る操作を始める。同じ操作・対象・版・中身への、まだ使っていない承認があるときだけ始め、その承認を使い切る。
     /// 無ければ本人に承認を求める。shown は、本人に見せる操作の中身。
+    /// 同じ依頼の同じ操作・対象に、版か中身を変えて求め直したら、答えの無い前の求めは無効にする。
+    /// 断られた操作は、その後に本人の依頼・訂正・返信を読んでいれば、もう一度求められる。
     pub fn begin_approved(&mut self, claim: &Claim, call: &Call, target: &str, version: &str, content: &str, shown: &str) -> Result<Begin> {
         let now = now_ms();
         let tx = self.tx()?;
@@ -634,8 +697,14 @@ impl Store {
         let content = digest(content.as_bytes());
         let found: Option<(String, String)> = tx
             .query_row(
-                "SELECT event_id,state FROM approvals WHERE agent_id=? AND action=? AND target=? AND version=? AND content=?
-                 AND state IN ('requested','active','refused') ORDER BY rowid DESC LIMIT 1",
+                &format!(
+                    "SELECT p.event_id,p.state FROM approvals p LEFT JOIN events n ON p.answer_event=n.id
+                     WHERE p.agent_id IN {LINE} AND p.action=?2 AND p.target=?3 AND p.version=?4 AND p.content=?5
+                     AND (p.state IN ('requested','active') OR (p.state='refused' AND NOT EXISTS(
+                         SELECT 1 FROM events e JOIN deliveries d ON d.event_id=e.id
+                         WHERE d.agent_id IN {LINE} AND e.origin='human' AND e.kind IN ('request','correction','reply') AND e.seq>n.seq)))
+                     ORDER BY p.rowid DESC LIMIT 1"
+                ),
                 params![me, call.name, target, version, content],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -647,7 +716,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(Begin::Started);
             }
-            Some((_, state)) if state == "refused" => "Not executed: the user refused this operation.".to_string(),
+            Some((_, state)) if state == "refused" => "Not executed: the user refused this operation. It can be asked for again only after the user writes to you.".to_string(),
             Some((event, _)) => format!("Not executed: still waiting for the user to approve it (event {event})."),
             None => {
                 let named = call.input["request_id"].as_str().filter(|s| !s.is_empty());
@@ -665,6 +734,10 @@ impl Store {
                 let from = Principal::Agent { id: me.clone() };
                 let draft = Draft { run: Some(&claim.run), request: request.as_deref(), ..Draft::new(&from, Channel::Runtime, EventKind::Approval, me, shown) };
                 let event = insert(&tx, &draft, now)?;
+                tx.execute(
+                    "UPDATE approvals SET state='revoked' WHERE agent_id=? AND request_id IS ? AND action=? AND target=? AND state='requested'",
+                    params![me, request, call.name, target],
+                )?;
                 tx.execute(
                     "INSERT INTO approvals(event_id,agent_id,request_id,action,target,version,content,state) VALUES(?,?,?,?,?,?,?,'requested')",
                     params![event, me, request, call.name, target, version, content],
@@ -710,7 +783,7 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// 実行が失敗した。依頼は残したまま止め、本人に知らせる。担当の依頼は、任せた親に失敗として返す。
+    /// 実行が失敗した。依頼は残したまま止め、本人と、頼んで待っているエージェントに知らせる。担当の依頼は、任せた親に失敗として返す。
     pub fn fail(&mut self, claim: &Claim, message: &str) -> Result<()> {
         let tx = self.tx()?;
         guard(&tx, claim)?;
@@ -722,7 +795,7 @@ impl Store {
     pub fn defer(&mut self, claim: &Claim, message: &str) -> Result<()> {
         let tx = self.tx()?;
         guard(&tx, claim)?;
-        retry(&tx, claim, message, now_ms())?;
+        retry(&tx, claim, message, true, now_ms())?;
         Ok(tx.commit()?)
     }
 
@@ -732,7 +805,7 @@ impl Store {
         let tx = self.tx()?;
         tx.execute("UPDATE tool_calls SET state='unknown',ended_at=?,result=? WHERE run_id=? AND state='started'", params![now, LOST, claim.run])?;
         if guard(&tx, claim).is_ok() {
-            retry(&tx, claim, message, now)?;
+            retry(&tx, claim, message, false, now)?;
         }
         Ok(tx.commit()?)
     }
@@ -858,6 +931,22 @@ impl Store {
 
 const HELD: &str = "Not executed: new input arrived before this call. Read it below and decide again.";
 const LOST: &str = "Result unknown: the run stopped during this call. Check the target before deciding whether to do it again.";
+
+/// 新しい DB なら表を作り、版を返す。
+fn prepare(db: &mut Connection) -> Result<i64> {
+    let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
+    if version(db)? == 0 {
+        db.pragma_update(None, "journal_mode", "wal")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if version(&tx)? == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.pragma_update(None, "application_id", APPLICATION)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        tx.commit()?;
+    }
+    Ok(version(db)?)
+}
 
 /// エージェントの操作は、実行の権利を確かめる act か act_with_key だけから受ける。
 fn not_agent(by: &Principal) -> Result<()> {
@@ -988,18 +1077,23 @@ fn fail_run(db: &Connection, claim: &Claim, message: &str, now: i64) -> Result<(
     insert(db, &draft, now)?;
     if me.role == Role::Sub {
         fail_sub(db, claim, message, now)?;
+    } else {
+        tell_halted(db, &me.id, &format!("Its run failed: {message}"), now)?;
     }
     db.execute("UPDATE runs SET state='failed',ended_at=?,error=?,partial='' WHERE id=?", params![now, message, claim.run])?;
     set_state(db, &me.id, AgentState::Failed, message, now)
 }
 
 /// 間を置いて続きを行う。続けて RETRY の回数を超えたら、失敗にする。
-fn retry(db: &Connection, claim: &Claim, message: &str, now: i64) -> Result<()> {
+/// progressed なら、モデルの応答を受け取れた実行から数え直す。終わり方の分からない実行は、同じ所で落ち続けうるので数え直さない。
+fn retry(db: &Connection, claim: &Claim, message: &str, progressed: bool, now: i64) -> Result<()> {
     let me = &claim.agent.id;
     let failures: i64 = db.query_row(
         "SELECT count(*) FROM runs WHERE agent_id=?1 AND state='interrupted' AND error<>''
-         AND generation > coalesce((SELECT max(generation) FROM runs WHERE agent_id=?1 AND id<>?2 AND NOT (state='interrupted' AND error<>'')),0)",
-        params![me, claim.run],
+         AND generation > coalesce((SELECT max(generation) FROM runs WHERE agent_id=?1 AND id<>?2 AND NOT (state='interrupted' AND error<>'')),0)
+         AND (NOT ?3 OR generation >= coalesce((SELECT max(r.generation) FROM runs r JOIN messages m ON m.run_id=r.id
+             WHERE r.agent_id=?1 AND m.agent_id=?1 AND m.role='assistant'),0))",
+        params![me, claim.run, progressed],
         |r| r.get(0),
     )?;
     let Some(delay) = RETRY.get(failures as usize) else { return fail_run(db, claim, message, now) };

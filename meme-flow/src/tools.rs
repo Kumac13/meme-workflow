@@ -53,7 +53,12 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
             &["request_id", "until"],
             json!({"request_id": text("Your request that cannot go on"), "until": text("The request that has to end first")}),
         ),
-        tool("withdraw_question", "Withdraw a question you no longer need an answer to.", &["event_id"], json!({"event_id": text("The event of the question")})),
+        tool(
+            "withdraw_question",
+            "Withdraw a question you no longer need an answer to, or an approval you asked for and no longer need.",
+            &["event_id"],
+            json!({"event_id": text("The event of the question or of the approval you asked for")}),
+        ),
         tool(
             "cancel_request",
             "Cancel a request you sent to another agent. What was already done stays done.",

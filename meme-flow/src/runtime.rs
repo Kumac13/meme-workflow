@@ -55,8 +55,6 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim, s
     let scope = project.scope();
     let system = system(project, claim)?;
     let specs = tools::specs(&claim.agent);
-    let chosen = config.models.get(&claim.agent.model);
-    let chosen = chosen.ok_or_else(|| Error::unavailable(format!("Model \"{}\" is not in models of config.json", claim.agent.model)))?;
     let mut model: Option<Box<dyn Model>> = None;
 
     for _ in 0..MAX_TURNS {
@@ -71,10 +69,14 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim, s
         }
         let model = match &mut model {
             Some(model) => model,
-            empty => match connect(chosen) {
-                Ok(made) => empty.insert(made),
-                Err(failure) => return Ok(End::Failed(failure.to_string())),
-            },
+            empty => {
+                let chosen = config.models.get(&claim.agent.model);
+                let chosen = chosen.ok_or_else(|| Error::unavailable(format!("Model \"{}\" is not in models of config.json", claim.agent.model)))?;
+                match connect(chosen) {
+                    Ok(made) => empty.insert(made),
+                    Err(failure) => return Ok(End::Failed(failure.to_string())),
+                }
+            }
         };
         let input = Input { system: system.clone(), messages, tools: specs.clone() };
         let output = match infer(store, model.as_mut(), &input, claim, stopping) {

@@ -1055,4 +1055,5 @@ fn tools_keep_the_rules_of_edit() {
     limited.permissions = vec!["read".into(), "write:approval".into()];
     let allowed = |mode: &str| crate::tools::worker(&limited, "worker_start", &json!({"mode": mode})).unwrap().is_ok();
     assert!(allowed("read-only") && !allowed("edit") && !allowed("inspect") && !allowed("task"));
+    assert!(crate::tools::worker(&limited, "worktree_add", &json!({"name": "x"})).unwrap().is_err());
 }

@@ -234,8 +234,19 @@ fn crash_while_making_leaves_one_worktree() {
             "made" => p.workers.tidy(&mut p.store).unwrap(), // 結果を残す前に落ちた
             _ => {}
         }
-        let told = p.workers.settle(&mut p.store, &call).unwrap().unwrap();
-        assert!(told.contains("\"path\""), "{stage}: {told}");
+        if stage == "half" {
+            // 管理プロセスが起動したときに終わらせ、親は結果を読んで続ける。もう一度頼んでも同じもの
+            let reply = |_: &str, _: usize, text: &str| match (text.contains(r#""created":true"#), text.contains(r#""created":false"#)) {
+                (true, true) => vec![says("終わり")],
+                (true, false) => vec![calls("worktree_add", json!({"name": "again"}))],
+                _ => vec![says("結果が無い")],
+            };
+            manage(&mut p, reply, |p| p.store.agent(&p.parent).unwrap().state == AgentState::Idle);
+            assert_eq!(p.store.events(&p.parent, 0).unwrap().last().unwrap().body, "終わり");
+        } else {
+            let told = p.workers.settle(&mut p.store, &call).unwrap().unwrap();
+            assert!(told.contains("\"path\""), "{stage}: {told}");
+        }
         let list = git(&p.root, &["worktree", "list", "--porcelain"]);
         assert!(list.matches("worktree ").count() == 2 && !list.contains("locked"), "{stage}: {list}");
         assert_eq!((look(Path::new(&t.path))[0].as_str(), p.tree(Path::new(&t.path)).state), ("refs/heads/fix", TreeState::Ready), "{stage}");

@@ -28,7 +28,8 @@ use crate::external::command::{launch, which};
 use crate::external::{self, Open, Opened, Provider, Which};
 use crate::manager::{self, Status};
 use crate::model;
-use crate::store::{Agent as Found, Send, Store};
+use crate::store::external::Act;
+use crate::store::{Agent as Found, Claim, Send, Store};
 use crate::types::*;
 
 /// 新しい親ができること。作業場所は Project のフォルダに限られる(tools::check)。
@@ -111,7 +112,7 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::List => list(paths),
         Command::Project(action) => project(paths, action),
         Command::Manager(action) => manage(paths, action),
-        Command::Master(Master::Open) => control::open_master(paths, &caller::identify(paths).principal),
+        Command::Master(Master::Open) => control::open_master(paths, &caller::writer(paths)?.principal),
         Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider, new, model.as_deref()),
         Command::Agent(action) => agent(paths, action),
         Command::Events(action) => events(paths, &action),
@@ -276,7 +277,7 @@ fn assign(paths: &Paths, id: &str, name: Option<&str>) -> Result<Out> {
         return Err(Error::invalid("Delegated work is shown under its parent. Assign the parent instead"));
     }
     let needed = name.filter(|n| *n != agent.project);
-    Store::open(paths)?.show_under(&caller::identify(paths).principal, id, needed)?;
+    Store::open(paths)?.show_under(&caller::writer(paths)?.principal, id, needed)?;
     let text = match (needed, name) {
         (Some(name), _) => format!("Session {id} is now shown under \"{name}\"\n"),
         (None, Some(name)) => format!("Session {id} is already under \"{name}\" by its directory; no override is needed\n"),
@@ -334,7 +335,7 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     }
     let config = Config::load(paths);
     let project = config.project(name)?;
-    let by = caller::identify(paths).principal;
+    let by = caller::writer(paths)?.principal;
     let mut store = Store::open(paths)?;
     if let Some(provider) = provider {
         let ask = Open { project, provider, which: if new { Which::New } else { Which::Last }, model: asked };
@@ -371,6 +372,11 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     Ok(Out::Data(value))
 }
 
+/// 製品の CLI で動く親なら、その製品。担当の runner も製品の名前になりうる。
+fn product(agent: &Found) -> Option<Provider> {
+    Provider::parse(&agent.runner).filter(|_| agent.role == Role::Parent)
+}
+
 /// 製品の CLI で開く。起動してすぐ終わったものは、開けたことにしない。
 fn open_session(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open) -> Result<Opened> {
     let opened = external::open(store, by, ask, &|start| launch(paths, ask.project, start))?;
@@ -383,7 +389,13 @@ fn open_session(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open) ->
 }
 
 fn agent(paths: &Paths, action: Agent) -> Result<Out> {
-    let by = || caller::identify(paths).principal;
+    let by = || caller::writer(paths).map(|c| c.principal);
+    // 製品の中の親の操作。記録は、いまの起動のものとして残る
+    let act = |store: &mut Store, claim: &Claim, key: &str, act: &Act| -> Result<Out> {
+        let sent = store.act_external(claim, key, act)?;
+        let look = settled(paths, store)?;
+        Ok(Out::Data(view::sent(store, &sent, &look)?))
+    };
     // 無い ID を指定しても、記録の置き場は作らない
     let change = |id: &str| -> Result<Store> {
         Store::open_to_read(paths)?.agent(id)?;
@@ -402,30 +414,37 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
         Agent::Stop { id } => {
             let mut store = change(&id)?;
             match store.external(&id)? {
-                Some(_) => external::stop(&mut store, &by(), &id)?,
-                None => drop(store.stop(&by(), &id)?),
+                Some(_) => external::stop(&mut store, &by()?, &id)?,
+                None => drop(store.stop(&by()?, &id)?),
             }
             Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look(paths, &store)?)?))
         }
         Agent::Resume { id } => {
             let mut store = change(&id)?;
-            if let Some(external) = store.external(&id)? {
+            let found = store.agent(&id)?;
+            if let Some(provider) = product(&found) {
                 let config = Config::load(paths);
-                let project = config.project(&store.agent(&id)?.project)?;
-                let ask = Open { project, provider: external.provider, which: Which::Agent(&id), model: None };
-                let opened = open_session(paths, &mut store, &by(), &ask)?;
+                let ask = Open { project: config.project(&found.project)?, provider, which: Which::Agent(&id), model: None };
+                let opened = open_session(paths, &mut store, &by()?, &ask)?;
                 if !opened.launched {
-                    return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", external.provider.as_str(), opened.seen.status.as_str())));
+                    return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", provider.as_str(), opened.seen.status.as_str())));
                 }
             } else {
-                store.resume(&by(), &id)?;
+                store.resume(&by()?, &id)?;
             }
             Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look(paths, &store)?)?))
         }
-        Agent::Send { to, request_id, corrects, body } => {
+        Agent::Send { to, request_id, corrects, for_request, body } => {
             let text = read_body(body.file.as_deref(), body.text)?;
             let mut store = change(&to)?;
-            let sent = store.send(&by(), Channel::Cli, &Send { to, key: request_id, text, corrects, tasks: vec![] })?;
+            let caller = caller::writer(paths)?;
+            if let Some(claim) = &caller.claim {
+                return act(&mut store, claim, &request_id, &Act::Send { to: &to, for_request: for_request.as_deref(), corrects: corrects.as_deref(), text: &text });
+            }
+            if for_request.is_some() {
+                return Err(Error::forbidden("Only a parent can send for its own request"));
+            }
+            let sent = store.send(&caller.principal,Channel::Cli, &Send { to, key: request_id, text, corrects, tasks: vec![] })?;
             let look = settled(paths, &mut store)?;
             Ok(Out::Data(view::sent(&store, &sent, &look)?))
         }
@@ -433,35 +452,49 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
             let text = read_body(body.file.as_deref(), body.text)?;
             Store::open_to_read(paths)?.event(&in_reply_to)?;
             let mut store = Store::open(paths)?;
-            let by = by();
-            let sent = store.reply(&by, Channel::Cli, &in_reply_to, &request_id, &text)?;
-            if let Principal::Agent { id } = &by {
-                store.external_answered(id)?;
+            let caller = caller::writer(paths)?;
+            if let Some(claim) = &caller.claim {
+                return act(&mut store, claim, &request_id, &Act::Reply { to_event: &in_reply_to, text: &text });
             }
+            let sent = store.reply(&caller.principal, Channel::Cli, &in_reply_to, &request_id, &text)?;
             let look = settled(paths, &mut store)?;
             Ok(Out::Data(view::sent(&store, &sent, &look)?))
         }
-        Agent::Cancel { request, request_id, body } => control::cancel(paths, &by(), &request, &request_id, body),
-        Agent::Approve { in_reply_to, request_id, refuse } => control::approve(paths, &by(), &in_reply_to, &request_id, !refuse),
+        Agent::Cancel { request, request_id, body } => {
+            let caller = caller::writer(paths)?;
+            let Some(claim) = &caller.claim else { return control::cancel(paths, &caller.principal, &request, &request_id, body) };
+            let text = read_body(body.file.as_deref(), body.text)?;
+            act(&mut Store::open(paths)?, claim, &request_id, &Act::Cancel { request: &request, text: &text })
+        }
+        Agent::Withdraw { question, request_id } => {
+            let caller = caller::writer(paths)?;
+            let Some(claim) = &caller.claim else { return Err(Error::forbidden("Only the parent that asked a question can withdraw it")) };
+            act(&mut Store::open(paths)?, claim, &request_id, &Act::Withdraw { question: &question })
+        }
+        Agent::Approve { in_reply_to, request_id, refuse } => control::approve(paths, &by()?, &in_reply_to, &request_id, !refuse),
     }
 }
 
 fn events(paths: &Paths, args: &Events) -> Result<Out> {
-    let reader = caller::identify(paths).principal;
     let (action, id) = (args.action, args.agent.as_str());
     if let Some(EventsAction::Ack) = action {
         let Some(through) = args.through.filter(|n| *n >= 0 && args.after.is_none() && args.timeout.is_none()) else {
             return Err(Error::invalid("events ack requires --through N only"));
         };
         Store::open_to_read(paths)?.agent(id)?;
+        let caller = caller::writer(paths)?;
         let mut store = Store::open(paths)?;
-        let ack = store.ack(&reader, id, through)?;
-        if matches!(&reader, Principal::Agent { id: me } if me == id) {
-            store.external_read(id, ack)?;
+        let own = caller.claim.as_ref().filter(|c| c.agent.id == id);
+        if let Some(claim) = own {
+            store.external_read(claim, through)?;
+        }
+        let ack = store.ack(&caller.principal, id, through)?;
+        if own.is_some() {
             external::sync(&mut store)?;
         }
         return Ok(Out::Data(json!({"ack": ack})));
     }
+    let reader = caller::identify(paths).principal;
     if args.through.is_some() || args.after.is_some_and(|n| n < 0) {
         return Err(Error::invalid("Use --after N to read or events ack --through N to acknowledge"));
     }
@@ -514,7 +547,8 @@ fn session(paths: &Paths, action: Session) -> Result<Out> {
             let agent = store.agent(&id).map_err(|e| if e.code == "not_found" { Error::not_found("Unknown session") } else { e })?;
             Ok(Out::Data(view::agent_detail(&store, &agent, &look)?))
         }
-        Session::Handoff(args) => control::handoff(paths, caller::identify(paths).principal, args),
+        Session::Handoff(_) if caller::delegated() => Err(Error::forbidden("Workers cannot hand work off to a new session")),
+        Session::Handoff(args) => control::handoff(paths, caller::writer(paths)?.principal, args),
     }
 }
 

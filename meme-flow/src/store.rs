@@ -368,11 +368,11 @@ impl Store {
         self.agent(&id)
     }
 
-    /// Project で最後に選んだ親。止めたものは含めない。
+    /// Project で最後に選んだ、管理プロセスが動かす親。止めたものは含めない。
     pub fn last_parent(&mut self, project: &Project) -> Result<Option<Agent>> {
         let id = self.project_id(project)?;
-        let sql = format!("{AGENT} WHERE a.project_id=? AND a.role='parent' AND a.state<>'stopped' ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1");
-        Ok(self.db.query_row(&sql, [id], agent_row).optional()?)
+        let sql = format!("{AGENT} WHERE a.project_id=? AND a.role='parent' AND a.runner=? AND a.transferred_to IS NULL AND a.state<>'stopped' ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1");
+        Ok(self.db.query_row(&sql, [id.as_str(), NATIVE], agent_row).optional()?)
     }
 
     pub fn select(&mut self, agent: &str) -> Result<()> {
@@ -497,7 +497,7 @@ impl Store {
     pub fn claim_within(&mut self, manager: &str, limits: &Limits) -> Result<Option<Claim>> {
         let tx = self.tx()?;
         let mut busy: HashMap<String, usize> = HashMap::new();
-        for project in strings(&tx, "SELECT p.name FROM agents a JOIN projects p ON a.project_id=p.id WHERE a.state='running' AND a.role<>'sub'", params![])? {
+        for project in strings(&tx, "SELECT p.name FROM agents a JOIN projects p ON a.project_id=p.id WHERE a.state='running' AND a.role<>'sub' AND a.runner=?", [NATIVE])? {
             *busy.entry(project).or_default() += 1;
         }
         if busy.values().sum::<usize>() >= limits.running {

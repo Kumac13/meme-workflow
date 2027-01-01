@@ -30,7 +30,7 @@ impl Look {
 
     /// 製品で動く親は、記録より、いま見える状態を優先する。
     pub fn state(&self, agent: &Agent) -> AgentState {
-        match self.session(agent).map(|(_, seen)| seen.status.agent()) {
+        match self.session(agent).filter(|_| agent.transferred_to.is_none()).map(|(_, seen)| seen.status.agent()) {
             Some(AgentState::Idle) if agent.state == AgentState::Runnable => AgentState::Runnable,
             Some(state) => state,
             None => agent.state,
@@ -41,6 +41,9 @@ impl Look {
     /// next_input は製品の画面での次の入力、observe は製品の状態の確認。
     pub fn waiting_for(&self, agent: &Agent) -> Vec<&'static str> {
         let state = self.state(agent);
+        if agent.transferred_to.is_some() {
+            return vec![];
+        }
         if let Some((_, seen)) = self.session(agent) {
             return match seen.status {
                 Session::Ended | Session::Gone => vec!["resume"],
@@ -48,6 +51,9 @@ impl Look {
                 _ if state == AgentState::Runnable => vec!["next_input"],
                 _ => vec![],
             };
+        }
+        if super::product(agent).is_some() {
+            return vec!["resume"]; // 引き継ぎで作った後、まだ一度も開けていない
         }
         let mut out = vec![];
         match state {
@@ -233,4 +239,39 @@ pub fn one_line(value: &Value) -> String {
     // 書き先はメモリで、値は JSON なので、失敗しない
     let _ = value.serialize(&mut Serializer::with_formatter(&mut out, Spaced));
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Paths, Project};
+    use crate::external::Provider;
+    use crate::store::Send;
+
+    /// 製品で動く親に送ったものが、いつ読まれるか。管理プロセスの起動は求めない。
+    #[test]
+    fn tells_when_a_product_reads_what_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&Paths { state: dir.path().join("state"), config: dir.path().join("config") }).unwrap();
+        let project = Project { name: "demo".into(), root: dir.path().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let id = store.create_parent(&Principal::Human, &project, "m", dir.path(), &[]).unwrap().id;
+        let stored = store.send(&Principal::Human, Channel::Cli, &Send { to: id.clone(), key: "k".into(), text: "t".into(), ..Send::default() }).unwrap();
+        for (status, state, applies, waiting) in [
+            (Session::Idle, "runnable", "next_input", "next_input"),
+            (Session::Busy, "running", "next_input", "next_input"),
+            (Session::Unknown, "unknown", "next_input", "observe"),
+            (Session::Ended, "stopped", "waiting_resume", "resume"),
+        ] {
+            let external = External {
+                agent: id.clone(), provider: Provider::Codex, conversation: None, socket: String::new(), pane: None, pid: None, pid_started: String::new(),
+                launching: false, run: None, launched_at: 0, status, exit: None,
+            };
+            let seen = Seen { status, conversation: None, exit: None, place: None };
+            let look = Look { manager: Status { state: "stopped", pid: None, started_at: None }, sessions: HashMap::from([(id.clone(), (external, seen))]) };
+            let shown = sent(&store, &stored, &look).unwrap();
+            assert_eq!((&shown["status"], &shown["agent_state"]), (&json!("stored"), &json!(state)));
+            assert_eq!((&shown["applies"], &shown["waiting_for"]), (&json!(applies), &json!([waiting])));
+            assert!(!shown["note"].as_str().unwrap().contains("manager"), "{shown}");
+        }
+    }
 }

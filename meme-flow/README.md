@@ -75,7 +75,9 @@ Claude Code か Codex を、tmux のセッション `mflow-PROJECT名` で開く
 
 送ったものは保存するだけで、**製品の画面には何も打ち込まず、知らせも出ない**。中の親が、次に入力があったときに `meme-flow events` で読む。Claude Code には、起動時にその案内を渡す。Codex には渡していないので、画面で頼む。
 
-`session.status` は、`starting`、`idle`、`busy`、`approval`(画面で人の承認か返事を待っている)、`ended`(終わった)、`gone`(見届ける前にペインが消えた)、`unknown`(確かめられない。終わったとは限らない)。製品が自分で書く記録とペインの題から読むので、製品の版が変わると `unknown` になることがある。
+`session.status` は、`starting`、`idle`、`busy`、`approval`(画面で人の承認か返事を待っている)、`ended`(終わった)、`gone`(見届ける前にペインが消えた)、`unknown`(確かめられない。終わったとは限らない)。製品が自分で書く記録とペインの題から読むので、製品の版が変わると `unknown` になることがある。管理プロセスが動いている間は、開いている製品の親の状態を3秒ごとに記録へ写す。製品もモデルも動かさない。
+
+1回の起動が1つの実行になる。中の親の操作は、その実行のものとして残る(`run_id`)。閉じた後か開き直した後の前の画面と、交代した前の親から書こうとすると `stale` で断り、何も変えない。
 
 ### AI に渡す手順
 
@@ -89,6 +91,10 @@ meme-flow skills get orchestration --reference delegation
 
 - `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。開いただけではモデルを動かさない
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
+  - `--provider claude` か `--provider codex` で、後継を製品の CLI で開く。製品の中の親から呼んだときは、省いても同じ製品になる。最初の発言として、届いた依頼を読むように渡す
+  - 開けなければ `launch_failed`。依頼と後継の親は残るので、同じコマンドを同じ KEY で動かすか、`agent resume ID` でやり直す
+- `agent send --for REQUEST_ID`: 製品の中の親が、自分のどの依頼のために頼むかを結ぶ。開いている依頼が1つなら省ける
+- `agent withdraw --question EVENT_ID --request-id KEY`: 製品の中の親が、自分の質問を取り下げる
 - `agent cancel --request REQUEST_ID --request-id KEY --text 理由`: 依頼と、そのために頼んだものを取り消す。済んだ操作は残る。本人の依頼は本人だけが取り消せる
 - `agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]`: 求められた操作1つを承認するか断る。本人だけができる。何を承認するかは、先に `agent show` の `approvals`(`action`・`target`・`version`・`body`)で確かめる。対象・版・中身が変われば効かない
 
@@ -136,7 +142,7 @@ AI の道具かは、その道具が渡す環境変数と、呼び出し元の�
 
 ## 現行との違い
 
-CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べている。意図した違いは、理由と一緒に [contract/differences.json](contract/differences.json) に書く。そこに無い違いと、もう無い違いがあれば、試験が失敗する。
+CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べている。意図した違いは、理由と一緒に [contract/differences.json](contract/differences.json) に書く。コマンドごとの対応(同じ・違う・未対応・要判断)は [contract/coverage.md](contract/coverage.md) にある。そこに無い違いと、もう無い違いがあれば、試験が失敗する。
 
 meme-flow に持たせるかが決まっていないもの: `adopt`、`context`、`path`、`note`、`server`、`simulator`、`skills install`、`events` と `parent open` の `--context`、meme-workflow の設定と記録の読み取り。
 
@@ -146,4 +152,4 @@ meme-flow に持たせるかが決まっていないもの: `adopt`、`context`�
 cargo test --locked -- --test-threads=1
 ```
 
-一時の置き場で動かす。モデルと製品の CLI は呼ばない。`tests/external.rs` は tmux が要る。専用のサーバーで `sleep` とシェルだけを動かし、終わりに止める。
+一時の置き場で動かす。モデルと製品の CLI は呼ばない。製品の起動に進むコマンド(`parent open --provider`、製品の親の `session handoff` と `agent resume`)は、試験では動かさず、引数の組み立て・記録・状態の判定を別々に確かめる。`src/external/tmux.rs` の試験は tmux が要る。専用のサーバーで `sleep` などを動かし、終わりに止める。

@@ -82,7 +82,7 @@ fn documents_use_real_commands() {
             for option in words.filter(|w| w.starts_with("--") && *w != "--json") {
                 assert!(command.get_arguments().any(|a| a.get_long() == Some(&option[2..])), "{name}: {line}");
             }
-            if ["worker", "report", "ask"].contains(&path[0]) || ["session handoff", "master open"].contains(&path.join(" ").as_str()) {
+            if ["worker", "report", "ask"].contains(&path[0]) {
                 let section = text[..at].rfind("\n## ").map_or("", |s| text[s + 1..].lines().next().unwrap());
                 assert_eq!(section, "## まだ使えないもの", "{name}: {line}");
             }

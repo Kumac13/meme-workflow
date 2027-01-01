@@ -24,6 +24,14 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 - 自分が送った依頼をやめるときは `meme-flow agent cancel --request REQUEST_ID --request-id KEY --text 理由`。済んだ操作は残る。
 - 届いたものに答えるときは `meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT`。答えられるのは宛先だけ。本人宛ての質問には答えられない(`forbidden`)。
 
+製品の中の親が使うとき。
+
+- 依頼は、先に `events ack` で読んだことにしてから進める。読む前の依頼のためには送れない。
+- 依頼を進めるためにほかの親に頼むと、自分の依頼に結び付く。自分の開いている依頼が2つ以上なら `--for REQUEST_ID` で選ぶ。結んだものが終わるまで、元の依頼には答えられない(`conflict`)。互いに待って進めなくなれば、循環待ちとして見つかる。
+- 返事は、依頼を始めたイベントに送る。それで依頼が終わる。読んでいない訂正があれば `conflict` になるので、読んでから決め直す。頼んだものの答えには返信しない。
+- 自分の質問が要らなくなったら `meme-flow agent withdraw --question EVENT_ID --request-id KEY`。
+- `stale` は、開き直した後の前の画面か、交代した前の親から動かしたとき。何も変わっていない。やり直さずに、ユーザに伝える。
+
 送った人(`origin`)は、接続元から決まる。
 
 - `human`: 本人の端末

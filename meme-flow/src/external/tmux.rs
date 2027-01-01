@@ -136,3 +136,51 @@ pub fn session_name(project: &str) -> String {
     let words: Vec<&str> = project.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).filter(|w| !w.is_empty()).collect();
     format!("mflow-{}", if words.is_empty() { "project".into() } else { words.join("_") })
 }
+
+/// 一時のフォルダに置いた専用の tmux サーバーで、sleep とすぐ終わるシェルだけを動かす。利用者の tmux の設定は読まない。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// 失敗しても、サーバーを残さない。
+    struct Server(Tmux);
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.run(&["kill-server"]);
+        }
+    }
+
+    #[test]
+    fn marks_and_closes_only_its_own_panes() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("t").to_string_lossy().into_owned();
+        let server = Server(Tmux(["-f", "/dev/null", "-S", &socket].map(String::from).to_vec()));
+        let tmux = &server.0;
+        assert!(tmux.panes().unwrap().is_empty(), "no server yet");
+        let open = |agent: &str, argv: &[&str]| tmux.open("de.mo", temp.path(), &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>(), agent).unwrap();
+        let kept = open("a", &["sleep", "600"]);
+        let ended = open("b", &["/bin/sh", "-c", "exit 3"]);
+        // 印の無いペインは、自分のものに数えない
+        assert!(tmux.run(&["new-window", "-d", "-t", "=mflow-de_mo:", "sleep", "600"]).is_ok());
+
+        let until = Instant::now() + Duration::from_secs(20);
+        let panes = loop {
+            let panes = tmux.panes().unwrap();
+            if panes["b"].dead {
+                break panes;
+            }
+            assert!(Instant::now() < until, "the pane did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!((panes.len(), panes["b"].exit, &panes["b"].place), (2, Some(3), &ended.place));
+        assert_eq!((panes["a"].dead, panes["a"].pid, &panes["a"].place), (false, kept.pid, &kept.place));
+        assert!(kept.pid.is_some());
+
+        tmux.close(&kept.place.pane, "b").unwrap();
+        assert!(tmux.panes().unwrap().contains_key("a"), "the mark does not match");
+        tmux.close(&kept.place.pane, "a").unwrap();
+        assert!(!tmux.panes().unwrap().contains_key("a"));
+    }
+}

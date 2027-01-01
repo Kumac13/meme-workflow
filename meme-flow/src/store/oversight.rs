@@ -129,6 +129,12 @@ impl Store {
     /// 新しい親を作り、text を依頼として渡す。同じ key では1つしか作らない。
     /// source は引き継ぎ元。残っているものを後継の入力と記録に書くが、受け持ちは移さない(移すのは transfer)。
     pub fn handoff(&mut self, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
+        self.handoff_on(NATIVE, by, source, next, key, digest, text)
+    }
+
+    /// runner で動く親に引き継ぐ。製品の CLI なら、起動は呼ぶ側が行う。
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_on(&mut self, runner: &str, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
         not_agent(by)?;
         check_text(key, text)?;
         let project = self.project_id(&next.project)?;
@@ -145,7 +151,7 @@ impl Store {
         tx.execute(
             "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
              VALUES(?1,?2,'parent',?3,?4,?5,?6,?7,'idle',?8,?8,?8)",
-            params![id, project, next.title, NATIVE, next.model, next.cwd.to_string_lossy(), json!(next.permissions).to_string(), now],
+            params![id, project, next.title, runner, next.model, next.cwd.to_string_lossy(), json!(next.permissions).to_string(), now],
         )?;
         let unfinished = match &source {
             None => json!({}),

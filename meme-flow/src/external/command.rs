@@ -9,11 +9,16 @@ use crate::types::{Error, Result, digest};
 
 /// 起動した製品と、その中のコマンドに渡す、エージェントの ID。
 pub const AGENT_ENV: &str = "MEME_FLOW_AGENT";
+/// どの起動か。開き直した後に、前の起動から残ったコマンドを見分ける。
+pub const RUN_ENV: &str = "MEME_FLOW_RUN";
 
 /// 何を起動するか。
 #[derive(Debug, Clone)]
 pub struct Start {
     pub agent: String,
+    /// この起動の実行の ID
+    pub run: String,
+    pub cwd: PathBuf,
     pub provider: Provider,
     /// 製品の会話の ID。Codex の新しい会話では、まだ無い
     pub conversation: Option<String>,
@@ -21,21 +26,34 @@ pub struct Start {
     pub resume: bool,
     /// 空なら、製品の設定のまま
     pub model: String,
+    /// 新しい会話の、最初の発言
+    pub prompt: Option<String>,
+}
+
+/// 製品と tmux があるか。無いと分かっているときは、親も依頼も作らない。
+pub fn available(provider: Provider) -> Result<()> {
+    if which(provider.as_str()).is_none() {
+        let product = if provider == Provider::Codex { "Codex CLI" } else { "Claude Code" };
+        return Err(Error::unavailable(format!("{product} executable not found")));
+    }
+    if which("tmux").is_none() { Err(Error::unavailable("tmux executable not found")) } else { Ok(()) }
+}
+
+/// 引き継いだ親の、最初の発言。指示は依頼のイベントにある。/ で始まる文はコマンドとして読まれうるので、そうしない。
+pub fn first_message(agent: &str) -> String {
+    format!("引き継ぎ: meme-flow events --agent {agent} --after 0 --json で、この親に届いた依頼を読んで始めてください")
 }
 
 /// 利用者のシェルを通す。認証や指示を足す関数を、シェルに定義していることがあるため。
 pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<String>> {
-    let name = start.provider.as_str();
-    if which(name).is_none() {
-        let product = if start.provider == Provider::Codex { "Codex CLI" } else { "Claude Code" };
-        return Err(Error::unavailable(format!("{product} executable not found")));
-    }
+    available(start.provider)?;
     let guide = match start.provider {
         Provider::Claude => Some(guide(paths)?),
         Provider::Codex => None,
     };
     let env = [
         (AGENT_ENV, start.agent.clone()),
+        (RUN_ENV, start.run.clone()),
         ("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?.to_string_lossy().into_owned()),
         ("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?.to_string_lossy().into_owned()),
     ];
@@ -45,6 +63,10 @@ pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<Str
 fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {
     let mut out = vec![start.provider.as_str().to_string()];
     let mut add = |words: &[&str]| out.extend(words.iter().map(|w| w.to_string()));
+    if let Some(prompt) = &start.prompt {
+        // --add-dir が後ろの語も取るので、先に置く
+        add(&[prompt]);
+    }
     match start.provider {
         Provider::Claude => {
             if let Some(id) = &start.conversation {
@@ -66,8 +88,8 @@ fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {
         add(&["--model", &start.model]);
     }
     if start.provider == Provider::Claude {
-        // メインの外に登録したフォルダ。Codex の読むだけの範囲は、どのフォルダも読める
-        for folder in project.scope().iter().skip(1) {
+        // 始める場所の外にある、Project のフォルダ。Codex の読むだけの範囲は、どのフォルダも読める
+        for folder in project.scope().iter().filter(|f| !f.starts_with(&start.cwd)) {
             add(&["--add-dir", &folder.to_string_lossy()]);
         }
     }
@@ -132,33 +154,46 @@ mod tests {
         Project { name: "demo".into(), root: root.into(), subdirs: vec!["in".into(), "../out".into()], default_model: String::new(), description: String::new(), skills: vec![] }
     }
 
-    fn words(provider: Provider, conversation: Option<&str>, resume: bool, model: &str) -> String {
+    fn words(provider: Provider, conversation: Option<&str>, resume: bool, model: &str, handed: bool) -> String {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("demo");
         for folder in ["in", "../out"] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
         }
-        let start = Start { agent: "a".into(), provider, conversation: conversation.map(String::from), resume, model: model.into() };
+        let start = Start {
+            agent: "a".into(),
+            run: "r".into(),
+            cwd: if handed { root.join("in") } else { root.clone() },
+            provider,
+            conversation: conversation.map(String::from),
+            resume,
+            model: model.into(),
+            prompt: handed.then(|| "読む".into()),
+        };
         argv(&project(&root), &start, Some(Path::new("/g"))).join(" ").replace(&*root.parent().unwrap().to_string_lossy(), "")
     }
 
     #[test]
     fn product_arguments() {
-        assert_eq!(words(Provider::Claude, Some("id"), false, ""), "claude --session-id id --append-system-prompt-file /g --add-dir /out");
-        assert_eq!(words(Provider::Claude, Some("id"), true, "m"), "claude --resume id --append-system-prompt-file /g --model m --add-dir /out");
+        assert_eq!(words(Provider::Claude, Some("id"), false, "", false), "claude --session-id id --append-system-prompt-file /g --add-dir /out");
+        assert_eq!(words(Provider::Claude, Some("id"), true, "m", false), "claude --resume id --append-system-prompt-file /g --model m --add-dir /out");
+        // 引き継ぎ。始める場所の外になるメインのフォルダも渡す
+        assert_eq!(words(Provider::Claude, Some("id"), false, "", true), "claude 読む --session-id id --append-system-prompt-file /g --add-dir /demo --add-dir /out");
         let access = "-c tui.terminal_title=[\"thread-id\",\"run-state\",\"activity\"] --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=\"user\"";
-        assert_eq!(words(Provider::Codex, None, false, "m"), format!("codex {access} --model m"));
-        assert_eq!(words(Provider::Codex, Some("id"), true, ""), format!("codex resume id {access}"));
+        assert_eq!(words(Provider::Codex, None, false, "m", false), format!("codex {access} --model m"));
+        assert_eq!(words(Provider::Codex, Some("id"), true, "", false), format!("codex resume id {access}"));
+        assert_eq!(words(Provider::Codex, None, false, "", true), format!("codex 読む {access}"));
     }
 
-    /// 本物のシェルが、元の語に戻す。
+    /// 本物のシェルが、元の語に戻す。動かすのは printf だけで、利用者のシェルの設定は読まない。
     #[test]
     fn shells_read_back_the_same_words() {
+        let home = tempfile::tempdir().unwrap();
         let given = ["a b", "it's", "back\\slash\\", "$HOME `x` \"q\"", "日本語;", "", "x=[\"y\"]"].map(String::from);
         let argv = [vec!["printf".to_string(), "%s|".into()], given.to_vec()].concat();
         let line = line(&[("X", "1 2".into())], &argv);
         for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
-            let out = std::process::Command::new(shell).args(["-c", &line]).output().unwrap();
+            let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).output().unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), given.join("|") + "|", "{shell}");
         }
         assert_eq!(through_shell("/usr/local/bin/nu", "x")[0], "/bin/sh");

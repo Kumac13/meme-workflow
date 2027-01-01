@@ -2,9 +2,11 @@
 
 use std::path::Path;
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
 
-use super::{AGENT, Agent, Store, agent_row, not_agent, unfinished};
+use super::flow::{self, Draft, OPEN, Op};
+use super::{AGENT, Agent, Claim, Sent, Store, agent, agent_row, check_text, event, exists, not_agent, strings, unfinished};
 use crate::config::Project;
 use crate::external::command::Start;
 use crate::external::tmux::Place;
@@ -13,6 +15,22 @@ use crate::types::*;
 
 /// 起動を引き受けたまま、終わりを記録せずに落ちたとみなす時間。
 const ABANDONED_MS: i64 = 30_000;
+/// 製品の起動を記録する runs の、管理プロセスの欄に入れる名前。管理プロセスは、この実行を動かさない。
+const EXTERNAL: &str = "external";
+
+/// 製品の中の親がする操作。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Act<'a> {
+    /// for_request は、どの自分の依頼のために頼むか。開いている依頼が1つなら省ける。1つも無ければ、結ばずに送る
+    Send { to: &'a str, for_request: Option<&'a str>, corrects: Option<&'a str>, text: &'a str },
+    /// 自分に届いた依頼・質問に答えて、終わらせる
+    Reply { to_event: &'a str, text: &'a str },
+    /// 自分が頼んだ依頼を取り消す
+    Cancel { request: &'a str, text: &'a str },
+    /// 自分の質問を取り下げる
+    Withdraw { question: &'a str },
+}
 
 #[derive(Debug, Clone)]
 pub struct External {
@@ -24,6 +42,8 @@ pub struct External {
     pub pid: Option<u32>,
     pub pid_started: String,
     pub launching: bool,
+    /// 最後の起動の実行
+    pub run: Option<String>,
     pub launched_at: i64,
     /// 最後に記録した状態。いまの状態は external::observe で見る
     pub status: Status,
@@ -41,6 +61,7 @@ fn external_row(r: &Row) -> rusqlite::Result<External> {
         pid: r.get("pid")?,
         pid_started: r.get("pid_started")?,
         launching: r.get::<_, Option<String>>("launch")?.is_some(),
+        run: r.get("run_id")?,
         launched_at: r.get("launched_at")?,
         status: Status::parse(&named("status")?).unwrap_or(Status::Unknown),
         exit: r.get("exit_status")?,
@@ -51,7 +72,7 @@ fn external_row(r: &Row) -> rusqlite::Result<External> {
 pub struct Reserve<'a> {
     pub project: &'a Project,
     pub start: &'a Start,
-    /// 起動を決めたときに見た記録。None なら新しい親
+    /// 起動を決めたときに見た記録。None なら、まだ一度も起動していない親(無ければ作る)
     pub before: Option<&'a External>,
     /// 「最後の親が無い」と見て作る。先にほかが作っていれば、作らない
     pub last: bool,
@@ -86,11 +107,11 @@ impl Store {
         Ok(self.db.query_row(&sql, params![root.to_string_lossy(), runner], agent_row).optional()?)
     }
 
-    /// 起動を引き受ける。新しい親なら作る。ほかが先に引き受けていれば busy。返すのは、引き受けた印。
-    pub fn reserve_external(&mut self, by: &Principal, r: &Reserve) -> Result<String> {
+    /// 起動を引き受ける。新しい親なら作る。ほかが先に引き受けていれば busy。引き受けた印は start.run で、起動が済むとその実行の ID になる。
+    pub fn reserve_external(&mut self, by: &Principal, r: &Reserve) -> Result<()> {
         not_agent(by)?;
         let busy = || Error { code: "busy", message: "Another command is opening this parent. Try again".into(), retryable: true };
-        let (project, start, now, token) = (self.project_id(r.project)?, r.start, now_ms(), new_id());
+        let (project, start, now, token) = (self.project_id(r.project)?, r.start, now_ms(), &r.start.run);
         let last = if r.before.is_none() && r.last { self.last_parent_on(&r.project.root, start.provider.as_str())? } else { None };
         if last.is_some() {
             return Err(busy());
@@ -110,23 +131,30 @@ impl Store {
                 tx.execute("UPDATE agents SET model=?,selected_at=? WHERE id=?", params![start.model, now, start.agent])?;
             }
             None => {
-                tx.execute(
-                    "INSERT INTO agents(id,project_id,role,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
-                     SELECT ?1,?2,'parent',?3,?4,?5,'[]','idle',?6,?6,?6
-                     WHERE NOT ?7 OR NOT EXISTS(SELECT 1 FROM agents WHERE project_id=?2 AND role='parent' AND runner=?3 AND transferred_to IS NULL)",
-                    params![start.agent, project, start.provider.as_str(), start.model, r.project.root.to_string_lossy(), now, r.last],
-                )?;
-                if tx.changes() == 0 {
-                    return Err(busy());
+                // 引き継ぎで作った親は、起動する前から記録にある
+                let handed = tx.execute("UPDATE agents SET model=?,selected_at=? WHERE id=?", params![start.model, now, start.agent])?;
+                if handed == 0 {
+                    tx.execute(
+                        "INSERT INTO agents(id,project_id,role,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
+                         SELECT ?1,?2,'parent',?3,?4,?5,'[]','idle',?6,?6,?6
+                         WHERE NOT ?7 OR NOT EXISTS(SELECT 1 FROM agents WHERE project_id=?2 AND role='parent' AND runner=?3 AND transferred_to IS NULL)",
+                        params![start.agent, project, start.provider.as_str(), start.model, start.cwd.to_string_lossy(), now, r.last],
+                    )?;
+                    if tx.changes() == 0 {
+                        return Err(busy());
+                    }
                 }
-                tx.execute(
-                    "INSERT INTO external_sessions(agent_id,provider,conversation_id,launch,launched_at,status) VALUES(?,?,?,?,?,'starting')",
+                let taken = tx.execute(
+                    "INSERT INTO external_sessions(agent_id,provider,conversation_id,launch,launched_at,status) VALUES(?,?,?,?,?,'starting')
+                     ON CONFLICT(agent_id) DO NOTHING",
                     params![start.agent, start.provider.as_str(), start.conversation, token, now],
                 )?;
+                if taken == 0 {
+                    return Err(busy());
+                }
             }
         }
-        tx.commit()?;
-        Ok(token)
+        Ok(tx.commit()?)
     }
 
     /// 起動できなかった。作ったばかりの親は、何も動いていないので消す。
@@ -142,78 +170,268 @@ impl Store {
     }
 
     pub fn launched(&mut self, agent: &str, token: &str, place: &Place, pid: Option<u32>, started: &str) -> Result<()> {
-        self.db.execute(
+        let now = now_ms();
+        let tx = self.tx()?;
+        let mine = tx.execute(
             "UPDATE external_sessions SET launch=NULL,socket=?,pane=?,pid=?,pid_started=? WHERE agent_id=? AND launch=?",
             params![place.socket, place.pane, pid, started, agent, token],
         )?;
-        Ok(())
+        if mine == 0 {
+            return Ok(());
+        }
+        tx.execute("INSERT OR IGNORE INTO managers(id,pid,started_at,stopped_at) VALUES(?1,0,?2,?2)", params![EXTERNAL, now])?;
+        tx.execute("UPDATE runs SET state='interrupted',ended_at=? WHERE agent_id=? AND state='running'", params![now, agent])?;
+        tx.execute("UPDATE agents SET generation=generation+1 WHERE id=?", [agent])?;
+        tx.execute(
+            "INSERT INTO runs(id,agent_id,generation,manager_id,state,started_at,observed_at) SELECT ?1,id,generation,?2,'running',?3,?3 FROM agents WHERE id=?4",
+            params![token, EXTERNAL, now, agent],
+        )?;
+        tx.execute("UPDATE external_sessions SET run_id=? WHERE agent_id=?", params![token, agent])?;
+        Ok(tx.commit()?)
+    }
+
+    /// 起動 run の中からの操作として書く権利。古い起動と、交代した後の親には渡さない。
+    pub fn external_claim(&self, id: &str, run: &str) -> Result<Claim> {
+        let claim = Claim { run: run.into(), agent: self.agent(id)? };
+        let launching = self.has_externals()?
+            && self.db.query_row("SELECT EXISTS(SELECT 1 FROM external_sessions WHERE agent_id=? AND launch=?)", [id, run], |r| r.get(0))?;
+        if launching {
+            return Err(Error { code: "busy", message: "This parent is being opened. Try again".into(), retryable: true });
+        }
+        guard(&self.db, &claim)?;
+        Ok(claim)
+    }
+
+    /// 引き継ぎで渡した依頼が、まだ終わっていないか。最初の発言で、それを読むように伝える。
+    pub fn handed_over(&self, agent: &str) -> Result<bool> {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM handoffs h JOIN events e ON e.id=h.event_id JOIN requests r ON r.id=e.request_id WHERE h.agent_id=? AND r.state IN {OPEN})");
+        Ok(self.db.query_row(&sql, [agent], |r| r.get(0))?)
+    }
+
+    /// 引き継いだ親が、依頼を読む前に起動に失敗したままか。本人が止めたものは含めない。
+    pub fn handoff_unstarted(&self, agent: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoffs h JOIN events e ON e.id=h.event_id JOIN requests r ON r.id=e.request_id WHERE h.agent_id=?1 AND r.state='accepted')
+                AND NOT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND state IN ('running','cancelled'))",
+            [agent],
+            |r| r.get(0),
+        )?)
     }
 
     /// 見えた状態を残す。before を見た後に開き直されていれば、何もしない。
-    pub fn observed(&mut self, agent: &str, before: &External, seen: &Seen) -> Result<()> {
+    /// 止めたか交代した後に、前に見た「開いている」で、動いていることに戻さない。
+    pub fn observed(&mut self, id: &str, before: &External, seen: &Seen) -> Result<()> {
         let now = now_ms();
         let tx = self.tx()?;
         let current = tx.execute(
             "UPDATE external_sessions SET status=?,exit_status=?,observed_at=? WHERE agent_id=? AND pane IS ? AND pid IS ? AND launched_at=?",
-            params![seen.status.as_str(), seen.exit, now, agent, before.pane, before.pid, before.launched_at],
+            params![seen.status.as_str(), seen.exit, now, id, before.pane, before.pid, before.launched_at],
         )?;
         if current == 0 {
             return Ok(());
+        }
+        let ended = matches!(seen.status, Status::Ended | Status::Gone);
+        let running: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND state='running')", [&before.run], |r| r.get(0))?;
+        let moved = agent(&tx, id)?.transferred_to.is_some();
+        if moved || !(running || ended) {
+            return Ok(tx.commit()?);
         }
         if let Some(conversation) = &seen.conversation {
             // ほかの親の会話を中で開いたときは、対応を変えない。同じ会話を、二重に登録しない
             tx.execute(
                 "UPDATE external_sessions SET conversation_id=?1 WHERE agent_id=?2 AND conversation_id IS NOT ?1
                  AND NOT EXISTS(SELECT 1 FROM external_sessions o WHERE o.provider=external_sessions.provider AND o.conversation_id=?1)",
-                params![conversation, agent],
+                params![conversation, id],
             )?;
         }
+        if ended {
+            let (state, error) = match (seen.status, seen.exit) {
+                (Status::Ended, None | Some(0)) => ("finished", String::new()),
+                (Status::Ended, Some(exit)) => ("failed", format!("{} ended with status {exit}", before.provider.as_str())),
+                _ => ("interrupted", String::new()),
+            };
+            tx.execute("UPDATE runs SET state=?,error=?,ended_at=? WHERE id=? AND state='running'", params![state, error, now, before.run])?;
+        } else {
+            tx.execute("UPDATE runs SET observed_at=? WHERE id=? AND ?", params![now, before.run, seen.status.open()])?;
+        }
+        if seen.status == Status::Idle {
+            // 発言を待っている間は、頼んだものの返事を待つ依頼は進まない。循環待ちは、これで見分ける
+            for request in flow::ids(&tx, "SELECT id FROM requests WHERE agent_id=? AND state='working'", id)? {
+                if flow::blocked(&tx, &request)? {
+                    tx.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE id=?", params![now, request])?;
+                }
+            }
+        }
         let state = match seen.status.agent() {
-            AgentState::Idle if unfinished(&tx, agent)? => AgentState::Runnable,
+            AgentState::Idle if unfinished(&tx, id)? => AgentState::Runnable,
             state => state,
         };
         if seen.status.open() {
-            tx.execute("UPDATE deliveries SET scheduled_at=? WHERE agent_id=? AND scheduled_at IS NULL", params![now, agent])?;
+            tx.execute("UPDATE deliveries SET scheduled_at=? WHERE agent_id=? AND scheduled_at IS NULL AND moved_at IS NULL", params![now, id])?;
         }
-        tx.execute("UPDATE agents SET state=?1,state_since=?2,failure='' WHERE id=?3 AND state<>?1", params![state, now, agent])?;
+        tx.execute("UPDATE agents SET state=?1,state_since=?2,failure='' WHERE id=?3 AND state<>?1", params![state, now, id])?;
         Ok(tx.commit()?)
     }
 
-    /// 製品の中の親が、自分に届いたものを seq まで読んだ。答えの要らないものは、読めば終わる。
-    pub fn external_read(&mut self, agent: &str, through: i64) -> Result<()> {
-        if self.external(agent)?.is_none() {
-            return Ok(());
-        }
-        let now = now_ms();
+    /// 製品の中の親が、自分に届いたものを seq まで読んだ。入力に入れて、受け取ったことになる。
+    /// 読んだだけでは、依頼は終わらない。終わっていない依頼に結んでいないものだけが、読めば終わる。
+    pub fn external_read(&mut self, claim: &Claim, through: i64) -> Result<()> {
+        let (now, me) = (now_ms(), &claim.agent.id);
         let tx = self.tx()?;
-        let read = "agent_id=?2 AND event_id IN (SELECT id FROM events WHERE seq<=?3)";
+        guard(&tx, claim)?;
         tx.execute(
-            &format!("UPDATE deliveries SET presented_at=coalesce(presented_at,?1),received_at=coalesce(received_at,?1) WHERE {read}"),
-            params![now, agent, through],
+            "UPDATE deliveries SET presented_run=?1,presented_at=?2,received_at=?2,scheduled_at=coalesce(scheduled_at,?2)
+             WHERE agent_id=?3 AND moved_at IS NULL AND presented_run IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?4)",
+            params![claim.run, now, me, through],
         )?;
         tx.execute(
-            &format!("UPDATE deliveries SET handled_at=?1,outcome='read' WHERE {read} AND handled_at IS NULL AND NOT EXISTS(
-                SELECT 1 FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=event_id AND r.agent_id=?2)"),
-            params![now, agent, through],
+            "UPDATE requests SET state='working',updated_at=?1 WHERE agent_id=?2 AND state='accepted' AND id IN (
+                SELECT e.request_id FROM events e JOIN deliveries d ON d.event_id=e.id WHERE d.agent_id=?2 AND d.moved_at IS NULL AND d.presented_run IS NOT NULL)",
+            params![now, me],
         )?;
-        tx.execute(
-            "UPDATE requests SET state='working',updated_at=?1 WHERE agent_id=?2 AND state='accepted' AND event_id IN (SELECT id FROM events WHERE seq<=?3)",
-            params![now, agent, through],
-        )?;
+        settle(&tx, me, now)?;
         Ok(tx.commit()?)
     }
 
-    /// 製品の中の親が、依頼に答えた。その依頼に届いていた訂正も、済んだことになる。
-    pub fn external_answered(&mut self, agent: &str) -> Result<()> {
-        if self.external(agent)?.is_some() {
-            self.db.execute(
-                "UPDATE deliveries SET presented_at=coalesce(presented_at,?1),received_at=coalesce(received_at,?1),handled_at=?1,
-                    outcome=(SELECT r.state FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=event_id)
-                 WHERE agent_id=?2 AND handled_at IS NULL AND event_id IN (
-                    SELECT e.id FROM events e JOIN requests r ON r.id=e.request_id WHERE r.agent_id=?2 AND r.state IN ('done','failed','cancelled'))",
-                params![now_ms(), agent],
-            )?;
+    /// 製品の中の親の操作を、起動 claim のものとして行う。同じ key の同じ操作は1回だけ行い、2回目からは前の結果を返す。
+    pub fn act_external(&mut self, claim: &Claim, key: &str, act: &Act) -> Result<Sent> {
+        if key.trim().is_empty() {
+            return Err(Error::invalid("Empty request ID"));
         }
-        Ok(())
+        let (now, digest) = (now_ms(), digest(serde_json::to_string(act)?.as_bytes()));
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let me = claim.agent.id.as_str();
+        let before: Option<(String, String)> = tx
+            .query_row("SELECT digest,event_id FROM external_actions WHERE agent_id=? AND key=?", [me, key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((before, id)) = before {
+            if before != digest {
+                return Err(Error::conflict("This request ID was already used with different content"));
+            }
+            return sent(&tx, &id, true);
+        }
+        let id = perform(&tx, claim, key, &digest, act, now)?;
+        tx.execute("INSERT INTO external_actions(agent_id,key,digest,event_id) VALUES(?,?,?,?)", params![me, key, digest, id])?;
+        settle(&tx, me, now)?;
+        let sent = sent(&tx, &id, false)?;
+        tx.commit()?;
+        Ok(sent)
     }
+}
+
+/// claim が、いま開いている起動か。製品が発言を待っている間も書けるので、エージェントの状態は見ない。
+fn guard(db: &Connection, claim: &Claim) -> Result<()> {
+    if let Some(next) = agent(db, &claim.agent.id)?.transferred_to {
+        return Err(Error { message: format!("This parent was transferred to {next}. Nothing was changed"), ..Error::stale() });
+    }
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='external_sessions')",
+        [],
+        |r| r.get(0),
+    )? && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM external_sessions x JOIN agents a ON a.id=x.agent_id JOIN runs r ON r.id=x.run_id AND r.generation=a.generation
+         WHERE a.id=? AND r.id=? AND r.state='running')",
+        params![claim.agent.id, claim.run],
+        |r| r.get(0),
+    )?;
+    if current {
+        return Ok(());
+    }
+    Err(Error { message: "This session of the parent has ended or was opened again. Nothing was changed".into(), ..Error::stale() })
+}
+
+/// 操作を行い、結果になるイベントを返す。
+fn perform(db: &Connection, claim: &Claim, key: &str, digest: &str, act: &Act, now: i64) -> Result<String> {
+    let me = claim.agent.id.as_str();
+    let op = match act {
+        Act::Send { to, for_request, corrects, text } => {
+            check_text(key, text)?;
+            let to = flow::resolve(db, to)?;
+            flow::reachable(db, &claim.agent, &to)?;
+            let mine = purpose(db, me, *for_request, *corrects)?;
+            let from = Principal::Agent { id: me.into() };
+            let draft = Draft { run: Some(&claim.run), key: Some(key), digest, ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", text) };
+            return Ok(flow::deliver_request(db, draft, &to, *corrects, &[], mine.as_deref(), now)?.event.id);
+        }
+        Act::Reply { to_event, text } => Op::Complete { request: answerable(db, me, to_event)?, done: true, text: text.to_string() },
+        Act::Cancel { request, text } => Op::Cancel { request: request.to_string(), text: text.to_string() },
+        Act::Withdraw { question } => {
+            flow::perform(db, claim, key, &Op::Withdraw { question: question.to_string() }, now)?;
+            return Ok(question.to_string());
+        }
+    };
+    flow::perform(db, claim, key, &op, now)?;
+    Ok(db.query_row("SELECT id FROM events WHERE from_agent=? AND request_key=?", [me, key], |r| r.get(0))?)
+}
+
+/// 頼むものが、自分のどの依頼のためか。画面で本人に頼まれた仕事には、記録の依頼が無いことがある。
+fn purpose(db: &Connection, me: &str, asked: Option<&str>, corrects: Option<&str>) -> Result<Option<String>> {
+    if let (None, Some(original)) = (asked, corrects) {
+        // 訂正は、元が結んでいた依頼に結ぶ
+        let sql = format!(
+            "SELECT m.id FROM events e JOIN requests r ON r.id=e.request_id JOIN requests m ON m.id=r.for_request WHERE e.id=? AND m.agent_id=? AND m.state IN {OPEN}"
+        );
+        return Ok(db.query_row(&sql, [original, me], |r| r.get(0)).optional()?);
+    }
+    match flow::own_request(db, me, asked) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if asked.is_none() && e.code == "not_found" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// to_event に答えると終わる、自分の依頼。頼んだものの答えへの返信で、自分の依頼を終わらせない。
+fn answerable(db: &Connection, me: &str, to_event: &str) -> Result<String> {
+    let original = event(db, to_event)?;
+    if original.delivery.as_ref().map(|d| d.agent_id.as_str()) != Some(me) {
+        return Err(Error::forbidden("Only the agent that received this can reply to it"));
+    }
+    let starts: Option<String> = match &original.request_id {
+        Some(request) => Some(db.query_row("SELECT event_id FROM requests WHERE id=?", [request], |r| r.get(0))?),
+        None => None,
+    };
+    let (Some(request), Some(starts)) = (original.request_id, starts) else { return Err(Error::invalid("This event does not ask for an answer")) };
+    if starts != to_event && !matches!(original.kind, EventKind::Request | EventKind::Correction | EventKind::Question) {
+        return Err(Error::invalid(format!("This event does not ask for an answer. To finish the request it belongs to, reply to event {starts}")));
+    }
+    let unread = strings(
+        db,
+        "SELECT e.id FROM deliveries d JOIN events e ON e.id=d.event_id
+         WHERE d.agent_id=? AND d.moved_at IS NULL AND d.presented_run IS NULL AND e.request_id=? AND e.kind='correction' AND e.id<>? ORDER BY e.seq",
+        params![me, request, to_event],
+    )?;
+    match unread.first() {
+        Some(correction) => Err(Error::conflict(format!("This request was corrected by event {correction}, which you have not read. Read it with meme-flow events and decide again"))),
+        None => Ok(request),
+    }
+}
+
+fn sent(db: &Connection, id: &str, duplicate: bool) -> Result<Sent> {
+    let event = event(db, id)?;
+    let applies = match event.delivery.as_ref().filter(|d| d.presented_run.is_none() && d.handled_at.is_none()) {
+        Some(d) => Some(flow::applies(exists(db, &d.agent_id)?)),
+        None => None,
+    };
+    Ok(Sent { event, duplicate, applies })
+}
+
+/// 終わっていない依頼に結んでいないものは、読んであれば処理済みにする。答えた依頼は、読んだ記録が無くても読んである。
+fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
+    db.execute(
+        "UPDATE deliveries SET presented_run=(SELECT run_id FROM external_sessions WHERE agent_id=?1),presented_at=?2,received_at=?2
+         WHERE agent_id=?1 AND moved_at IS NULL AND presented_run IS NULL AND event_id IN (
+            SELECT e.id FROM events e JOIN requests r ON r.id=e.request_id WHERE r.agent_id=?1 AND r.state IN ('done','failed') AND e.kind IN ('request','question','correction'))",
+        params![me, now],
+    )?;
+    db.execute(
+        &format!(
+            // requests にも event_id がある
+            "UPDATE deliveries SET handled_at=?2,outcome=coalesce((SELECT r.state FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=deliveries.event_id),'read')
+             WHERE agent_id=?1 AND moved_at IS NULL AND handled_at IS NULL AND presented_run IS NOT NULL
+             AND NOT EXISTS(SELECT 1 FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=deliveries.event_id AND r.state IN {OPEN})"
+        ),
+        params![me, now],
+    )?;
+    Ok(())
 }

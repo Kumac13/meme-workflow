@@ -340,7 +340,7 @@ impl Store {
 
 // ---------- 操作の本体。どれも、呼ぶ側のトランザクションの中で動く ----------
 
-fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, now: i64) -> Result<String> {
+pub(super) fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, now: i64) -> Result<String> {
     let from = Principal::Agent { id: claim.agent.id.clone() };
     match op {
         Op::Ask { to, request, step, text } => {
@@ -710,7 +710,7 @@ fn waiting_for_others(db: &Connection, request: &str) -> Result<bool> {
 }
 
 /// 待っているものがあり、いまは進められないか。
-fn blocked(db: &Connection, request: &str) -> Result<bool> {
+pub(super) fn blocked(db: &Connection, request: &str) -> Result<bool> {
     let held: bool = db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM requests r JOIN requests w ON r.waits_on=w.id WHERE r.id=? AND w.state IN {OPEN})"),
         [request],
@@ -728,7 +728,7 @@ pub(super) fn release(db: &Connection, request: &str, now: i64) -> Result<()> {
 }
 
 /// 話してよい相手か。担当は、任せた親とだけ話す。
-fn reachable(db: &Connection, me: &Agent, to: &str) -> Result<()> {
+pub(super) fn reachable(db: &Connection, me: &Agent, to: &str) -> Result<()> {
     if to == me.id {
         return Err(Error::invalid("An agent cannot send to itself"));
     }
@@ -814,7 +814,7 @@ pub(super) fn insert(db: &Connection, d: &Draft, now: i64) -> Result<String> {
     Ok(id)
 }
 
-fn applies(state: AgentState) -> Applies {
+pub(super) fn applies(state: AgentState) -> Applies {
     match state {
         AgentState::Running => Applies::CurrentRun,
         AgentState::Idle | AgentState::Runnable => Applies::NextInput,

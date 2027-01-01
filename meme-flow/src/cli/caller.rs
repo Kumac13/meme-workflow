@@ -3,11 +3,11 @@
 use std::io::{IsTerminal, stderr};
 
 use crate::config::Paths;
-use crate::external::command::AGENT_ENV;
+use crate::external::command::{AGENT_ENV, RUN_ENV};
 use crate::external::process::Processes;
 use crate::external;
-use crate::store::Store;
-use crate::types::Principal;
+use crate::store::{Claim, Store};
+use crate::types::{Error, Principal, Result};
 
 /// AI の道具が、自分の動かすコマンドに渡す環境変数。
 pub const MARKS: [&str; 7] = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX", "GEMINI_CLI", "AI_AGENT"];
@@ -20,6 +20,16 @@ pub struct Caller {
     pub principal: Principal,
     /// そう決めた理由
     pub reason: String,
+    /// 製品の中の親なら、いまの起動として書く権利
+    pub claim: Option<Claim>,
+    /// 古い起動か、交代した後の親。読めるが、書けない
+    refused: Option<Error>,
+}
+
+impl Caller {
+    fn new(principal: Principal, reason: impl Into<String>) -> Caller {
+        Caller { principal, reason: reason.into(), claim: None, refused: None }
+    }
 }
 
 fn set(name: &str) -> Option<String> {
@@ -31,17 +41,21 @@ pub fn delegated() -> bool {
     set(DISPATCH_ENV).is_some()
 }
 
+/// 記録を変えるコマンドを動かした人。古い起動と、交代した後の親なら、何も変えずに失敗にする。
+pub fn writer(paths: &Paths) -> Result<Caller> {
+    let caller = identify(paths);
+    match caller.refused {
+        Some(e) => Err(e),
+        None => Ok(caller),
+    }
+}
+
 pub fn identify(paths: &Paths) -> Caller {
-    let program = |reason: &str| Caller { principal: Principal::Program, reason: reason.into() };
     if delegated() {
-        return program("called from delegated work");
+        return Caller::new(Principal::Program, "called from delegated work");
     }
     if let Some(id) = set(AGENT_ENV) {
-        let inside = Processes::read().zip(Store::open_to_read(paths).ok()).is_some_and(|(all, store)| external::calling(&store, &id, &all));
-        if inside {
-            return Caller { reason: format!("started inside agent {id}"), principal: Principal::Agent { id } };
-        }
-        return program("MEME_FLOW_AGENT is set, but it could not be confirmed that this runs inside that agent");
+        return agent(paths, id);
     }
     let mark = MARKS.iter().find(|name| set(name).is_some());
     // 出力を読み取る道具は、標準エラーを端末につながない。標準入力は本文に使うので見ない
@@ -52,9 +66,26 @@ pub fn identify(paths: &Paths) -> Caller {
     })
 }
 
+/// 製品で動く親の中か。親とみなすのは、いまの起動のプロセスの中にいるときだけ。
+/// 渡された起動の ID が古ければ、プロセスを確かめられなくても、古いと分かる。プログラムとして書かせることもしない。
+fn agent(paths: &Paths, id: String) -> Caller {
+    let program = |reason: String, refused| Caller { refused, ..Caller::new(Principal::Program, reason) };
+    let unknown = || program(format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent"), None);
+    let Ok(store) = Store::open_to_read(paths) else { return unknown() };
+    let Ok(Some(session)) = store.external(&id) else { return unknown() };
+    let inside = Processes::read().is_some_and(|all| external::calling(&store, &id, &all));
+    let given = set(RUN_ENV);
+    let Some(run) = given.or(session.run.filter(|_| inside)) else { return unknown() };
+    match store.external_claim(&id, &run) {
+        Err(e) => program(e.message.clone(), Some(e)),
+        Ok(claim) if inside => Caller { claim: Some(claim), ..Caller::new(Principal::Agent { id: id.clone() }, format!("started inside agent {id}")) },
+        Ok(_) => unknown(),
+    }
+}
+
 /// 本人とみなすのは、端末があり、AI の道具から呼ばれていないと確かめられたときだけ。分からなければ、プログラムとして扱う。
 fn decide(terminal: bool, mark: Option<&str>, ancestors: impl FnOnce() -> Option<Vec<String>>) -> Caller {
-    let program = |reason: String| Caller { principal: Principal::Program, reason };
+    let program = |reason: String| Caller::new(Principal::Program, reason);
     if !terminal {
         return program("standard error is not a terminal".into());
     }
@@ -65,7 +96,7 @@ fn decide(terminal: bool, mark: Option<&str>, ancestors: impl FnOnce() -> Option
         None => program("the calling processes could not be read".into()),
         Some(commands) => match commands.iter().find_map(|c| tool(c)) {
             Some(tool) => program(format!("called from {tool}")),
-            None => Caller { principal: Principal::Human, reason: "terminal".into() },
+            None => Caller::new(Principal::Human, "terminal"),
         },
     }
 }

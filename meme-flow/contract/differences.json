@@ -43,6 +43,8 @@
   "agent send": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent reply": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent cancel": "meme-flow で増えたコマンド。依頼の取消",
+  "agent withdraw": "meme-flow で増えたコマンド。製品の中の親が、自分の質問を取り下げる",
+  "session handoff --provider": "後継を製品の CLI で開く指定。現行は、呼んだ会話と同じ製品(端末からは Claude Code)に決まる。meme-flow には管理プロセスが動かす親もあるので、選べるようにした",
   "agent approve": "meme-flow で増えたコマンド。本人だけができる、操作1つの承認",
   "manager start": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager status": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
@@ -211,7 +213,9 @@
   "管理プロセスが動かす親は、止めてある(stopped)ものを parent open で開き直さず、新しい親を作る。続けるときは agent resume を使う。製品で動く親は、現行と同じく、終わっていても同じ会話を続ける",
   "parent open --provider は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
   "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。導入の仕方を、本人がまだ決めていない",
-  "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く。担当と引き継ぎの操作は、使えるようになるまで「まだ使えない」と書く",
-  "session handoff は、窓を開かずに記録の上で親を作る。そのため、起動を待たず、返る state はエージェントの状態(管理プロセスが止まっていれば runnable)で、pane と prompt_file は無い。指示は依頼のイベント(event_id)に残る。model は、省いても選ばれたモデルの名前になる。--cwd は Project のフォルダの中だけを受け付ける"
+  "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く。担当の操作は、使えるようになるまで「まだ使えない」と書く",
+  "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
+  "session handoff は、製品の中の親から呼べば同じ製品で、端末からは管理プロセスが動かす親で始める。現行は、端末からは Claude Code で始める。管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",
+  "session handoff --provider は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"
  ]
 }

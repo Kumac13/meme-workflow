@@ -6,12 +6,15 @@ pub mod product;
 pub mod tmux;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Serialize, Serializer};
 
-use crate::config::Project;
+use crate::config::{Paths, Project};
 use crate::store::external::{External, Reserve};
 use crate::store::{Agent, Store};
 use crate::types::*;
@@ -24,6 +27,8 @@ use tmux::{Pane, Place, Tmux};
 const GRACE_MS: i64 = 30_000;
 /// 開いた後に、起動を見届ける時間。過ぎたら starting のまま返す。
 const SETTLE: Duration = Duration::from_secs(3);
+/// 管理プロセスが、製品の親の状態を記録に写す間隔。
+const KEEP: Duration = Duration::from_secs(3);
 
 /// 名前と文の対応を1か所に書く列挙。
 macro_rules! named {
@@ -75,8 +80,9 @@ impl Status {
     /// エージェントとしての状態。
     pub fn agent(self) -> AgentState {
         match self {
-            Self::Busy => AgentState::Running,
-            Self::Starting | Self::Idle | Self::Approval => AgentState::Idle,
+            // 画面で人を待っている実行は、まだ終わっていない
+            Self::Busy | Self::Approval => AgentState::Running,
+            Self::Starting | Self::Idle => AgentState::Idle,
             Self::Ended | Self::Gone => AgentState::Stopped,
             Self::Unknown => AgentState::Unknown,
         }
@@ -148,7 +154,44 @@ pub fn observe(store: &Store) -> Result<HashMap<String, (External, Seen)>> {
     Ok(all.into_iter().map(|e| (e.agent.clone(), (e.clone(), observer.look(&e)))).collect())
 }
 
-/// いまの状態を記録に写す。Codex の会話の ID は、開いている間にしか分からない。画面か管理側から、ときどき呼ぶ。
+/// 管理プロセスが動いている間、別のスレッドで、製品の親の状態を記録に写し続ける。tmux の返事が遅くても、ほかの処理は待たない。
+/// 開いている親が無ければ、tmux もプロセスも見ない。モデルも製品も動かさない。
+pub fn keep(paths: Paths, stopping: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut store = None;
+        let mut said = String::new();
+        while !stopping.load(Ordering::Relaxed) {
+            let done = keep_once(&paths, &mut store);
+            let problem = done.err().map(|e| e.to_string()).unwrap_or_default();
+            if !problem.is_empty() && problem != said {
+                eprintln!("meme-flow: Could not record the product sessions: {problem}");
+            }
+            said = problem;
+            let next = Instant::now() + KEEP;
+            while Instant::now() < next && !stopping.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+fn keep_once(paths: &Paths, kept: &mut Option<Store>) -> Result<()> {
+    let store = match kept {
+        Some(store) => store,
+        None => kept.insert(Store::open(paths)?),
+    };
+    if watched(&store.externals()?) {
+        sync(store)?;
+    }
+    Ok(())
+}
+
+/// 終わりをまだ見届けていない親があるか。
+fn watched(all: &[External]) -> bool {
+    all.iter().any(|e| !matches!(e.status, Status::Ended | Status::Gone))
+}
+
+/// いまの状態を記録に写す。Codex の会話の ID は、開いている間にしか分からない。
 pub fn sync(store: &mut Store) -> Result<HashMap<String, (External, Seen)>> {
     let mut seen = observe(store)?;
     for (agent, (external, seen)) in &mut seen {
@@ -190,7 +233,7 @@ pub struct Opened {
     pub launched: bool,
 }
 
-/// 起動するコマンドを組み立てるもの。試験では、無害なコマンドに替える。
+/// 起動するコマンドを組み立てるもの。
 pub type Launch<'a> = dyn Fn(&Start) -> Result<Vec<String>> + 'a;
 
 /// 親を開く。開いていればそのまま選び、終わっていれば同じ会話を続ける。同じ親を二重に起動しない。
@@ -203,6 +246,9 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
         Which::Last => store.last_parent_on(&ask.project.root, ask.provider.as_str())?,
         Which::Agent(id) => Some(store.agent(id)?),
     };
+    if let Some(next) = before.as_ref().and_then(|a| a.transferred_to.as_ref()) {
+        return Err(Error::conflict(format!("This agent was transferred to {next}")));
+    }
     let mut observer = Observer::new();
     let known = match &before {
         Some(agent) => store.external(&agent.id)?.map(|e| (e.clone(), observer.look(&e))),
@@ -221,40 +267,38 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
             store.select(&agent.id)?;
             return opened(store, &agent.id, seen.clone(), false, false);
         }
+        // 前の起動の終わり方を、開き直す前に残す
+        store.observed(&agent.id, external, seen)?;
     }
-    if !ask.project.root.is_dir() || before.as_ref().is_some_and(|a| ask.project.root != std::path::Path::new(&a.cwd)) {
+    let moved = match &before {
+        Some(agent) => store.known_project(&ask.project.root)?.as_ref() != Some(&agent.project_id),
+        None => false,
+    };
+    let handed = match &before {
+        Some(agent) => store.handed_over(&agent.id)?,
+        None => false,
+    };
+    let start = plan(ask, &observer.homes, before.as_ref(), known.as_ref().and_then(|(e, _)| e.conversation.clone()), handed);
+    if moved || !start.cwd.is_dir() {
         return Err(Error::unavailable("Project root changed or missing. Check settings or use --new"));
     }
-    let id = before.as_ref().map_or_else(new_id, |a| a.id.clone());
-    let conversation = known.as_ref().and_then(|(e, _)| e.conversation.clone());
-    let resume = conversation.as_ref().is_some_and(|c| observer.homes.has(ask.provider, c));
-    let start = Start {
-        agent: id.clone(),
-        provider: ask.provider,
-        conversation: match ask.provider {
-            // 一度も発言していない会話の ID は、そのまま使える
-            Provider::Claude => Some(conversation.unwrap_or_else(new_id)),
-            Provider::Codex => conversation.filter(|_| resume),
-        },
-        resume,
-        model: ask.model.map(String::from).or_else(|| before.as_ref().map(|a| a.model.clone())).unwrap_or_default(),
-    };
+    let id = start.agent.clone();
     let argv = launch(&start)?;
     let reserve = Reserve { project: ask.project, start: &start, before: known.as_ref().map(|(e, _)| e), last: matches!(ask.which, Which::Last) };
-    let token = store.reserve_external(by, &reserve)?;
+    store.reserve_external(by, &reserve)?;
     if let Some((External { socket, pane: Some(pane), .. }, Seen { place: Some(_), .. })) = &known {
         // 前に失敗したときの出力が残っているペイン
         let _ = Tmux::at(socket).close(pane, &id);
     }
-    let pane = match Tmux::here().open(&ask.project.name, &ask.project.root, &argv, &id) {
+    let pane = match Tmux::here().open(&ask.project.name, &start.cwd, &argv, &id) {
         Ok(pane) => pane,
         Err(e) => {
-            store.release_external(&id, &token, before.is_none())?;
+            store.release_external(&id, &start.run, before.is_none())?;
             return Err(e);
         }
     };
     let started = pane.pid.and_then(|pid| Processes::read()?.get(pid).map(|p| p.started.clone())).unwrap_or_default();
-    store.launched(&id, &token, &pane.place, pane.pid, &started)?;
+    store.launched(&id, &start.run,&pane.place, pane.pid, &started)?;
     let until = Instant::now() + SETTLE;
     let seen = loop {
         let external = store.external(&id)?.ok_or_else(|| Error::not_found("Unknown agent"))?;
@@ -268,6 +312,27 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
     opened(store, &id, seen, before.is_none(), true)
 }
 
+/// 何を起動するか。製品の記録にある会話なら続ける。handed は、引き継ぎで渡した依頼が終わっていないか。
+fn plan(ask: &Open, homes: &Homes, before: Option<&Agent>, conversation: Option<String>, handed: bool) -> Start {
+    let id = before.map_or_else(new_id, |a| a.id.clone());
+    let resume = conversation.as_ref().is_some_and(|c| homes.has(ask.provider, c));
+    Start {
+        run: new_id(),
+        // 引き継ぎで作った親は、メインのフォルダ以外で始めることがある
+        cwd: before.map_or_else(|| ask.project.root.clone(), |a| PathBuf::from(&a.cwd)),
+        prompt: (!resume && handed).then(|| command::first_message(&id)),
+        provider: ask.provider,
+        conversation: match ask.provider {
+            // 一度も発言していない会話の ID は、そのまま使える
+            Provider::Claude => Some(conversation.unwrap_or_else(new_id)),
+            Provider::Codex => conversation.filter(|_| resume),
+        },
+        resume,
+        model: ask.model.map(String::from).or_else(|| before.map(|a| a.model.clone())).unwrap_or_default(),
+        agent: id,
+    }
+}
+
 fn opened(store: &Store, id: &str, seen: Seen, created: bool, launched: bool) -> Result<Opened> {
     let external = store.external(id)?.ok_or_else(|| Error::not_found("Unknown agent"))?;
     Ok(Opened { agent: store.agent(id)?, external, seen, created, launched })
@@ -276,12 +341,12 @@ fn opened(store: &Store, id: &str, seen: Seen, created: bool, launched: bool) ->
 /// 親を閉じる。会話は製品の記録に残り、後から続けられる。印の合うペインだけを閉じる。
 pub fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
     let Some(external) = store.external(id)? else { return Err(Error::not_found("Unknown agent")) };
+    if matches!(by, Principal::Agent { .. }) {
+        return Err(Error::forbidden("Agents cannot open, stop or resume agents"));
+    }
     let mut seen = Observer::new().look(&external);
     if seen.status == Status::Unknown && seen.place.is_none() {
         return Err(Error { retryable: true, ..Error::unavailable("The running state cannot be observed, so nothing was stopped") });
-    }
-    if matches!(by, Principal::Agent { .. }) {
-        return Err(Error::forbidden("Agents cannot open, stop or resume agents"));
     }
     if external.launching && seen.status == Status::Starting {
         return Err(Error { code: "busy", message: "This parent is being opened. Try again".into(), retryable: true });
@@ -289,8 +354,9 @@ pub fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
     if let Some(place) = seen.place.take() {
         Tmux::at(&place.socket).close(&place.pane, id)?;
     }
-    store.observed(id, &external, &Seen { status: Status::Ended, ..seen })?;
-    store.stop(by, id).map(drop)
+    // 先に止める。本人が止めた実行は、製品が終わったものと区別して残る
+    store.stop(by, id)?;
+    store.observed(id, &external, &Seen { status: Status::Ended, ..seen })
 }
 
 /// このプロセスが、製品で動く親の中から動かされたものか。渡した ID と、プロセスのつながりの両方で確かめる。
@@ -298,4 +364,97 @@ pub fn calling(store: &Store, id: &str, processes: &Processes) -> bool {
     let Ok(Some(e)) = store.external(id) else { return false };
     let Some(root) = e.pid.filter(|_| !e.pid_started.is_empty()) else { return false };
     processes.get(root).is_some_and(|p| p.started == e.pid_started) && processes.inside(std::process::id(), root)
+}
+
+/// 起動はせず、決めた値と、見えたものからの判定だけを確かめる。tmux も、利用者の製品の記録も見ない。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    fn homes(root: &Path) -> Homes {
+        Homes { claude: root.join("claude"), codex: root.join("codex") }
+    }
+
+    #[test]
+    fn plans_what_to_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, homes) = (temp.path().canonicalize().unwrap(), homes(temp.path()));
+        let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let mut store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
+        let before = store.create_parent(&Principal::Human, &project, "m", &root.join("in"), &[]).unwrap();
+        let ask = |provider, model| Open { project: &project, provider, which: Which::Last, model };
+
+        // 新しい親。Claude Code の会話の ID はこちらが決め、Codex のものは始まってから分かる
+        let new = plan(&ask(Provider::Claude, None), &homes, None, None, false);
+        assert!(new.conversation.is_some_and(|c| c != new.agent));
+        assert_eq!((new.cwd, new.resume, new.model.as_str(), new.prompt), (root.clone(), false, "", None));
+        assert_eq!(plan(&ask(Provider::Codex, None), &homes, None, None, false).conversation, None);
+
+        // 製品の記録に無い会話は、続けられない。Claude Code では、同じ ID で始め直す
+        let said = Some("c".to_string());
+        for (provider, conversation) in [(Provider::Claude, said.clone()), (Provider::Codex, None)] {
+            fs::create_dir_all(root.join("claude/projects/x")).unwrap();
+            let again = plan(&ask(provider, None), &homes, Some(&before), said.clone(), true);
+            assert_eq!((&again.agent, again.cwd, again.resume, again.conversation), (&before.id, root.join("in"), false, conversation));
+            assert!(again.prompt.unwrap().contains(&before.id));
+        }
+
+        // 記録にあれば続ける。引き継ぎの最初の発言は、もう渡してある
+        fs::write(root.join("claude/projects/x/c.jsonl"), "").unwrap();
+        for (asked, model) in [(None, "m"), (Some("n"), "n")] {
+            let resumed = plan(&ask(Provider::Claude, asked), &homes, Some(&before), said.clone(), true);
+            assert_eq!((resumed.resume, &resumed.conversation, resumed.model.as_str(), resumed.prompt), (true, &said, model, None));
+        }
+    }
+
+    #[test]
+    fn tells_the_state_from_what_is_seen() {
+        let temp = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let external = |provider, launched_at| External {
+            agent: "a".into(), provider, conversation: None, socket: "s".into(), pane: Some("%1".into()), pid: Some(me), pid_started: String::new(),
+            launching: false, run: None, launched_at, status: Status::Idle, exit: None,
+        };
+        let pane = |title: &str, exit: Option<i64>| Pane {
+            place: Place { socket: "s".into(), pane: "%1".into() }, agent: "a".into(), dead: exit.is_some(), exit, pid: Some(me), title: title.into(),
+        };
+        let look = |e: &External, panes: Result<Option<Pane>>| {
+            let panes = panes.map(|p| p.into_iter().map(|p| (p.agent.clone(), p)).collect());
+            let mut observer = Observer { homes: homes(temp.path()), processes: Processes::read(), panes: HashMap::from([("s".to_string(), panes)]) };
+            observer.look(e)
+        };
+        let (old, new) = (external(Provider::Claude, 0), external(Provider::Claude, now_ms()));
+        let status = |e: &External, panes| look(e, panes).status;
+
+        // 製品の記録がまだ無い間だけ、起動の途中とみなす
+        assert_eq!(status(&new, Ok(Some(pane("", None)))), Status::Starting);
+        assert_eq!(status(&old, Ok(Some(pane("", None)))), Status::Unknown);
+        fs::create_dir_all(temp.path().join("claude/sessions")).unwrap();
+        for (said, expected) in [("busy", Status::Busy), ("idle", Status::Idle)] {
+            fs::write(temp.path().join("claude/sessions/1.json"), json!({"pid": me, "sessionId": "c", "status": said}).to_string()).unwrap();
+            let seen = look(&old, Ok(Some(pane("", None))));
+            assert_eq!((seen.status, seen.conversation.as_deref(), seen.place.is_some()), (expected, Some("c"), true));
+        }
+        let title = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001 | [ ! ] Action Required";
+        assert_eq!(status(&external(Provider::Codex, 0), Ok(Some(pane(title, None)))), Status::Approval);
+
+        // 終わったもの、見届ける前に消えたもの、見られないものを分ける。終わったペインの出力は、まだ見られる
+        let ended = look(&old, Ok(Some(pane("", Some(3)))));
+        assert_eq!((ended.status, ended.exit, ended.place.is_some()), (Status::Ended, Some(3), true));
+        assert_eq!(status(&old, Ok(None)), Status::Gone);
+        assert_eq!(status(&External { status: Status::Ended, ..old.clone() }, Ok(None)), Status::Ended);
+        assert_eq!(status(&old, Err(Error::unavailable("x"))), Status::Unknown);
+
+        // 起動を引き受けたまま落ちたものは、いつまでも起動の途中にしない
+        let launching = |e: &External| External { launching: true, pane: None, ..e.clone() };
+        assert_eq!((status(&launching(&new), Ok(None)), status(&launching(&old), Ok(None))), (Status::Starting, Status::Gone));
+
+        // 開いている親が無ければ、管理プロセスは見に行かない
+        let over = [Status::Ended, Status::Gone].map(|status| External { status, ..old.clone() });
+        assert!(!watched(&[]) && !watched(&over));
+        assert!(watched(&[over[0].clone(), External { status: Status::Unknown, ..old.clone() }]));
+    }
 }

@@ -188,6 +188,9 @@ pub enum Agent {
         /// The event this message corrects
         #[arg(long, value_name = "EVENT_ID")]
         corrects: Option<String>,
+        /// For a parent in a product: which of its own open requests this is for. Needed when it has more than one
+        #[arg(long = "for", value_name = "REQUEST_ID")]
+        for_request: Option<String>,
         #[command(flatten)]
         body: Body,
     },
@@ -211,6 +214,15 @@ pub enum Agent {
         request_id: String,
         #[command(flatten)]
         body: Body,
+    },
+    /// Take back a question this parent asked
+    Withdraw {
+        /// The event that asked it (questions in agent show)
+        #[arg(long, value_name = "EVENT_ID")]
+        question: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
     },
     /// Approve one operation an agent asked for. Only the user can, from a terminal
     Approve {
@@ -289,10 +301,13 @@ pub struct Handoff {
     /// Default: the project of the current directory
     #[arg(long)]
     pub project: Option<String>,
-    /// A folder of the project. Default: the current directory if it is one, else the main folder
+    /// Default: the current directory if it is in the project, else the main folder. Without a product, it must be in the project
     #[arg(long)]
     pub cwd: Option<String>,
-    /// Name in models of config.json
+    /// Open the new parent in the CLI of this product. Default: the product this runs in, else the manager runs the parent
+    #[arg(long)]
+    pub provider: Option<Provider>,
+    /// Name in models of config.json. In a product, a model name of that product
     #[arg(long)]
     pub model: Option<String>,
     /// The same ID never starts a second session

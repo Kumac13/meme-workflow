@@ -804,13 +804,14 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// ツールの結果を残す。結果不明の書き込みも、成功を確認できれば確定する。
+    /// ツールの結果を残す。実行した事実は消えないので、途中で止められた実行からも受け付ける。
     pub fn end_call(&mut self, call: &Call, result: std::result::Result<&str, &str>) -> Result<()> {
         let (state, text) = match result {
             Ok(text) => (CallState::Succeeded, text),
             Err(text) => (CallState::Failed, text),
         };
         self.db.execute(
+            // 結果不明の書き込みも、成功を確認できれば確定する。
             "UPDATE tool_calls SET state=?1,result=?2,ended_at=?3 WHERE seq=?4
              AND (state IN ('planned','started') OR (state='unknown' AND name='write_file' AND ?1='succeeded'))",
             params![state, text, now_ms(), call.seq],

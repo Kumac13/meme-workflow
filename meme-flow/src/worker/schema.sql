@@ -52,7 +52,6 @@ CREATE TABLE IF NOT EXISTS worktrees(
     branch TEXT NOT NULL,                            -- 出しているブランチ(refs/heads/…)。無ければ空
     head TEXT NOT NULL,                              -- 作り始めた commit。片付けた後は、そのときの commit
     state TEXT NOT NULL CHECK(state IN ('making','ready','saving','saved')),
-    kept INTEGER NOT NULL DEFAULT 1,                 -- 片付けた中身を状態の保存先に残してあるか。0 なら、head から作り直せる
     tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',  -- 片付けか復元に失敗した回数と、次にやり直す時刻と、理由
     UNIQUE(request_id,main));
 

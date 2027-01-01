@@ -35,7 +35,10 @@ struct Running {
 fn reserve(workers: &Workers, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
     match workers.plan(store, caller, order)? {
         Planned::Before(d) => Ok((*d, false)),
-        Planned::New(plan) => workers.book(store, caller, order, &plan),
+        Planned::New(plan) => {
+            workers.book(store, caller, order, &plan, false)?;
+            workers.book(store, caller, order, &plan, true)
+        }
     }
 }
 
@@ -306,11 +309,13 @@ fn commands_carry_only_what_the_worker_needs() {
     assert_eq!((command.get_program().to_str(), command.get_current_dir(), inputs.len()), (Some("claude"), Some(nested.as_path()), 0));
     assert!(!args(&command).iter().any(|a| a.contains("work") || a.contains(TOKEN))); // 依頼と資格は引数に出さない
     assert_eq!((env(&command, DISPATCH_ENV), env(&command, TOKEN_ENV)), (Some(Some(d.id.clone())), Some(Some(TOKEN.into()))));
-    assert_eq!(env(&command, "CLAUDE_CODE_SESSION_ID"), Some(None)); // 親の会話のものは渡さない
+    // 挙げたものだけを渡す。cargo がこの試験に渡した変数は、担当には渡らない
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && env(&command, "CARGO_MANIFEST_DIR").is_none() && env(&command, "PATH").is_some());
+    assert!(format!("{command:?}").contains("env -i"), "{command:?}");
 
     let watcher = p.workers.supervisor(&d).unwrap();
     assert_eq!((watcher.get_program().to_str(), args(&watcher)), (Some("/none/meme-flow"), vec!["worker".into(), "supervise".into(), d.id.clone()]));
-    assert_eq!((env(&watcher, TOKEN_ENV), env(&watcher, "MEME_FLOW_STATE_DIR").flatten()), (Some(None), Some(p.workers.paths.state.to_string_lossy().into())));
+    assert_eq!(env(&watcher, "MEME_FLOW_STATE_DIR").flatten(), Some(p.workers.paths.state.to_string_lossy().into()));
 
     // 前に付けるコマンドは、実行できるファイルかだけを確かめる
     p.configure(json!({"command_prefix": {"claude": ["/usr/bin/env", "--"]}}));
@@ -538,21 +543,27 @@ fn reading(p: &Place, offset: &str, change: Value) -> String {
 #[test]
 fn linked_edit_needs_a_fresh_readback() {
     let mut p = Place::new();
-    let base = Order { mode: "edit".into(), ..p.order("t") };
+    let early = reading(&p, "+0 seconds", json!({}));
+    thread::sleep(Duration::from_millis(5));
+    let (event, request) = p.ask(&p.parent.clone(), "仕事");
+    let base = Order { mode: "edit".into(), for_id: Some(event), ..p.order("t") };
     let with = |number, report: &str| Order { task_next: vec![number], task_report: vec![report.into()], ..base.clone() };
     assert_eq!(code(p.reserve(&Order { tasks: vec![7], ..base.clone() })), "invalid"); // 照合が無い
     for wrong in [json!({"confirmed": false}), json!({"after": "open"}), json!({"phase": "end"}), json!({"before": "done"}), json!({"read_at": "now"})] {
         let report = reading(&p, "+0 seconds", wrong.clone());
         assert_eq!(code(p.reserve(&with(7, &report))), "invalid", "{wrong}");
     }
-    let ahead = reading(&p, "+1 hour", json!({}));
-    assert_eq!(code(p.reserve(&with(7, &ahead))), "invalid");
+    let ahead = reading(&p, "+30 seconds", json!({}));
+    assert!(p.reserve(&with(7, &ahead)).unwrap_err().message.contains("in the future"));
+    // 依頼を受ける前に読んだものと、どの依頼のためか分からないものは使えない
+    assert!(p.reserve(&with(7, &early)).unwrap_err().message.contains("before the request"));
     let report = reading(&p, "+0 seconds", json!({"issuer": "human", "version": 3}));
     assert_eq!(code(p.reserve(&with(8, &report))), "conflict"); // 番号が違う
     assert_eq!(code(p.reserve(&Order { mode: "read-only".into(), ..with(7, &report) })), "conflict");
     assert_eq!(code(p.reserve(&Order { task_next: vec![], ..with(7, &report) })), "conflict");
     assert_eq!(code(p.reserve(&Order { tasks: vec![9], ..with(7, &report) })), "invalid"); // 9 の照合が無い
-    assert_eq!(code(p.reserve_as(&program(None), &with(7, &report))), "forbidden"); // 誰が読んだか分からない
+    assert!(p.reserve(&Order { for_id: None, ..with(7, &report) }).unwrap_err().message.contains("--for"));
+    assert_eq!(code(p.reserve_as(&program(None), &Order { for_id: None, ..with(7, &report) })), "forbidden"); // 誰が読んだか分からない
     let left: i64 = p.db.query_row("SELECT (SELECT count(*) FROM dispatches)+(SELECT count(*) FROM dispatch_tasks)", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0); // 断ったものは、何も残さない
 
@@ -568,12 +579,25 @@ fn linked_edit_needs_a_fresh_readback() {
     let again = |key: &str, report: &str| Order { worker_id: Some(d.worker.id.clone()), request_id: key.into(), ..with(7, report) };
     assert!(p.reserve(&again("again", &report)).unwrap_err().message.contains("again"));
     let other = p.another_parent();
-    assert_eq!(code(p.reserve_as(&other, &with(7, &report))), "conflict");
+    let (theirs, _) = p.ask(&other.owner.as_ref().unwrap().id().to_string(), "別の仕事");
+    assert_eq!(code(p.reserve_as(&other, &Order { for_id: Some(theirs), ..with(7, &report) })), "conflict");
     // 続きは Task を引き継ぐので、付けなくても照合が要る
     assert_eq!(code(p.reserve(&Order { task_next: vec![], task_report: vec![], ..again("bare", "") })), "invalid");
     thread::sleep(Duration::from_millis(5));
     let fresh = reading(&p, "+0 seconds", json!({}));
-    assert_eq!(p.reserve(&again("again", &fresh)).unwrap().0.tasks, [7]);
+    let (next, _) = p.reserve(&again("again", &fresh)).unwrap();
+    assert_eq!(next.tasks, [7]);
+    p.end(&next);
+    // 前の親が読んだものは、引き継いだ親には使えない
+    let unused = reading(&p, "+0 seconds", json!({}));
+    thread::sleep(Duration::from_millis(5));
+    let new = other.owner.as_ref().unwrap().id().to_string();
+    p.store.transfer(&Principal::Human, &p.parent.clone(), &new).unwrap();
+    let taken = |report: &str| Order { for_id: Some(request.clone()), ..again("taken", report) };
+    assert!(p.reserve_as(&other, &taken(&unused)).unwrap_err().message.contains("before the request"));
+    thread::sleep(Duration::from_millis(5));
+    let own = reading(&p, "+0 seconds", json!({}));
+    assert!(p.reserve_as(&other, &taken(&own)).unwrap().1);
 }
 
 #[test]

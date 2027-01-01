@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use super::process::{self, Seen};
 use super::providers::{self, Connection, Provider, Response, failure};
-use super::{DISPATCH_ENV, NOT_INHERITED, TOKEN_ENV, check_directory, ending, folder, project, text};
-use crate::config::Paths;
+use super::{DISPATCH_ENV, TOKEN_ENV, check_directory, ending, environment, folder, project, text};
+use crate::config::{Auth, Config, Paths};
 use crate::store::Store;
 use crate::store::worker::{Dispatch, DispatchState};
 use crate::types::*;
 
 /// 終わった後に消すファイル。依頼、製品の出力、接続の設定には、秘密が混ざりうる。
-const WORKING: [&str; 4] = ["prompt.txt", "output.jsonl", "errors.log", "mcp.json"];
+const WORKING: [&str; 5] = ["prompt.txt", "output.jsonl", "errors.log", "mcp.json", "mcp.sh"];
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -71,14 +71,21 @@ pub(super) fn take(store: &mut Store, dispatch: &str, token: &str) -> Result<Opt
     Ok(taken)
 }
 
-/// 終わりを、ファイル、記録の順に残して、途中のファイルを消す。
+/// 終わりを、ファイル、記録の順に残す。途中のファイルは、終わりをファイルに残せたら、記録より先に消す。
+/// 記録の後では、その間に落ちたときに、もう誰も見に来ない。
 pub(super) fn conclude(store: &mut Store, d: &Dispatch, folder: &Path, response: &Response, code: Option<i64>) -> Result<()> {
-    if let Err(e) = save(folder, response, code) {
-        eprintln!("meme-flow: could not write the result of {}: {e}", d.id);
-    }
+    keep(d, folder, response, code);
     record(store, d, response, code)?;
     clean(folder);
     Ok(())
+}
+
+/// 終わりをファイルに残して、途中のファイルを消す。残せなければ、記録に書けるまで消さない。
+fn keep(d: &Dispatch, folder: &Path, response: &Response, code: Option<i64>) {
+    match save(folder, response, code) {
+        Ok(()) => clean(folder),
+        Err(e) => eprintln!("meme-flow: could not write the result of {}: {e}", d.id),
+    }
 }
 
 fn save(folder: &Path, response: &Response, code: Option<i64>) -> Result<()> {
@@ -86,7 +93,8 @@ fn save(folder: &Path, response: &Response, code: Option<i64>) -> Result<()> {
     let mut file = process::private(&draft)?;
     file.write_all(&serde_json::to_vec(&Saved { response: response.clone(), code })?)?;
     file.sync_all()?;
-    Ok(fs::rename(&draft, folder.join("result.json"))?)
+    fs::rename(&draft, folder.join("result.json"))?;
+    Ok(File::open(folder)?.sync_all()?)
 }
 
 /// 記録に書く。混んでいれば待つ。それでも書けなければ、後で reconcile が result.json から書く。
@@ -169,9 +177,9 @@ pub(super) fn prepare(paths: &Paths, store: &Store, d: &Dispatch, provider: &Pro
     let args = arguments(d, provider, settings.command_prefix(provider.name)?, &connection);
     let mut command = Command::new(&args[0]);
     command.args(&args[1..]).current_dir(&d.worker.cwd);
-    for name in NOT_INHERITED {
-        command.env_remove(name);
-    }
+    let models = Config::load(paths).models;
+    let keys: Vec<&str> = models.values().filter_map(|m| if let Auth::Env(name) = &m.auth { Some(name.as_str()) } else { None }).collect();
+    command.env_clear().envs(environment::passed(provider.name, &connection.wanted, &keys, std::env::vars_os()));
     command.env(DISPATCH_ENV, &d.id).env(TOKEN_ENV, token).env("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?);
     command.env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?).envs(&connection.env);
     // 依頼は引数に出さない。入出力をファイルにするので、見届けるプロセスが落ちても製品は止まらない
@@ -232,6 +240,7 @@ impl Tail {
 /// 見届けるプロセスがいない試行の終わり。製品がまだ動いているか、確かめられなければ None。
 pub fn recover(folder: &Path, d: &Dispatch) -> Option<(Response, Option<i64>)> {
     if let Some(saved) = fs::read(folder.join("result.json")).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()) {
+        clean(folder);
         return Some((saved.response, saved.code));
     }
     if process::spawned(&folder.join("child")) != Seen::Gone {
@@ -245,8 +254,6 @@ pub fn recover(folder: &Path, d: &Dispatch) -> Option<(Response, Option<i64>)> {
     if !response.complete && response.error.is_none() {
         response.error = Some("runner_lost".into());
     }
-    if let Err(e) = save(folder, &response, None) {
-        eprintln!("meme-flow: could not write the result of {}: {e}", d.id);
-    }
+    keep(d, folder, &response, None);
     Some((response, None))
 }

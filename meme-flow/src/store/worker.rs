@@ -285,7 +285,8 @@ impl Store {
     }
 
     /// 試行を予約する。確かめと予約は、1つのトランザクションで行う。新しく作ったら true。
-    pub fn reserve(&mut self, r: &Reservation) -> Result<(Dispatch, bool)> {
+    /// keep が偽なら、予約できるかを試すだけで、予約は残さない。
+    pub fn reserve(&mut self, r: &Reservation, keep: bool) -> Result<(Dispatch, bool)> {
         let (now, deepest) = (now_ms(), self.depth);
         let tx = self.tx()?;
         if let Some(previous) = same_request(&tx, r.sender, r.request_id, r.digest)? {
@@ -300,8 +301,12 @@ impl Store {
         {
             return Err(Error::forbidden("Only a parent can have workers"));
         }
+        if let Some(parent) = parent {
+            check_grant(&tx, r, parent)?;
+        }
         let origin = r.for_id.map(|id| origin(&tx, id, parent)).transpose()?;
-        let checks = check_tasks(&tx, r, now)?;
+        let asked = received(&tx, parent, origin.as_ref().map(|(event, _)| event.as_str()), r.worker)?;
+        let checks = check_tasks(&tx, r, asked, now)?;
         let taken = |sql: &str, value: &str| -> Result<i64> {
             let sql = format!("SELECT count(*) FROM dispatches d JOIN workers w ON w.id=d.worker_id LEFT JOIN agents a ON a.id=w.id WHERE d.state IN {ACTIVE} AND {sql}");
             Ok(tx.query_row(&sql, [value], |r| r.get(0))?)
@@ -389,7 +394,9 @@ impl Store {
             set_state(&tx, &worker, AgentState::Running, "", now)?;
         }
         let made = dispatch(&tx, &id)?;
-        tx.commit()?;
+        if keep {
+            tx.commit()?;
+        }
         Ok((made, true))
     }
 
@@ -588,12 +595,17 @@ impl Store {
             _ => {}
         }
         let (mut result, mut question) = (end.result.clone(), d.question.clone().or(end.question.clone()));
+        // 止めるよう頼んだときには、もう終わりまで出力していた。止めたことは変わらないが、できたものは残す
+        let finished = end.complete && error.is_none();
         // 深すぎて届けられない質問は、答えを待たせず、失敗として親に返す。質問の文は試行に残る
         if d.state != DispatchState::Stopping && question.is_some() && d.question_event.is_none() && too_deep_to_ask(&tx, &d, deepest, now)?.is_some() {
             error = error.or(Some(TOO_DEEP.into()));
         }
         let state = if d.state == DispatchState::Stopping {
-            (error, result, question) = (None, None, None);
+            error = None;
+            if !finished {
+                (result, question) = (None, None);
+            }
             DispatchState::Cancelled
         } else if end.code.unwrap_or(0) != 0 || error.is_some() || !end.complete || (result.is_none() && question.is_none()) {
             let why = error.get_or_insert_with(|| if end.code.unwrap_or(0) != 0 { "nonzero_exit".into() } else { "missing_result".into() });
@@ -609,7 +621,7 @@ impl Store {
             params![state, error, result, question, end.code, id],
         )?;
         let good = matches!(state, DispatchState::Succeeded | DispatchState::WaitingInput);
-        if good {
+        if good || (state == DispatchState::Cancelled && finished) {
             for (reference, version) in &end.artifacts {
                 tx.execute("INSERT INTO artifacts VALUES(?,?,?)", params![id, reference, version])?;
             }
@@ -740,12 +752,37 @@ fn origin(db: &Connection, id: &str, parent: Option<&str>) -> Result<(String, Op
     Ok((event, request))
 }
 
+/// 書く権限の無い親は、読むだけの担当しか動かせない。始めるときも、続きも、届いたもので続けるときも、ここを通る。本人が頼んだものは別。
+fn check_grant(db: &Connection, r: &Reservation, parent: &str) -> Result<()> {
+    let allowed = "SELECT EXISTS(SELECT 1 FROM agents a, json_each(a.permissions) p WHERE a.id=? AND p.value='write')";
+    if r.mode == "read-only" || *r.by == Principal::Human || db.query_row(allowed, [parent], |r| r.get(0))? {
+        return Ok(());
+    }
+    if let (Some(request), Some(worker)) = (r.pending, r.worker) {
+        let others = format!("SELECT EXISTS(SELECT 1 {UNREAD} AND r.id=?2 AND e.origin<>'human')");
+        if !db.query_row(&others, [worker, request], |r| r.get::<_, bool>(0))? {
+            return Ok(());
+        }
+    }
+    Err(Error::forbidden("This parent cannot write without the user's approval, so it can only use workers with mode read-only. Ask the user to give this work to the worker"))
+}
+
+/// 担当を動かすことになった依頼を、親が受けた時刻。入力に入れた時刻か、まだなら届いた時刻。担当の質問への答えなら、質問のほうが後になる。
+fn received(db: &Connection, parent: Option<&str>, event: Option<&str>, worker: Option<&str>) -> Result<Option<i64>> {
+    let question = worker.map(|id| open_question(db, id)).transpose()?.flatten().map(|q| q.event);
+    // 交代した親には、引き継いだときに配送が入る。自分が送ったイベントには、配送が無い
+    let sql = "SELECT max(coalesce((SELECT coalesce(d.presented_at,d.stored_at) FROM deliveries d WHERE d.event_id=e.id AND d.agent_id=? AND d.moved_at IS NULL),e.created_at))
+        FROM events e WHERE e.id IN (?,?)";
+    Ok(db.query_row(sql, params![parent, event, question], |r| r.get(0))?)
+}
+
 /// 読み直した結果と、読んだ時刻(ミリ秒)。
 type Check<'a> = (&'a Reading, i64);
 
 /// 関連する Task と、その照合。続きの試行は、前の試行の Task を引き継ぐ。edit では、すべての Task に新しい照合が要る。
+/// 使えるのは、この担当を動かすことになった依頼を受けた(asked)後に読んだものだけで、1回限り。
 /// いまの Task の状態は見ない。親が読み直したという記録だけを確かめる。
-fn check_tasks<'a>(db: &Connection, r: &Reservation<'a>, now: i64) -> Result<Vec<(i64, Option<Check<'a>>)>> {
+fn check_tasks<'a>(db: &Connection, r: &Reservation<'a>, asked: Option<i64>, now: i64) -> Result<Vec<(i64, Option<Check<'a>>)>> {
     let mut tasks: Vec<i64> = r.tasks.to_vec();
     if let Some(worker) = r.worker {
         let sql = "SELECT task FROM dispatch_tasks WHERE dispatch_id=(SELECT id FROM dispatches WHERE worker_id=? ORDER BY rowid DESC LIMIT 1)";
@@ -768,9 +805,15 @@ fn check_tasks<'a>(db: &Connection, r: &Reservation<'a>, now: i64) -> Result<Vec
         let sql = "SELECT CAST(round((julianday(?)-2440587.5)*86400000) AS INTEGER)";
         let read_at: Option<i64> = db.query_row(sql, [&reading.read_at], |r| r.get(0))?;
         let read_at = read_at.ok_or_else(|| Error::new("invalid", "read_at of --task-report is not a date and time"))?;
-        // 進んだ時刻を受け付けると、後の照合がすべて古いものになる
-        if read_at > now + 60_000 {
+        if read_at > now {
             return Err(Error::new("invalid", "read_at of --task-report is in the future. Write it in UTC, or with its offset"));
+        }
+        // 会話の外の親と本人には、依頼を受けた記録が無い
+        if asked.is_none() && agent_id(r.by).is_some() {
+            return Err(Error::new("invalid", "Name the request this work is for with --for. A Task reading counts only after that request arrived"));
+        }
+        if asked.is_some_and(|asked| read_at < asked) {
+            return Err(Error::conflict(format!("Task {task} was read before the request this work is for arrived. Read it again and record next")));
         }
         // 前の edit に使った照合と、それより前に読んだものは、誰のものでも使えない
         let last: Option<i64> = db.query_row("SELECT max(used_at) FROM dispatch_tasks WHERE task=?", [task], |r| r.get(0))?;
@@ -1009,15 +1052,17 @@ fn tell_end(
             None => ask(db, d, question.unwrap_or_default(), deepest, now),
         },
         DispatchState::Cancelled => {
+            let made = result.or(question);
             // 本人が依頼を取り消したことは、そのときに親へ伝えてある。終わったことは、試行の記録に残る
             let sql = "SELECT EXISTS(SELECT 1 FROM events e JOIN requests r ON r.event_id=e.reply_to
                 WHERE r.id=? AND r.state='cancelled' AND e.kind='failed' AND e.origin='program')";
-            if db.query_row(sql, [&d.request], |r| r.get(0))? {
+            if made.is_none() && db.query_row(sql, [&d.request], |r| r.get(0))? {
                 return Ok(None);
             }
             // 依頼を取り消した側は、もう知っている
             let open = d.request.as_deref().is_some_and(|id| work(db, id).is_ok());
-            tell(db, d, EventKind::Monitor, None, &head, open, now)
+            let note = made.map(|text| format!("\n\nIt had already finished when it was stopped. What it returned:\n\n{text}")).unwrap_or_default();
+            tell(db, d, EventKind::Monitor, None, &format!("{head}{note}"), open, now)
         }
         _ => {
             let error = error.unwrap_or_default();

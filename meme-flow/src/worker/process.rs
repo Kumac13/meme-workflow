@@ -74,7 +74,8 @@ pub fn spawn(command: &mut Command, mark: &Path) -> io::Result<Child> {
     child
 }
 
-/// spawn で始めたプロセスが動いているか。書いた時刻と始まった時刻が違えば、番号を使い回した別のプロセス。
+/// spawn で始めたまとまりが動いているか。書いた時刻と始まった時刻が違えば、番号を使い回した別のプロセス。
+/// 先頭が終わっていても、残した子が1つでも動いていれば、終わりとはしない。まとまりがある間、その番号は使い回されない。
 pub fn spawned(mark: &Path) -> Seen {
     let (pid, written) = match fs::read(mark).and_then(|b| Ok((b, fs::metadata(mark)?.modified()?))) {
         Ok((bytes, written)) => match bytes.try_into() {
@@ -89,9 +90,27 @@ pub fn spawned(mark: &Path) -> Seen {
             let written = written.duration_since(UNIX_EPOCH).unwrap_or_default();
             if started.abs_diff(written) <= Duration::from_secs(2) { Seen::Alive } else { Seen::Gone }
         }
-        Ok(None) => Seen::Gone,
+        Ok(None) => if signal(pid, 0) { Seen::Alive } else { Seen::Gone },
         Err(_) => Seen::Unclear,
     }
+}
+
+/// まとまりにシグナルを送る。0 なら、何も送らずに有無だけを確かめる。macOS では、終わって回収を待つだけのものは数えない。
+fn signal(group: i32, signal: i32) -> bool {
+    // SAFETY: 整数だけを渡す
+    unsafe { libc::killpg(group, signal) == 0 }
+}
+
+/// 子が終わったか。回収はしないので、その番号はまだ使い回されない。
+fn ended(child: &Child) -> io::Result<bool> {
+    // SAFETY: siginfo_t は整数とポインターの並びだけなので、0 で埋めた値は正しい
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info は書き込める場所
+    if unsafe { libc::waitid(libc::P_PID, child.id(), &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: waitid が書いたか、0 のまま
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 /// pid のプロセスが始まった時刻。いなければ None、読めなければエラー。
@@ -125,42 +144,41 @@ fn started(pid: i32) -> io::Result<Option<Duration>> {
     }
 }
 
-/// spawn で始めた子を、終わるまで見る。間隔ごとに stop を呼び、真なら、まとまりごと止める。返すのは、終わり方と、こちらが止めたか。
+/// spawn で始めた子を、終わるまで見る。間隔ごとに stop を呼び、真なら止める。返すのは、終わり方と、こちらが止めたか。
+/// 子が自分で終わったときも、残した子がファイルを変え続けないように、まとまり全体が終わってから返る。
 pub fn watch(child: &mut Child, mut stop: impl FnMut() -> bool) -> (Option<ExitStatus>, bool) {
     loop {
         thread::sleep(TICK);
         let unwanted = stop();
-        match child.try_wait() {
-            Ok(Some(status)) => return (Some(status), false),
-            Ok(None) => {}
-            Err(e) => eprintln!("meme-flow: {e}"),
-        }
-        if unwanted {
-            terminate(child);
-            return (child.wait().ok(), true);
+        let over = ended(child).unwrap_or_else(|e| {
+            eprintln!("meme-flow: {e}");
+            false
+        });
+        if over || unwanted {
+            return (terminate(child), !over);
         }
     }
 }
 
-/// 自分が始めた、まだ回収していないプロセスのまとまりを止める。記録から読んだ pid には使わない。
-pub fn terminate(child: &mut Child) {
-    let signal = |child: &Child, signal| {
-        // SAFETY: 回収していない子の pid は、使い回されない
-        unsafe { libc::killpg(child.id() as i32, signal) }
-    };
-    if !matches!(child.try_wait(), Ok(None)) {
-        return;
+/// 自分が始めた、まだ回収していないプロセスのまとまりを止め、全部の終わりを確かめてから、先頭を回収する。記録から読んだ pid には使わない。
+pub fn terminate(child: &mut Child) -> Option<ExitStatus> {
+    let group = child.id() as i32;
+    // 先頭が回収済みなら、番号はもう別のものかもしれない
+    let left = |child: &Child| ended(child).is_ok_and(|over| !over || signal(group, 0));
+    let brief = Duration::from_secs(2);
+    if left(child) {
+        signal(group, libc::SIGTERM);
     }
-    signal(child, libc::SIGTERM);
-    let until = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < until {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
+    let asked = Instant::now();
+    while left(child) && asked.elapsed() < brief {
         thread::sleep(Duration::from_millis(20));
     }
-    signal(child, libc::SIGKILL);
-    let _ = child.wait();
+    // macOS の外では、回収を待つだけの先頭も数えられるので、いつまでも待たない
+    while left(child) && (cfg!(target_os = "macos") || asked.elapsed() < 2 * brief) {
+        signal(group, libc::SIGKILL);
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait().ok()
 }
 
 pub fn which(name: &str) -> Option<PathBuf> {
@@ -189,7 +207,8 @@ pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> String {
 
 /// 出力を別のスレッドで読む。
 struct Reader {
-    thread: JoinHandle<()>,
+    /// 終わりまで読めたか
+    thread: JoinHandle<bool>,
     bytes: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -198,32 +217,45 @@ impl Reader {
         let bytes = Arc::new(Mutex::new(vec![]));
         let to = bytes.clone();
         let thread = thread::spawn(move || {
-            let (Some(mut pipe), mut block) = (pipe, [0; 1 << 16]) else { return };
-            while let Ok(n @ 1..) = pipe.read(&mut block) {
-                to.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&block[..n]);
+            let (Some(mut pipe), mut block) = (pipe, [0; 1 << 16]) else { return true };
+            loop {
+                match pipe.read(&mut block) {
+                    Ok(0) => return true,
+                    Ok(n) => to.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&block[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return false,
+                }
             }
         });
         Reader { thread, bytes }
     }
 
-    /// 読めた分。コマンドが残した裏のプロセスが出力を開いたままなら、少し待って、そこまでにする。
-    fn take(self) -> Vec<u8> {
-        let until = Instant::now() + Duration::from_secs(1);
+    /// 読めた分と、それが全部か。コマンドが残した裏のプロセスが出力を開いたままなら、少し待って、そこまでにする。
+    fn take(self) -> (Vec<u8>, bool) {
+        let until = Instant::now() + Duration::from_secs(2);
         while !self.thread.is_finished() && Instant::now() < until {
             thread::sleep(Duration::from_millis(1));
         }
-        std::mem::take(&mut self.bytes.lock().unwrap_or_else(PoisonError::into_inner))
+        let whole = self.thread.is_finished() && self.thread.join().unwrap_or(false);
+        (std::mem::take(&mut self.bytes.lock().unwrap_or_else(PoisonError::into_inner)), whole)
     }
 }
 
 /// command を終わりまで動かす。limit を過ぎたら止めて、エラーにする。標準入力は、呼ぶ側が決める。
+/// 標準出力を終わりまで読めなければ、途中までのものを結果とせず、エラーにする。標準エラーは説明に使うだけなので、読めた分でよい。
 pub fn finish(command: &mut Command, limit: Duration) -> io::Result<Output> {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
     let (out, err) = (Reader::new(child.stdout.take()), Reader::new(child.stderr.take()));
     let until = Instant::now() + limit;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(Output { status, stdout: out.take(), stderr: err.take() }),
+            Ok(Some(status)) => {
+                let (stdout, whole) = out.take();
+                if !whole {
+                    return Err(io::Error::other("Its output could not be read to the end"));
+                }
+                return Ok(Output { status, stdout, stderr: err.take().0 });
+            }
             Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
                 terminate(&mut child);
@@ -242,11 +274,6 @@ pub fn finish(command: &mut Command, limit: Duration) -> io::Result<Output> {
 mod tests {
     use super::*;
 
-    fn alive(group: u32) -> bool {
-        // SAFETY: シグナル 0 は、何も送らずに有無だけを確かめる
-        unsafe { libc::kill(-(group as i32), 0) == 0 }
-    }
-
     #[test]
     fn child_is_watched_to_its_end_or_stopped_with_its_group() {
         let temp = tempfile::tempdir().unwrap();
@@ -255,8 +282,19 @@ mod tests {
         let (status, stopped) = watch(&mut child, || false);
         assert_eq!((status.unwrap().code(), stopped, spawned(&mark)), (Some(1), false, Seen::Gone));
 
-        // 孫も同じまとまりで止まる
-        let mut child = spawn(Command::new("sh").args(["-c", "sleep 60 & wait"]), &mark).unwrap();
+        // 止まらない孫が残れば、先頭が終わっていても、まだ終わりではない。返ったときには、まとまり全体がいない
+        let stubborn = "(trap '' TERM; while :; do sleep 0.1; done) & ";
+        let ready = temp.path().join("ready");
+        let script = format!("{stubborn} sleep 0.3; : > '{}'; exit 7", ready.display());
+        let mut child = spawn(Command::new("sh").args(["-c", &script]), &mark).unwrap();
+        while !ready.exists() || !ended(&child).unwrap() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(spawned(&mark), Seen::Alive);
+        let (status, stopped) = watch(&mut child, || false);
+        assert_eq!((status.unwrap().code(), stopped, signal(child.id() as i32, 0), spawned(&mark)), (Some(7), false, false, Seen::Gone));
+
+        let mut child = spawn(Command::new("sh").args(["-c", &format!("{stubborn} sleep 60")]), &mark).unwrap();
         let mut ticks = 0;
         let (status, stopped) = watch(&mut child, || {
             ticks += 1;
@@ -264,11 +302,7 @@ mod tests {
             ticks == 2
         });
         assert!(stopped && !status.unwrap().success());
-        let until = Instant::now() + Duration::from_secs(5);
-        while alive(child.id()) {
-            assert!(Instant::now() < until, "the group is still there");
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert!(!signal(child.id() as i32, 0), "the group is still there");
         assert!(spawn(&mut Command::new("/none/program"), &mark).is_err() && !mark.exists());
     }
 
@@ -304,5 +338,9 @@ mod tests {
         assert_eq!(out.stdout, b"x\n");
         let late = finish(Command::new("sleep").arg("60"), Duration::from_millis(50));
         assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // 残した裏のプロセスが出力を開いたままなら、途中までの出力を成功とはしない。標準エラーだけなら、読めた分でよい
+        let background = |to: &str| finish(Command::new("sh").args(["-c", &format!("echo x; sleep 3 {to} &")]), Duration::from_secs(5));
+        assert!(background("2>/dev/null").unwrap_err().to_string().contains("read to the end"));
+        assert_eq!(background(">/dev/null").unwrap().stdout, b"x\n");
     }
 }

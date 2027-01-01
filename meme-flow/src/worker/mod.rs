@@ -3,6 +3,7 @@
 //! 試行ごとに、見届けるプロセス(run::supervise)を切り離して動かす。管理プロセスが止まっていても、終わりまで動く。
 //! 製品の出力はファイルに直接書かせるので、見届けるプロセスが落ちても製品は動き続け、後から reconcile が結果を拾う。
 
+mod environment;
 mod process;
 pub mod providers;
 pub mod run;
@@ -52,22 +53,6 @@ struct Patience {
 }
 
 const PATIENCE: Patience = Patience { starting: 30, unknown: 15, stopped: 60 };
-/// 呼んだ側の会話のもの。担当に渡すと、担当が親の会話の一部として動く。
-const NOT_INHERITED: [&str; 13] = [
-    DISPATCH_ENV,
-    TOKEN_ENV,
-    "MEME_FLOW_AGENT",
-    "MEME_WORKFLOW_DISPATCH",
-    "MEME_WORKFLOW_TOKEN",
-    "MEME_WORKFLOW_PARENT_ID",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_SSE_PORT",
-    "CODEX_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "TMUX_PANE",
-];
 
 /// 失敗したときに、親が次に何をすればよいか。
 pub fn hint(error: &str) -> Option<&'static str> {
@@ -327,8 +312,10 @@ impl Workers {
         match self.plan(store, caller, order)? {
             Planned::Before(d) => Ok((*d, false)),
             Planned::New(plan) => {
+                // 製品を動かして確かめるのは、空きがあるときだけ。空きを待つ間、管理プロセスは毎秒ここを通る
+                self.book(store, caller, order, &plan, false)?;
                 usable(&plan, order.worker_id.is_some())?;
-                self.book(store, caller, order, &plan)
+                self.book(store, caller, order, &plan, true)
             }
         }
     }
@@ -423,11 +410,12 @@ impl Workers {
         })))
     }
 
-    /// 確かめ終わった依頼を予約する。
-    fn book(&self, store: &mut Store, caller: &Caller, order: &Order, plan: &Plan) -> Result<(Dispatch, bool)> {
+    /// 確かめ終わった依頼を予約する。keep が偽なら、予約できるかを試すだけで、何も残さない。
+    fn book(&self, store: &mut Store, caller: &Caller, order: &Order, plan: &Plan, keep: bool) -> Result<(Dispatch, bool)> {
         self.reconcile(store)?;
         let project_id = store.project_id(&plan.project)?;
-        store.reserve(&Reservation {
+        let title = text::headline(order.title.as_deref(), &order.prompt);
+        let reservation = Reservation {
             by: &caller.principal,
             sender: &plan.sender,
             owner: plan.owner.as_ref(),
@@ -441,7 +429,7 @@ impl Workers {
             request_id: &order.request_id,
             digest: &plan.digest,
             prompt: &order.prompt,
-            title: text::headline(order.title.as_deref(), &order.prompt).as_deref(),
+            title: title.as_deref(),
             for_id: order.for_id.as_deref(),
             pending: order.pending.as_deref(),
             tasks: &plan.tasks,
@@ -449,7 +437,8 @@ impl Workers {
             // 会話の分からないプログラムは、誰が読み直したかも分からない
             issuer: (caller.principal == Principal::Human || caller.owner.is_some()).then_some(plan.sender.as_str()),
             limit: plan.limit,
-        })
+        };
+        store.reserve(&reservation, keep)
     }
 
     /// 見届けるプロセスを、呼んだ側から切り離して起動する。予約した側が、1回だけ呼ぶ。
@@ -472,9 +461,6 @@ impl Workers {
         let mut command = Command::new(&self.program);
         command.args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
         command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&self.paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&self.paths.config)?);
-        for name in NOT_INHERITED {
-            command.env_remove(name);
-        }
         Ok(command)
     }
 
@@ -637,8 +623,8 @@ fn usable(plan: &Plan, resumes: bool) -> Result<()> {
     if probe.path.is_none() {
         return Err(Error::unavailable(format!("Install {}", plan.provider.name)));
     }
-    if plan.mode == "task" && !plan.provider.has_task_server(&plan.cwd) {
-        return Err(Error::unavailable(format!("Task workers need the meme-gtd MCP server registered in {}", plan.provider.name)));
+    if plan.mode == "task" {
+        plan.provider.check_task_server(&plan.cwd).map_err(Error::unavailable)?;
     }
     if !probe.modes.contains(&plan.mode.as_str()) || (resumes && !probe.resume) {
         return Err(Error::new("unsupported", "CLI does not advertise required execution or permission flags"));

@@ -19,7 +19,6 @@ pub struct Tree {
     pub branch: String,
     pub head: String,
     pub state: TreeState,
-    pub kept: bool,
 }
 
 pub struct NewTree<'a> {
@@ -52,7 +51,6 @@ fn tree_row(r: &Row) -> rusqlite::Result<Tree> {
         branch: r.get("branch")?,
         head: r.get("head")?,
         state: r.get("state")?,
-        kept: r.get("kept")?,
     })
 }
 
@@ -133,18 +131,18 @@ impl Store {
         if usage(&tx, t, grace)? != Use::Over {
             return Ok(false);
         }
-        let changed = tx.execute("UPDATE worktrees SET state='saving',kept=1,branch=?,head=? WHERE id=? AND state='ready'", params![t.branch, t.head, t.id])?;
+        let changed = tx.execute("UPDATE worktrees SET state='saving',branch=?,head=? WHERE id=? AND state='ready'", params![t.branch, t.head, t.id])?;
         tx.commit()?;
         Ok(changed > 0)
     }
 
-    pub fn tree_saved(&mut self, id: &str, kept: bool) -> Result<()> {
-        self.db.execute("UPDATE worktrees SET state='saved',kept=?,tries=0,retry_at=0,note='' WHERE id=?", params![kept, id])?;
+    pub fn tree_saved(&mut self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE worktrees SET state='saved',tries=0,retry_at=0,note='' WHERE id=?", [id])?;
         Ok(())
     }
 
     pub fn tree_ready(&mut self, id: &str) -> Result<()> {
-        self.db.execute("UPDATE worktrees SET state='ready',kept=1 WHERE id=?", [id])?;
+        self.db.execute("UPDATE worktrees SET state='ready' WHERE id=?", [id])?;
         Ok(())
     }
 

@@ -1,6 +1,8 @@
 """裏で同時に1つだけ動く処理。衝突を調べ(conflicts.sweep)、使い終わった worktree を片付け、再開したセッションの分を戻す。
+終わった会話が作ったシミュレータも消す(simulators)。
 
 一覧のプロセスが受け持つ。一覧が無い間は wake が代わる。どちらも Keeper をスレッドで動かし、ロック(watch.lock)を取れた1つだけが働く。
+始まった後でソースが変わったら、ロックを放して、新しいコードで始まったプロセスに譲る。
 画面にもユーザにも出さない。モデルは呼ばない。残した理由と失敗は、状態の保存先の watch.log に書く。
 
 セッションの終わりは、稼働中の一覧に2回続けて居ないことで決める。一覧、DB、Codex のロックのどれかが読めなければ、終わったと決めない。
@@ -13,7 +15,7 @@ import threading
 import time
 from contextlib import closing
 
-from . import codex_threads, conflicts, data, store, workers, worktrees
+from . import codex_threads, conflicts, data, simulators, store, workers, worktrees
 
 EVERY = 30              # 調べる間隔(秒)
 RETRY = 60              # 消せなかった worktree をやり直す間隔。続けて失敗すると、倍にしていく
@@ -145,24 +147,42 @@ def finished(sids, top="") -> bool:
 
 # ---------- 裏の処理 ----------
 
+def source_version():
+    try:
+        return data.source_version()
+    except OSError:
+        return None
+
+
 class Keeper:
     def __init__(self):
+        self.version = source_version()     # 始まったときのソース。読めなければ None
+        self.outdated = False   # ソースが変わったので譲ったか。戻っても取り直さない
         self.mine = False       # このプロセスが受け持っているか
         self.busy = True        # まだ見届けるものがあるか(開いているセッションが使う worktree か、消し終えていない worktree)
         self.gone = set()       # 前の回に居なかったセッション
         self.failed = {}        # (worktree, 印) → (失敗した回数, 次にやり直す時刻)
         self.logged = {}        # 何について → 最後に書いた理由
+        self.devices, self.listed = [], None        # 印のあるシミュレータと、一覧を取った時刻
 
     def run(self) -> None:
-        while True:
+        while self.current():
             lock = acquire()
-            if lock is not None:
-                with lock:
-                    self.mine = True
-                    while True:
-                        self.once()
-                        time.sleep(EVERY)
-            time.sleep(EVERY)
+            if lock is None:
+                time.sleep(EVERY)
+                continue
+            with lock:
+                self.mine = True
+                while self.current():
+                    self.once()
+                    time.sleep(EVERY)
+                self.mine = False
+
+    def current(self) -> bool:
+        """始まったときのソースのままか。いま読めなければ、変わったとは決めない。"""
+        now = source_version()
+        self.outdated = self.outdated or bool(self.version and now and now != self.version)
+        return not self.outdated
 
     def once(self) -> None:
         if not (store.state_dir() / "workflow.db").is_file():
@@ -172,7 +192,7 @@ class Keeper:
             with closing(store.connect()) as db:
                 # 消す前に、衝突の側に worktree とブランチの対応を記録させる
                 now = self.look()
-                for name, job in (("conflicts", conflicts.sweep), ("clean", self.clean)):
+                for name, job in (("conflicts", conflicts.sweep), ("clean", self.clean), ("simulators", self.simulators)):
                     try:
                         job(db, now)
                         self.note(name, "")
@@ -246,6 +266,26 @@ class Keeper:
             waiting = waiting or 0 < tries < TRIES
         self.busy = waiting
 
+    def simulators(self, db, now) -> None:
+        """終わった会話が作ったシミュレータを消す。一覧は間隔を空けて取り、終わりは毎回調べる(2回続けて居ないことが要るため)。"""
+        if not simulators.available():
+            return
+        if self.listed is None or time.monotonic() - self.listed >= simulators.LIST_EVERY:
+            self.listed = time.monotonic()
+            self.attempt("simulator list", self.list_devices)
+        for device in list(self.devices):
+            udid = device["udid"]
+            if not simulators.due(db, device, now.ended, is_codex) or self.tried(("simulator", udid)):
+                continue
+
+            def still(fresh):
+                return simulators.due(db, fresh, Sessions().closed, is_codex)
+            if not self.retry(("simulator", udid), "simulator " + udid, simulators.remove, udid, still):
+                self.devices.remove(device)         # 残っていれば、次の一覧でまた入る
+
+    def list_devices(self) -> None:
+        self.devices = simulators.devices()
+
 
 def acquire():
     """同時に1つだけにするロック。ほかが受け持っていれば None。"""
@@ -270,6 +310,6 @@ def start() -> Keeper:
 
 
 def linger(keeper) -> None:
-    """一覧が無くて、このプロセスが受け持っている間は、見届けるものが無くなるまで終わらない。"""
+    """一覧が無くて、このプロセスが受け持っている間は、見届けるものが無くなるか、ソースが変わって譲るまで終わらない。"""
     while keeper.mine and keeper.busy:
         time.sleep(1)

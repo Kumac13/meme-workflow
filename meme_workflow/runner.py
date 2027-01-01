@@ -56,6 +56,8 @@ def preamble(row, title):
         lines.append("- テストを流すときは、作業の途中は変更に関係するテストだけを流し、テスト全体は最後に1回だけ流す。")
         lines.append("- worktree でサーバーを起動しない(確認用も、コマンドの直接実行も同じ)。サーバーを使う確認は本体の checkout で行う。"
                      "本体で確かめられなければ、起動せずに理由を報告する。")
+        lines.append("- iOS シミュレータを作るときは `meme-workflow simulator create 名前 機種 [OS]` か `meme-workflow simulator clone 元 新しい名前` を使い、"
+                     "返る UDID で指定する。会話が終わると自動で消える。`xcrun simctl create` / `clone` は使わない。")
     if can_report:
         lines += [
             "- ユーザには直接聞けない。判断に必要な問いがあれば、`meme-workflow ask --file -` の標準入力に渡して、作業を終える。",

@@ -206,6 +206,16 @@ def load_live_sessions() -> dict:
     return live
 
 
+def source_version() -> str:
+    """パッケージの *.py の内容から決まる値。動いている一覧と裏の処理のコードと、いまのソースを比べるのに使う。"""
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        body = path.read_bytes()
+        digest.update(("%s %d\n" % (path.relative_to(root), len(body))).encode() + body)
+    return digest.hexdigest()
+
+
 def known_closed(session_id: str) -> bool:
     """稼働中の一覧に無い Claude Code のセッションが、閉じているか。一覧を読めないか、セッションの記録が無ければ、分からないので偽。"""
     return os.access(claude_home() / "sessions", os.R_OK | os.X_OK) and bool(
@@ -968,6 +978,18 @@ def parent_settings() -> Path:
     hook も、その時点の写しを置いて指す。checkout の中のファイルを指すと、それが無いブランチに切り替えたときに、
     開いている親の操作がすべて止まる。
     """
+    from . import parent_guard
+    return keep_settings("parent", parent_guard.settings)
+
+
+def worker_settings() -> Path:
+    """Claude の担当に渡す設定のファイル。"""
+    from . import parent_guard
+    return keep_settings("worker", parent_guard.worker_settings)
+
+
+def keep_settings(role, settings) -> Path:
+    """hook の写しを置き、settings(写しのパス) を書いたファイルを返す。"""
     from . import parent_guard, store
 
     def keep(name, content):
@@ -980,7 +1002,7 @@ def parent_settings() -> Path:
         return path
 
     guard = keep("parent-guard-%s.py", Path(parent_guard.__file__).read_bytes())
-    return keep("parent-settings-%s.json", json.dumps(parent_guard.settings(guard), ensure_ascii=False, indent=1).encode("utf-8"))
+    return keep(role + "-settings-%s.json", json.dumps(settings(guard), ensure_ascii=False, indent=1).encode("utf-8"))
 
 
 def guide_env() -> dict:

@@ -215,7 +215,7 @@
   "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。導入の仕方を、本人がまだ決めていない",
   "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く。担当の操作は、使えるようになるまで「まだ使えない」と書く",
   "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
-  "session handoff は、製品の中の親から呼べば同じ製品で、端末からは管理プロセスが動かす親で始める。現行は、端末からは Claude Code で始める。管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",
+  "session handoff は、製品の中の親から呼べば同じ製品で、端末からは管理プロセスが動かす親で始める。現行は、端末からは Claude Code で始める。製品を省いたときにどれで始めるかは、parent open と同じく、本人に判断してもらう。管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",
   "session handoff --provider は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"
  ]
 }

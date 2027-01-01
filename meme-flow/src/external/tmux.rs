@@ -6,6 +6,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
+use super::command::{AGENT_ENV, OTHERS, RUN_ENV};
 use super::process::output;
 use crate::cli::MARKS;
 use crate::types::{Error, Result};
@@ -53,15 +54,19 @@ impl Tmux {
         Tmux(vec!["-S".into(), socket.into()])
     }
 
-    fn run(&self, args: &[&str]) -> std::result::Result<String, Failure> {
+    fn command(&self, args: &[&str]) -> Command {
         let mut tmux = Command::new("tmux");
         // -u が無いと、言語の設定が無い場所で、題の日本語が _ になる
         tmux.arg("-u").args(&self.0).args(args);
-        // このコマンドがサーバーを起動すると、環境変数が後から開くペインに残る。呼んだ AI の道具のものは渡さない
-        for name in MARKS {
+        // このコマンドがサーバーを起動すると、環境変数が後から開くペインに残る。呼んだ AI の道具と、呼んだ親や担当のものは渡さない
+        for name in MARKS.into_iter().chain(OTHERS).chain([AGENT_ENV, RUN_ENV]) {
             tmux.env_remove(name);
         }
-        match output(tmux) {
+        tmux
+    }
+
+    fn run(&self, args: &[&str]) -> std::result::Result<String, Failure> {
+        match output(self.command(args)) {
             None => Err(Failure::Other("tmux could not be run, or did not answer".into())),
             Some((true, out, _)) => Ok(out),
             Some((false, _, error)) if error.contains("no server running") || error.contains("No such file or directory") => Err(Failure::NoServer),
@@ -158,6 +163,8 @@ mod tests {
         let socket = temp.path().join("t").to_string_lossy().into_owned();
         let server = Server(Tmux(["-f", "/dev/null", "-S", &socket].map(String::from).to_vec()));
         let tmux = &server.0;
+        let removed: Vec<_> = tmux.command(&[]).get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert!(["CLAUDECODE", "MEME_WORKFLOW_PARENT_ID", "MEME_FLOW_AGENT"].iter().all(|n| removed.iter().any(|r| r == n)), "{removed:?}");
         assert!(tmux.panes().unwrap().is_empty(), "no server yet");
         let open = |agent: &str, argv: &[&str]| tmux.open("de.mo", temp.path(), &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>(), agent).unwrap();
         let kept = open("a", &["sleep", "600"]);

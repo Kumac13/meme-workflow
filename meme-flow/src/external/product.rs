@@ -37,11 +37,20 @@ impl Homes {
         }
     }
 
+    fn claude_sessions(&self) -> Option<impl Iterator<Item = Value>> {
+        let files = fs::read_dir(self.claude.join("sessions")).ok()?;
+        Some(files.flatten().filter_map(|f| serde_json::from_str::<Value>(&fs::read_to_string(f.path()).ok()?).ok()))
+    }
+
+    /// その Claude Code の会話を、いま開いているプロセス。meme-workflow の一覧や手で、続きを開いていることがある。
+    pub fn claude_open(&self, processes: &Processes, id: &str) -> Option<u32> {
+        let mut pids = self.claude_sessions()?.filter(|s| s["sessionId"] == id).filter_map(|s| u32::try_from(s["pid"].as_u64()?).ok());
+        pids.find(|p| processes.get(*p).is_some())
+    }
+
     /// root のプロセスの中で動いている Claude Code の会話。
     pub fn claude_in(&self, processes: &Processes, root: u32) -> Option<(String, Status)> {
-        let files = fs::read_dir(self.claude.join("sessions")).ok()?;
-        let sessions = files.flatten().filter_map(|f| serde_json::from_str::<Value>(&fs::read_to_string(f.path()).ok()?).ok());
-        let inside = sessions.filter(|s| {
+        let inside = self.claude_sessions()?.filter(|s| {
             let pid = s["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
             // 中から起動した、画面の無い claude は、この会話ではない
             s["kind"].as_str().is_none_or(|k| k == "interactive") && pid.is_some_and(|p| processes.get(p).is_some() && processes.inside(p, root))
@@ -134,6 +143,9 @@ mod tests {
         // ほかのプロセスの会話は、数えない
         fs::write(temp.path().join("sessions/2.json"), json!({"pid": 1, "sessionId": "other", "updatedAt": 9}).to_string()).unwrap();
         assert_eq!(homes.claude_in(&processes, me), Some(("s".into(), Status::Busy)));
+        // 終わったプロセスの記録が残っていても、開いているとは数えない
+        fs::write(temp.path().join("sessions/3.json"), json!({"pid": u32::MAX, "sessionId": "over"}).to_string()).unwrap();
+        assert_eq!(["s", "over", "none"].map(|id| homes.claude_open(&processes, id)), [Some(me), None, None]);
         assert!(!homes.has(Provider::Claude, "s"));
         fs::create_dir_all(temp.path().join("projects/-x")).unwrap();
         fs::write(temp.path().join("projects/-x/s.jsonl"), "").unwrap();

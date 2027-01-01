@@ -12,6 +12,13 @@ pub const AGENT_ENV: &str = "MEME_FLOW_AGENT";
 /// どの起動か。開き直した後に、前の起動から残ったコマンドを見分ける。
 pub const RUN_ENV: &str = "MEME_FLOW_RUN";
 
+/// 別の親や担当の中だと示すもの。meme-workflow のものと、meme-flow の担当のもの。
+/// tmux サーバーの環境に残っていると、開いた製品がそれを引き継ぎ、どちらの記録でも取り違えられる。
+pub const OTHERS: [&str; 7] = [
+    "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_DISPATCH", "MEME_WORKFLOW_TOKEN", "MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_GUARD",
+    "MEME_FLOW_DISPATCH", "MEME_FLOW_TOKEN",
+];
+
 /// 何を起動するか。
 #[derive(Debug, Clone)]
 pub struct Start {
@@ -51,13 +58,18 @@ pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<Str
         Provider::Claude => Some(guide(paths)?),
         Provider::Codex => None,
     };
-    let env = [
+    Ok(through_shell(&std::env::var("SHELL").unwrap_or_default(), &line(&environment(paths, start)?, &argv(project, start, guide.as_deref()))))
+}
+
+/// 製品に渡す環境変数。シェルの関数を通すので env -u は使えない。消す代わりに空にする(どちらのコマンドも、空は無いものとして扱う)。
+fn environment(paths: &Paths, start: &Start) -> Result<Vec<(&'static str, String)>> {
+    let own = [
         (AGENT_ENV, start.agent.clone()),
         (RUN_ENV, start.run.clone()),
         ("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?.to_string_lossy().into_owned()),
         ("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?.to_string_lossy().into_owned()),
     ];
-    Ok(through_shell(&std::env::var("SHELL").unwrap_or_default(), &line(&env, &argv(project, start, guide.as_deref()))))
+    Ok(OTHERS.map(|name| (name, String::new())).into_iter().chain(own).collect())
 }
 
 fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {
@@ -170,6 +182,9 @@ mod tests {
             model: model.into(),
             prompt: handed.then(|| "読む".into()),
         };
+        // ほかの親や担当の印は、引き継がせない
+        let env = environment(&Paths { state: root.join("s"), config: root.join("c") }, &start).unwrap();
+        assert!(OTHERS.iter().all(|name| env.contains(&(name, String::new()))) && env.contains(&(AGENT_ENV, "a".into())));
         argv(&project(&root), &start, Some(Path::new("/g"))).join(" ").replace(&*root.parent().unwrap().to_string_lossy(), "")
     }
 
@@ -191,7 +206,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let given = ["a b", "it's", "back\\slash\\", "$HOME `x` \"q\"", "日本語;", "", "x=[\"y\"]"].map(String::from);
         let argv = [vec!["printf".to_string(), "%s|".into()], given.to_vec()].concat();
-        let line = line(&[("X", "1 2".into())], &argv);
+        let line = line(&[("X", "1 2".into()), ("EMPTY", String::new())], &argv);
         for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
             let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).output().unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), given.join("|") + "|", "{shell}");

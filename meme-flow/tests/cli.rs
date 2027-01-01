@@ -147,7 +147,7 @@ fn worker_commands_reach_the_records() {
             provider: "claude", model: "m", mode: "read-only", cwd: &demo, checkout: &demo, request_id: key, digest: key, prompt: "work", title: None,
             for_id: None, pending: None, tasks: &[], readings: &[], issuer: None, limit: 5,
         };
-        home.store().reserve(&order).unwrap().0.id
+        home.store().reserve(&order, true).unwrap().0.id
     };
     let (first, second) = (reserve("a"), reserve("b"));
     let listed = data(&home, &["worker", "list", "--project", "demo"], "");

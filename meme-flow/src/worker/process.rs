@@ -1,5 +1,6 @@
 //! プロセスの起動・識別・停止。pid は使い回されるので、番号だけでは同じものと決めない。
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -179,6 +180,18 @@ pub fn terminate(child: &mut Child) -> Option<ExitStatus> {
         thread::sleep(Duration::from_millis(20));
     }
     child.wait().ok()
+}
+
+/// このプロセスの親から順に、先祖の pid。読めなければ空。
+pub fn ancestors() -> Vec<i64> {
+    let text = output(Path::new("/bin/ps"), &["-axo", "pid=,ppid="], None);
+    let parents: HashMap<i64, i64> = text.lines().filter_map(|l| l.trim().split_once(' ')).filter_map(|(pid, parent)| Some((pid.parse().ok()?, parent.trim().parse().ok()?))).collect();
+    let (mut found, mut pid) = (vec![], i64::from(std::process::id()));
+    while let Some(parent) = parents.get(&pid).filter(|p| **p > 1 && !found.contains(*p)) {
+        found.push(*parent);
+        pid = *parent;
+    }
+    found
 }
 
 pub fn which(name: &str) -> Option<PathBuf> {

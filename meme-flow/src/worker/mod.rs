@@ -89,7 +89,11 @@ impl Caller {
     /// explicit(--parent-session)は、本人がどの親のために頼むかを選ぶもの。それ以外の主体では、自分と違えば断る。
     pub fn from_env(store: &Store, principal: Principal, explicit: Option<&str>) -> Result<Caller> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        Self::new(store, principal, explicit, &var)
+        let mut caller = Self::new(store, principal, explicit, &var)?;
+        // 環境変数を外して呼んでも、先祖に担当を見届けるプロセスがいれば、担当の中
+        let watchers: Vec<i64> = store.active_dispatches()?.iter().filter_map(|(d, _)| d.pid).collect();
+        caller.nested |= !watchers.is_empty() && process::ancestors().iter().any(|pid| watchers.contains(pid));
+        Ok(caller)
     }
 
     fn new(store: &Store, principal: Principal, explicit: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<Caller> {

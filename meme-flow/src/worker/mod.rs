@@ -10,6 +10,7 @@ pub mod run;
 mod tests;
 pub mod task;
 mod text;
+mod worktree;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -47,9 +48,11 @@ struct Patience {
     starting: i64,
     /// 確かめられない状態が続いて、親に知らせるまで
     unknown: i64,
+    /// 使った親が全部止まってから、worktree を片付けるまで
+    stopped: i64,
 }
 
-const PATIENCE: Patience = Patience { starting: 30, unknown: 15 };
+const PATIENCE: Patience = Patience { starting: 30, unknown: 15, stopped: 60 };
 /// 呼んだ側の会話のもの。担当に渡すと、担当が親の会話の一部として動く。
 const NOT_INHERITED: [&str; 13] = [
     DISPATCH_ENV,
@@ -197,11 +200,14 @@ pub struct Workers {
     /// 見届けるプロセスの起動の仕方。後ろに worker supervise ID が付く
     program: Vec<OsString>,
     patience: Patience,
+    /// フォルダの中を使っているプロセス
+    opened: fn(&Path) -> Result<Vec<String>>,
 }
 
 impl Workers {
     pub fn new(paths: &Paths) -> Result<Workers> {
-        Ok(Workers { paths: paths.clone(), probe: Provider::probe, program: vec![std::env::current_exe()?.into()], patience: PATIENCE })
+        let program = vec![std::env::current_exe()?.into()];
+        Ok(Workers { paths: paths.clone(), probe: Provider::probe, program, patience: PATIENCE, opened: worktree::opened })
     }
 
     /// 新しい担当か、同じ担当への続きを始める。同じキー・同じ内容なら、前に始めた試行を返す。
@@ -291,16 +297,18 @@ impl Workers {
                 };
                 self.start(store, &caller, &order)
             }
+            "worktree_add" => self.add_tree(store, parent, call),
             "worker_stop" => self.stop(store, &caller, &needed("dispatch_id")?),
             "worker_result" => self.result(store, &caller, &needed("dispatch_id")?),
             other => Err(Error::new("invalid", format!("Unknown tool: {other}"))),
         }
     }
 
-    /// 結果を残す前に途切れたツールが、どうなったかを記録から確かめる。やり直しはしない。確かめられなければ None。
+    /// 結果を残す前に途切れたツールが、どうなったかを記録から確かめる。担当の起動はやり直さない。確かめられなければ None。
     /// 始める操作は、予約が1つのトランザクションなので、予約が無ければ何も始まっていない。
-    pub fn settle(&self, store: &Store, call: &Call) -> Option<std::result::Result<String, String>> {
+    pub fn settle(&self, store: &mut Store, call: &Call) -> Option<std::result::Result<String, String>> {
         match call.name.as_str() {
+            "worktree_add" => self.settle_tree(store, call),
             "worker_start" | "worker_send" => Some(match store.begun_by_call(call.seq).ok()? {
                 (Some(d), _) => Ok(started(&d).to_string()),
                 (None, Some(event)) => Ok(json!({"event_id": event.id, "state": "saved"}).to_string()),
@@ -367,6 +375,8 @@ impl Workers {
                 project(&self.paths, &Config::load(&self.paths).project_at(&normalize(path)).ok_or_else(outside)?.root.to_string_lossy())?
             }
         };
+        // 予約を書くまで持つ。片付けてあれば、ここで戻る
+        let _tree = self.hold_tree(store, path)?;
         let (cwd, checkout) = check_directory(&project, path)?;
         if mode == "edit" {
             check_editable(&checkout)?;

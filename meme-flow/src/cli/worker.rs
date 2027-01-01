@@ -10,7 +10,7 @@ use crate::config::Paths;
 use crate::store::Store;
 use crate::types::{Error, Principal, Result};
 use crate::worker::task::SHAPE;
-use crate::worker::{Caller, DISPATCH_ENV, MODES, Order, TOKEN_ENV, Workers, run, say};
+use crate::worker::{Caller, DISPATCH_ENV, MODES, Order, TOKEN_ENV, Workers, say};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -135,12 +135,15 @@ fn read_text(path: &str) -> Result<String> {
     read.ok().and_then(|()| String::from_utf8(raw).ok()).ok_or_else(|| Error::new("invalid", "Could not read UTF-8 input"))
 }
 
-/// worker の1つのコマンドを行う。principal は、入口が接続元から決めたもの。
+/// 記録がまだ無ければ、置き場を作らずに、空のものとして使う。
+fn existing(paths: &Paths) -> Result<Store> {
+    if paths.db().try_exists()? { Store::open(paths) } else { Store::open_to_read(paths) }
+}
+
+/// worker の1つのコマンドを行う。principal は、入口が接続元から決めたもの。supervise は、入口が直接動かす。
 pub fn handle(paths: &Paths, principal: Principal, command: Command) -> Result<Value> {
-    if let Command::Supervise { dispatch_id } = &command {
-        return run::main(paths, dispatch_id).map(|()| Value::Null);
-    }
-    let (workers, mut store) = (Workers::new(paths)?, Store::open(paths)?);
+    let store = if matches!(command, Command::Start { .. }) { Store::open(paths) } else { existing(paths) };
+    let (workers, mut store) = (Workers::new(paths)?, store?);
     let store = &mut store;
     let caller = |store: &Store, session: Option<String>| Caller::from_env(store, principal, session.as_deref());
     match command {
@@ -177,7 +180,7 @@ pub fn handle(paths: &Paths, principal: Principal, command: Command) -> Result<V
 pub fn handle_say(paths: &Paths, question: bool, args: &Say) -> Result<Value> {
     let body = read_text(&args.file)?;
     let var = |name: &str| std::env::var(name).unwrap_or_default();
-    say(&mut Store::open(paths)?, &var(DISPATCH_ENV), &var(TOKEN_ENV), question, &body)
+    say(&mut existing(paths)?, &var(DISPATCH_ENV), &var(TOKEN_ENV), question, &body)
 }
 
 #[cfg(test)]

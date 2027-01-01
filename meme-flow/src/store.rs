@@ -19,6 +19,7 @@ mod flow;
 mod oversight;
 mod query;
 pub mod worker;
+pub mod worktree;
 
 pub use flow::{NewSub, Op};
 pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};

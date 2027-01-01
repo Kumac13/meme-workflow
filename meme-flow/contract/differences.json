@@ -24,15 +24,6 @@
   "simulator": {
    "undecided": true,
    "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
-  },
-  "worker": {
-   "reason": "src/cli/worker.rs で作っている。入ったら、ここから外して比べる"
-  },
-  "report": {
-   "reason": "src/cli/worker.rs で作っている。入ったら、ここから外して比べる"
-  },
-  "ask": {
-   "reason": "src/cli/worker.rs で作っている。入ったら、ここから外して比べる"
   }
  },
  "arguments": {
@@ -60,6 +51,16 @@
   "skills get --reference": "references がまだ無い",
   "skills get name": "操作の手順(operations)だけがある。委任の手順(orchestration)は無い",
   "skills install": "meme-flow に持たせるかを、本人がまだ決めていない",
+  "worker start --context": "担当は話題(context)を持たない。Project は --cwd から決まる",
+  "worker start --for": "親の、どの依頼かイベントのための作業かを結ぶ。依頼を取り消すと、そのための担当も止まる",
+  "worker start --task": "照合の要らない、関連する Task の番号",
+  "worker send --for": "親の、どの依頼かイベントのための作業かを結ぶ。依頼を取り消すと、そのための担当も止まる",
+  "worker send --task": "照合の要らない、関連する Task の番号",
+  "worker list --context": "話題(context)ではなく、Project か親で絞る",
+  "worker list --project": "話題(context)ではなく、Project か親で絞る",
+  "worker list --parent-session": "話題(context)ではなく、Project か親で絞る",
+  "worker wait --include-events": "meme-flow の親が待つとき、親に届いたものがあっても返る",
+  "worker supervise": "meme-flow で増えたコマンド。worker start と send が内部で使う。ヘルプには出さない",
   "list": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
   "ui": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
   "placeholder": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
@@ -172,6 +173,30 @@
     "stderr": ""
    }
   },
+  "cli-context 20: worker start --context 00000000-0000-4000-8000-00000000dead --cwd <HOME>/demo --prompt p --request-id r --json": {
+   "reason": "担当は話題(context)を持たない。Project は --cwd から決まる",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 21: worker start --json": {
+   "reason": "担当は話題(context)を持たない。Project は --cwd から決まる",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"the following arguments are required: --request-id, --cwd\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 22: worker list --context {context} --json": {
+   "reason": "話題(context)ではなく、Project か親で絞る",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
   "cli-other 17: skills list --json": {
    "reason": "meme-flow の操作の手順だけがある。現行の委任の手順は meme-workflow のコマンドを使うので、そのまま載せない",
    "now": {
@@ -227,7 +252,11 @@
   "知らないコマンドに --json を付けると、JSON のエラーを返す。現行は使い方だけを標準エラーに出す",
   "照会は記録を書き換えず、置き場も作らない。現行の project list は、Project の ID をその場で登録する。そのため、config.json に手で書いて一度も使っていない Project の id は null になる",
   "project assign は、無い ID を not_found で断る。現行は、無いセッションにも Note を作る。変わるのは一覧での表示だけで、作業場所と権限は変わらない(現行と同じ)",
-  "引数の値の誤りと、待つ秒数・本文の誤りの code は、どれも invalid_input。現行は invalid も使う。終了値は同じ 2",
+  "引数の値の誤りと、待つ秒数・本文の誤りの code は、どれも invalid_input。現行は invalid も使う。終了値は同じ 2。worker / report / ask は、現行と同じところで invalid を使う",
+  "worker の応答には context_id と history_seq が無い。pane はいつも null。parent_agent、tasks、for_event、for_request、stop_requested_at、ended_at、received_at、applies を足した",
+  "--task-report は、話題に記録した項目の ID ではなく、読み直した結果の JSON を受け取る。--task-next の Task ごとに1つ要る",
+  "本人が止めた担当への worker send は、保存だけして {\"dispatch_id\": null, \"state\": \"saved\", …} を返す。本人が再開した後に、担当の入力になる",
+  "担当の続きを頼めるのと止められるのは、所有する親と本人だけ。ほかからは forbidden になる",
   "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。pane、pid、provider_id は無い",
   "session handoff は、窓を開かずに記録の上で親を作る。そのため、起動を待たず、返る state はエージェントの状態(管理プロセスが止まっていれば runnable)で、pane と prompt_file は無い。指示は依頼のイベント(event_id)に残る。model は、省いても選ばれたモデルの名前になる。--cwd は Project のフォルダの中だけを受け付ける",
   "parent open は、止めてある(stopped)親を開き直さず、新しい親を作る。続けるときは agent resume を使う"

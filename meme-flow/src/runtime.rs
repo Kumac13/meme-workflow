@@ -141,7 +141,7 @@ fn perform(store: &mut Store, workers: &Workers, claim: &Claim, scope: &[PathBuf
         if let Err(reason) = allowed {
             return store.end_call(call, Err(&reason));
         }
-        let target = ["worker_id", "dispatch_id", "cwd"].iter().find_map(|key| call.input[*key].as_str()).unwrap_or_default();
+        let target = ["worker_id", "dispatch_id", "name", "cwd"].iter().find_map(|key| call.input[*key].as_str()).unwrap_or_default();
         if !store.begin_call(claim, call, target, "")? {
             return Ok(());
         }

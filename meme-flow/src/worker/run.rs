@@ -49,7 +49,7 @@ pub fn main(paths: &Paths, dispatch: &str) -> Result<()> {
 pub fn supervise(paths: &Paths, dispatch: &str, quit: &AtomicBool) -> Result<()> {
     let folder = folder(paths, dispatch);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
-    let Some(_lock) = process::hold(&folder.join("lock"))? else { return Ok(()) };
+    let Some(_lock) = process::hold(&folder.join("lock"), Duration::from_secs(2))? else { return Ok(()) };
     let mut store = Store::open(paths)?;
     // 資格は、この試行の担当だけに渡す。記録には、確かめるための値だけを残す
     let token = new_id() + &new_id();

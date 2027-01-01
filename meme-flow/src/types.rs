@@ -40,7 +40,7 @@ impl Error {
         Self::new("stale", "This run is no longer the current run of the agent")
     }
     pub fn exit_code(&self) -> i32 {
-        if self.code == "invalid_input" { 2 } else { 1 }
+        if matches!(self.code, "invalid_input" | "invalid") { 2 } else { 1 }
     }
 }
 
@@ -177,6 +177,19 @@ names!(CallState {
     /// 始めた後に落ちて、結果が分からない。自動では再実行しない
     Unknown = "unknown",
 });
+
+names!(
+    /// meme-flow が作った worktree の状態。
+    TreeState {
+        /// 作っている。途中で落ちたら、続きから作る
+        Making = "making",
+        Ready = "ready",
+        /// 片付けている。途中で落ちたら、元の場所に戻す
+        Saving = "saving",
+        /// 片付けた。使っていた親が再開したら、元の場所に戻す
+        Saved = "saved",
+    }
+);
 
 names!(
     /// 届いたものが、いつ相手の入力になるか。

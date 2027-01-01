@@ -43,5 +43,18 @@ CREATE INDEX IF NOT EXISTS task_checks ON dispatch_tasks(task,used_at);
 CREATE TABLE IF NOT EXISTS artifacts(
     dispatch_id TEXT NOT NULL REFERENCES dispatches, ref TEXT NOT NULL, version TEXT);
 
+-- meme-flow の親が、編集する担当のために作った worktree。ほかで作られたものは入れず、片付けもしない
+CREATE TABLE IF NOT EXISTS worktrees(
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents, request_id TEXT NOT NULL REFERENCES requests,  -- 作った親と、その依頼
+    call INTEGER NOT NULL UNIQUE,                    -- 作ったツール呼び出し(tool_calls.seq)
+    path TEXT NOT NULL UNIQUE, main TEXT NOT NULL,   -- 場所と、本体の checkout
+    branch TEXT NOT NULL,                            -- 出しているブランチ(refs/heads/…)。無ければ空
+    head TEXT NOT NULL,                              -- 作り始めた commit。片付けた後は、そのときの commit
+    state TEXT NOT NULL CHECK(state IN ('making','ready','saving','saved')),
+    kept INTEGER NOT NULL DEFAULT 1,                 -- 片付けた中身を状態の保存先に残してあるか。0 なら、head から作り直せる
+    tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',  -- 片付けか復元に失敗した回数と、次にやり直す時刻と、理由
+    UNIQUE(request_id,main));
+
 -- worker wait --include-events で返した位置。同じ知らせで何度も返らないため。配送の記録は変えない
 CREATE TABLE IF NOT EXISTS worker_waits(agent_id TEXT PRIMARY KEY REFERENCES agents, seq INTEGER NOT NULL);

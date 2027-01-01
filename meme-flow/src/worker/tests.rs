@@ -12,6 +12,8 @@ use crate::manager;
 use crate::model::{Connect, Failure, Input, Model, OnSignal, Output, Stop};
 use crate::store::{Claim, Event, Op};
 
+mod worktree;
+
 /// Workers::launch が切り離して起動する、見届けるプロセスの入口。普通の試験としては何もしない。
 #[test]
 fn supervisor() {
@@ -54,7 +56,7 @@ impl Place {
         let exe = std::env::current_exe().unwrap().into();
         let program = [exe].into_iter().chain(["worker::tests::supervisor", "--exact", "--nocapture"].map(OsString::from)).collect();
         let probe = |p: &Provider| Probe { path: Some("/bin/sh".into()), version: String::new(), modes: p.modes(), resume: true };
-        Place { _temp: temp, root, workers: Workers { paths, probe, program, patience: PATIENCE }, store, db, parent: parent.id }
+        Place { _temp: temp, root, workers: Workers { paths, probe, program, patience: PATIENCE, opened: |_| Ok(vec![]) }, store, db, parent: parent.id }
     }
 
     fn caller(&self) -> Caller {
@@ -445,7 +447,7 @@ fn simultaneous_requests_make_one_attempt() {
     let (order, caller, paths) = (p.order("same", "true"), p.caller(), p.workers.paths.clone());
     let ids: Vec<(String, bool)> = thread::scope(|s| {
         let start = || {
-            let workers = Workers { paths: paths.clone(), probe: p.workers.probe, program: vec![], patience: PATIENCE };
+            let workers = Workers { paths: paths.clone(), program: vec![], ..p.workers.clone() };
             let (d, new) = workers.reserve(&mut Store::open(&paths).unwrap(), &caller, &order).unwrap();
             (d.id, new)
         };
@@ -683,13 +685,21 @@ fn attempt_that_never_starts_is_given_up() {
     let (d, _) = p.reserve(&p.order("lost", "echo run >ran")).unwrap();
     p.workers.reconcile(&mut p.store).unwrap();
     assert_eq!(p.state(&d), (DispatchState::Starting, None)); // まだ待つ
+    // 先に見る1件を書き込めなくても、管理プロセスの見回りは、後の担当の終わりを拾う
+    let (later, _) = p.reserve(&p.order("later", "true")).unwrap();
     p.workers.patience.starting = 0;
+    p.db.execute_batch(&format!("CREATE TRIGGER broken BEFORE UPDATE ON dispatches WHEN OLD.id='{}' BEGIN SELECT RAISE(ABORT,'broken'); END", d.id)).unwrap();
+    let given_up = (DispatchState::Interrupted, Some("runner_lost".to_string()));
+    manage(&mut p, |_, _, _| vec![says("待つ")], |p| p.state(&later) == given_up);
+    assert_eq!(p.state(&d), (DispatchState::Starting, None));
+    assert!(p.workers.reconcile(&mut p.store).unwrap_err().message.contains("broken"));
+    p.db.execute_batch("DROP TRIGGER broken").unwrap();
     p.workers.reconcile(&mut p.store).unwrap();
-    assert_eq!(p.state(&d), (DispatchState::Interrupted, Some("runner_lost".into())));
+    assert_eq!(p.state(&d), given_up);
     // 見届けるプロセスが遅れて動き出しても、起動しない
     run::supervise(&p.workers.paths, &d.id, &false.into()).unwrap();
     assert!(!p.root.join("ran").exists());
-    assert_eq!(p.told().iter().map(|e| e.kind).collect::<Vec<_>>(), [EventKind::Failed]);
+    assert_eq!(p.told().iter().map(|e| e.kind).collect::<Vec<_>>(), [EventKind::Failed, EventKind::Failed]);
 }
 
 #[test]

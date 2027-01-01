@@ -7,8 +7,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::thread;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// プロセスを見た結果。確かめられないことは、消えたことと区別する。
@@ -24,10 +25,10 @@ pub fn private(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(path)
 }
 
-/// 見届けるプロセスが動いている間、持ち続けるロック。プロセスが消えると、OS が外す。
-pub fn hold(path: &Path) -> io::Result<Option<File>> {
+/// プロセスが動いている間、持ち続けるロック。プロセスが消えると、OS が外す。wait を過ぎても取れなければ None。
+pub fn hold(path: &Path, wait: Duration) -> io::Result<Option<File>> {
     let file = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path)?;
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
@@ -156,25 +157,61 @@ pub fn which(name: &str) -> Option<PathBuf> {
 /// 短く終わるコマンドの標準出力。失敗か時間切れなら空。
 pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> String {
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+    command.args(args).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let Ok(mut child) = command.spawn() else { return String::new() };
-    let Some(mut out) = child.stdout.take() else { return String::new() };
-    let reader = thread::spawn(move || {
-        let mut text = vec![];
-        let _ = out.read_to_end(&mut text);
-        String::from_utf8_lossy(&text).trim().to_string()
-    });
-    let until = Instant::now() + Duration::from_secs(8);
+    match finish(&mut command, Duration::from_secs(8)) {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 出力を別のスレッドで読む。
+struct Reader {
+    thread: JoinHandle<()>,
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Reader {
+    fn new(pipe: Option<impl Read + Send + 'static>) -> Reader {
+        let bytes = Arc::new(Mutex::new(vec![]));
+        let to = bytes.clone();
+        let thread = thread::spawn(move || {
+            let (Some(mut pipe), mut block) = (pipe, [0; 1 << 16]) else { return };
+            while let Ok(n @ 1..) = pipe.read(&mut block) {
+                to.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&block[..n]);
+            }
+        });
+        Reader { thread, bytes }
+    }
+
+    /// 読めた分。コマンドが残した裏のプロセスが出力を開いたままなら、少し待って、そこまでにする。
+    fn take(self) -> Vec<u8> {
+        let until = Instant::now() + Duration::from_secs(1);
+        while !self.thread.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        std::mem::take(&mut self.bytes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// command を終わりまで動かす。limit を過ぎたら止めて、エラーにする。標準入力は、呼ぶ側が決める。
+pub fn finish(command: &mut Command, limit: Duration) -> io::Result<Output> {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
+    let (out, err) = (Reader::new(child.stdout.take()), Reader::new(child.stderr.take()));
+    let until = Instant::now() + limit;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return if status.success() { reader.join().unwrap_or_default() } else { String::new() },
-            Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(10)),
-            _ => {
+            Ok(Some(status)) => return Ok(Output { status, stdout: out.take(), stderr: err.take() }),
+            Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
                 terminate(&mut child);
-                return String::new();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "It did not end in time"));
+            }
+            Err(e) => {
+                terminate(&mut child);
+                return Err(e);
             }
         }
     }

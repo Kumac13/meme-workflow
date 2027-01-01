@@ -158,7 +158,7 @@ pub(crate) fn run_with(paths: &Paths, connect: Arc<Connect>, workers: Arc<Worker
     let mut store = Store::open(paths)?;
     let id = new_id();
     for (call, target, _) in store.start_manager(&id, std::process::id())? {
-        match workers.settle(&store, &call).or_else(|| tools::settle(&call.name, &call.input, &target)) {
+        match workers.settle(&mut store, &call).or_else(|| tools::settle(&call.name, &call.input, &target)) {
             Some(result) => store.end_call(&call, result.as_deref().map_err(String::as_str))?,
             None => store.lose_call(&call)?,
         }
@@ -195,7 +195,7 @@ pub(crate) fn run_with(paths: &Paths, connect: Arc<Connect>, workers: Arc<Worker
     store.stop_manager(&id)
 }
 
-/// 外部の CLI の担当を見る。終わりを拾い、届いたものがあれば続きを始める。モデルは呼ばない。
+/// 外部の CLI の担当を見る。終わりを拾い、届いたものがあれば続きを始め、使い終わった worktree を片付ける。モデルは呼ばない。
 /// 製品の CLI を調べる間、親の実行を待たせないように、別のスレッドで動かす。失敗しても次の回でやり直す。
 fn tend(paths: &Paths, workers: &Arc<Workers>, stopping: &Arc<AtomicBool>) -> JoinHandle<()> {
     let (paths, workers, stopping) = (paths.clone(), workers.clone(), stopping.clone());
@@ -203,7 +203,7 @@ fn tend(paths: &Paths, workers: &Arc<Workers>, stopping: &Arc<AtomicBool>) -> Jo
         let (mut store, mut said) = (None, String::new());
         while !stopping.load(Ordering::Relaxed) {
             let result = match &mut store {
-                Some(store) => workers.reconcile(store).and(workers.resume_pending(store)),
+                Some(store) => workers.reconcile(store).and(workers.resume_pending(store)).and(workers.tidy(store)),
                 empty => Store::open(&paths).map(|opened| *empty = Some(opened)),
             };
             let error = result.err().map(|e| e.message).unwrap_or_default();

@@ -37,6 +37,7 @@ impl Store {
     fn empty() -> Result<Store> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch(include_str!("../worker/schema.sql"))?;
         Ok(Store { db })
     }
 

@@ -7,7 +7,6 @@
 まだ作っている途中で、次のものは入っていない。呼ぶと `unsupported` のエラーになり、何も変えない。
 
 - 画面(引数なし、`ui`、`placeholder`、`reload`)
-- 担当の実行(`worker`、`report`、`ask`)
 
 ## 作る
 
@@ -62,6 +61,28 @@ meme-flow agent show AGENT_ID
 - `agent cancel --request REQUEST_ID --request-id KEY --text 理由`: 依頼と、そのために頼んだものを取り消す。済んだ操作は残る。本人の依頼は本人だけが取り消せる
 - `agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]`: 求められた操作1つを承認するか断る。本人だけができる。何を承認するかは、先に `agent show` の `approvals`(`action`・`target`・`version`・`body`)で確かめる。対象・版・中身が変われば効かない
 
+### 担当(Sub)
+
+`worker start` は、Claude Code か Codex の CLI を、1つの仕事の担当として動かす。親は同じことをツール(`worker_start` など)で行う。担当は管理プロセスが止まっていても終わりまで動き、結果は記録に残る。担当が `ask` で聞いたことに親が答えると、同じ担当が続きを始める。
+
+- 続きの頼み・停止・受領ができるのは、始めた親だけ。一覧と結果は誰でも読める
+- `--mode edit` は、git の本体の checkout では断る
+- config.json の `worker` に、既定の `provider` と `model`、親ごとの同時に動かす数 `max_parallel`、CLI の前に付けるコマンド `command_prefix` を書ける。`max_parallel` のほかは Project ごとにも書ける
+
+### 担当の worktree
+
+書く権限のある親は、ツール `worktree_add` で、編集する担当のための worktree を作る。場所は `.claude/worktrees/名前`、ブランチは `名前`、始まりは本体の checkout がいま出している commit。依頼ごとに1つで、続きの修正も同じものを使う。
+
+使った親(交代先と引き継ぎ先も含む)が全部止まって1分たつと、管理プロセスが片付ける。コミットしていない変更・未追跡・ignored のファイルがあれば、worktree ごと `MEME_FLOW_STATE_DIR` の `worktrees/` へ移す。commit だけなら消し、commit を `refs/meme-flow/saved/ID` で残す。ブランチは消さない。親を再開するか、その場所で担当を動かすと、元の場所に戻る。
+
+次のものは片付けない。理由は管理プロセスのログに出て、間を空けてやり直す。
+
+- `worktree_add` で作ったものではない
+- 担当が動いているか、meme-flow の外の会話が担当を動かした
+- 中を使っているプロセスがある(`lsof` で調べる)
+- Project のフォルダ、`git worktree lock` したもの、中に別のリポジトリや submodule があるもの
+- `MEME_FLOW_STATE_DIR` と別のボリュームにあり、移す必要がある
+
 ### 出力
 
 `--json` を付けると、1行の JSON を標準出力に出す。成功は `{"v": 1, "ok": true, "data": …}`、失敗は `{"v": 1, "ok": false, "error": {"code", "message", "retryable"}}`。付けなければ、結果は標準出力、エラーは標準エラーに出る。終了値は、成功が 0、引数の誤りが 2、そのほかの失敗が 1。
@@ -113,4 +134,4 @@ meme-flow に持たせるかが決まっていないもの: `adopt`、`context`�
 cargo test --locked -- --test-threads=1
 ```
 
-一時の置き場で動かす。モデルと製品の CLI は呼ばない。
+一時の置き場で動かす。モデルと製品の CLI は呼ばない。worktree の試験は、一時の置き場に作った git リポジトリだけを使う。

@@ -9,21 +9,35 @@
 - 画面(引数なし、`ui`、`placeholder`、`reload`)
 - 担当の実行(`worker`、`report`、`ask`)
 
-## 作る
+## 導入
 
-Rust 1.89 以上で、このフォルダで動かす。
+上から順に行う。入るのは実行ファイル1つだけで、シェルの設定・hook・Skill・launchd には何も足さない。
+
+### 1. 必要なもの
+
+- Rust 1.89 以上(`cargo --version` で確かめる)。SQLite は一緒にビルドするので、C のコンパイラが要る(macOS では Xcode の Command Line Tools)
+- macOS。ほかの OS では確かめていない
+- 製品の CLI で親を開くときだけ、tmux と、Claude Code か Codex
+- 初めてのビルドは、依存を crates.io から取る
+
+### 2. 入れる
+
+リポジトリの一番上で動かす。
 
 ```sh
-cargo build --release --locked
-./target/release/meme-flow doctor
+cargo install --path meme-flow --locked
+meme-flow doctor
 ```
 
-## 置き場と設定
+`~/.cargo/bin/meme-flow` に入る(`CARGO_HOME` を替えていれば、その `bin`)。見つからなければ、そこを `PATH` に足す。別の場所に入れるには `--root フォルダ` を付ける(`フォルダ/bin/meme-flow` に入る)。入れずに試すなら `cargo build --release --locked --manifest-path meme-flow/Cargo.toml` で、`meme-flow/target/release/meme-flow` にできる。
 
-| もの | 既定 | 替える環境変数 |
-| --- | --- | --- |
-| 記録(`flow.db`)、ロック、管理プロセスのログ | `~/.local/state/meme-flow` | `MEME_FLOW_STATE_DIR` |
-| 設定(`config.json`) | `~/.config/meme-flow` | `MEME_FLOW_CONFIG_DIR` |
+### 3. Project とモデルを設定する
+
+```sh
+meme-flow project add ~/work/demo
+```
+
+`~/.config/meme-flow/config.json` に Project が入る。同じファイルに、`default_model` と `models` を書き足す。
 
 ```json
 {
@@ -38,18 +52,98 @@ cargo build --release --locked
 }
 ```
 
-- `auth` には、認証情報そのものではなく、どこから取るかを書く。`{"env": "名前"}` か、標準出力に出すコマンド `{"command": ["program", "arg"]}`。環境変数は、管理プロセスを起動したときのものを使う
+- `auth` には、認証情報そのものではなく、どこから取るかを書く。`{"env": "名前"}` か、標準出力に出すコマンド `{"command": ["program", "arg"]}`。環境変数は、管理プロセスを起動したときのものを使うので、変えたら管理プロセスを起動し直す
 - `skills` は、毎回の入力に入れる指示のファイル。`root` からの相対パスで書ける。会話の途中で変えると、変わった部分が次の実行で会話の後ろに足される
 - `limits` は省ける。`{"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}` が既定で、`running` は同時に動かす親の数、`per_project` は Project ごとの数、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる。`exchanges` は1つの依頼のために同じ相手へ頼んだり聞いたり訂正したりする回数で、超えると本人に1回知らせるだけで、止めはしない
 - `project add` は `projects` に足すだけで、ほかの項目は変えない
+- 製品の CLI で開く親だけを使うなら、`default_model` と `models` は要らない
+
+書いたら `meme-flow doctor` の `models` と `warnings` で確かめる。認証情報が正しいかは、親に最初の依頼を送るまで分からない。
+
+置き場は次のとおり。
+
+| もの | 既定 | 替える環境変数 |
+| --- | --- | --- |
+| 記録(`flow.db`)、ロック、管理プロセスのログ | `~/.local/state/meme-flow` | `MEME_FLOW_STATE_DIR` |
+| 設定(`config.json`) | `~/.config/meme-flow` | `MEME_FLOW_CONFIG_DIR` |
+
+### 4. 動かす
+
+```sh
+meme-flow manager start
+meme-flow parent open --project demo
+meme-flow agent list
+```
+
+`manager start` は、裏で動く管理プロセスを1つ始める。端末を閉じても動き続け、Mac を再起動すると止まる(自動では始まらない)。画面はこの版にまだ無い。状態は `agent list`、`agent show`、`events` で見る。
+
+## 更新
+
+```sh
+meme-flow manager stop
+git pull
+cargo install --path meme-flow --locked
+meme-flow manager start
+```
+
+止めている間に送ったものは保存され、始めると続きから動く。記録と設定はそのまま使う。作っている途中なので、記録の形が変わった版では、エラーになって古い `flow.db` を読めないことがある。そのときは、管理プロセスを止めて `~/.local/state/meme-flow` を別の場所へ移し、新しく始める(前の依頼は引き継がれない)。
+
+## 止め方と外し方
+
+止めるだけなら、1 と 2 まで。
+
+1. `meme-flow agent list` で見て、製品の CLI で開いた親(`runner` が `claude` か `codex`)を `meme-flow agent stop ID` で閉じる。管理プロセスを止めても、製品の画面は開いたまま残る
+2. `meme-flow manager stop`
+3. 保存した変更が残っていないかを見る(下の「worktree」)
+4. 実行ファイルを消す。`--root` を付けて入れたなら、同じものを付ける
+
+   ```sh
+   cargo uninstall meme-flow
+   ```
+
+5. 記録と設定を消す。依頼・返事・設定は、ここで無くなる。環境変数で場所を替えていれば、そこを消す
+
+   ```sh
+   rm -r ~/.local/state/meme-flow ~/.config/meme-flow
+   ```
+
+6. 入れずにビルドしたものも消すなら、`cargo clean --manifest-path meme-flow/Cargo.toml`
+
+これで、meme-flow が置いたものは全部無くなる。次のものは、meme-flow のものではないので残る。
+
+- 親が Project の中に書いたファイル
+- 製品の CLI の会話の記録(`~/.claude` や `~/.codex` の下)
+- meme-workflow の hook が、製品の会話ごとに作った Note
+
+### worktree
+
+この版は worktree を作らない。担当の実行が入った版では、担当の worktree を Project の `.claude/worktrees/` に作り、使い終わると片付ける。**コミットしていない変更があった worktree は `~/.local/state/meme-flow/worktrees/` に移してあるので、記録のフォルダを消すと、その変更も無くなる。** 手順の5の前に確かめる。
+
+```sh
+ls ~/.local/state/meme-flow/worktrees
+git -C ~/work/demo worktree list
+git -C ~/work/demo for-each-ref refs/meme-flow/saved/
+```
+
+残っていれば、その worktree を使った親を再開して元の場所に戻すか、中の変更を自分で取り出してから消す。`refs/meme-flow/saved/` は、消した worktree の commit を残しておく git の参照で、`git update-ref -d 参照名` で消せる。
+
+### meme-workflow への影響
+
+止めても外しても、meme-workflow はそのまま動く。実行ファイル・記録・設定・ロック・tmux のセッションの名前が別で、meme-flow は `~/.local/state/meme-workflow`、`~/.config/meme-workflow`、hook、Skill、launchd の登録を読み書きしない。上の手順に、それらを消すものは無い。
+
+## meme-workflow と並べて使うとき
+
+- meme-flow が製品の CLI で開いた会話は、meme-workflow の一覧にも出る(一覧は、製品の会話をすべて出す)。一覧で閉じると、meme-flow の親も終わる
+- 終わった会話を meme-workflow の側で開き直している間は、`agent resume` を `conflict` で断る。同じ会話を2か所で動かさないため。確かめられるのは Claude Code だけで、Codex では自分で避ける
+- meme-workflow の hook を入れてあると、meme-flow が開いた Claude Code の会話にも、meme-workflow の親としての指示と Note の案内が届く
+- meme-workflow から開いた Claude Code の親は、シェルで `meme-workflow`・`git`・`gh` しか動かせないので、`meme-flow` は動かせない
+- meme-workflow の親や担当の中から動かしたものは、本人でも meme-flow の親でもなく `program` になる
+- 1つの worktree を、両方の担当に使わせない。互いのロックも記録も見ないので、同時に書き換えたり、片方が使い終わったと見て片付けたりする
 
 ## 使う
 
 ```sh
-meme-flow project add ~/work/demo
-meme-flow parent open --project demo
 meme-flow agent send --to AGENT_ID --request-id KEY --text "依頼の本文"
-meme-flow manager start
 meme-flow events wait --agent AGENT_ID --after SEQ --timeout 60
 meme-flow agent show AGENT_ID
 ```

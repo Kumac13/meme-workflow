@@ -282,6 +282,11 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
     if moved || !start.cwd.is_dir() {
         return Err(Error::unavailable("Project root changed or missing. Check settings or use --new"));
     }
+    // 終わった会話の続きは、meme-workflow の一覧や手でも開ける。2か所で同じ会話を動かさない
+    let claude = start.conversation.as_ref().filter(|_| start.provider == Provider::Claude);
+    if let Some(pid) = claude.zip(observer.processes.as_ref()).and_then(|(c, all)| observer.homes.claude_open(all, c)) {
+        return Err(Error::conflict(format!("This conversation is open outside meme-flow (process {pid}). Close it there first, or use --new")));
+    }
     let id = start.agent.clone();
     let argv = launch(&start)?;
     let reserve = Reserve { project: ask.project, start: &start, before: known.as_ref().map(|(e, _)| e), last: matches!(ask.which, Which::Last) };

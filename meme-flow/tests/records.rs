@@ -1068,7 +1068,8 @@ fn handoff_makes_one_successor() {
     assert_eq!(code(w.store.handoff_on("native", &Principal::Program, Some(&id), &next, "h2", "x", "頼む")), "forbidden");
 }
 
-/// 版1の記録は、開くと版2になる。API で動いていた親は止まり、結果の分からない操作はそう残る。作ってあった worktree は忘れない。
+/// 版1の記録は、開くといまの版になる。API で動いていた親は止まり、結果の分からない操作はそう残る。作ってあった worktree は忘れない。
+/// 前の版が途中までしか見せていないものは、まだ見せていないことに戻し、全文を見せたものは変えない。
 #[test]
 fn an_older_database_is_upgraded() {
     let mut w = World::new();
@@ -1087,9 +1088,15 @@ fn an_older_database_is_upgraded() {
              call INTEGER NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE, main TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL,
              state TEXT NOT NULL CHECK(state IN ('making','ready','saving','saved')),
              tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', UNIQUE(request_id,main));
+         CREATE TABLE external_push(agent_id TEXT PRIMARY KEY);
+         CREATE TABLE external_unproven(event_id TEXT NOT NULL, agent_id TEXT NOT NULL, whole INTEGER NOT NULL);
          PRAGMA user_version=1;",
     )
     .unwrap();
+    let shown: String = db.query_row("SELECT event_id FROM deliveries WHERE agent_id=? AND presented_run IS NOT NULL", [&a], |r| r.get(0)).unwrap();
+    let partly = w.say(&a, "途中まで");
+    db.execute("UPDATE deliveries SET presented_run=?,presented_at=1 WHERE event_id=?", [&run.run, &partly.event.id]).unwrap();
+    db.execute("INSERT INTO external_unproven VALUES(?,?,0)", [&partly.event.id, &a]).unwrap();
     db.execute("INSERT INTO worktrees(id,agent_id,request_id,call,path,main,branch,head,state) VALUES('t',?,?,1,'/tree','/main','refs/heads/b','h','ready')", [&a, &request]).unwrap();
     drop(db);
     assert!(Store::open_to_read(&w.paths).is_err(), "読むだけでは直さない");
@@ -1110,6 +1117,9 @@ fn an_older_database_is_upgraded() {
     let db = rusqlite::Connection::open(w.paths.db()).unwrap();
     let kept: (String, String, String) = db.query_row("SELECT path,request_id,state FROM worktrees WHERE id='t'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!(kept, ("/tree".into(), request, "ready".into()));
+    let presented = |event: &str| db.query_row("SELECT presented_run IS NOT NULL FROM deliveries WHERE event_id=?", [event], |r| r.get::<_, bool>(0)).unwrap();
+    assert_eq!((presented(&shown), presented(&partly.event.id)), (true, false));
+    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('external_push','external_unproven')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let broken: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
     assert_eq!(broken, 0);
 }

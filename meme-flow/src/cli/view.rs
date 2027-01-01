@@ -42,7 +42,7 @@ impl Look {
     }
 
     /// 進むために要ること。manager は管理プロセスの起動、resume は agent resume、run は順番(待てば進む)、reply は返事、
-    /// next_input は製品の画面での次の入力、observe は製品の状態の確認。
+    /// next_input は製品の中の親が events を読むこと、observe は製品の状態の確認。
     pub fn waiting_for(&self, agent: &Agent) -> Vec<&'static str> {
         let state = self.state(agent);
         if agent.transferred_to.is_some() {
@@ -82,8 +82,7 @@ impl Look {
                 "resume" if agent.role == Role::Parent && super::product(agent).is_none() => Some(super::retired().message),
                 "resume" if self.session(agent).is_some() => Some(format!("the {} session is not open. Resume it with: meme-flow agent resume {id}", agent.runner)),
                 "resume" => Some(format!("the agent is {state}. Resume it with: meme-flow agent resume {id}")),
-                "next_input" if agent.runner == "claude" => Some("claude is given it at the next step of its work. While it waits for input, the running manager wakes it".to_string()),
-                "next_input" => Some(format!("{} reads it at its next input, or at the next step of its work. Nothing is typed into its screen", agent.runner)),
+                "next_input" => Some(format!("it is not given to {} automatically. It is read when that parent runs: meme-flow events --agent {id}", agent.runner)),
                 "observe" => Some(format!("whether the {} session is open cannot be observed now", agent.runner)),
                 _ => None,
             })

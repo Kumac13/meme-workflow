@@ -44,7 +44,7 @@ pub const USAGE: &str = "Usage:
                               used by delegated work to answer its parent
   meme-flow skills list | get NAME [--full | --reference GUIDE]
   meme-flow skills install --agent claude|codex|both [--dry-run] [--remove]
-                              the hooks that give new events to parents, and the skills
+                              put the skill entries into the product, or take them out
   meme-flow doctor
   meme-flow reload            restart the manager screen in place
 
@@ -339,7 +339,7 @@ pub enum Skills {
         #[arg(long)]
         current_project: bool,
     },
-    /// Put the hooks and the skill entries into Claude Code or Codex
+    /// Put the skill entries into Claude Code or Codex
     Install {
         #[arg(long, value_parser = ["claude", "codex", "both"])]
         agent: String,

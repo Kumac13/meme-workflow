@@ -31,12 +31,12 @@ CREATE INDEX IF NOT EXISTS dispatches_request ON dispatches(request);
 CREATE UNIQUE INDEX IF NOT EXISTS dispatches_active ON dispatches(worker_id)
     WHERE state IN ('starting','running','stopping','unknown');
 
--- 試行に関連する Task。edit では、始める前に Task を読み直した照合も、予約と同時に残す
+-- 試行に関連する Task。edit では、始める前に Task を確かめた照合も、予約と同時に残す
 CREATE TABLE IF NOT EXISTS dispatch_tasks(
     dispatch_id TEXT NOT NULL REFERENCES dispatches, task INTEGER NOT NULL,
     issuer TEXT,                                     -- 照合を出した送り手。接続元から取る。照合が無ければ NULL
-    state_before TEXT, read_at INTEGER, version TEXT,-- 読み直す前の状態、読んだ時刻(ミリ秒)、そのときの Task の版
-    used_at INTEGER,                                 -- この予約に使った時刻。これより前に読んだ照合は、もう使えない
+    state_before TEXT, read_at INTEGER, version TEXT,-- 始める前の状態、読んだ時刻(ミリ秒)、そのときの Task の版
+    used_at INTEGER,                                 -- 照合を初めて使った時刻。続きで使い回しても変えない。これより前に読んだものを、別の送り手は使えない
     PRIMARY KEY(dispatch_id,task));
 CREATE INDEX IF NOT EXISTS task_checks ON dispatch_tasks(task,used_at);
 

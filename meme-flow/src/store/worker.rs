@@ -215,7 +215,7 @@ pub struct Reservation<'a> {
     /// 担当に届いているものだけで続けるとき、その依頼。新しい依頼は作らない
     pub pending: Option<&'a str>,
     pub tasks: &'a [i64],
-    /// Task を読み直した結果と、それを出した送り手(接続元が分からなければ None)
+    /// Task を確かめた結果と、それを出した送り手(接続元が分からなければ None)
     pub readings: &'a [Reading],
     pub issuer: Option<&'a str>,
     /// 1つの親が同時に動かせる数
@@ -305,8 +305,7 @@ impl Store {
             check_grant(&tx, r, parent)?;
         }
         let origin = r.for_id.map(|id| origin(&tx, id, parent)).transpose()?;
-        let asked = received(&tx, parent, origin.as_ref().map(|(event, _)| event.as_str()), r.worker)?;
-        let checks = check_tasks(&tx, r, asked, now)?;
+        let checks = check_tasks(&tx, r, now)?;
         let taken = |sql: &str, value: &str| -> Result<i64> {
             let sql = format!("SELECT count(*) FROM dispatches d JOIN workers w ON w.id=d.worker_id LEFT JOIN agents a ON a.id=w.id WHERE d.state IN {ACTIVE} AND {sql}");
             Ok(tx.query_row(&sql, [value], |r| r.get(0))?)
@@ -379,12 +378,11 @@ impl Store {
             named_params! {":id": id, ":worker": worker, ":sender": r.sender, ":key": r.request_id, ":digest": r.digest, ":prompt": r.prompt,
                 ":title": r.title, ":checkout": r.checkout, ":for_event": for_event, ":request": request, ":event": asked},
         )?;
-        for (task, reading) in &checks {
-            let (issuer, used) = (r.issuer.filter(|_| reading.is_some()), reading.as_ref().map(|_| now));
-            let (reading, read_at) = reading.as_ref().map(|(reading, at)| (*reading, *at)).unzip();
+        for (task, check) in &checks {
+            let c = check.as_ref();
             tx.execute(
                 "INSERT INTO dispatch_tasks(dispatch_id,task,issuer,state_before,read_at,version,used_at) VALUES(?,?,?,?,?,?,?)",
-                params![id, task, issuer, reading.map(|r| &r.before), read_at, reading.and_then(|r| r.version.as_ref()), used],
+                params![id, task, c.map(|c| &c.issuer), c.map(|c| &c.before), c.map(|c| c.read_at), c.and_then(|c| c.version.as_ref()), c.map(|c| c.used_at)],
             )?;
             if let Some(event) = &asked {
                 tx.execute("INSERT INTO event_tasks VALUES(?,?)", params![event, task])?;
@@ -765,22 +763,20 @@ fn check_grant(db: &Connection, r: &Reservation, parent: &str) -> Result<()> {
     Err(Error::forbidden("This parent cannot write without the user's approval, so it can only use workers with mode read-only. Ask the user to give this work to the worker"))
 }
 
-/// 担当を動かすことになった依頼を、親が受けた時刻。入力に入れた時刻か、まだなら届いた時刻。担当の質問への答えなら、質問のほうが後になる。
-fn received(db: &Connection, parent: Option<&str>, event: Option<&str>, worker: Option<&str>) -> Result<Option<i64>> {
-    let question = worker.map(|id| open_question(db, id)).transpose()?.flatten().map(|q| q.event);
-    // 交代した親には、引き継いだときに配送が入る。自分が送ったイベントには、配送が無い
-    let sql = "SELECT max(coalesce((SELECT coalesce(d.presented_at,d.stored_at) FROM deliveries d WHERE d.event_id=e.id AND d.agent_id=? AND d.moved_at IS NULL),e.created_at))
-        FROM events e WHERE e.id IN (?,?)";
-    Ok(db.query_row(sql, params![parent, event, question], |r| r.get(0))?)
+/// 始める前に Task を確かめた記録。
+struct Check {
+    issuer: String,
+    before: String,
+    /// 読んだ時刻と、初めて使った時刻(ミリ秒)
+    read_at: i64,
+    used_at: i64,
+    version: Option<String>,
 }
 
-/// 読み直した結果と、読んだ時刻(ミリ秒)。
-type Check<'a> = (&'a Reading, i64);
-
-/// 関連する Task と、その照合。続きの試行は、前の試行の Task を引き継ぐ。edit では、すべての Task に新しい照合が要る。
-/// 使えるのは、この担当を動かすことになった依頼を受けた(asked)後に読んだものだけで、1回限り。
-/// いまの Task の状態は見ない。親が読み直したという記録だけを確かめる。
-fn check_tasks<'a>(db: &Connection, r: &Reservation<'a>, asked: Option<i64>, now: i64) -> Result<Vec<(i64, Option<Check<'a>>)>> {
+/// 関連する Task と、その照合。続きの試行は、前の試行の Task を引き継ぐ。edit では、すべての Task に照合が要る。
+/// 照合は、同じ親・同じ Task の間は何度でも使える。一度使ったものは、続きでは渡さなくてよい。別の親が使ったものと、それより前に読んだものは使えない。
+/// いまの Task の状態は見ない。親が確かめたという記録だけを見る。
+fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, Option<Check>)>> {
     let mut tasks: Vec<i64> = r.tasks.to_vec();
     if let Some(worker) = r.worker {
         let sql = "SELECT task FROM dispatch_tasks WHERE dispatch_id=(SELECT id FROM dispatches WHERE worker_id=? ORDER BY rowid DESC LIMIT 1)";
@@ -791,36 +787,57 @@ fn check_tasks<'a>(db: &Connection, r: &Reservation<'a>, asked: Option<i64>, now
     if r.mode != "edit" {
         return Ok(tasks.into_iter().map(|task| (task, None)).collect());
     }
+    // 担当に届いたもので続けるときと、本人が頼むときは、担当を所有する親の照合を使う
+    let owner = r.owner.map(|owner| match owner {
+        Owner::Agent(id) => Principal::Agent { id: id.clone() }.key(),
+        Owner::Session(id) => format!("{}:{id}", Principal::Program.key()),
+    });
     let mut checks = vec![];
     for task in tasks {
         let reading = r.readings.iter().find(|reading| reading.task == task);
-        let missing = || Error::new("invalid", format!("Read Task {task} to verify next, then pass --task-next {task} --task-report JSON"));
-        let reading = reading.ok_or_else(missing)?;
-        if r.issuer.is_none() {
+        let read_at = reading.map(|reading| read_time(db, &reading.read_at, now)).transpose()?;
+        let used = db
+            .query_row(
+                "SELECT issuer,state_before,read_at,used_at,version FROM dispatch_tasks
+                 WHERE task=?1 AND issuer IN (?2,?3) AND read_at=coalesce(?4,read_at) ORDER BY rowid DESC LIMIT 1",
+                params![task, r.issuer, owner, read_at],
+                |r| Ok(Check { issuer: r.get(0)?, before: r.get(1)?, read_at: r.get(2)?, used_at: r.get(3)?, version: r.get(4)? }),
+            )
+            .optional()?;
+        if let Some(used) = used {
+            checks.push((task, Some(used)));
+            continue;
+        }
+        let (Some(reading), Some(read_at)) = (reading, read_at) else {
+            return Err(Error::new("invalid", format!("Read Task {task} once in this session, then pass --task-next {task} --task-report JSON")));
+        };
+        let Some(issuer) = r.issuer else {
             return Err(Error::forbidden("Cannot tell who read the Task. Run this from a parent that can be identified"));
+        };
+        // 自分が始まるか、受け持ちを引き継ぐ前に読んだものは、自分の照合ではない
+        let since: Option<i64> = db.query_row(
+            "SELECT max(max(a.created_at,coalesce((SELECT max(o.state_since) FROM agents o WHERE o.transferred_to=a.id),0))) FROM agents a WHERE a.id=?",
+            [agent_id(r.by)],
+            |r| r.get(0),
+        )?;
+        let others: Option<i64> = db.query_row("SELECT max(used_at) FROM dispatch_tasks WHERE task=? AND issuer<>?", params![task, issuer], |r| r.get(0))?;
+        if since.max(others).is_some_and(|last| read_at <= last) {
+            return Err(Error::conflict(format!("This reading of Task {task} is not from this session. Read it in this session and record it")));
         }
-        // ユリウス日をミリ秒に直す
-        let sql = "SELECT CAST(round((julianday(?)-2440587.5)*86400000) AS INTEGER)";
-        let read_at: Option<i64> = db.query_row(sql, [&reading.read_at], |r| r.get(0))?;
-        let read_at = read_at.ok_or_else(|| Error::new("invalid", "read_at of --task-report is not a date and time"))?;
-        if read_at > now {
-            return Err(Error::new("invalid", "read_at of --task-report is in the future. Write it in UTC, or with its offset"));
-        }
-        // 会話の外の親と本人には、依頼を受けた記録が無い
-        if asked.is_none() && agent_id(r.by).is_some() {
-            return Err(Error::new("invalid", "Name the request this work is for with --for. A Task reading counts only after that request arrived"));
-        }
-        if asked.is_some_and(|asked| read_at < asked) {
-            return Err(Error::conflict(format!("Task {task} was read before the request this work is for arrived. Read it again and record next")));
-        }
-        // 前の edit に使った照合と、それより前に読んだものは、誰のものでも使えない
-        let last: Option<i64> = db.query_row("SELECT max(used_at) FROM dispatch_tasks WHERE task=?", [task], |r| r.get(0))?;
-        if last.is_some_and(|last| read_at <= last) {
-            return Err(Error::conflict(format!("Read Task {task} again and record next before each edit")));
-        }
-        checks.push((task, Some((reading, read_at))));
+        checks.push((task, Some(Check { issuer: issuer.into(), before: reading.before.clone(), read_at, used_at: now, version: reading.version.clone() })));
     }
     Ok(checks)
+}
+
+/// 読んだ時刻(ミリ秒)。
+fn read_time(db: &Connection, text: &str, now: i64) -> Result<i64> {
+    // ユリウス日をミリ秒に直す
+    let read_at: Option<i64> = db.query_row("SELECT CAST(round((julianday(?)-2440587.5)*86400000) AS INTEGER)", [text], |r| r.get(0))?;
+    let read_at = read_at.ok_or_else(|| Error::new("invalid", "read_at of --task-report is not a date and time"))?;
+    if read_at > now {
+        return Err(Error::new("invalid", "read_at of --task-report is in the future. Write it in UTC, or with its offset"));
+    }
+    Ok(read_at)
 }
 
 /// 担当のエージェントとしての行。meme-flow の親が所有する担当にだけある。
@@ -974,10 +991,7 @@ fn tell(db: &Connection, d: &Dispatch, kind: EventKind, reply_to: Option<&str>, 
 
 /// 担当の質問を、親の側の依頼として届ける。親がその依頼に答えると、担当の続きの入力になる。前の質問は、新しいものに替える。
 fn ask(db: &Connection, d: &Dispatch, body: &str, caps: Caps, now: i64) -> Result<Option<String>> {
-    let mut text = format!("{}\n\n{body}", heading(d, "asks"));
-    if d.worker.mode == "edit" && !d.tasks.is_empty() {
-        text += "\n\n[meme-flow] This worker edits files for a Task. Read the Task again, then answer with worker_send (worker send in the CLI) and task_next.";
-    }
+    let text = format!("{}\n\n{body}", heading(d, "asks"));
     let (Some(Owner::Agent(parent)), Some(mine)) = (&d.worker.owner, &d.request) else { return Ok(None) };
     let Ok(mine) = work(db, mine) else { return tell(db, d, EventKind::Question, None, &text, true, now) };
     let from = Principal::Agent { id: d.worker.id.clone() };

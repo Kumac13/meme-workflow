@@ -13,6 +13,14 @@
 
 Codex では、`meme-flow` のコマンドごとに、画面で人の承認が要る。サンドボックスの中では動かさず、外で動かす承認を求める。中では、記録を開けないか、自分が親だと確かめられずに失敗する。
 
+## Master
+
+`meme-flow agent show 自分のID --json` の `role` が `master` のときの進め方。
+
+- 親どうしの調整だけをする。Project の仕事はせず、担当も動かさない。
+- `meme-flow events --agent 自分のID --json` で、届いた循環待ちを読む。どの依頼が先に答えるか譲るかを決め、受け持つ親に `meme-flow agent send` で伝える。読み終えたら `meme-flow events ack` で記録する。
+- 本人の判断が要るもの(要件の変更、承認、依頼の取消)は、自分で決めずにユーザに聞く。
+
 ## 送る
 
 ```sh
@@ -50,19 +58,19 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 
 - `manager`: 管理プロセスが止まっている。`meme-flow manager start` で始まる
 - `resume`: 止めてあるか、失敗しているか、製品が終わっている。理由を `agent show` で確かめ、`meme-flow agent resume AGENT_ID` をユーザに頼む。製品の中の親からはできない
-- `next_input`: 製品の画面で、次に入力があったときに読まれる。meme-flow は画面に何も打ち込まない
+- `next_input`: 保存してあるだけで、相手の会話には自動で入らない。相手が自分の `events` を読んだときに読まれる。meme-flow は画面に何も打ち込まない
 - `observe`: 製品が開いているかを確かめられない。終わったとは限らない。`meme-flow doctor --json` と tmux を確かめる
 - `run`: 順番か、次の区切りを待っている。することは無い
 - `reply`: 本人の返事を待っている質問がある。`questions` にイベントの ID がある
 - `approval`: 本人の承認を待っている操作がある。対象と版は `approvals` にある。答えられるのは本人だけなので、代わりに承認しない
-- `agent`: ほかのエージェントに頼んだか聞いたものを待っている。相手は `waiting_on`、待ちの種類は `wait` にある。`wait` が `next_input` なら、相手は処理しておらず、その画面に誰かが入力するまで進まない。急ぐならユーザに伝える
+- `agent`: ほかのエージェントに頼んだか聞いたものを待っている。相手は `waiting_on`、待ちの種類は `wait` にある。`wait` が `next_input` なら、相手は処理しておらず、その画面に誰かが入力して `events` を読ませるまで進まない。急ぐならユーザに伝える
 
 ```sh
 meme-flow events --agent AGENT_ID --after SEQ --json
 meme-flow events wait --agent AGENT_ID --after SEQ --timeout 60 --json
 ```
 
-`events wait` は見ているだけで、待っていなくても配送は進む。`timed_out` は失敗ではない。
+`events wait` は見ているだけで、記録は変えない。`timed_out` は失敗ではない。
 
 ## 担当を動かす
 
@@ -75,7 +83,7 @@ meme-flow worker stop DISPATCH_ID --json
 ```
 
 - `--mode` は `read-only`、`inspect`(コマンドも動かす)、`edit`(ファイルを変える)、`task`(meme-gtd の Task を読み書きする)。`edit` は git の本体の checkout では断るので、worktree を `--cwd` に渡す
-- Task のある `edit` には、`next` にした Task の番号を `--task-next`、読み直した結果を `--task-report` で渡す。結果は1回だけ使え、続きを頼むときは読み直す
+- Task のある `edit` には、Task の番号を `--task-next`、着手のときに確かめた結果の JSON を `--task-report` で渡す。同じ親・同じ Task の間は同じ JSON を使い、`worker send` では省ける。別の親が使ったもの、親が始まるか受け持ちを引き継ぐ前に読んだもの、終わった Task のものは断られる。JSON の形と、next にする手順は `--reference task`
 - `worker wait` の `timed_out` は失敗ではなく、担当は動き続けている。同じ仕事を別の KEY で始めない
 - `unknown` は、動いているか確かめられない状態。確かめられるまで、同じ場所で編集する担当は始まらない
 - `worker send` は、担当が終わってから頼む。動いている間は `busy` になる

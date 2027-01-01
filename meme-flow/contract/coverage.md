@@ -27,7 +27,7 @@
 | `session list` | 違う | 項目がエージェントの記録の形になる。製品のペインと会話の ID は `session` の中に出る |
 | `session show` | 違う | `session list` と同じ。依頼・質問・承認・実行の履歴も出る |
 | `session handoff` | 違う | 指示は依頼のイベントとして残る。`--provider` を足した。省くと、現行と同じく、製品の中からは同じ製品、端末からは Claude Code。起動に失敗しても依頼を残し、同じ `--request-id` でやり直せる |
-| `worker start` | 違う | 話題の代わりに `--cwd` から Project を決める。`--for` と `--task` を足した。`--task-report` は、読み直した結果の JSON を受け取る |
+| `worker start` | 違う | 話題の代わりに `--cwd` から Project を決める。`--for` と `--task` を足した。`--task-report` は、Task を確かめた結果の JSON を受け取る |
 | `worker list` | 違う | 話題ではなく、Project か親で絞る(`--project`、`--parent-session`) |
 | `worker result` | 違う | 項目の違い(`context_id` が無い、など)だけ |
 | `worker wait` | 違う | `--include-events` を足した |
@@ -39,8 +39,8 @@
 | `events ack` | 違う | `--through` で読んだ位置を進めるのは同じ。`--context` の代わりに `--agent` を指定する。製品の中の親が自分の分を ack すると、届いた依頼を受け取ったことにもなる |
 | `skills list` | 同じ | 参照文書の名前も同じ |
 | `skills get` | 違う | 引数と出し方は同じ。中身は、話題と Note ではなく、依頼とイベントで書いた meme-flow の手順 |
-| `skills install` | 違う | skill の入口に加えて、新着を親に渡す hook を、Claude Code の `settings.json` と Codex の `hooks.json` に入れる。`--remove` で外す。Codex の指示のファイルと承認の規則は書かないので、`--codex-parent` は無い |
-| `doctor` | 違う | 製品と tmux は場所だけを見る。管理プロセス、呼び出し元、結果の分からない操作、hook が入っているか(`hooks`)、開いている親に届けられるか(`delivery`)を足した。skill の入口は見ない |
+| `skills install` | 違う | skill の入口だけを入れるのは同じ。Codex の指示のファイルと承認の規則は書かないので、`--codex-parent` は無い |
+| `doctor` | 違う | 製品と tmux は場所だけを見る。管理プロセス、呼び出し元、結果の分からない操作を足した。skill の入口は見ない |
 | `adopt` | 持たない | 画面の外の tmux のセッション名を変える |
 | `adopt --dry` | 持たない | `adopt` で変わる名前を、変えずに出す |
 | `path` | 持たない | Note の場所を出す |

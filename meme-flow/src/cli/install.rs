@@ -1,4 +1,4 @@
-//! 製品に、hook と skill の入口を入れる、外す。meme-workflow のものと、人が書いたものには触れない。
+//! 製品に、skill の入口を入れる、外す。meme-workflow のものと、人が書いたものには触れない。
 //! 先に全部を確かめ、1つでも入れられなければ、何も書かない。
 
 use std::fs;
@@ -10,14 +10,12 @@ use serde_json::{Value, json};
 use super::skills::SKILLS;
 use crate::config::expand;
 use crate::external::Provider;
-use crate::external::hook::{MARK, events, group};
 use crate::external::product::Homes;
 use crate::store::write_whole;
 use crate::types::{Error, Result, digest};
 
 /// 入れたときの中身のハッシュ。手で直されたものを見分けて残す。
 const STAMP: &str = ".meme-flow.sha256";
-const TRUST: &str = "Codex runs new or changed hooks only after you trust them: open Codex and use /hooks";
 
 /// 1つのファイルにすること。
 struct Change {
@@ -39,10 +37,6 @@ pub fn install(agents: &[Provider], remove: bool, dry_run: bool) -> Result<Value
                 Err(e) if e.code == "conflict" => conflicts.push(e.message),
                 Err(e) => return Err(e),
             }
-        }
-        match hooks(*agent, &homes, remove) {
-            Ok(change) => changes.push(change),
-            Err(e) => conflicts.push(e.message),
         }
     }
     if !conflicts.is_empty() {
@@ -116,117 +110,4 @@ fn skill(agent: Provider, homes: &Homes, name: &str, text: &str, remove: bool) -
     let item = json!({"agent": agent, "skill": name, "path": folder, "action": action(before.is_some(), after.is_some(), before == after)});
     let mark = (!remove).then(|| digest(text.as_bytes()).into_bytes());
     Ok([Change { item, path, before, after }, Change { item: Value::Null, path: stamp, before: stamped, after: mark }])
-}
-
-/// hook を書くファイル。
-fn place(agent: Provider, homes: &Homes) -> PathBuf {
-    match agent {
-        Provider::Claude => homes.claude.join("settings.json"),
-        Provider::Codex => homes.codex.join("hooks.json"),
-    }
-}
-
-fn ours(handler: &Value) -> bool {
-    handler["command"].as_str().is_some_and(|c| c.starts_with(MARK))
-}
-
-/// 設定のファイルを読む。JSON として読めないか、hook の形が違えば、直さずにエラーにする。
-fn settings(path: &Path) -> Result<(Option<Vec<u8>>, Value)> {
-    let raw = read(path)?;
-    let broken = |why: &str| Error::conflict(format!("{} {why}. Fix it first", path.display()));
-    let value: Value = match &raw {
-        Some(raw) => serde_json::from_slice(raw).map_err(|e| broken(&format!("is not valid JSON ({e})")))?,
-        None => json!({}),
-    };
-    let listed = |v: &Value| v.as_array().is_some_and(|groups| groups.iter().all(|g| g["hooks"].is_array()));
-    let fine = value.is_object() && value.get("hooks").is_none_or(|h| h.as_object().is_some_and(|all| all.values().all(listed)));
-    if fine { Ok((raw, value)) } else { Err(broken("has hooks in an unknown form")) }
-}
-
-fn hooks(agent: Provider, homes: &Homes, remove: bool) -> Result<Change> {
-    let path = place(agent, homes);
-    // 設定をほかの場所に置いてリンクにしていれば、リンクを残して、その先に書く
-    let path = if path.is_symlink() { path.canonicalize().map_err(|e| Error::conflict(format!("Could not follow {} ({e})", path.display())))? } else { path };
-    let (before, mut value) = settings(&path)?;
-    let whole = value.clone();
-    edit(&mut value, &events(agent), (!remove).then(|| group(agent)).as_ref());
-    let same = value == whole;
-    let after = if same { before.clone() } else { Some(format!("{value:#}\n").into_bytes()) };
-    let mut item = json!({"agent": agent, "skill": "hooks", "path": path, "action": if same { "unchanged" } else if remove { "remove" } else { action(before.is_some(), true, false) }});
-    if agent == Provider::Codex && !remove {
-        item["next"] = TRUST.into();
-    }
-    Ok(Change { item, path, before, after })
-}
-
-/// 自分の hook を、group の1つずつにする。None なら外す。ほかの hook と、その順は変えない。
-fn edit(value: &mut Value, events: &[&str], group: Option<&Value>) {
-    let mut left = group.map(|_| events.to_vec()).unwrap_or_default();
-    if let Some(all) = value.get_mut("hooks").and_then(Value::as_object_mut) {
-        for (event, groups) in all.iter_mut() {
-            let Some(groups) = groups.as_array_mut() else { continue };
-            let had = groups.len();
-            groups.retain_mut(|found| {
-                let Some(handlers) = found["hooks"].as_array_mut().filter(|h| h.iter().any(ours)) else { return true };
-                handlers.retain_mut(|handler| {
-                    let wanted = left.iter().position(|e| e == event);
-                    match (ours(handler), wanted, group) {
-                        (false, ..) => true,
-                        (true, Some(at), Some(group)) => {
-                            left.remove(at);
-                            // 変わっていなければ書き直さない。Codex では、変わると信頼し直しになる
-                            *handler = group["hooks"][0].clone();
-                            true
-                        }
-                        _ => false,
-                    }
-                });
-                !handlers.is_empty()
-            });
-            if groups.is_empty() && had > 0 {
-                *groups = vec![Value::Null];
-            }
-        }
-        all.retain(|_, groups| groups != &json!([null]));
-        if all.is_empty() && group.is_none() {
-            value.as_object_mut().map(|v| v.shift_remove("hooks"));
-        }
-    }
-    for event in left {
-        match value["hooks"][event].as_array_mut() {
-            Some(groups) => groups.push(json!(group)),
-            None => value["hooks"][event] = json!([group]),
-        }
-    }
-}
-
-/// doctor に出す。hook が入っているか。Claude Code には、入れていなくても、親を開くときに引数で渡す(at_launch)。
-pub fn status() -> Value {
-    let homes = Homes::from_env();
-    let one = |agent| {
-        let path = place(agent, &homes);
-        let state = match settings(&path) {
-            Err(e) => return json!({"path": path, "state": "broken", "next": e.message}),
-            Ok((_, value)) => {
-                let wanted = &group(agent)["hooks"][0];
-                let found = |event: &&str| value["hooks"][*event].as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten().find(|h| ours(h)).cloned();
-                let all: Vec<Value> = events(agent).iter().filter_map(found).collect();
-                match all.len() {
-                    // 引数で渡した hook も止まる
-                    _ if agent == Provider::Claude && value["disableAllHooks"] == true => "disabled",
-                    0 if agent == Provider::Claude => "at_launch",
-                    0 => "missing",
-                    4 if all.iter().all(|h| h == wanted) => "installed",
-                    _ => "outdated",
-                }
-            }
-        };
-        let next = match (state, agent) {
-            ("missing" | "outdated", _) => format!("meme-flow skills install --agent {}", agent.as_str()),
-            ("installed", Provider::Codex) => TRUST.into(),
-            _ => String::new(),
-        };
-        json!({"path": path, "state": state, "next": next})
-    };
-    json!({"claude": one(Provider::Claude), "codex": one(Provider::Codex)})
 }

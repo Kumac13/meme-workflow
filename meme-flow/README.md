@@ -6,8 +6,7 @@
 
 まだ作っている途中で、次のことはできない。
 
-- 新しい依頼や担当の結果が届いても、製品の画面で動く親は自分からは動かない。次に入力があったときに読む
-- 手順を製品に入れる `skills install`
+- 新しい依頼や担当の結果が届いても、製品の画面で動く親には自動で渡らない。その親が `events` を読んだときに読まれる
 
 ## 導入
 
@@ -39,7 +38,7 @@ meme-flow project add ~/work/demo
 
 `~/.config/meme-flow/config.json` に入る。モデルは、製品の中のものを製品の認証で使うので、ここでは設定しない。
 
-- `limits` は省ける。`{"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}` が既定で、`running` は同時に動かす親の数、`per_project` は Project ごとの数、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる。`exchanges` は1つの依頼のために同じ相手へ頼んだり聞いたり訂正したりする回数で、超えると本人に1回知らせるだけで、止めはしない
+- `limits` は省ける。`{"depth": 8, "exchanges": 10}` が既定で、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる。`exchanges` は1つの依頼のために同じ相手へ頼んだり聞いたり訂正したりする回数で、超えると本人に1回知らせるだけで、止めはしない
 - `project add` は `projects` に足すだけで、ほかの項目は変えない
 
 手で書いたら `meme-flow doctor` の `warnings` で確かめる。
@@ -69,7 +68,7 @@ cargo install --path meme-flow --locked
 meme-flow manager start
 ```
 
-止めている間に送ったものは保存され、始めると続きから動く。記録と設定はそのまま使う。前の形(版1)の記録は、開いたときに版2へ直る。前の版の管理プロセスが動いている間は直さず、止め方を出す。直した後は、前の版の meme-flow では開けない。モデルの API で動いていた親は止まり、記録だけが残る。作っている途中なので、記録の形が変わった版では、エラーになって古い `flow.db` を読めないことがある。そのときは、管理プロセスを止めて `~/.local/state/meme-flow` を別の場所へ移し、新しく始める(前の依頼は引き継がれない)。
+止めている間に送ったものは保存され、始めると続きから動く。記録と設定はそのまま使う。前の形の記録は、開いたときにいまの版へ直る。前の版の管理プロセスが動いている間は直さず、止め方を出す。直した後は、前の版の meme-flow では開けない。前の版で開いた Claude Code の親は、起動の引数で hook を持ったままなので、更新の前に閉じ、後で `agent resume` する。前の版の `skills install` が製品の設定(`~/.claude/settings.json`、`~/.codex/hooks.json`)に入れた hook は、いまの版では何もしないが、`--remove` でも消えない。`[ -z "$MEME_FLOW_AGENT" ]` で始まるコマンドの項目を手で消す。モデルの API で動いていた親は止まり、記録だけが残る。作っている途中なので、記録の形が変わった版では、エラーになって古い `flow.db` を読めないことがある。そのときは、管理プロセスを止めて `~/.local/state/meme-flow` を別の場所へ移し、新しく始める(前の依頼は引き継がれない)。
 
 ## 止め方と外し方
 
@@ -151,40 +150,24 @@ Claude Code(`--provider` を省いたとき)か Codex を、tmux のセッショ
 - `agent stop ID` で画面を閉じる。会話は製品の記録に残り、`agent resume ID` で続けられる
 - 別の tmux サーバー(`tmux -L` の名前)で動かすときは `MEME_FLOW_TMUX_SOCKET`
 
-### 製品の親に新着を渡す
+### 製品の親に届いたもの
 
-Claude Code には、親を開くときと続けるときに、hook を起動の引数(`--settings`)で渡す。利用者の設定は変えず、そこにある hook も動く。Codex には引数で渡せないので、先に入れる。
+送ったものは、宛先と一緒に保存する。**製品の会話には自動で渡さない**。製品の hook は使わず、画面の入力欄にも何も打ち込まない。中の親が自分の `events` を読んだときに `presented`、`events ack` するか答えたときに `received` になる。それまでは未提示・未受領のまま残る。
 
-```sh
-meme-flow skills install --agent codex --dry-run
-meme-flow skills install --agent codex
-meme-flow doctor
-```
+そのため、次のことはまだ起きない。
 
-`skills install` は、hook を Codex の `hooks.json`(`--agent claude` では Claude Code の `settings.json`)に、skill の入口を製品の skill の置き場に入れる。Claude Code では、引数で渡すものと同じ hook なので、両方あっても1回だけ動く。ほかの設定と hook は変えない。`--remove` で外す。設定が JSON として読めなければ、直さずに `conflict` にする。hook は meme-flow が開いた親の中だけで働き、ほかの会話では何も起動しない。Codex は、入れた後に本人が `/hooks` で信頼するまで hook を動かさない。入れる前から開いていた親は、開き直す。
+- 作業中の親に、途中で届ける
+- 待機中の親を動かす
+- 親が終わる直前に届いたものを渡して、続けさせる
+- 親がまだ読んでいない訂正があることを、親に知らせる。読まずにその依頼に答えると `conflict` で断るが、答えずに会話だけで終えたことは止められない
 
-| 親の状態 | Claude Code | Codex |
-| --- | --- | --- |
-| 動作中 | 次のツールの後に渡す | 同じ |
-| 終わる直前 | 新着があれば、渡して続けさせる。続けて4回まで | 同じ |
-| 待機中 | 管理プロセスが、新着があることと ID だけを会話の受け口(socket)に送る。本文は、それで始まる発言のときに渡す | 動かさない。次の入力のときに渡す |
-| 閉じている | 保存だけ。勝手に開き直さない | 同じ |
-
-Master も、ほかの親と同じに扱う。
-
-- **画面の入力欄には何も打ち込まない**。許可の確認も飛ばさない
-- 知らせが届いたことは、始まった発言の hook で確かめる。確かめられなければ、1分後と5分後に送り直し、それでも届かなければ本人に知らせてやめる。承認待ち・動作中・確かめられない会話と、hook がまだ動いていない会話には送らない
-- 同時に動かす数(`limits` の `running` と `per_project`)は、管理プロセスが動かした発言で数える。本人が始めた発言と、開いているだけの会話は数えない
-- 長いものは切って、全文の読み方を添える。入りきらなかったものは、次の区切りで渡す
-- Codex のツールの後の hook は、モデルが読む前にも動く。そこで渡したものは、親が案内のとおりに `events ack` するか、そのターンが終わるまで `received` にならず、それが関わる依頼に答えると `conflict` になる
-- 途中までしか渡していないものは、親が `events` で全文を出して `events ack` するまで `received` にならず、その依頼に答えると `conflict` になる
-- `doctor` の `hooks` に、hook が入っているか(`at_launch` は、入れていないが、開くときに渡す。`disabled` は、利用者の設定の `disableAllHooks` で止まっている)、`delivery` に、開いている親ごとに、hook が動いたか(`hooked`)と受け口があるか(`inbox`)が出る
+Master も、ほかの親と同じ。急ぐときは、本人がその親の画面で `events` を読むように言う。
 
 `session.status` は、`starting`、`idle`、`busy`、`approval`(画面で人の承認か返事を待っている)、`ended`(終わった)、`gone`(見届ける前にペインが消えた)、`unknown`(確かめられない。ペインが見えなくても、起動したプロセスが動いていればこれになる。終わったとは限らない)。製品が自分で書く記録とペインの題から読むので、製品の版が変わると `unknown` になることがある。管理プロセスが動いている間は、開いている製品の親の状態を3秒ごとに記録へ写す。製品もモデルも動かさない。
 
 1回の起動が1つの実行になる。中の親の操作は、その実行のものとして残る(`run_id`)。閉じた後か開き直した後の前の画面と、交代した前の親から書こうとすると `stale` で断り、何も変えない。
 
-親が自分の `events` を読むと、まだ受け取っていないものは、番号が `--after` より前でも全部出る。`events ack` で受け取ったことになるのは、出したものだけ。その依頼についての、`events` で出しただけで ack していない訂正・返事・結果・知らせがあれば、答えを `conflict` で断る(hook が全文を渡したものは妨げない。Codex のツールの後の hook だけは、`events ack` が要る)。できなかったときは `agent reply --failed` で答え、依頼は `failed` で終わる。別の依頼についてのものは妨げない。連なりが `limits.depth` より深い依頼は `too_deep` で送らない。製品が終わるか止められたら、頼んで待っているエージェントに知らせる。中の親への応答には、操作の結果の文が `result` に入る。
+親が自分の `events` を読むと、まだ受け取っていないものは、番号が `--after` より前でも全部出る。`events ack` で受け取ったことになるのは、出したものだけ。その依頼についての、`events` で出しただけで ack していない訂正・返事・結果・知らせがあれば、答えを `conflict` で断る。できなかったときは `agent reply --failed` で答え、依頼は `failed` で終わる。別の依頼についてのものは妨げない。連なりが `limits.depth` より深い依頼は `too_deep` で送らない。製品が終わるか止められたら、頼んで待っているエージェントに知らせる。中の親への応答には、操作の結果の文が `result` に入る。
 
 ### AI に渡す手順
 
@@ -195,6 +178,17 @@ meme-flow skills get orchestration --reference delegation
 ```
 
 `orchestration` は、作業を頼まれた親が担当に任せて進める手順。`--full` で参照文書も全部出す。`--current-project` は、登録した Project の外と担当の中では何も出さない。
+
+製品の skill の置き場に入口を入れるには `skills install` を使う。入れるのは skill だけで、製品の設定と hook には触れない。`--remove` で外す。手で直した skill があれば、何も書かずに `conflict` にする。
+
+```sh
+meme-flow skills install --agent codex --dry-run
+meme-flow skills install --agent codex
+```
+
+Claude Code の親には、開くときに案内を起動の引数で渡す。Codex の親には渡さないので、先にこれを入れておく。
+
+基盤が持つのは、記録・権利・配送の決まりだけ。仕事の進め方(テスト、commit、PR、報告の項目、Task の順序、Master の進め方など)は、この手順のほうに置く。担当には、親が依頼に写して伝える。
 
 - `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。`--provider claude` か `--provider codex` で製品を選ぶ(省けば Claude Code か、前に開いた製品)。ふだんは開かない。依頼が互いに待ち合って進めなくなると、Master 宛てに1回だけ知らせを残し、閉じていれば、画面とコマンドにそう出す。自動では開かない
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
@@ -212,6 +206,7 @@ meme-flow skills get orchestration --reference delegation
 
 - 続きの頼み・停止・受領ができるのは、始めた親だけ。一覧と結果は誰でも読める
 - `--mode edit` は、git の本体の checkout では断る
+- Task のある `edit` には、始める前に確かめた結果(`--task-report`)が要る。同じ親・同じ Task の間は使い回せ、続きでは省ける。別の親が使ったものと、終わった Task のものは断る。記録を照合するだけで、確かめた後に Task が終わったかは見ない
 - config.json の `worker` に、既定の `provider` と `model`、親ごとの同時に動かす数 `max_parallel`、CLI の前に付けるコマンド `command_prefix` を書ける。`max_parallel` のほかは Project ごとにも書ける
 
 ### 担当の worktree
@@ -256,25 +251,25 @@ meme-flow skills get orchestration --reference delegation
 | --- | --- |
 | `stored` | 保存済み。まだ読まれていない |
 | `presented` | 実行 `run_id` の入力に入れた |
-| `received` | それを読んだモデルの答えが返った。製品で動く親では、hook で渡した後に次の hook が動いたか、その親が答えたか、見せたものを `events ack` した(Codex のツールの後の hook だけでは、読んだと言えない。`events ack` するか、そのターンが終わったとき) |
+| `received` | それを読んだモデルの答えが返った。製品で動く親では、その親が答えたか、見せたものを `events ack` した |
 | `handled` | 処理を終えた |
 
 | `waiting_for` | 進むために要ること |
 | --- | --- |
 | `manager` | 管理プロセスが止まっている。保存済みで、実行を待っている。`manager start` で始まる |
 | `resume` | 止めてあるか、失敗しているか、製品が終わっている。`agent resume ID` で続ける |
-| `next_input` | 製品の次の区切りか、次に入力があったときに読まれる。待機中の Claude Code は、管理プロセスが知らせて動かす |
+| `next_input` | 製品が開いている。自動では渡らず、中の親が自分の `events` を読んだときに読まれる |
 | `observe` | 製品が開いているかを確かめられない |
 | `run` | 順番か、次の区切りを待っている。することは無い |
 | `reply` | 本人の返事を待っている。`agent reply` で答える |
 | `approval` | 本人の承認を待っている。`agent approve` で答える |
 | `agent` | ほかのエージェントに頼んだか聞いたものを待っている |
 
-`agent show` と `events` の `requests` には、依頼ごとの `state` と、誰の何を待っているか(`waiting_on`)、待ちの種類(`wait`。`cycle` は互いに待っていて進めない、`unobservable` は動いているか分からない、`next_input` は、相手の製品の画面に誰かが入力するまで読まれない)、いつから待っているか(`wait_since`)が出る。交代した親には、移った先が `transferred_to` に出る。
+`agent show` と `events` の `requests` には、依頼ごとの `state` と、誰の何を待っているか(`waiting_on`)、待ちの種類(`wait`。`cycle` は互いに待っていて進めない、`unobservable` は動いているか分からない、`next_input` は、相手の製品の画面に誰かが入力して `events` を読ませるまで読まれない)、いつから待っているか(`wait_since`)が出る。交代した親には、移った先が `transferred_to` に出る。
 
 エージェントの `state` は、管理プロセスが居ない間は、実行中のままの記録を `unknown` と出す。管理プロセスを起動すれば続きから動く。
 
-`events wait` は見ているだけで、待っていなくても配送は進む。`events ack` は、自分が読んだ位置だけを進める。照会のコマンドは、記録を書き換えない。例外は、製品の中の親が自分の `events` を読んだときで、出したことを残す(`presented`)。
+`events wait` は見ているだけで、記録は変えない。`events ack` は、自分が読んだ位置だけを進める。照会のコマンドは、記録を書き換えない。例外は、製品の中の親が自分の `events` を読んだときで、出したことを残す(`presented`)。
 
 ### 誰が送ったか
 

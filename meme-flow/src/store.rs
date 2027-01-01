@@ -2,7 +2,6 @@
 //!
 //! ここにはエージェントと実行の権利を置く。イベントと依頼の流れは flow、待ち・Master・交代は oversight。
 
-use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -19,7 +18,6 @@ use crate::types::*;
 pub mod external;
 mod flow;
 mod oversight;
-pub mod push;
 mod query;
 pub mod view;
 pub mod worker;
@@ -30,7 +28,7 @@ pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
 
 use flow::{Caps, Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed, tell_halted, untell_halted};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 /// "mflw"。ほかのプログラムの DB を開かない
 const APPLICATION: i64 = 0x6d66_6c77;
 /// モデルの API で動いていた親。いまは動かすものが無く、画面とコマンドからは作れない。前の記録と、記録の試験だけが使う
@@ -199,14 +197,9 @@ pub enum Begin {
     NotApproved,
 }
 
-/// 新着を知らせて同時に動かす親の数と、エージェントどうしの頼みごとの上限。担当は、親の数に入れない。
+/// エージェントどうしの頼みごとの上限。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
-    pub running: usize,
-    /// Project ごとの既定
-    pub per_project: usize,
-    /// 名前ごとに変えたもの
-    pub projects: HashMap<String, usize>,
     /// 依頼や質問のために、さらに頼んだり聞いたりできる深さ。本人の依頼から直接頼むものが 1
     pub depth: usize,
     /// 1つの依頼のために同じ相手へ送る回数。超えたら本人に1回知らせる。止めはしない
@@ -215,7 +208,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { running: 4, per_project: 2, projects: HashMap::new(), depth: 8, exchanges: 10 }
+        Limits { depth: 8, exchanges: 10 }
     }
 }
 
@@ -924,7 +917,7 @@ fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
         }
         tx.commit()?;
     }
-    if version(db)? == 1 {
+    if (1..VERSION).contains(&version(db)?) {
         // 前の版の管理プロセスが使っている表を、動いている間に変えない。直し終わるまで、新しいものも始めさせない
         let Some(_lock) = crate::manager::acquire(paths)? else {
             let pid: Option<i64> = db.query_row("SELECT pid FROM managers WHERE stopped_at IS NULL ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).optional()?;
@@ -932,8 +925,12 @@ fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
             return Err(Error::conflict(format!("The manager of an older meme-flow is still running, so its records were left as they are. Stop it{how}, then run this again")));
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if version(&tx)? == 1 {
+        let old = version(&tx)?;
+        if old == 1 {
             upgrade(&tx)?;
+        }
+        if old < VERSION {
+            forget_push(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         tx.commit()?;
@@ -956,6 +953,19 @@ fn upgrade(db: &Connection) -> Result<()> {
         db.execute_batch(&format!("INSERT INTO worktrees({columns}) SELECT {columns} FROM worktrees_1; DROP TABLE worktrees_1;"))?;
     }
     Ok(())
+}
+
+/// 版2までの、新着を製品の親に自動で渡していた記録を除く。途中までしか見せていないものは、まだ見せていないことに戻す。
+fn forget_push(db: &Connection) -> Result<()> {
+    let partly: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_unproven')", [], |r| r.get(0))?;
+    if partly {
+        db.execute(
+            "UPDATE deliveries SET presented_run=NULL,presented_at=NULL WHERE received_at IS NULL AND handled_at IS NULL
+             AND EXISTS(SELECT 1 FROM external_unproven u WHERE u.event_id=deliveries.event_id AND u.agent_id=deliveries.agent_id AND u.whole=0)",
+            [],
+        )?;
+    }
+    Ok(db.execute_batch("DROP TABLE IF EXISTS external_unproven; DROP TABLE IF EXISTS external_push;")?)
 }
 
 /// エージェントの操作は、実行の権利を確かめる act か act_with_key だけから受ける。

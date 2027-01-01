@@ -97,11 +97,11 @@ pub struct Work {
     /// Related Task. Can be repeated
     #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
     task: Vec<i64>,
-    /// Task that --mode edit works on, read again as next. Can be repeated
+    /// Task that --mode edit works on. Can be repeated
     #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
     task_next: Vec<i64>,
-    /// What reading the --task-next Task again showed. One for each
-    #[arg(long, value_name = "JSON", long_help = format!("What reading the --task-next Task again showed. One for each: {SHAPE}"))]
+    /// What reading the --task-next Task showed before the work. One for each
+    #[arg(long, value_name = "JSON", long_help = format!("What reading the --task-next Task showed before the work. One for each: {SHAPE}"))]
     task_report: Vec<String>,
     /// Instructions; - reads standard input
     #[arg(long)]

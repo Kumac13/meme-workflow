@@ -66,7 +66,7 @@ impl Product {
         let mut waiting = look.waiting_for(agent);
         let closed = waiting.contains(&"resume");
         if waiting.is_empty() && agent.transferred_to.is_none() {
-            waiting.push("next_input"); // 作業の途中には割り込まない
+            waiting.push("next_input"); // 中の親が events を読むまで、読まれない
         }
         Some(Product {
             provider,

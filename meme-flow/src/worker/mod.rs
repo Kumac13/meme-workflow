@@ -150,7 +150,7 @@ pub struct Order {
     pub for_id: Option<String>,
     /// 関連する Task
     pub tasks: Vec<i64>,
-    /// edit の前に next を確かめた Task と、その読み直した結果(task::SHAPE)
+    /// edit の前に確かめた Task と、その結果(task::SHAPE)
     pub task_next: Vec<i64>,
     pub task_report: Vec<String>,
     /// 担当に届いているもので続けるとき、その依頼。Workers::resume_pending だけが使う
@@ -407,7 +407,7 @@ impl Workers {
             pending: order.pending.as_deref(),
             tasks: &plan.tasks,
             readings: &plan.readings,
-            // 会話の分からないプログラムは、誰が読み直したかも分からない
+            // 会話の分からないプログラムは、誰が確かめたかも分からない
             issuer: (caller.principal == Principal::Human || caller.owner.is_some()).then_some(plan.sender.as_str()),
             limit: plan.limit,
         };

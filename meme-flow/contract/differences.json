@@ -47,7 +47,7 @@
   "events --timeout": "events wait の待つ秒数",
   "events action": "wait を足した。見るだけで、配送の条件ではない",
   "parent open --context": "話題(context)は持たせないと、本人が決めた",
-  "skills install --codex-parent": "Codex の指示のファイルと承認の規則は書かない。案内は、会話が開いたときの hook で渡す",
+  "skills install --codex-parent": "Codex の指示のファイルと承認の規則は書かない。Codex の親には起動時に案内を渡さないので、入れた skill の入口から読む",
   "skills install --remove": "入れたものを外す",
   "worker start --context": "担当は話題(context)を持たない。Project は --cwd から決まる",
   "worker start --for": "親の、どの依頼かイベントのための作業かを結ぶ。依頼を取り消すと、そのための担当も止まる",
@@ -173,10 +173,10 @@
    }
   },
   "cli-other 19: skills install --agent both --dry-run --json": {
-   "reason": "新着を親に渡す hook も入れるので、製品ごとに hooks の行がある",
+   "reason": "入れるものは同じ skill の入口だけ。現行を採ったときは、製品の置き場を config の下に向けていたので、フォルダの場所だけが違う",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"dry_run\": true, \"skills\": [{\"agent\": \"claude\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.claude/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.claude/skills/meme-flow-orchestration\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"hooks\", \"path\": \"<HOME>/.claude/settings.json\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.agents/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.agents/skills/meme-flow-orchestration\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"hooks\", \"path\": \"<HOME>/.codex/hooks.json\", \"action\": \"create\", \"next\": \"Codex runs new or changed hooks only after you trust them: open Codex and use /hooks\"}]}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"dry_run\": true, \"skills\": [{\"agent\": \"claude\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.claude/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.claude/skills/meme-flow-orchestration\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.agents/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.agents/skills/meme-flow-orchestration\", \"action\": \"create\"}]}}\n",
     "stderr": ""
    }
   },
@@ -205,10 +205,10 @@
    }
   },
   "cli-other 20: doctor --json": {
-   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の入口は見ない。管理プロセス、呼び出し元、結果の分からない操作、hook が入っているか、開いている親に届けられるかを足した",
+   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の入口は見ない。管理プロセス、呼び出し元、結果の分からない操作を足した",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"hooks\": {\"claude\": {\"path\": \"<HOME>/.claude/settings.json\", \"state\": \"at_launch\", \"next\": \"\"}, \"codex\": {\"path\": \"<HOME>/.codex/hooks.json\", \"state\": \"missing\", \"next\": \"meme-flow skills install --agent codex\"}}, \"delivery\": [], \"agents\": [], \"unknown\": []}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
     "stderr": ""
    }
   }
@@ -222,14 +222,14 @@
   "project assign は、無い ID を not_found で断る。現行は、無いセッションにも Note を作る。変わるのは一覧での表示だけで、作業場所と権限は変わらない(現行と同じ)",
   "引数の値の誤りと、待つ秒数・本文の誤りの code は、どれも invalid_input。現行は invalid も使う。終了値は同じ 2。worker / report / ask は、現行と同じところで invalid を使う",
   "worker の応答には context_id と history_seq が無い。pane はいつも null。parent_agent、tasks、for_event、for_request、stop_requested_at、ended_at、received_at、applies を足した",
-  "--task-report は、話題に記録した項目の ID ではなく、読み直した結果の JSON を受け取る。--task-next の Task ごとに1つ要る",
+  "--task-report は、話題に記録した項目の ID ではなく、Task を確かめた結果の JSON を受け取る。--task-next の Task ごとに1つ要る。同じ親・同じ Task の間は使い回せ、worker send では省ける。確かめるのは、始める前に終わっていなかったことだけで、next かは見ない",
   "本人が止めた担当への worker send は、保存だけして {\"dispatch_id\": null, \"state\": \"saved\", …} を返す。本人が再開した後に、担当の入力になる",
   "担当の続きを頼めるのと止められるのは、所有する親と本人だけ。ほかからは forbidden になる",
   "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。製品で動く親のペインと会話の ID は、session の place と conversation_id に出す。meme-flow が開いていない製品の会話は出ない",
   "parent open は、製品の記録を読めないか、同じ会話がほかで開いているか確かめられなければ、起動せずに失敗にする。現行は、新しい会話で始めるか、もう1つ開く",
   "events は、製品の中の親が自分の分を読むと、まだ受け取っていないものを --after より前でも出し、出したことを記録に残す",
   "parent open は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
-  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。skills install が入れるのは、新着を渡す hook だけ。Codex の許可の規則も作らず(本人が決めた)、meme-flow のコマンドごとに人の承認が要る",
+  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。製品の hook は一切使わない。Codex の許可の規則も作らず(本人が決めた)、meme-flow のコマンドごとに人の承認が要る",
   "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く",
   "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
   "session handoff は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"

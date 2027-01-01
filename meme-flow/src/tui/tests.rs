@@ -1020,18 +1020,18 @@ fn a_product_says_when_it_reads_what_was_sent() {
     has(&desk.screen(&id), &["r: resume", "the codex session is not open"]);
     has(&desk.talk(&id), &["保存済み・再開待ち"]);
 
-    // 開いていれば、次の入力のときに読む。管理プロセスは待たない
+    // 開いていても、自動では渡らない。読む時点を約束せず、保存したことだけを出す
     let external: External = desk.store.external(&id).unwrap().unwrap();
     let seen = external::Seen { status: Status::Approval, conversation: None, exit: None, place: Some(Place { socket, pane: "%1".into() }) };
     let look = Look { manager: manager::Status { state: "stopped", pid: None, started_at: None }, sessions: [(id.clone(), (external, seen))].into(), states: Default::default() };
     let product = Product::of(&desk.store.agent(&id).unwrap(), &look).unwrap();
-    assert!(!product.closed && product.approval && product.note.contains("codex reads it at its next input"), "{product:?}");
+    assert!(!product.closed && product.approval && product.note.contains("not given to codex automatically"), "{product:?}");
     let mut chat = Chat::default();
     chat.aim(&id, true);
     chat.on_feed(Feed { product: Some(product), ..read_feed(&desk.paths, &desk.store, &id, 100).unwrap() });
     let (buf, _) = chat.draw(100, 40);
     let shown = (0..40).map(|y| plain(&buf, y)).collect::<Vec<_>>().join("\n");
-    assert!(shown.contains("保存済み・次の入力時") && !shown.contains("実行待ち"), "{shown}");
+    assert!(shown.contains("保存済み") && !shown.contains("再開待ち") && !shown.contains("実行待ち"), "{shown}");
 }
 
 /// 承認と取消を、画面から記録まで通す。

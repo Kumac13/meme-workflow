@@ -625,8 +625,7 @@ impl Chat {
 fn pending(product: &Product) -> &'static str {
     match product.waiting.first() {
         Some(&"resume") => "  保存済み・再開待ち",
-        Some(&"next_input") => "  保存済み・次の入力時",
-        _ => "  保存済み", // 開いているかを確かめられない
+        _ => "  保存済み", // 開いていても、自動では渡らない
     }
 }
 

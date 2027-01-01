@@ -20,7 +20,7 @@ mod oversight;
 mod query;
 
 pub use flow::{NewSub, Op};
-pub use oversight::{Cycle, NewMaster, Wait, WaitState};
+pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
 
 use flow::{Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed};
 
@@ -96,6 +96,8 @@ pub struct Delivery {
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
     pub id: String,
+    /// いま引き受けているエージェント
+    pub agent_id: String,
     pub event_id: String,
     pub parent_id: Option<String>,
     pub for_request: Option<String>,
@@ -115,10 +117,14 @@ pub struct Question {
     pub body: String,
 }
 
-/// 本人に求めている承認。
+/// 本人に求めた承認。
 #[derive(Debug, Clone, Serialize)]
 pub struct Approval {
     pub event_id: String,
+    /// この承認を待っている依頼
+    pub request_id: Option<String>,
+    /// requested / active / refused / used / revoked
+    pub state: String,
     pub action: String,
     pub target: String,
     pub version: String,
@@ -262,6 +268,38 @@ fn event_row(r: &Row) -> rusqlite::Result<Event> {
         created_at: r.get("created_at")?,
         tasks: serde_json::from_str(&tasks).unwrap_or_default(),
         delivery,
+    })
+}
+
+const REQUEST: &str = "SELECT r.*, e.body FROM requests r JOIN events e ON r.event_id=e.id";
+
+fn request_row(r: &Row) -> rusqlite::Result<Request> {
+    Ok(Request {
+        id: r.get("id")?,
+        agent_id: r.get("agent_id")?,
+        event_id: r.get("event_id")?,
+        parent_id: r.get("parent_id")?,
+        for_request: r.get("for_request")?,
+        waits_on: r.get("waits_on")?,
+        state: r.get("state")?,
+        body: r.get("body")?,
+        result_event: r.get("result_event")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+const APPROVAL: &str = "SELECT a.*, e.body FROM approvals a JOIN events e ON a.event_id=e.id";
+
+fn approval_row(r: &Row) -> rusqlite::Result<Approval> {
+    Ok(Approval {
+        event_id: r.get("event_id")?,
+        request_id: r.get("request_id")?,
+        state: r.get("state")?,
+        action: r.get("action")?,
+        target: r.get("target")?,
+        version: r.get("version")?,
+        body: r.get("body")?,
     })
 }
 
@@ -418,22 +456,12 @@ impl Store {
     }
 
     pub fn requests(&self, agent: &str) -> Result<Vec<Request>> {
-        let mut query = self.db.prepare_cached("SELECT r.*, e.body FROM requests r JOIN events e ON r.event_id=e.id WHERE r.agent_id=? ORDER BY e.seq")?;
-        let row = |r: &Row| {
-            Ok(Request {
-                id: r.get("id")?,
-                event_id: r.get("event_id")?,
-                parent_id: r.get("parent_id")?,
-                for_request: r.get("for_request")?,
-                waits_on: r.get("waits_on")?,
-                state: r.get("state")?,
-                body: r.get("body")?,
-                result_event: r.get("result_event")?,
-                created_at: r.get("created_at")?,
-                updated_at: r.get("updated_at")?,
-            })
-        };
-        Ok(query.query_map([agent], row)?.collect::<rusqlite::Result<_>>()?)
+        let mut query = self.db.prepare_cached(&format!("{REQUEST} WHERE r.agent_id=? ORDER BY e.seq"))?;
+        Ok(query.query_map([agent], request_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn request(&self, id: &str) -> Result<Request> {
+        self.db.query_row(&format!("{REQUEST} WHERE r.id=?"), [id], request_row).optional()?.ok_or_else(|| Error::not_found("Unknown request"))
     }
 
     /// 本人の返事を待っている質問。
@@ -448,12 +476,13 @@ impl Store {
 
     /// 本人の承認を待っている操作。
     pub fn open_approvals(&self, agent: &str) -> Result<Vec<Approval>> {
-        let mut query = self.db.prepare_cached(
-            "SELECT a.event_id,a.action,a.target,a.version,e.body FROM approvals a JOIN events e ON a.event_id=e.id
-             WHERE a.agent_id=? AND a.state='requested' ORDER BY e.seq",
-        )?;
-        let row = |r: &Row| Ok(Approval { event_id: r.get(0)?, action: r.get(1)?, target: r.get(2)?, version: r.get(3)?, body: r.get(4)? });
-        Ok(query.query_map([agent], row)?.collect::<rusqlite::Result<_>>()?)
+        let mut query = self.db.prepare_cached(&format!("{APPROVAL} WHERE a.agent_id=? AND a.state='requested' ORDER BY e.seq"))?;
+        Ok(query.query_map([agent], approval_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 承認を求めたイベントなら、その操作・対象・版と、いまの状態。
+    pub fn approval(&self, event: &str) -> Result<Option<Approval>> {
+        Ok(self.db.query_row(&format!("{APPROVAL} WHERE a.event_id=?"), [event], approval_row).optional()?)
     }
 
     // ---------- 実行 ----------

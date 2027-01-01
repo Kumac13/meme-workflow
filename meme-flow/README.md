@@ -6,7 +6,6 @@
 
 まだ作っている途中で、次のものは入っていない。呼ぶと `unsupported` のエラーになり、何も変えない。
 
-- `master open` と `session handoff`
 - 画面(引数なし、`ui`、`placeholder`、`reload`)
 - 担当の実行(`worker`、`report`、`ask`)
 
@@ -58,6 +57,11 @@ meme-flow agent show AGENT_ID
 
 親は、Project のフォルダの中を読み書きできる(権限は `read` と `write`)。
 
+- `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。開いただけではモデルを動かさない
+- `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
+- `agent cancel --request REQUEST_ID --request-id KEY --text 理由`: 依頼と、そのために頼んだものを取り消す。済んだ操作は残る。本人の依頼は本人だけが取り消せる
+- `agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]`: 求められた操作1つを承認するか断る。本人だけができる。何を承認するかは、先に `agent show` の `approvals`(`action`・`target`・`version`・`body`)で確かめる。対象・版・中身が変われば効かない
+
 ### 出力
 
 `--json` を付けると、1行の JSON を標準出力に出す。成功は `{"v": 1, "ok": true, "data": …}`、失敗は `{"v": 1, "ok": false, "error": {"code", "message", "retryable"}}`。付けなければ、結果は標準出力、エラーは標準エラーに出る。終了値は、成功が 0、引数の誤りが 2、そのほかの失敗が 1。
@@ -76,7 +80,11 @@ meme-flow agent show AGENT_ID
 | `manager` | 管理プロセスが止まっている。保存済みで、実行を待っている。`manager start` で始まる |
 | `resume` | 止めてあるか、失敗している。`agent resume ID` で続ける |
 | `run` | 順番か、次の区切りを待っている。することは無い |
-| `reply` | 質問への返事を待っている |
+| `reply` | 本人の返事を待っている。`agent reply` で答える |
+| `approval` | 本人の承認を待っている。`agent approve` で答える |
+| `agent` | ほかのエージェントに頼んだか聞いたものを待っている |
+
+`agent show` と `events` の `requests` には、依頼ごとの `state` と、誰の何を待っているか(`waiting_on`)、待ちの種類(`wait`。`cycle` は互いに待っていて進めない、`unobservable` は動いているか分からない)が出る。交代した親には、移った先が `transferred_to` に出る。
 
 `events wait` は見ているだけで、待っていなくても配送は進む。`events ack` は、自分が読んだ位置だけを進める。照会のコマンドは、記録を書き換えない。
 

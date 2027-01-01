@@ -430,7 +430,7 @@ fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, now: i64) -> Resu
 }
 
 /// 依頼か訂正を届ける。mine は、頼んだ側の依頼。draft の to と about と kind は、ここで決める。
-fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects: Option<&str>, tasks: &[i64], mine: Option<&str>, now: i64) -> Result<Sent> {
+pub(super) fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects: Option<&str>, tasks: &[i64], mine: Option<&str>, now: i64) -> Result<Sent> {
     if tasks.iter().any(|t| *t < 1) {
         return Err(Error::invalid("Expected positive task numbers"));
     }
@@ -464,6 +464,13 @@ fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects: Option<&st
         db.execute("INSERT OR IGNORE INTO event_tasks VALUES(?,?)", params![id, task])?;
     }
     db.execute("UPDATE agents SET title=? WHERE id=? AND title=''", params![headline(draft.body), agent])?;
+    // 失敗した担当は、任せた親が続きを頼めば動く。前の依頼は失敗として返してあり、本人の再開を待つものは残っていない。
+    // 手動で止めた担当は、保存だけする
+    let owner: Option<String> = db.query_row("SELECT owner_id FROM agents WHERE id=? AND state='failed'", [&agent], |r| r.get(0)).optional()?.flatten();
+    if owner.is_some() && owner.as_deref() == agent_id(draft.from) {
+        db.execute("UPDATE agents SET retry_at=0 WHERE id=?", [&agent])?;
+        set_state(db, &agent, AgentState::Idle, "", now)?;
+    }
     let applies = deliver(db, &id, &agent, to, true, now)?;
     Ok(Sent { event: event(db, &id)?, duplicate: false, applies: Some(applies) })
 }

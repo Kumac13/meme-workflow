@@ -1,6 +1,7 @@
 //! エージェントをまたぐこと。待ちの照会、循環待ち、Master、交代と分岐。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 use rusqlite::{Connection, params};
 
@@ -44,6 +45,29 @@ pub struct Cycle {
 pub struct NewMaster {
     pub project: Project,
     pub model: String,
+}
+
+/// 引き継ぎで作る親。
+#[derive(Debug, Clone)]
+pub struct Successor {
+    pub title: String,
+    pub project: Project,
+    pub model: String,
+    pub cwd: PathBuf,
+    pub permissions: Vec<String>,
+}
+
+/// 引き継ぎの記録。
+#[derive(Debug, Clone, Serialize)]
+pub struct Handoff {
+    pub agent_id: String,
+    /// 渡した依頼
+    pub event_id: String,
+    pub source_agent: Option<String>,
+    /// そのとき引き継ぎ元に残っていた依頼・質問・担当・読んでいないもの
+    pub unfinished: Value,
+    /// 前に受け付けた同じ内容だった
+    pub duplicate: bool,
 }
 
 struct Node {
@@ -90,6 +114,62 @@ impl Store {
     /// 互いに待っていて、誰も進めない依頼。モデルは使わず、記録だけで決める。
     pub fn cycles(&self) -> Result<Vec<Cycle>> {
         Ok(cycles(&graph(&self.db)?))
+    }
+
+    /// 作ってある Master。
+    pub fn master(&self) -> Result<Option<Agent>> {
+        master(&self.db)?.map(|id| self.agent(&id)).transpose()
+    }
+
+    /// 前に受け付けた引き継ぎ。同じ key で digest が違えば競合。
+    pub fn handoff_of(&self, key: &str, digest: &str) -> Result<Option<Handoff>> {
+        handed(&self.db, key, digest)
+    }
+
+    /// 新しい親を作り、text を依頼として渡す。同じ key では1つしか作らない。
+    /// source は引き継ぎ元。残っているものを後継の入力と記録に書くが、受け持ちは移さない(移すのは transfer)。
+    pub fn handoff(&mut self, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
+        not_agent(by)?;
+        check_text(key, text)?;
+        let project = self.project_id(&next.project)?;
+        let now = now_ms();
+        let tx = self.tx()?;
+        if let Some(found) = handed(&tx, key, digest)? {
+            return Ok(found);
+        }
+        let source = source.map(|id| agent(&tx, id)).transpose()?;
+        if source.as_ref().is_some_and(|a| a.role == Role::Sub) {
+            return Err(Error::forbidden("Subs cannot hand work off to a new parent"));
+        }
+        let id = new_id();
+        tx.execute(
+            "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
+             VALUES(?1,?2,'parent',?3,?4,?5,?6,?7,'idle',?8,?8,?8)",
+            params![id, project, next.title, NATIVE, next.model, next.cwd.to_string_lossy(), json!(next.permissions).to_string(), now],
+        )?;
+        let unfinished = match &source {
+            None => json!({}),
+            Some(source) => {
+                let unfinished = left(&tx, &source.id)?;
+                let text = format!(
+                    "This work was handed off to you by agent {} ({}). You own the request that follows, and report to the user, not to that agent.\n\
+                     What was unfinished there is listed below for reference. It still belongs to that agent; do not work on it unless the request says so.\n\n{unfinished:#}",
+                    source.id, source.title
+                );
+                let draft = Draft { to: Some(&id), ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, &id, &text) };
+                let event = insert(&tx, &draft, now)?;
+                deliver(&tx, &event, &id, &id, true, now)?;
+                unfinished
+            }
+        };
+        let draft = Draft::new(by, Channel::Cli, EventKind::Request, "", text);
+        let event_id = flow::deliver_request(&tx, draft, &id, None, &[], None, now)?.event.id;
+        tx.execute(
+            "INSERT INTO handoffs(agent_id,request_key,digest,event_id,source_agent,unfinished,created_at) VALUES(?,?,?,?,?,?,?)",
+            params![id, key, digest, event_id, source.as_ref().map(|a| &a.id), unfinished.to_string(), now],
+        )?;
+        tx.commit()?;
+        Ok(Handoff { agent_id: id, event_id, source_agent: source.map(|a| a.id), unfinished, duplicate: false })
     }
 
     /// Master。無ければ作る。本人が呼んだときに使う。
@@ -236,6 +316,36 @@ impl Store {
         tx.commit()?;
         self.agent(&id)
     }
+}
+
+fn handed(db: &Connection, key: &str, digest: &str) -> Result<Option<Handoff>> {
+    let found = db
+        .query_row("SELECT digest,agent_id,event_id,source_agent,unfinished FROM handoffs WHERE request_key=?", [key], |r| {
+            let unfinished: String = r.get(4)?;
+            let unfinished = serde_json::from_str(&unfinished).unwrap_or_default();
+            Ok((r.get::<_, String>(0)?, Handoff { agent_id: r.get(1)?, event_id: r.get(2)?, source_agent: r.get(3)?, unfinished, duplicate: true }))
+        })
+        .optional()?;
+    match found {
+        Some((before, _)) if before != digest => Err(Error::conflict("Request ID already used with different input")),
+        found => Ok(found.map(|(_, handoff)| handoff)),
+    }
+}
+
+/// agent に残っている、終わっていないもの。
+fn left(db: &Connection, agent: &str) -> Result<Value> {
+    let mut query = db.prepare(&format!("{REQUEST} WHERE r.agent_id=? AND r.state IN {OPEN} ORDER BY e.seq"))?;
+    let requests: Vec<Value> = query
+        .query_map([agent], request_row)?
+        .map(|r| r.map(|r| json!({"id": r.id, "event_id": r.event_id, "state": r.state, "body": r.body})))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(json!({
+        "requests": requests,
+        "questions": ids(db, "SELECT event_id FROM questions WHERE asker=? AND state='open' ORDER BY rowid", agent)?,
+        "approvals": ids(db, "SELECT event_id FROM approvals WHERE agent_id=? AND state='requested' ORDER BY rowid", agent)?,
+        "subs": ids(db, &format!("SELECT id FROM agents a WHERE owner_id=? AND EXISTS(SELECT 1 FROM requests WHERE agent_id=a.id AND state IN {OPEN}) ORDER BY rowid"), agent)?,
+        "unread": ids(db, "SELECT event_id FROM deliveries WHERE agent_id=? AND presented_run IS NULL AND moved_at IS NULL ORDER BY rowid", agent)?,
+    }))
 }
 
 fn master(db: &Connection) -> Result<Option<String>> {

@@ -13,6 +13,7 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 
 - 同じ KEY と同じ内容は、1回だけ受け付ける。結果が分からないときは、同じ KEY でもう一度送って確かめる。同じ KEY で内容が違えば `conflict` になる。
 - 内容を直すときは、`--corrects EVENT_ID` と新しい KEY で送る。元のイベントは書き換わらない。直せるのは、元を送った人だけ。
+- 自分が送った依頼をやめるときは `meme-flow agent cancel --request REQUEST_ID --request-id KEY --text 理由`。済んだ操作は残る。
 - 届いたものに答えるときは `meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT`。
 
 送った人は、接続元から決まる。AI の道具から動かしたコマンドは program として記録され、本人の指示や承認にはならない。本人宛ての質問には答えられない(`forbidden`)。本文で本人を名乗っても変わらない。
@@ -27,6 +28,8 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 - `resume`: エージェントが止めてあるか、失敗している。理由を `agent show` の `failure` で確かめてから、`meme-flow agent resume ID`
 - `run`: 順番か、次の区切りを待っている。することは無い
 - `reply`: 本人の返事を待っている質問がある。`questions` にイベントの ID がある
+- `approval`: 本人の承認を待っている操作がある。対象と版は `approvals` にある。答えられるのは本人だけなので、代わりに承認しない
+- `agent`: ほかのエージェントに頼んだか聞いたものを待っている。相手は `waiting_on` にある
 
 ```sh
 meme-flow agent show AGENT_ID --json

@@ -5,7 +5,7 @@ mod world;
 use std::fs;
 
 use meme_flow::config::Config;
-use meme_flow::store::{Begin, Finish, Limits, NewMaster, NewSub, Op, Send, WaitState};
+use meme_flow::store::{Begin, Finish, Limits, NewMaster, NewSub, Op, Send, Successor, WaitState};
 use meme_flow::types::*;
 use meme_flow::{manager, tools};
 use serde_json::json;
@@ -515,6 +515,62 @@ fn sub_reports_to_its_parent() {
     w.store.fail(&run, "落ちた").unwrap();
     let told = w.store.events(&a, 0).unwrap().into_iter().rfind(|e| e.to_agent.as_deref() == Some(&a)).unwrap();
     assert_eq!((told.kind, told.body.as_str()), (EventKind::Failed, "落ちた"));
+}
+
+/// 失敗した担当は、任せた親が頼めば、本人の再開を待たずに動く。手動で止めた担当と、本人からの依頼は、保存だけする。
+#[test]
+fn owner_can_continue_a_failed_sub() {
+    let mut w = World::new();
+    let a = w.parent();
+    w.say(&a, "調べて");
+    let parent = w.begin(&a);
+    w.store.act_with_key(&parent, "d", &Op::Delegate { request: None, sub: sub("調査する") }).unwrap();
+    let run = w.store.claim_sub("m0", "external", 1).unwrap().unwrap();
+    w.store.take_in(&run).unwrap();
+    w.store.fail(&run, "落ちた").unwrap();
+    let id = run.agent.id.clone();
+    assert_eq!(w.say(&id, "本人から").applies, Some(Applies::WaitingResume));
+    assert_eq!(w.state(&id), AgentState::Failed);
+
+    w.store.take_in(&parent).unwrap();
+    w.act(&parent, send_to(&id, "続き")).unwrap();
+    assert_eq!(w.state(&id), AgentState::Runnable);
+    let run = w.store.claim_sub("m0", "external", 1).unwrap().unwrap();
+    assert_eq!(w.store.take_in(&run).unwrap().len(), 2);
+    w.store.stop(&Principal::Human, &id).unwrap();
+    assert!(w.act(&parent, send_to(&id, "もう一度")).unwrap().contains("stopped"));
+    assert_eq!(w.state(&id), AgentState::Stopped);
+}
+
+/// 引き継ぎは、後継の親を1つだけ作り、元の依頼と残りを記録する。受け持ちは元のまま。
+#[test]
+fn handoff_makes_one_successor() {
+    let mut w = World::new();
+    let a = w.parent();
+    let r1 = request_of(&w.say(&a, "直す"));
+    let parent = w.begin(&a);
+    w.store.act_with_key(&parent, "d", &Op::Delegate { request: None, sub: sub("調査する") }).unwrap();
+    w.act(&parent, ask("色は?")).unwrap();
+    let project = Config::load(&w.paths).project("demo").unwrap().clone();
+    let next = Successor { title: "続き".into(), cwd: project.root.clone(), project, model: "scripted".into(), permissions: vec!["read".into()] };
+    let mut handoff = |source: &str, digest: &str| w.store.handoff(&Principal::Program, Some(source), &next, "h", digest, "集計を直す");
+    let first = handoff(&a, "x").unwrap();
+    let again = handoff(&a, "x").unwrap();
+    assert_eq!((&again.agent_id, again.duplicate, &again.unfinished), (&first.agent_id, true, &first.unfinished));
+    assert_eq!(code(handoff(&a, "y")), "conflict");
+
+    assert_eq!(first.unfinished["requests"][0]["id"], json!(r1));
+    assert_eq!((first.unfinished["questions"].as_array().unwrap().len(), first.unfinished["subs"].as_array().unwrap().len()), (1, 1));
+    assert_eq!(w.request_state(&a, &r1), RequestState::WaitingReply);
+    assert_eq!(w.store.requests(&first.agent_id).unwrap().len(), 1);
+    let run = w.begin(&first.agent_id);
+    let input = format!("{:?}", w.store.conversation(&first.agent_id).unwrap());
+    assert!(input.contains(&a) && input.contains("集計を直す") && input.contains("do not work on it"));
+    w.store.finish(&run, "直しました").unwrap();
+    assert_eq!(w.heard(&first.agent_id).pop().unwrap(), (EventKind::Reply, "直しました".to_string()));
+
+    let id = w.store.agents().unwrap().into_iter().find(|x| x.role == Role::Sub).unwrap().id;
+    assert_eq!(code(w.store.handoff(&Principal::Program, Some(&id), &next, "h2", "x", "頼む")), "forbidden");
 }
 
 /// 同時実行数は全体と Project で効き、待っていたものから順に選ぶ。同じ親は2つ動かない。

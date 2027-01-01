@@ -42,11 +42,13 @@
   "agent resume": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent send": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent reply": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "agent cancel": "meme-flow で増えたコマンド。依頼の取消",
+  "agent approve": "meme-flow で増えたコマンド。本人だけができる、操作1つの承認",
   "manager start": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager status": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager stop": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager run": "meme-flow で増えたコマンド。manager start が内部で使う。ヘルプには出さない",
-  "master open": "meme-flow で増えたコマンド。開く操作が記録の側にまだ無いので、unsupported を返す",
+  "master open": "meme-flow で増えたコマンド。親どうしの調整をする Master を開く",
   "events --agent": "話題(context)ではなく、エージェントごとに読む",
   "events --context": "meme-flow に持たせるかを、本人がまだ決めていない",
   "events --timeout": "events wait の待つ秒数",
@@ -115,10 +117,10 @@
    }
   },
   "cli-project 29: session handoff --title t --prompt p --request-id r --json": {
-   "reason": "引き継ぐ操作が記録の側にまだ無い。引数だけを確かめて unsupported を返す",
+   "reason": "製品の CLI も tmux も起動しないので、要るのは config.json のモデルの設定になる",
    "now": {
     "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unsupported\", \"message\": \"session handoff is not supported in this build yet. Nothing was changed\", \"retryable\": false}}\n",
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
     "stderr": ""
    }
   },
@@ -227,6 +229,7 @@
   "project assign は、無い ID を not_found で断る。現行は、無いセッションにも Note を作る。変わるのは一覧での表示だけで、作業場所と権限は変わらない(現行と同じ)",
   "引数の値の誤りと、待つ秒数・本文の誤りの code は、どれも invalid_input。現行は invalid も使う。終了値は同じ 2",
   "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。pane、pid、provider_id は無い",
+  "session handoff は、窓を開かずに記録の上で親を作る。そのため、起動を待たず、返る state はエージェントの状態(管理プロセスが止まっていれば runnable)で、pane と prompt_file は無い。指示は依頼のイベント(event_id)に残る。model は、省いても選ばれたモデルの名前になる。--cwd は Project のフォルダの中だけを受け付ける",
   "parent open は、止めてある(stopped)親を開き直さず、新しい親を作る。続けるときは agent resume を使う"
  ]
 }

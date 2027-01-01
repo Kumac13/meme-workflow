@@ -1,6 +1,7 @@
 //! 製品の CLI(Claude Code、Codex)で動く親。起動して見届けるだけで、モデルの入力は作らず、画面にも何も打ち込まない。
 
 pub mod command;
+pub mod hook;
 pub mod locks;
 pub mod process;
 pub mod product;

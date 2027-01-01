@@ -29,6 +29,11 @@ const CLAUDE_MODELS: [&str; 3] = ["fable", "opus", "sonnet"];
 
 const NO_SUCCESSOR: &str = "Only a Claude Code or Codex session can be forked or rotated";
 
+/// Project に登録したモデル。現行と同じく、Claude Code のものなので、Codex では空にする。
+fn registered(project: &Project, provider: Provider) -> String {
+    if provider == Provider::Claude { project.default_model.clone() } else { String::new() }
+}
+
 /// この端末に何があるか。ファイルがあるかを見るだけで、製品は動かさない。
 pub struct Machine {
     pub available: fn(Provider) -> Result<()>,
@@ -79,7 +84,8 @@ pub enum Do {
     Requests,
     Beside { key: char, origin: String, target: Target, folder: String },
     Vim { target: Target, folder: String, file: String },
-    Create { project: Project, start: Provider, cwd: std::path::PathBuf },
+    /// model が空なら、製品の設定のまま
+    Create { project: Project, start: Provider, cwd: std::path::PathBuf, model: String },
     /// Project で最後に選んだ、既定の製品の親を開く。無ければ作る
     Parent(Project),
     Stop { agent: String, title: String },
@@ -873,7 +879,9 @@ impl App {
             return;
         }
         let names = if provider == Provider::Codex { (self.machine.codex_models)() } else { CLAUDE_MODELS.map(String::from).to_vec() };
-        let default = (format!("default ({} default)", provider.as_str()), String::new());
+        // Master はどの Project の仕事もしないので、置き場所の Project のモデルは使わない
+        let model = if self.master(&agent) { String::new() } else { registered(&project, provider) };
+        let default = (if model.is_empty() { format!("default ({} default)", provider.as_str()) } else { format!("default ({model})") }, model);
         let models = std::iter::once(default).chain(names.into_iter().map(|n| (n.clone(), n))).collect();
         let (title, short) = (row.title.clone(), clip(&row.title, 40));
         let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
@@ -926,7 +934,7 @@ impl App {
         }
     }
 
-    /// 始めるものが決まった。場所が2つ以上あれば選ばせる。モデルは、現行と同じく聞かない。
+    /// 始めるものが決まった。場所が2つ以上あれば選ばせる。モデルは、現行と同じく聞かず、登録したものを使う。
     fn chosen(&mut self, project: Project, start: Provider) {
         if let Err(why) = (self.machine.available)(start) {
             self.message = why.message;
@@ -935,7 +943,7 @@ impl App {
         let mut dirs = project.folders();
         dirs.truncate(9);
         if dirs.len() == 1 {
-            self.open(Do::Create { cwd: project.root.clone(), project, start }, Some(start));
+            self.open(Do::Create { model: registered(&project, start), cwd: project.root.clone(), project, start }, Some(start));
         } else {
             self.message.clear();
             self.ask = Some(Ask::Folder { project, start, dirs });
@@ -991,7 +999,7 @@ impl App {
                 None => self.ask = Some(Ask::Model { agent, title, rotate, project, models }),
             },
             Ask::Folder { project, start, dirs } => match number.and_then(|n| dirs.get(n)) {
-                Some((_, cwd)) => self.open(Do::Create { cwd: cwd.clone(), project, start }, Some(start)),
+                Some((_, cwd)) => self.open(Do::Create { model: registered(&project, start), cwd: cwd.clone(), project, start }, Some(start)),
                 None => self.ask = Some(Ask::Folder { project, start, dirs }),
             },
             Ask::Move { agent, projects } => {

@@ -314,7 +314,7 @@ fn each_key_does_what_it_did() {
     }
 }
 
-/// 始めるものを選び、場所が2つ以上あれば場所を選ぶ。聞くことと順は現行と同じで、モデルは聞かない。
+/// 始めるものを選び、場所が2つ以上あれば場所を選ぶ。聞くことと順は現行と同じで、モデルは聞かず、Claude Code には登録したものを渡す。
 #[test]
 fn starting_asks_what_it_asked() {
     let temp = tempfile::tempdir().unwrap();
@@ -329,17 +329,17 @@ fn starting_asks_what_it_asked() {
         app.on_records(next);
         app
     };
-    let made = |did: &[Do]| did.iter().find_map(|d| if let Do::Create { start, cwd, .. } = d { Some((*start, cwd.clone())) } else { None });
-    for (answer, start) in [("Enter", Provider::Claude), ("1", Provider::Claude), ("2", Provider::Codex)] {
+    let made = |did: &[Do]| did.iter().find_map(|d| if let Do::Create { start, cwd, model, .. } = d { Some((*start, cwd.clone(), model.clone())) } else { None });
+    for (answer, start, model) in [("Enter", Provider::Claude, "demo"), ("1", Provider::Claude, "demo"), ("2", Provider::Codex, "")] {
         let mut one = app();
         assert!(made(&press(&mut one, &["n"])).is_none());
         has(&lines(&mut one, 100, 42).join("\n"), &["Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel", " PROJECTS  main"]);
-        assert_eq!(made(&press(&mut one, &[answer])), Some((start, "/usr".into())), "{answer}");
+        assert_eq!(made(&press(&mut one, &[answer])), Some((start, "/usr".into(), model.into())), "{answer}");
 
         let mut two = in_two_folders();
         assert!(made(&press(&mut two, &["n", answer])).is_none(), "{answer}");
         has(&lines(&mut two, 100, 42).join("\n"), &["Dir:", "[2] client"]);
-        assert_eq!(made(&press(&mut two, &["2"])), Some((start, root.join("client"))), "{answer}");
+        assert_eq!(made(&press(&mut two, &["2"])), Some((start, root.join("client"), model.into())), "{answer}");
     }
     for answer in ["Esc", "3"] {
         let mut app = app();
@@ -487,11 +487,11 @@ fn forking_and_rotating_ask_for_the_model() {
             _ => None,
         })
     };
-    // 製品のモデルから選ぶ。既定なら何も指定しない
-    for (provider, shown) in [(Provider::Claude, "[1] default (claude default)   [2] fable   [3] opus   [4] sonnet"), (Provider::Codex, "[1] default (codex default)   [2] gpt-x")] {
+    // 製品のモデルから選ぶ。既定は、Claude Code では Project に登録したモデルで、Codex では何も指定しない
+    for (provider, shown) in [(Provider::Claude, "[1] default (demo)   [2] fable   [3] opus   [4] sonnet"), (Provider::Codex, "[1] default (codex default)   [2] gpt-x")] {
         for (name, verb) in [("f", "fork"), ("R", "rotate")] {
-            let second = if provider == Provider::Claude { "fable" } else { "gpt-x" };
-            for (answer, model) in [("Enter", Some("")), ("1", Some("")), ("2", Some(second)), ("Esc", None), ("9", None)] {
+            let (first, second) = if provider == Provider::Claude { ("demo", "fable") } else { ("", "gpt-x") };
+            for (answer, model) in [("Enter", Some(first)), ("1", Some(first)), ("2", Some(second)), ("Esc", None), ("9", None)] {
                 let mut app = with_product(open(provider, None), true);
                 assert!(asked(press(&mut app, &[name])).is_none());
                 assert!(app.message.contains("from its records"), "{}", app.message);
@@ -512,7 +512,7 @@ fn forking_and_rotating_ask_for_the_model() {
     press(&mut app, &["h", "g", "j", "f"]);
     assert!(app.ask.is_none() && app.message.starts_with("There is only one Master"), "{}", app.message);
     press(&mut app, &["R"]);
-    has(&lines(&mut app, 100, 42).join("\n"), &["(master)  >  rotate"]);
+    has(&lines(&mut app, 100, 42).join("\n"), &["(master)  >  rotate", "[1] default (claude default)"]);
 
     let mut app = with_product(open(Provider::Codex, None), true);
     app.machine.available = |_| Err(Error::unavailable("not installed"));

@@ -232,9 +232,9 @@ meme-flow skills get orchestration --reference delegation
 
 引数を付けずに `meme-flow` を動かすと、専用の tmux セッションに一覧(左)と会話(右)を開く。tmux の中からでも外からでもよい。外から開いたときは、`q` で元のシェルに戻り、もう一度打つと同じ画面に戻る。管理プロセスが止まっていれば起動する。Project が1つも無ければ、`N` の欄に、打ったときのフォルダが入る。キーは meme-workflow と同じで、左の下に出る。できないときは、理由を出す。`meme-flow reload` は、開いている画面をいまの版で起動し直す。
 
-- `n`: 始める製品(Claude Code・Codex)を選んで、新しい親を開く。フォルダが2つ以上あれば、場所も選ぶ。Enter は Claude Code
+- `n`: 始める製品(Claude Code・Codex)を選んで、新しい親を開く。フォルダが2つ以上あれば、場所も選ぶ。Enter は Claude Code。Project に登録した Model があれば、Claude Code をそのモデルで始める(Codex には使わない)
 - `p`: 選んでいる親を開く。Project の行では、最後に開いた Claude Code の親を開く。無ければ作る
-- `f` / `R`: モデルを選んで、会話を分ける / 受け持ちを新しい会話に移す。Master は1つだけなので、分けられない
+- `f` / `R`: モデルを選んで、会話を分ける / 受け持ちを新しい会話に移す。Claude Code の既定は、Project に登録した Model。Master は1つだけなので、分けられない
   - `f` は製品の会話を写せないので、元の記録の場所を伝える依頼から始める
   - `R` は、元が終わったのを確かめてから後継を開く。確かめられなければ交代しない。後継を開けなかったときは、受け持ちは後継に移っているので、後継の行で `r` を押す
 - `m`: 一覧で出す Project を変える。`project assign` と `project clear` と同じ

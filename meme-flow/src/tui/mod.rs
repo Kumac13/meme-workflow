@@ -374,11 +374,11 @@ fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<
                     store.ack(&me, agent, *through)?;
                     None
                 }
-                Do::Create { project, start, cwd } => {
+                Do::Create { project, start, cwd, model } => {
                     if !cwd.is_dir() {
                         return Err(Error::unavailable(format!("Directory not found: {}", crate::config::short_path(cwd))));
                     }
-                    let ask = Open { project, provider: *start, which: Which::New, model: None, cwd: Some(cwd) };
+                    let ask = Open { project, provider: *start, which: Which::New, model: Some(model.as_str()).filter(|m| !m.is_empty()), cwd: Some(cwd) };
                     Some(opened(tmux, &cli::open_session(paths, store, &me, &ask)?, Some(&project.name), String::new())?)
                 }
                 Do::Parent(project) => {

@@ -77,7 +77,7 @@ pub struct Project {
     pub name: String,
     pub root: PathBuf,
     pub subdirs: Vec<String>,
-    /// 現行と同じ項目。画面で直せて project show に出るが、起動にはまだ使っていない
+    /// 画面の n / f / R で始める Claude Code のモデル。空なら、製品の設定のまま。Codex には使わない
     pub default_model: String,
     pub description: String,
 }

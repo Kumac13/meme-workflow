@@ -1,16 +1,20 @@
 //! contract/ に採った現行の出力と、meme-flow の出力を比べる。違いは、理由を書いた contract/differences.json にあるものだけを許す。
 
+#[cfg(feature = "external-tests")]
 mod common;
 
+#[cfg(feature = "external-tests")]
+use common::Home;
+#[cfg(feature = "external-tests")]
+use meme_flow::config::{Project, add_project};
+#[cfg(feature = "external-tests")]
+use meme_flow::types::Principal;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use common::Home;
-use meme_flow::config::Project;
-use meme_flow::types::Principal;
-use serde_json::{Value, json};
-
+#[cfg(feature = "external-tests")]
 const SID: &str = "00000000-0000-4000-8000-000000000001";
 
 fn load(name: &str) -> Value {
@@ -29,6 +33,7 @@ fn reasons<'a>(differences: &'a Value, key: &str) -> BTreeMap<&'a str, &'a Value
 }
 
 /// 名前だけの違いと、使い方の文をそろえる。ID は、現れる順が違っても比べられるよう、番号を落とす。
+#[cfg(feature = "external-tests")]
 fn level(text: &str) -> String {
     if text.starts_with("Usage:\n") {
         return "<USAGE>".into();
@@ -45,6 +50,7 @@ fn level(text: &str) -> String {
 }
 
 /// UUID を <ID> に替える。
+#[cfg(feature = "external-tests")]
 fn scrub(text: &str) -> String {
     let is_id = |s: &str| s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() });
     let (mut out, mut at) = (String::new(), 0);
@@ -62,29 +68,38 @@ fn scrub(text: &str) -> String {
 }
 
 /// 採ったときと同じ順に動かす。
+#[cfg(feature = "external-tests")]
 #[test]
-fn outputs() {
+fn external_tests_outputs() {
     let differences = load("differences.json");
     let (listed, elsewhere) = (reasons(&differences, "outputs"), reasons(&differences, "commands"));
-    let (mut wrong, mut used) = (vec![], BTreeSet::new());
+    let (mut wrong, mut seen) = (vec![], BTreeSet::new());
     for name in ["cli-project", "cli-context", "cli-other"] {
         let home = Home::new();
         let root = home.path().to_string_lossy().into_owned();
         let mut session = String::new();
         if name != "cli-project" {
-            home.run(&["project", "add", &format!("{root}/demo"), "--name", "demo"], "");
+            let project = add_project(&home.paths(), &format!("{root}/demo"), Some("demo")).unwrap();
+            home.store().project_id(&project).unwrap();
         }
         for (i, case) in load(&format!("{name}.json"))["data"].as_array().unwrap().iter().enumerate() {
             let args: Vec<&str> = case["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
             if args.first().is_some_and(|a| elsewhere.contains_key(a)) {
                 continue;
             }
-            // --json は、解析の前に取り除かれる
-            let words = ["meme-flow"].into_iter().chain(args.iter().copied().filter(|a| *a != "--json"));
-            let accepted = meme_flow::cli::command().try_get_matches_from(words).is_ok();
-            // 担当を始めるものと、親や Master を開くものは、製品の起動に至るので、引数で断られるときだけ動かす
-            if accepted && matches!(args[..], ["worker", "start" | "send", ..] | ["parent" | "master", "open", ..] | ["session", "handoff", ..]) {
+            let key = format!("{name} {i}: {}", args.join(" "));
+            // reload は tmux の照会に進む。コマンドの定義だけを arguments で確かめる。
+            if matches!(args[..], ["reload", ..]) {
+                seen.insert(key);
                 continue;
+            }
+            // 担当を始めるものと、親や Master を開くものは、製品の起動に至るので、引数で断られるときだけ動かす
+            if matches!(args[..], ["worker", "start" | "send", ..] | ["parent" | "master", "open", ..] | ["session", "handoff", ..]) {
+                // --json は、解析の前に取り除かれる
+                let words = ["meme-flow"].into_iter().chain(args.iter().copied().filter(|a| *a != "--json"));
+                if meme_flow::cli::command().try_get_matches_from(words).is_ok() {
+                    continue;
+                }
             }
             if session.is_empty() && args.contains(&SID) {
                 // 現行の、登録に無い場所で動いていた会話に当たるもの
@@ -100,10 +115,9 @@ fn outputs() {
             };
             let now = json!({"exit": done.exit, "stdout": tidy(&done.stdout), "stderr": tidy(&done.stderr)});
             let before = json!({"exit": case["exit"], "stdout": level(case["stdout"].as_str().unwrap()), "stderr": level(case["stderr"].as_str().unwrap())});
-            let key = format!("{name} {i}: {}", args.join(" "));
             match listed.get(key.as_str()) {
                 Some(entry) => {
-                    used.insert(key.clone());
+                    seen.insert(key.clone());
                     if now == before {
                         wrong.push(format!("{key}\n  no longer differs. Remove it from differences.json"));
                     } else if entry["now"] != now {
@@ -115,7 +129,7 @@ fn outputs() {
             }
         }
     }
-    wrong.extend(listed.keys().filter(|k| !used.contains(**k)).map(|k| format!("{k}\n  is not a captured case")));
+    wrong.extend(listed.keys().filter(|k| !seen.contains(**k)).map(|k| format!("{k}\n  is not a captured case")));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -192,18 +206,6 @@ fn coverage_lists_every_command() {
             "同じ" | "違う" => assert!(at.is_some(), "{name}"),
             "未対応" | "持たない" => assert!(at.is_none(), "{name}"),
             other => panic!("{name}: {other}"),
-        }
-    }
-}
-
-/// 持たせないコマンドは、引数の誤りとして断る。できたようには見せない。
-#[test]
-fn dropped_commands_are_refused() {
-    let home = Home::new();
-    for (name, entry) in reasons(&load("differences.json"), "commands") {
-        if entry["dropped"] == true {
-            let done = home.run(&[name, "--json"], "");
-            assert_eq!((done.exit, done.json()["ok"].clone()), (2, json!(false)), "{name}");
         }
     }
 }

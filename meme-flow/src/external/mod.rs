@@ -127,16 +127,34 @@ fn check_pane_conversation(store: &Store, external: &External, seen: &Seen) -> R
 }
 
 /// 1回の観測で使うもの。tmux とプロセスの一覧を、親ごとに読み直さない。
+type PaneLists = HashMap<String, Result<HashMap<String, Pane>>>;
+
 struct Observer {
     homes: Homes,
     processes: Option<Processes>,
     /// tmux サーバーのソケットごとの、印の付いたペイン。空は、新しく開くときのサーバー
-    panes: HashMap<String, Result<HashMap<String, Pane>>>,
+    panes: PaneLists,
+    read_panes: fn(&str) -> Result<HashMap<String, Pane>>,
 }
 
 impl Observer {
     fn new() -> Observer {
-        Observer { homes: Homes::from_env(), processes: Processes::read(), panes: HashMap::new() }
+        #[cfg(test)]
+        if let Some(root) = TEST_OBSERVATIONS.with(|root| root.borrow().clone()) {
+            let homes = Homes { claude: root.join("claude"), codex: root.join("codex") };
+            return Self::recorded(homes, Some(Processes::listed("")), HashMap::new());
+        }
+        Self::live(Processes::read())
+    }
+
+    fn live(processes: Option<Processes>) -> Self {
+        let read_panes = |socket: &str| if socket.is_empty() { Tmux::here() } else { Tmux::at(socket) }.panes();
+        Self { homes: Homes::from_env(), processes, panes: HashMap::new(), read_panes }
+    }
+
+    #[cfg(test)]
+    fn recorded(homes: Homes, processes: Option<Processes>, panes: PaneLists) -> Self {
+        Self { homes, processes, panes, read_panes: |_| Ok(HashMap::new()) }
     }
 
     /// この親の印が付いたペイン。見られなければ Err。
@@ -145,7 +163,7 @@ impl Observer {
         let (mut found, mut failed): (Option<Pane>, _) = (None, None);
         let recorded = Some(e.socket.as_str()).filter(|s| !s.is_empty());
         for socket in recorded.into_iter().chain(e.launching.then_some("")) {
-            let panes = self.panes.entry(socket.into()).or_insert_with(|| if socket.is_empty() { Tmux::here() } else { Tmux::at(socket) }.panes());
+            let panes = self.panes.entry(socket.into()).or_insert_with(|| (self.read_panes)(socket));
             match panes {
                 Ok(panes) => match panes.get(&e.agent) {
                     Some(pane) if found.as_ref().is_none_or(|f| f.dead) => found = Some(pane.clone()),
@@ -519,7 +537,25 @@ pub fn calling(store: &Store, id: &str, processes: &Processes, pid: u32) -> bool
 }
 
 pub(crate) fn calling_conversation(session: &External, processes: Processes) -> Option<String> {
-    Observer { homes: Homes::from_env(), processes: Some(processes), panes: HashMap::new() }.calling_conversation(session)
+    Observer::live(Some(processes)).calling_conversation(session)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OBSERVATIONS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// このスレッドの CLI や TUI では、プロセスとペインが見つからなかった観測を使う。
+#[cfg(test)]
+pub(crate) fn with_no_processes_or_panes<T>(root: &Path, act: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_OBSERVATIONS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(TEST_OBSERVATIONS.replace(Some(root.to_path_buf())));
+    act()
 }
 
 /// 起動はせず、決めた値と、見えたものからの判定だけを確かめる。tmux も、利用者の製品の記録も見ない。
@@ -578,7 +614,8 @@ mod tests {
     #[test]
     fn tells_the_state_from_what_is_seen() {
         let temp = tempfile::tempdir().unwrap();
-        let me = std::process::id();
+        let me = 12;
+        let processes = "12 1 Thu Dec 31 10:18:54 2026 test-process";
         let external = |provider, launched_at| External {
             agent: "a".into(), provider, conversation: None, socket: "s".into(), pane: Some("%1".into()), pid: Some(u32::MAX), pid_started: String::new(),
             launching: false, run: None, launched_at, status: Status::Idle, exit: None,
@@ -589,7 +626,7 @@ mod tests {
         let look = |e: &External, panes: Result<Option<Pane>>| {
             let panes: Result<HashMap<_, _>> = panes.map(|p| p.into_iter().map(|p| (p.agent.clone(), p)).collect());
             let panes = ["s", ""].map(|socket| (socket.to_string(), panes.clone()));
-            let mut observer = Observer { homes: homes(temp.path()), processes: Processes::read(), panes: HashMap::from(panes) };
+            let mut observer = Observer::recorded(homes(temp.path()), Some(Processes::listed(processes)), HashMap::from(panes));
             observer.look(e)
         };
         let (old, new) = (external(Provider::Claude, 0), external(Provider::Claude, now_ms()));
@@ -615,10 +652,10 @@ mod tests {
         assert_eq!(status(&old, Err(Error::unavailable("x"))), Status::Unknown);
 
         // ペインが見えなくても、記録したプロセスが動いていれば、消えたとは決めない。番号が使い回されたものと、もう終わりを見届けたものは別
-        let started = Processes::read().unwrap().get(me).unwrap().started.clone();
+        let started = "Thu Dec 31 10:18:54 2026";
         let hidden = |pid_started: &str| External { pid: Some(me), pid_started: pid_started.into(), ..old.clone() };
-        assert_eq!([&started, "", "then"].map(|s| status(&hidden(s), Ok(None))), [Status::Unknown, Status::Unknown, Status::Gone]);
-        assert_eq!(status(&External { status: Status::Ended, ..hidden(&started) }, Ok(None)), Status::Ended);
+        assert_eq!([started, "", "then"].map(|s| status(&hidden(s), Ok(None))), [Status::Unknown, Status::Unknown, Status::Gone]);
+        assert_eq!(status(&External { status: Status::Ended, ..hidden(started) }, Ok(None)), Status::Ended);
 
         // 終わった Codex のペインの題に、会話の ID が残っている
         let ended = look(&external(Provider::Codex, 0), Ok(Some(pane(title, Some(0)))));
@@ -669,11 +706,13 @@ mod tests {
                 store.launched(&start.agent, &start.run, &place, Some(20), "Thu Dec 31 10:00:00 2026").unwrap();
             }
             let session = store.external(&format!("{}-0", provider.as_str())).unwrap().unwrap();
+            let by = Principal::Agent { id: session.agent.clone() };
+            assert_eq!(super::stop(&mut store, &by, &session.agent).unwrap_err().code, "forbidden");
             for (id, active) in ids.into_iter().enumerate() {
                 fs::write(homes(root).claude.join("sessions/21.json"), json!({"pid": 21, "sessionId": active, "kind": "interactive", "status": "idle"}).to_string()).unwrap();
                 let pane = Pane { place: place.clone(), agent: session.agent.clone(), dead: false, exit: None, pid: Some(20), title: format!("{active} | Ready") };
                 let panes = HashMap::from([(session.agent.clone(), pane)]);
-                let mut observer = Observer { homes: homes(root), processes: Some(listed("Thu Dec 31")), panes: HashMap::from([(place.socket.clone(), Ok(panes))]) };
+                let mut observer = Observer::recorded(homes(root), Some(listed("Thu Dec 31")), HashMap::from([(place.socket.clone(), Ok(panes))]));
                 assert_eq!(observer.calling_conversation(&session).as_deref(), Some(active));
                 let seen = observer.look(&session);
                 assert_eq!(check_pane_conversation(&store, &session, &seen).is_err(), id != 0);
@@ -690,7 +729,7 @@ mod tests {
         let observer = |processes, dead| {
             let pane = Pane { place: Place { socket: "s".into(), pane: "%1".into() }, agent: id.clone(), dead, exit: None, pid: Some(20), title: String::new() };
             let panes = HashMap::from([(id.clone(), pane)]);
-            Observer { homes: homes(temp.path()), processes, panes: HashMap::from(["s", ""].map(|s| (s.to_string(), Ok(panes.clone())))) }
+            Observer::recorded(homes(temp.path()), processes, HashMap::from(["s", ""].map(|s| (s.to_string(), Ok(panes.clone())))))
         };
         let recorded = |store: &Store| store.external(id).unwrap().unwrap();
         // 引き受けたばかりなら、開いている途中。終わったペインだけなら、引き取らない

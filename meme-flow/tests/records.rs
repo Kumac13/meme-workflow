@@ -308,8 +308,8 @@ fn recorded_operations_happen_once_and_only_in_the_current_run() {
 /// 欠陥4と、書き込みの判定。確かめられない結果を、成功とも失敗とも決めない。
 #[test]
 fn unknown_results_stay_unknown() {
-    let w = World::new();
-    let file = w.demo().join("a.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
     let (target, input) = (file.to_string_lossy().into_owned(), json!({"content": "新しい"}));
     fs::write(&file, "前").unwrap();
     assert_eq!(tools::settle("write_file", &input, &target), None);
@@ -914,8 +914,12 @@ fn the_manager_leaves_the_master_closed() {
     let found = thread::scope(|scope| {
         let running = scope.spawn(|| manager::run(&w.paths, Arc::new(meme_flow::model::connect), &quit));
         let told = || w.store.master().unwrap().is_some_and(|m| !w.heard(&m.id).is_empty());
-        let found = (0..200).any(|_| told() || { thread::sleep(Duration::from_millis(50)); false });
-        thread::sleep(Duration::from_millis(1500)); // もう1回見直す間
+        // 依頼を作った次の見直しで、本人への知らせが残る。join でその回の処理を待つ。
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !told() && !running.is_finished() && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let found = told();
         quit.store(true, Ordering::Relaxed);
         running.join().unwrap().unwrap();
         found

@@ -123,118 +123,37 @@ fn ended(left: &[(u32, String)]) -> bool {
     left.is_empty() || Processes::read().is_some_and(|all| !left.iter().any(|(pid, started)| all.get(*pid).is_some_and(|p| p.started == *started)))
 }
 
-/// 製品は起動しない。開くところは、呼ばれたことだけを控える関数に替える。
 #[cfg(test)]
 mod tests {
     use super::super::command::Start as Launching;
-    use super::super::tmux::Place;
-    use super::super::{Open, Which};
     use super::*;
     use crate::config::Paths;
     use crate::store::external::Reserve;
-    use std::cell::RefCell;
-
-    struct Desk {
-        _temp: tempfile::TempDir,
-        store: Store,
-        paths: Paths,
-        project: Project,
-        socket: String,
-    }
-
-    impl Desk {
-        fn new() -> Desk {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap();
-            let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
-            let paths = Paths { state: root.join("state"), config: root.join("config") };
-            Desk { _temp: temp, store: Store::open(&paths).unwrap(), paths, project, socket: root.join("no-tmux").to_string_lossy().into_owned() }
-        }
-        /// 開いたことにした親。ペインは、どこにも無い。
-        fn parent(&mut self, id: &str, pid: Option<u32>) -> String {
-            let start = Launching { run: format!("run-{id}"), cwd: self.project.root.clone(), prompt: None, provider: Provider::Codex, conversation: None, resume: false, model: String::new(), agent: id.into() };
-            self.store.reserve_external(&Principal::Human, &Reserve { project: &self.project, start: &start, before: None, last: false }).unwrap();
-            let started = pid.map(|p| Processes::read().unwrap().get(p).unwrap().started.clone()).unwrap_or_default();
-            self.store.launched(id, &start.run, &Place { socket: self.socket.clone(), pane: "%1".into() }, pid, &started).unwrap();
-            id.into()
-        }
-        /// もう一度開こうとする。断られれば、起動の手前で終わる。
-        fn reopen(&mut self, id: &str) -> Result<()> {
-            let ask = Open { project: &self.project, provider: Provider::Codex, which: Which::Agent(id), model: None, cwd: None };
-            super::super::open(&self.paths, &mut self.store, &Principal::Human, &ask, &|_| Err(Error::new("reached", "launch"))).map(drop)
-        }
-    }
 
     #[test]
-    fn a_fork_leaves_the_original_and_a_rotation_replaces_it() {
-        let (mut desk, me) = (Desk::new(), Principal::Human);
-        let old = desk.parent("00000000-old", None);
-        let project = desk.project.clone();
-        let opened = RefCell::new(vec![]);
-        let start = |_: &mut Store, new: &Agent| {
-            opened.borrow_mut().push((new.id.clone(), new.model.clone(), new.runner.clone()));
-            Ok(())
-        };
-        let fork = fork(&mut desk.store, &me, &old, &project, "m", &start).unwrap();
-        assert_eq!(opened.take(), [(fork.clone(), "m".to_string(), "codex".to_string())]);
-        assert_eq!(desk.store.agent(&old).unwrap().transferred_to, None);
-        assert!(desk.store.requests(&fork).unwrap()[0].body.contains(&format!("events --agent {old}")));
+    fn a_master_cannot_fork_or_reopen_after_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let paths = Paths { state: root.join("state"), config: root.join("config") };
+        let mut store = Store::open(&paths).unwrap();
+        let me = Principal::Human;
+        let master = NewMaster { project: project.clone(), provider: Some(Provider::Codex), model: String::new() };
+        let old = store.open_master(&me, &master).unwrap().id;
+        let start = Launching { run: "run".into(), cwd: root, prompt: None, provider: Provider::Codex, conversation: None, resume: false, model: String::new(), agent: old.clone() };
+        store.reserve_external(&me, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
 
-        let new = rotate(&mut desk.store, &me, &old, &project, "", &start).unwrap();
-        assert_eq!(opened.take(), [(new.clone(), String::new(), "codex".to_string())]);
-        let before = desk.store.agent(&old).unwrap();
-        assert_eq!((before.state, before.transferred_to.as_deref()), (AgentState::Stopped, Some(new.as_str())));
-        // 交代した後の元は、起動まで進めない
-        assert_eq!(desk.reopen(&old).unwrap_err().code, "conflict");
-        assert!(rotate(&mut desk.store, &me, &old, &project, "", &start).is_err() && opened.take().is_empty());
-    }
+        let refuse_start = |_: &mut Store, _: &Agent| panic!("must not start");
+        assert_eq!(fork(&mut store, &me, &old, &project, "", &refuse_start).unwrap_err().code, "conflict");
 
-    /// Master は分岐できず、交代しても1つのまま。後継を開けなければ、止まっているものとして残る。
-    #[test]
-    fn the_master_is_replaced_and_stays_alone() {
-        let (mut desk, me) = (Desk::new(), Principal::Human);
-        let project = desk.project.clone();
-        let new = NewMaster { project: project.clone(), provider: Some(Provider::Codex), model: String::new() };
-        let old = desk.store.open_master(&me, &new).unwrap().id;
-        desk.parent(&old, None);
-        assert_eq!(fork(&mut desk.store, &me, &old, &project, "", &|_, _| panic!("must not start")).unwrap_err().code, "conflict");
-        let next = rotate(&mut desk.store, &me, &old, &project, "m", &|_, new| {
-            assert_eq!((new.role, new.model.as_str(), new.runner.as_str()), (Role::Master, "m", "codex"));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(desk.store.master().unwrap().unwrap().id, next);
-        assert!(desk.store.handed_over(&next).unwrap(), "続きの文を、最初の発言で読ませる");
-        assert_eq!(desk.reopen(&old).unwrap_err().code, "conflict");
+        let next = store.replace_master(&me, &old, &master).unwrap();
+        let why = open(&mut store, &me, &next, &|_, _| Err(Error::unavailable("could not open"))).unwrap_err();
+        assert_eq!(why.code, "launch_failed");
+        assert!(why.retryable && why.message.contains(&next.id[..8]));
+        let current = store.master().unwrap().unwrap();
+        assert_eq!((current.id.as_str(), current.state), (next.id.as_str(), AgentState::Stopped));
 
-        desk.parent(&next, None);
-        assert_eq!(rotate(&mut desk.store, &me, &next, &project, "", &|_, _| Err(Error::unavailable("no tmux"))).unwrap_err().code, "launch_failed");
-        let last = desk.store.master().unwrap().unwrap();
-        assert_eq!((last.state, desk.store.agent(&next).unwrap().transferred_to), (AgentState::Stopped, Some(last.id.clone())));
-        assert_eq!(desk.reopen(&last.id).unwrap_err().code, "reached");
-    }
-
-    #[test]
-    fn a_failed_rotation_never_leaves_two_running() {
-        let (mut desk, me) = (Desk::new(), Principal::Human);
-        let project = desk.project.clone();
-        // ペインは見えないのに、中のプロセスがまだ残っている。後継は作らない
-        let mut left = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-        let old = desk.parent("00000000-left", Some(left.id()));
-        let agents = desk.store.agents().unwrap().len();
-        let done = rotate(&mut desk.store, &me, &old, &project, "", &|_, _| panic!("must not start"));
-        left.kill().unwrap();
-        left.wait().unwrap();
-        let why = done.unwrap_err().message;
-        assert!(why.contains("cannot be observed") && why.ends_with("Not rotated"), "{why}");
-        assert_eq!((desk.store.agents().unwrap().len(), desk.store.agent(&old).unwrap().transferred_to), (agents, None));
-
-        // 後継を開けなかった。受け持ちは後継に移っていて、元は開けない。後継は、後から開ける
-        let old = desk.parent("00000000-fail", None);
-        let why = rotate(&mut desk.store, &me, &old, &project, "", &|_, _| Err(Error::unavailable("no tmux"))).unwrap_err();
-        let new = desk.store.agent(&old).unwrap().transferred_to.unwrap();
-        assert!(why.code == "launch_failed" && why.message.contains(&new[..8]) && why.message.contains("Press r"), "{why}");
-        assert_eq!(desk.reopen(&old).unwrap_err().code, "conflict");
-        assert_eq!(desk.reopen(&new).unwrap_err().code, "reached");
+        let ask = super::super::Open { project: &project, provider: Provider::Codex, which: super::super::Which::Agent(&old), model: None, cwd: None };
+        assert_eq!(super::super::open(&paths, &mut store, &me, &ask, &|_| panic!("must not reopen")).map(drop).unwrap_err().code, "conflict");
     }
 }

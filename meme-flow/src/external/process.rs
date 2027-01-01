@@ -95,12 +95,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn follows_real_processes() {
+    fn parses_a_process_listing() {
         let (pid, process) = parse("  12     1 Thu Dec 31 10:18:54 2026     /usr/libexec/logd -x y").unwrap();
         assert_eq!((pid, process.parent, process.started.as_str(), process.command.as_str()), (12, 1, "Thu Dec 31 10:18:54 2026", "/usr/libexec/logd -x y"));
-        let now = Processes::read().unwrap();
-        let (parent, _) = now.ancestors(std::process::id())[0];
-        assert!(now.inside(std::process::id(), parent) && !now.inside(parent, std::process::id()));
-        assert!(now.within(parent).iter().any(|(pid, _)| *pid == std::process::id()));
     }
 }

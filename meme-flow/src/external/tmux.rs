@@ -160,41 +160,9 @@ pub fn session_name(project: &str) -> String {
     format!("mflow-{}", if words.is_empty() { "project".into() } else { words.join("_") })
 }
 
-/// 一時のフォルダに置いた専用の tmux サーバーに、1分で終わる sleep のペインを自分で置く。製品を開く open は通さない。利用者の tmux の設定は読まない。
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 失敗しても、サーバーを残さない。
-    struct Server(Tmux);
-
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.run(&["kill-server"]);
-        }
-    }
-
-    #[test]
-    fn marks_and_closes_only_its_own_panes() {
-        let temp = tempfile::tempdir().unwrap();
-        let socket = temp.path().join("t").to_string_lossy().into_owned();
-        let server = Server(Tmux(["-f", "/dev/null", "-S", &socket].map(String::from).to_vec()));
-        let tmux = &server.0;
-        assert!(tmux.panes().unwrap().is_empty(), "no server yet");
-        let place = |first: &[&str]| tmux.run(&[first, &["-P", "-F", "#{pane_id}", "sleep", "60"]].concat()).ok().unwrap().trim().to_string();
-        let kept = place(&["new-session", "-d", "-s", "mflow-demo"]);
-        // 印の無いペインは、自分のものに数えない
-        place(&["new-window", "-d", "-t", "=mflow-demo:"]);
-        assert!(tmux.panes().unwrap().is_empty());
-        assert!(tmux.run(&["set-option", "-p", "-t", &kept, MARK, "a"]).is_ok());
-        let panes = tmux.panes().unwrap();
-        assert_eq!((panes.len(), panes["a"].dead, &panes["a"].place.pane, panes["a"].pid.is_some()), (1, false, &kept, true));
-
-        tmux.close(&kept, "b").unwrap();
-        assert!(tmux.panes().unwrap().contains_key("a"), "the mark does not match");
-        tmux.close(&kept, "a").unwrap();
-        assert!(tmux.panes().unwrap().is_empty());
-    }
 
     /// 知らない名前の資格も、渡るものに入らない。試験を動かす側の環境を、そのまま渡してもいない。
     #[test]

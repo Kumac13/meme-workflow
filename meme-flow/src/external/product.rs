@@ -231,27 +231,6 @@ mod tests {
         assert_eq!((has(ID), has("none")), (Ok(true), Ok(false)));
     }
 
-    /// 会話のロックを開いているプロセスがあれば、もう1つは開かない。開くのは、この試験が作ったファイルだけ。
-    #[test]
-    fn codex_conversations_open_elsewhere() {
-        let temp = tempfile::tempdir().unwrap();
-        let homes = Homes { claude: temp.path().into(), codex: temp.path().into() };
-        let opened = || homes.opened_by(Provider::Codex, None, ID).unwrap();
-        assert_eq!(opened(), None);
-        for folder in ["thread-writer-locks", "app-server-daemon"] {
-            fs::create_dir(temp.path().join(folder)).unwrap();
-        }
-        let lock = fs::File::create(temp.path().join(format!("thread-writer-locks/{ID}.lock"))).unwrap();
-        let me = std::process::id();
-        assert_eq!(opened(), Some(me));
-        // 共有のデーモンは、画面を閉じた後も開いている
-        fs::write(temp.path().join("app-server-daemon/daemon.pid"), json!({"pid": me}).to_string()).unwrap();
-        assert_eq!(opened(), None);
-        fs::remove_file(temp.path().join("app-server-daemon/daemon.pid")).unwrap();
-        drop(lock);
-        assert_eq!(opened(), None);
-    }
-
     #[test]
     fn codex_models_are_one_per_family() {
         let temp = tempfile::tempdir().unwrap();
@@ -267,7 +246,8 @@ mod tests {
     fn claude_records() {
         let temp = tempfile::tempdir().unwrap();
         let homes = Homes { claude: temp.path().into(), codex: temp.path().into() };
-        let (processes, me) = (Processes::read().unwrap(), std::process::id());
+        let me = 12;
+        let processes = Processes::listed("12 1 Thu Dec 31 10:18:54 2026 test-process");
         assert_eq!(homes.claude_in(&processes, me), None);
         fs::create_dir_all(temp.path().join("sessions")).unwrap();
         // ほかのプロセスの会話は、数えない

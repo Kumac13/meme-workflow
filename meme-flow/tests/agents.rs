@@ -296,22 +296,30 @@ fn master_runs_once_for_a_cycle() {
     let claim = w.begin(&calm);
     w.act(&claim, ask("色は?")).unwrap();
     w.store.finish(&claim, "").unwrap();
-    let watched = |seconds| {
-        let since = Instant::now();
-        move |_: &Store| since.elapsed() > Duration::from_secs(seconds)
-    };
-    manage(&w, &connect, watched(2));
-    assert!(inputs.lock().unwrap().is_empty());
+
+    // 別の依頼への応答で、管理側が循環を調べてから実行を始めたことを確かめる。
+    let probe = w.parent();
+    let first = request_of(&w.say(&probe, "最初の実行を確認"));
+    let done = |store: &Store, request: &str| store.request(request).unwrap().state == RequestState::Done;
+    manage(&w, &connect, |store| done(store, &first));
+    assert_eq!(inputs.lock().unwrap().keys().collect::<Vec<_>>(), [&probe]);
 
     let (a, b) = (w.parent(), w.parent());
     deadlock(&mut w, &a, &b);
-    manage(&w, &connect, watched(3));
-    manage(&w, &connect, watched(2));
+    // 本人への通知は、Master の応答後に循環を見直したときに出る。
+    manage(&w, &connect, |store| {
+        store.master().unwrap().is_some_and(|master| {
+            store.events(&master.id, 0).unwrap().iter().any(|e| e.kind == EventKind::Monitor && e.to_agent.is_none())
+        })
+    });
+    let restarted = request_of(&w.say(&probe, "再起動後の実行を確認"));
+    manage(&w, &connect, |store| done(store, &restarted));
     let masters: Vec<_> = w.store.agents().unwrap().into_iter().filter(|x| x.role == Role::Master).collect();
     assert_eq!(masters.len(), 1);
     let inputs = inputs.lock().unwrap();
-    assert_eq!(inputs.iter().map(|(agent, seen)| (agent, seen.len())).collect::<Vec<_>>(), [(&masters[0].id, 1)]);
+    assert_eq!((inputs.len(), inputs[&probe].len(), inputs[&masters[0].id].len()), (2, 2, 1));
     assert!(inputs[&masters[0].id][0].contains("wait for each other"));
+    assert_eq!(w.store.requests(&masters[0].id).unwrap().len(), 1);
     let kinds: Vec<EventKind> = w.heard(&masters[0].id).into_iter().map(|(kind, _)| kind).collect();
     assert_eq!(kinds, [EventKind::Reply, EventKind::Monitor]);
 }

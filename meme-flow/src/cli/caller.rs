@@ -201,7 +201,7 @@ mod tests {
     fn command(paths: &Paths, args: &[&str], caller: Caller) -> (i32, String, Value) {
         let command = super::super::Cli::try_parse_from(std::iter::once("meme-flow").chain(args.iter().copied())).unwrap().command;
         NEXT_CALLER.set(Some(caller));
-        let result = super::super::run(paths, command);
+        let result = external::with_no_processes_or_panes(&paths.state, || super::super::run(paths, command));
         NEXT_CALLER.take();
         let (mut out, mut err) = (vec![], vec![]);
         let exit = super::super::write_result(result, true, &mut out, &mut err);

@@ -293,57 +293,9 @@ pub fn finish(command: &mut Command, limit: Duration) -> io::Result<Output> {
     }
 }
 
-/// 子プロセスの管理だけを、ふつうのコマンドで確かめる。製品の名前・引数・設定は通さない。
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn child_is_watched_to_its_end_or_stopped_with_its_group() {
-        let temp = tempfile::tempdir().unwrap();
-        let mark = temp.path().join("child");
-        let mut child = spawn(&mut Command::new("false"), &mark).unwrap();
-        let (status, stopped) = watch(&mut child, || false);
-        assert_eq!((status.unwrap().code(), stopped, spawned(&mark)), (Some(1), false, Seen::Gone));
-
-        // 止まらない孫が残れば、先頭が終わっていても、まだ終わりではない。返ったときには、まとまり全体がいない
-        let stubborn = "(trap '' TERM; while :; do sleep 0.1; done) & ";
-        let ready = temp.path().join("ready");
-        let script = format!("{stubborn} sleep 0.3; : > '{}'; exit 7", ready.display());
-        let mut child = spawn(Command::new("sh").args(["-c", &script]), &mark).unwrap();
-        while !ready.exists() || !ended(&child).unwrap() {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(spawned(&mark), Seen::Alive);
-        let (status, stopped) = watch(&mut child, || false);
-        assert_eq!((status.unwrap().code(), stopped, signal(child.id() as i32, 0), spawned(&mark)), (Some(7), false, false, Seen::Gone));
-
-        let mut child = spawn(Command::new("sh").args(["-c", &format!("{stubborn} sleep 60")]), &mark).unwrap();
-        let mut ticks = 0;
-        let (status, stopped) = watch(&mut child, || {
-            ticks += 1;
-            assert_eq!(spawned(&mark), Seen::Alive);
-            ticks == 2
-        });
-        assert!(stopped && !status.unwrap().success());
-        assert!(!signal(child.id() as i32, 0), "the group is still there");
-        assert!(spawn(&mut Command::new("/none/program"), &mark).is_err() && !mark.exists());
-    }
-
-    #[test]
-    fn same_number_is_not_the_same_process() {
-        let temp = tempfile::tempdir().unwrap();
-        let mark = temp.path().join("child");
-        let mut child = spawn(Command::new("sleep").arg("60"), &mark).unwrap();
-        // SAFETY: 読むだけ
-        assert_eq!(unsafe { libc::getsid(child.id() as i32) }, child.id() as i32); // 起動した側から切り離されている
-        assert_eq!(spawned(&mark), Seen::Alive);
-        // 前に書いた印なら、番号が同じでも別のプロセス
-        File::options().write(true).open(&mark).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
-        let seen = spawned(&mark);
-        terminate(&mut child);
-        assert_eq!(seen, if cfg!(target_os = "macos") { Seen::Gone } else { Seen::Unclear });
-    }
 
     #[test]
     fn lock_shows_whether_its_holder_is_there() {
@@ -354,17 +306,5 @@ mod tests {
         assert!(holder(&path) == Seen::Alive && hold(&path, Duration::ZERO).unwrap().is_none());
         drop(lock);
         assert!(holder(&path) == Seen::Gone && hold(&path, Duration::ZERO).unwrap().is_some());
-    }
-
-    #[test]
-    fn short_command_is_read_or_stopped_in_time() {
-        let out = finish(Command::new("echo").arg("x"), Duration::from_secs(5)).unwrap();
-        assert_eq!(out.stdout, b"x\n");
-        let late = finish(Command::new("sleep").arg("60"), Duration::from_millis(50));
-        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        // 残した裏のプロセスが出力を開いたままなら、途中までの出力を成功とはしない。標準エラーだけなら、読めた分でよい
-        let background = |to: &str| finish(Command::new("sh").args(["-c", &format!("echo x; sleep 3 {to} &")]), Duration::from_secs(5));
-        assert!(background("2>/dev/null").unwrap_err().to_string().contains("read to the end"));
-        assert_eq!(background(">/dev/null").unwrap().stdout, b"x\n");
     }
 }

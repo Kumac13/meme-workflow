@@ -51,3 +51,40 @@ pub fn get(paths: &Paths, name: &str, full: bool, reference: Option<&str>, curre
     let entry = SKILLS.iter().filter(|(entry, ..)| reference.is_none() && *entry == name).map(|(.., text)| *text);
     Ok(entry.chain(guides).collect::<Vec<_>>().join("\n"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 手順の `meme-flow …` は、実在するコマンドと引数だけ。
+    #[test]
+    fn documents_use_real_commands() {
+        let entries = SKILLS.map(|(name, _, text)| (name, text));
+        let guide = [("guide.md", include_str!("../external/guide.md"))];
+        let texts = GUIDES.into_iter().chain(entries).chain(guide);
+        let mut found = 0;
+        for (name, text) in texts {
+            assert!(!text.contains("`meme-workflow ") && !text.contains("\nmeme-workflow "), "{name} uses a meme-workflow command");
+            for (at, _) in text.match_indices("meme-flow ") {
+                let line = text[at..].split(['\n', '`', '|', '<']).next().unwrap();
+                let mut words = line.split_whitespace().skip(1).peekable();
+                let mut command = crate::cli::command();
+                let mut path = vec![];
+                while let Some(next) = words.peek().and_then(|w| command.find_subcommand(w)).cloned() {
+                    path.push(words.next().unwrap());
+                    command = next;
+                }
+                let in_code = text[..at].ends_with('`') || text[..at].rsplit('\n').next().unwrap().trim().is_empty();
+                if !in_code || (path.is_empty() && words.peek().is_none_or(|w| !w.is_ascii())) {
+                    continue;
+                }
+                found += 1;
+                assert!(!path.is_empty() && !command.has_subcommands(), "{name}: {line}");
+                for option in words.filter(|w| w.starts_with("--") && *w != "--json") {
+                    assert!(command.get_arguments().any(|a| a.get_long() == Some(&option[2..])), "{name}: {line}");
+                }
+            }
+        }
+        assert!(found > 30, "{found}");
+    }
+}

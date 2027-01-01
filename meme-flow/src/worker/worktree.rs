@@ -140,21 +140,26 @@ impl Workers {
     fn ready(&self, store: &mut Store, id: &str, wait: Duration) -> Result<(File, Tree)> {
         let lock = self.lock(&store.tree(id)?, wait)?;
         let t = store.tree(id)?;
+        self.recover(store, &t, &mut Git(&lock))?;
+        Ok((lock, store.tree(id)?))
+    }
+
+    fn recover(&self, store: &mut Store, t: &Tree, git: &mut impl CheckoutGit) -> Result<()> {
         match t.state {
             TreeState::Ready => {}
             TreeState::Making => {
-                if let Err(e) = make(&t, &lock) {
+                if let Err(e) = make(t, git) {
                     // 何も作れていないときだけ、記録から外す
-                    if !marked(&t) && !half_made(&t, &lock)? {
-                        store.forget_tree(id)?;
+                    if !marked(t) && !half_made(t, git)? {
+                        store.forget_tree(&t.id)?;
                     }
                     return Err(e);
                 }
-                store.tree_ready(id)?;
+                store.tree_ready(&t.id)?;
             }
-            TreeState::Saving | TreeState::Saved => self.bring_back(store, &t, &lock)?,
+            TreeState::Saving | TreeState::Saved => self.bring_back(store, t, git)?,
         }
-        Ok((lock, store.tree(id)?))
+        Ok(())
     }
 
     fn put_away(&self, store: &mut Store, id: &str) -> Result<()> {
@@ -189,7 +194,7 @@ impl Workers {
         }
         match self.park(&t, &lock) {
             Ok(()) => store.tree_saved(id),
-            Err(e) => self.bring_back(store, &t, &lock).and(Err(e)),
+            Err(e) => self.bring_back(store, &t, &mut Git(&lock)).and(Err(e)),
         }
     }
 
@@ -203,7 +208,7 @@ impl Workers {
         let (main, parked) = (Path::new(&t.main), self.parked(t));
         need(main, Some(lock), &["update-ref", &format!("{REF}{}", t.id), &t.head])?;
         DirBuilder::new().recursive(true).mode(0o700).create(parked.parent().unwrap_or(&parked))?;
-        relocate(main, lock, Path::new(&t.path), &parked)?;
+        relocate(main, &mut Git(lock), Path::new(&t.path), &parked)?;
         // 相対パスや開いたファイルへの書き込みは、移した後も届く
         self.unused(&parked)?;
         if !t.branch.is_empty() {
@@ -213,29 +218,29 @@ impl Workers {
     }
 
     /// 元の場所に、片付けたときの姿で戻す。戻せなければ、残したものはそのまま。
-    fn bring_back(&self, store: &mut Store, t: &Tree, lock: &File) -> Result<()> {
+    fn bring_back(&self, store: &mut Store, t: &Tree, git: &mut impl CheckoutGit) -> Result<()> {
         let (top, main, parked) = (Path::new(&t.path), Path::new(&t.main), self.parked(t));
         if !marked(t) {
             if fs::symlink_metadata(top).is_ok() {
                 return Err(Error::conflict(format!("Another folder is at {}", t.path)));
             }
             // 移している途中で落ちていれば、git の記録は前の場所を指している
-            need(main, Some(lock), &["worktree", "repair", &parked.to_string_lossy()])?;
+            git.need(main, &["worktree", "repair", &parked.to_string_lossy()])?;
             fs::create_dir_all(top.parent().unwrap_or(top))?;
-            relocate(main, lock, &parked, top)?;
+            relocate(main, git, &parked, top)?;
         }
         // ブランチが、先に進まず、ほかで出されてもいなければ、また出す。違えば、変更を元の commit の上に置いたままにする
-        if !t.branch.is_empty() && branch(top, Some(lock))?.is_empty() && need(top, Some(lock), &["rev-parse", "--verify", "HEAD"])? == t.head {
-            let now = tip(main, Some(lock), &t.branch)?;
+        if !t.branch.is_empty() && git.branch(top)?.is_empty() && git.need(top, &["rev-parse", "--verify", "HEAD"])? == t.head {
+            let now = git.tip(main, &t.branch)?;
             if now.is_none() {
-                need(main, Some(lock), &["update-ref", &t.branch, &t.head, ""])?;
+                git.need(main, &["update-ref", &t.branch, &t.head, ""])?;
             }
-            if now.is_none_or(|now| now == t.head) && !listed(main, Some(lock))?.iter().any(|e| e.branch == t.branch) {
-                need(top, Some(lock), &["symbolic-ref", "HEAD", &t.branch])?;
+            if now.is_none_or(|now| now == t.head) && !git.listed(main)?.iter().any(|e| e.branch == t.branch) {
+                git.need(top, &["symbolic-ref", "HEAD", &t.branch])?;
             }
         }
         store.tree_ready(&t.id)?;
-        need(main, Some(lock), &["update-ref", "-d", &format!("{REF}{}", t.id)])?;
+        git.need(main, &["update-ref", "-d", &format!("{REF}{}", t.id)])?;
         if let Some(folder) = parked.parent().filter(|f| f.exists()) {
             fs::remove_dir(folder)?;
         }
@@ -244,13 +249,13 @@ impl Workers {
 }
 
 /// git worktree move。書けないフォルダは別の親の下へ移せないので、その間だけ、一番上のフォルダを書けるようにする。中の権限には触らない。
-fn relocate(main: &Path, lock: &File, from: &Path, to: &Path) -> Result<()> {
+fn relocate(main: &Path, git: &mut impl CheckoutGit, from: &Path, to: &Path) -> Result<()> {
     let mode = fs::metadata(from)?.permissions().mode();
     let closed = mode & 0o700 != 0o700;
     if closed {
         fs::set_permissions(from, Permissions::from_mode(mode | 0o700))?;
     }
-    let moved = need(main, Some(lock), &["worktree", "move", &from.to_string_lossy(), &to.to_string_lossy()]);
+    let moved = git.need(main, &["worktree", "move", &from.to_string_lossy(), &to.to_string_lossy()]);
     if closed {
         fs::set_permissions(if to.exists() { to } else { from }, Permissions::from_mode(mode))?;
     }
@@ -350,28 +355,62 @@ fn reason(t: &Tree) -> String {
     format!("meme-flow is making this ({})", t.id)
 }
 
-/// 作りかけか。git は作り始めてすぐに、ロックの理由を書く。
-fn half_made(t: &Tree, lock: &File) -> Result<bool> {
-    let reason = reason(t);
-    Ok(listed(Path::new(&t.main), Some(lock))?.iter().any(|e| e.locked.as_ref() == Some(&reason)))
+// 復旧中に観測する Git の状態と、ロックを持って行う操作。
+trait CheckoutGit {
+    fn branch(&mut self, top: &Path) -> Result<String>;
+    fn tip(&mut self, main: &Path, name: &str) -> Result<Option<String>>;
+    fn listed(&mut self, main: &Path) -> Result<Vec<Entry>>;
+    fn need(&mut self, folder: &Path, args: &[&str]) -> Result<String>;
+    fn add(&mut self, main: &Path, args: &[&str]) -> Result<()>;
 }
 
-fn make(t: &Tree, lock: &File) -> Result<()> {
+struct Git<'a>(&'a File);
+
+impl CheckoutGit for Git<'_> {
+    fn branch(&mut self, top: &Path) -> Result<String> {
+        branch(top, Some(self.0))
+    }
+
+    fn tip(&mut self, main: &Path, name: &str) -> Result<Option<String>> {
+        tip(main, Some(self.0), name)
+    }
+
+    fn listed(&mut self, main: &Path) -> Result<Vec<Entry>> {
+        listed(main, Some(self.0))
+    }
+
+    fn need(&mut self, folder: &Path, args: &[&str]) -> Result<String> {
+        need(folder, Some(self.0), args)
+    }
+
+    fn add(&mut self, main: &Path, args: &[&str]) -> Result<()> {
+        // 手で作るときと同じく、利用者の hook を動かす
+        output(&finish(command(main, Some(self.0))?.args(args))?, args).map(drop)
+    }
+}
+
+/// 作りかけか。git は作り始めてすぐに、ロックの理由を書く。
+fn half_made(t: &Tree, git: &mut impl CheckoutGit) -> Result<bool> {
+    let reason = reason(t);
+    Ok(git.listed(Path::new(&t.main))?.iter().any(|e| e.locked.as_ref() == Some(&reason)))
+}
+
+fn make(t: &Tree, git: &mut impl CheckoutGit) -> Result<()> {
     let (top, main) = (Path::new(&t.path), Path::new(&t.main));
-    let unlock = || need(main, Some(lock), &["worktree", "unlock", &t.path]).map(drop);
+    let unlock = ["worktree", "unlock", &t.path];
     if marked(t) {
         // 印を書いた後、ロックを外す前に落ちていた
-        return if half_made(t, lock)? { unlock() } else { Ok(()) };
+        return if half_made(t, git)? { git.need(main, &unlock).map(drop) } else { Ok(()) };
     }
     // ブランチは、作り始めた commit のままなら、途中で落ちた前の回のもの
-    let branch = tip(main, Some(lock), &t.branch)?;
+    let branch = git.tip(main, &t.branch)?;
     if branch.as_ref().is_some_and(|tip| *tip != t.head) {
         return Err(Error::conflict("A branch with this name was made by someone else. Choose another name"));
     }
     // 作りかけが残っていれば、作り直す。まだ誰にも渡していないので、中にあるのは git が出したものだけ
-    if half_made(t, lock)? {
+    if half_made(t, git)? {
         let _ = fs::remove_dir(top); // 空のフォルダまでしか作れていなかった
-        need(main, Some(lock), &["worktree", "remove", "--force", "--force", &t.path])?;
+        git.need(main, &["worktree", "remove", "--force", "--force", &t.path])?;
     }
     if fs::symlink_metadata(top).is_ok() {
         return Err(Error::conflict(format!("Another folder is at {}", t.path)));
@@ -379,12 +418,12 @@ fn make(t: &Tree, lock: &File) -> Result<()> {
     let name = t.branch.trim_start_matches("refs/heads/");
     let what: &[&str] = if branch.is_none() { &["-b", name, &t.path, &t.head] } else { &[&t.path, name] };
     let reason = reason(t);
-    let add = ["worktree", "add", "--quiet", "--lock", "--reason", &reason];
-    // 手で作るときと同じく、利用者の hook を動かす
-    output(&finish(command(main, Some(lock))?.args(add).args(what))?, &add)?;
+    let mut add = vec!["worktree", "add", "--quiet", "--lock", "--reason", &reason];
+    add.extend_from_slice(what);
+    git.add(main, &add)?;
     let admin = admin(top).ok_or_else(|| Error::unavailable("git made no worktree"))?;
     fs::write(admin.join(MARK), &t.id)?;
-    unlock()
+    git.need(main, &unlock).map(drop)
 }
 
 // ---------- 中身 ----------
@@ -452,5 +491,175 @@ fn plain(raw: &[u8]) -> String {
     match name.strip_prefix("/system/volumes/data/") {
         Some(rest) => format!("/{rest}"),
         None => name,
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::config::Paths;
+
+    const BRANCH: &str = "refs/heads/fix";
+    const HEAD: &str = "base";
+
+    #[derive(Default)]
+    struct RecoveryGit {
+        locked: Option<String>,
+        occupied: bool,
+        detached: bool,
+        fail_move: bool,
+    }
+
+    impl CheckoutGit for RecoveryGit {
+        fn branch(&mut self, _: &Path) -> Result<String> {
+            Ok(if self.detached { "" } else { BRANCH }.into())
+        }
+
+        fn tip(&mut self, _: &Path, _: &str) -> Result<Option<String>> {
+            Ok(Some(HEAD.into()))
+        }
+
+        fn listed(&mut self, _: &Path) -> Result<Vec<Entry>> {
+            let mut entries = Vec::new();
+            if let Some(reason) = &self.locked {
+                entries.push(Entry { locked: Some(reason.clone()), ..Entry::default() });
+            }
+            if self.occupied {
+                entries.push(Entry { branch: BRANCH.into(), ..Entry::default() });
+            }
+            Ok(entries)
+        }
+
+        fn need(&mut self, _: &Path, args: &[&str]) -> Result<String> {
+            match args {
+                ["worktree", "unlock", ..] => self.locked = None,
+                ["worktree", "move", from, to] => {
+                    if self.fail_move {
+                        return Err(Error::unavailable("move interrupted"));
+                    }
+                    fs::rename(from, to)?;
+                }
+                ["rev-parse", ..] => return Ok(HEAD.into()),
+                ["symbolic-ref", ..] => self.detached = false,
+                ["worktree", "repair", ..] | ["update-ref", "-d", ..] => {}
+                _ => panic!("unexpected recovery operation: {args:?}"),
+            }
+            Ok(String::new())
+        }
+
+        fn add(&mut self, _: &Path, _: &[&str]) -> Result<()> {
+            panic!("recovery must not create another worktree")
+        }
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        workers: Workers,
+        store: Store,
+        tree: Tree,
+    }
+
+    impl Fixture {
+        fn new(state: TreeState) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let paths = Paths { state: home.join("state"), config: home.join("config") };
+            let root = home.join("main");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(&paths.config).unwrap();
+            fs::write(paths.config_file(), json!({"projects": [{"name": "test", "root": root}]}).to_string()).unwrap();
+            let mut store = Store::open(&paths).unwrap();
+            let project = Config::load(&paths).projects.remove(0);
+            let parent = store.create_parent(&Principal::Human, &project, "", &root, &[]).unwrap().id;
+            let path = root.join("fix");
+            let tree = store.reserve_tree(&NewTree {
+                agent: &parent,
+                request: None,
+                path: path.to_str().unwrap(),
+                main: root.to_str().unwrap(),
+                branch: BRANCH,
+                head: HEAD,
+            }).unwrap();
+            if state == TreeState::Saving {
+                store.stop(&Principal::Human, &parent).unwrap();
+                store.tree_ready(&tree.id).unwrap();
+                assert!(store.save_tree(&tree, 0).unwrap());
+            }
+            if state == TreeState::Saved {
+                store.tree_saved(&tree.id).unwrap();
+            }
+            let tree = store.tree(&tree.id).unwrap();
+            let workers = Workers { paths, program: PathBuf::new(), patience: super::super::PATIENCE, opened: |_| Ok(vec![]) };
+            Self { _temp: temp, workers, store, tree }
+        }
+
+        fn mark_at(&self, at: &Path) {
+            let admin = Path::new(&self.tree.main).join("admin");
+            fs::create_dir_all(&admin).unwrap();
+            fs::write(admin.join("commondir"), "../").unwrap();
+            fs::write(admin.join(MARK), &self.tree.id).unwrap();
+            fs::create_dir_all(at).unwrap();
+            fs::write(at.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
+        }
+
+        fn recover(&mut self, git: &mut RecoveryGit) -> Result<()> {
+            self.workers.recover(&mut self.store, &self.tree, git)
+        }
+
+        fn state(&self) -> TreeState {
+            self.store.tree(&self.tree.id).unwrap().state
+        }
+    }
+
+    #[test]
+    fn interrupted_creation_unlocks_the_owned_worktree() {
+        let mut f = Fixture::new(TreeState::Making);
+        f.mark_at(Path::new(&f.tree.path));
+        let mut git = RecoveryGit { locked: Some(reason(&f.tree)), ..RecoveryGit::default() };
+
+        f.recover(&mut git).unwrap();
+
+        assert_eq!(f.state(), TreeState::Ready);
+        assert!(git.locked.is_none());
+    }
+
+    #[test]
+    fn recovery_keeps_checkout_detached_when_branch_is_used_elsewhere() {
+        let mut f = Fixture::new(TreeState::Saving);
+        f.mark_at(Path::new(&f.tree.path));
+        let mut git = RecoveryGit { occupied: true, detached: true, ..RecoveryGit::default() };
+
+        f.recover(&mut git).unwrap();
+
+        assert_eq!(f.state(), TreeState::Ready);
+        assert!(git.detached);
+    }
+
+    #[test]
+    fn saved_recovery_protects_another_folder_and_retries_a_failed_move() {
+        let mut f = Fixture::new(TreeState::Saved);
+        let top = PathBuf::from(&f.tree.path);
+        let parked = f.workers.parked(&f.tree);
+        f.mark_at(&parked);
+        fs::write(parked.join("edit"), "saved work").unwrap();
+        fs::create_dir(&top).unwrap();
+        fs::write(top.join("edit"), "other work").unwrap();
+        let mut git = RecoveryGit::default();
+
+        assert_eq!(f.recover(&mut git).unwrap_err().code, "conflict");
+        assert_eq!(fs::read_to_string(top.join("edit")).unwrap(), "other work");
+        assert_eq!(f.state(), TreeState::Saved);
+        fs::remove_file(top.join("edit")).unwrap();
+        fs::remove_dir(&top).unwrap();
+
+        git.fail_move = true;
+        assert_eq!(f.recover(&mut git).unwrap_err().message, "move interrupted");
+        assert_eq!(f.state(), TreeState::Saved);
+        assert_eq!(fs::read_to_string(parked.join("edit")).unwrap(), "saved work");
+
+        git.fail_move = false;
+        f.recover(&mut git).unwrap();
+        assert_eq!(f.state(), TreeState::Ready);
+        assert_eq!(fs::read_to_string(top.join("edit")).unwrap(), "saved work");
     }
 }

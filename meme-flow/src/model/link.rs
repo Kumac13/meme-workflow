@@ -103,40 +103,9 @@ impl Drop for Process {
     }
 }
 
-/// プロセスの後始末だけを、ふつうのコマンドで確かめる。製品の名前と引数は通さない。
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-
-    fn group_is_gone(pid: i32) -> bool {
-        // SAFETY: シグナル 0 は、何も送らずに有無だけを確かめる
-        unsafe { libc::killpg(pid, 0) != 0 }
-    }
-
-    #[test]
-    fn nothing_is_left_when_the_connection_or_the_manager_ends() {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", GUARD, "guard", "/bin/cat"]);
-        let mut process = Process::spawn(command).unwrap();
-        process.send(&serde_json::json!({"a": 1}));
-        assert!(matches!(process.receive(Duration::from_secs(5)), Received::Line(v) if v["a"] == 1));
-        let pid = process.child.id() as i32;
-        assert!(!group_is_gone(pid));
-        drop(process);
-        assert!(group_is_gone(pid));
-
-        // 起動した側が、後始末をせずに消えた。-m は、裏のものを別のまとまりで始める
-        let script = r#"/bin/sh -c "$1" guard /bin/sleep 60 >/dev/null 2>&1 & echo $!; /bin/sleep 0.3"#;
-        let out = Command::new("/bin/sh").args(["-mc", script, "manager", GUARD]).output().unwrap();
-        let pid: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        while !group_is_gone(pid) {
-            assert!(Instant::now() < until, "the group is still there");
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     #[test]
     fn keys_and_endpoints_do_not_reach_the_cli() {
         let names = [

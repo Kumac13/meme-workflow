@@ -327,10 +327,16 @@ meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note
 
 ## 試験
 
+`meme-flow/` で実行する。通常試験は Cargo の既定どおり並列で動く。引数解析・記録・画面表示などを試験プロセス内で確かめる。通常試験から `meme-flow` を含む子プロセスは起動しない。
+
 ```sh
-cargo test --locked -- --test-threads=1
+cargo test --locked
 ```
 
-一時の置き場で動かす。モデルと製品の CLI は呼ばない。native の実行は、プロセスの中で決まった応答を返す模擬のモデルで確かめる(`tests/agents.rs`)。製品の CLI の確認(`--help`)・起動と、それを見届けるプロセスに至るコマンド(`parent open`、`master open`、製品の親の `session handoff` と `agent resume`、`worker start` と `send`)は、代役も立てずに試験から外し、引数の組み立て・記録・状態の判定を別々に確かめる。起動は本物で確かめる。
+CLI の終了値・出力・設定の保護を確かめる場合は `external-tests` を明示する。ビルドした `meme-flow` だけを子プロセスとして起動し、一時ディレクトリと外部コマンドの無い `PATH` を使う。
 
-`src/external/tmux.rs` の試験は tmux が要る。専用のサーバーで `sleep` などを動かし、終わりに止める。`src/worker/tests/worktree.rs` の試験は、一時の置き場に git リポジトリを作る。
+```sh
+cargo test --locked --features external-tests --test cli --test control --test skills --test contract -- external_tests
+```
+
+モデルと製品の CLI は呼ばない。native の実行は、プロセス内で決まった応答を返すテスト用の接続で確かめる(`tests/agents.rs`)。製品への起動経路は、引数の組み立て・記録・状態の判定を個別に確かめる。

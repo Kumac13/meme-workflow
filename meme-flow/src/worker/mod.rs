@@ -273,6 +273,10 @@ impl Workers {
     /// 予約だけが残っていれば、その試行の起動を引き受ける。
     /// 手動で止められている担当への続きは、保存だけして、そのことを返す。
     pub fn start(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
+        self.start_with_launch(store, caller, order, |d| self.launch(d))
+    }
+
+    fn start_with_launch(&self, store: &mut Store, caller: &Caller, order: &Order, launch: impl FnOnce(&Dispatch) -> Result<()>) -> Result<Value> {
         if let Some(run) = &order.parent_run {
             store.check_worker_order(run, order.for_id.as_deref(), order.worker_id.as_deref())?;
         }
@@ -285,16 +289,16 @@ impl Workers {
             Err(e) if e.code == STOPPED => return save(store, caller, order),
             reserved => reserved?,
         };
-        self.launch_or_end(store, &d)?;
+        Self::launch_or_end(store, &d, launch)?;
         self.receive(store, caller, &d.id)?; // 起動の失敗などは、この応答で伝わる
         Ok(started(&store.dispatch(&d.id)?))
     }
 
-    fn launch_or_end(&self, store: &mut Store, d: &Dispatch) -> Result<()> {
+    fn launch_or_end(store: &mut Store, d: &Dispatch, launch: impl FnOnce(&Dispatch) -> Result<()>) -> Result<()> {
         if d.state != DispatchState::Starting || !d.launch_pending || !store.begin_dispatch_launch(&d.id)? {
             return Ok(());
         }
-        if self.launch(d).is_err() {
+        if launch(d).is_err() {
             let failed = Ending { error: Some("launch_failed".into()), ..ending(d, &Default::default(), None) };
             store.end_dispatch(&d.id, None, &failed)?;
         }
@@ -303,9 +307,13 @@ impl Workers {
 
     /// 予約を保存した後、起動を試す前に管理プロセスが止まった試行を引き継ぐ。
     pub(crate) fn recover_reserved(&self, store: &mut Store) -> Result<()> {
+        Self::recover_reserved_with(store, |d| self.launch(d))
+    }
+
+    fn recover_reserved_with(store: &mut Store, mut launch: impl FnMut(&Dispatch) -> Result<()>) -> Result<()> {
         let mut failed = Ok(());
         for d in store.reserved_dispatches()? {
-            failed = failed.and(attempt(|| self.launch_or_end(store, &d)));
+            failed = failed.and(attempt(|| Self::launch_or_end(store, &d, &mut launch)));
         }
         failed
     }
@@ -318,7 +326,7 @@ impl Workers {
             let one = || -> Result<()> {
                 let (caller, order) = continuation(store, &p)?;
                 match self.reserve(store, &caller, &order) {
-                    Ok((d, _)) => self.launch_or_end(store, &d),
+                    Ok((d, _)) => Self::launch_or_end(store, &d, |d| self.launch(d)),
                     Err(e) => not_continued(store, &p, &e),
                 }
             };

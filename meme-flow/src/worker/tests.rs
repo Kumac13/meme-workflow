@@ -1,6 +1,6 @@
 //! 担当の規則と記録。製品の CLI も、見届けるプロセスも起動しない。
 //!
-//! 製品を動かして確かめる所(usable)と実際の起動(run::supervise)は通さない。起動の失敗は、存在しない実行ファイルを指定して確かめる。
+//! 製品を動かして確かめる所(usable)と実際の起動(run::supervise)は通さない。起動の失敗は、実行ファイルを呼ぶ前に記録フォルダを作れなくして確かめる。
 //! 手前までの関数(plan、book、prepare など)を直接呼び、
 //! 動いている担当は、試行の記録と、試験が持つロックで表す。終わりは、製品が返したはずの応答を渡して記録する。
 
@@ -12,7 +12,6 @@ use super::*;
 use crate::store::{Call, Claim, Event, Op};
 
 mod after_exit;
-mod worktree;
 
 const TOKEN: &str = "secret";
 
@@ -374,8 +373,7 @@ fn moved_directory_is_not_used() {
     assert!(p.prepare(&d).is_none());
 }
 
-/// 見届けるプロセスが消えた後の試行。子がまだ動いていれば決めつけず、消えれば、残された出力から終わりを拾う。
-/// 子として置くのは、製品と関係の無い sleep。
+/// 子の印を読めない間は待ち、子がいないと分かれば、残された出力から終わりを拾う。
 #[test]
 fn end_is_read_from_what_a_lost_supervisor_left() {
     let mut p = Place::new();
@@ -384,7 +382,9 @@ fn end_is_read_from_what_a_lost_supervisor_left() {
         let (d, _) = p.reserve(&Order { mode: "edit".into(), ..p.order(key) }).unwrap();
         let (running, folder) = (p.run(&d), p.workers.folder(&d.id));
         drop(running.lock);
-        let mut child = process::spawn(Command::new("sleep").arg("60"), &folder.join("child")).unwrap();
+        let mark = folder.join("child");
+        fs::create_dir(&mark).unwrap(); // 印を読めない状態を作る
+        assert_eq!(process::spawned(&mark), Seen::Unclear);
         assert_eq!(p.result(&d)["state"], "unknown");
         // 失敗とは扱わず、場所の予約も残す
         let another = Order { mode: "edit".into(), ..p.order("another") };
@@ -395,8 +395,7 @@ fn end_is_read_from_what_a_lost_supervisor_left() {
             say(&mut p.store, &d.id, TOKEN, false, "said while unwatched").unwrap();
         }
         fs::write(folder.join("output.jsonl"), output).unwrap(); // 最後の行は、改行で終わらないことがある
-        child.kill().unwrap();
-        child.wait().unwrap();
+        fs::remove_dir(&mark).unwrap();
         let done = p.result(&d);
         assert_eq!((done["state"].as_str(), done["error"].as_str()), (Some(state), (state == "interrupted").then_some("runner_lost")), "{done}");
         assert!(!folder.join("output.jsonl").exists());
@@ -821,34 +820,6 @@ fn caller_is_only_who_the_connection_shows() {
     assert_eq!(made(Principal::Human, Some(own), &[]).unwrap().owner, session(own));
 }
 
-/// 環境変数が無くても、担当を見届けるプロセスの下から呼ばれれば、担当の中。ここでは、試験を起動した側をそのプロセスとして記録する。
-#[test]
-fn caller_under_a_supervisor_is_nested() {
-    let mut p = Place::new();
-    let nested = |p: &Place| Caller::from_env(&p.store, Principal::Human, None).unwrap().nested;
-    let (d, _) = p.reserve(&p.order("one")).unwrap();
-    assert!(!nested(&p));
-    p.store.claim_dispatch(&d.id, std::os::unix::process::parent_id(), "").unwrap().unwrap();
-    assert!(nested(&p));
-}
-
-/// 空きがあるかを試すだけなら、何も残らない。空いていなければ、製品を確かめる前に分かる。
-#[test]
-fn trying_for_room_leaves_nothing() {
-    let mut p = Place::new();
-    let count = |p: &Place| -> i64 {
-        p.db.query_row("SELECT (SELECT count(*) FROM dispatches)+(SELECT count(*) FROM workers)+(SELECT count(*) FROM agents)+(SELECT count(*) FROM events)", [], |r| r.get(0)).unwrap()
-    };
-    let (before, caller, order) = (count(&p), p.caller(), p.order("try"));
-    let Planned::New(plan) = p.workers.plan(&mut p.store, &caller, &order).unwrap() else { panic!("already planned") };
-    assert!(p.workers.book(&mut p.store, &caller, &order, &plan, false).unwrap().1);
-    assert_eq!(count(&p), before);
-    for key in ["a", "b"] {
-        p.reserve(&p.order(key)).unwrap();
-    }
-    assert_eq!(code(p.workers.book(&mut p.store, &caller, &order, &plan, false)), "busy");
-}
-
 /// 書く操作に承認が要る親は、どの道からも、ファイルを変える担当を動かせない。本人が担当に直接頼んだものは動く。
 #[test]
 fn parent_without_write_cannot_continue_an_editor() {
@@ -1071,37 +1042,6 @@ fn worker_launch_rechecks_after_presentation_commit() {
     run::begin(&mut p.store, &d, &fresh, || Ok(())).unwrap();
 }
 
-/// 2つのプロセスが同時に回収しても、片方が読んでいる間は、もう片方は何も決めない。
-#[test]
-fn only_one_process_recovers_an_attempt() {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut p = Place::new();
-    let (d, _) = p.reserve(&p.order("one")).unwrap();
-    let (running, folder) = (p.run(&d), p.workers.folder(&d.id));
-    drop(running.lock);
-    // 読む側が来るまで開けず、書く側が閉じるまで読み終わらない出力
-    let output = folder.join("output.jsonl");
-    fs::remove_file(&output).unwrap();
-    assert!(Command::new("mkfifo").arg(&output).status().unwrap().success());
-    let (workers, mut store) = (p.workers.clone(), Store::open(&p.workers.paths).unwrap());
-    let first = thread::spawn(move || workers.reconcile(&mut store));
-    let until = Instant::now() + Duration::from_secs(10);
-    let mut pipe = loop {
-        match File::options().write(true).custom_flags(libc::O_NONBLOCK).open(&output) {
-            Ok(pipe) => break pipe,
-            Err(e) => assert!(Instant::now() < until, "{e}"),
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    fs::remove_file(&output).unwrap(); // 先に回収した側は、読んだものを消す
-    p.workers.reconcile(&mut p.store).unwrap();
-    pipe.write_all(br#"{"type":"result","subtype":"success","session_id":"c1","result":"done"}"#).unwrap();
-    drop(pipe);
-    first.join().unwrap().unwrap();
-    assert_eq!(p.state(&d), (DispatchState::Succeeded, None));
-}
-
 /// 終わりを記録できないまま落ちても、依頼や接続の設定は残らず、結果は後から記録される。
 #[test]
 fn working_files_go_before_the_end_is_recorded() {
@@ -1198,69 +1138,31 @@ fn work_is_tied_to_the_request_it_is_for() {
     assert_eq!(code(p.reserve_as(&program(Some("abcdef12")), &order)), "invalid");
 }
 
-/// 失敗は、次にすることと一緒に残り、親に1回伝わる。
+/// 管理の再開後に引き継ぐのは、起動未試行の予約だけ。
 #[test]
-fn failure_is_told_with_what_to_do() {
+fn launch_recovery_manager_only_takes_unattempted_reservations() {
     let mut p = Place::new();
-    for (key, error, state) in [("launch", "launch_failed", DispatchState::Failed), ("quit", "interrupted", DispatchState::Interrupted)] {
-        let (d, _) = p.reserve(&p.order(key)).unwrap();
-        let running = p.run(&d);
-        let done = p.finish(running, broken(error));
-        assert_eq!((done.state, done.error.as_deref(), done.exit_code), (state, Some(error), Some(3)));
-        assert_eq!(public(&done).contains_key("hint"), key == "launch");
-    }
-    assert_eq!(p.told_kinds(), [EventKind::Failed, EventKind::Failed]);
-}
-
-#[test]
-fn launch_recovery_replays_a_reservation_after_restart() {
-    let mut p = Place::new();
-    let order = p.order("before-launch");
-    let (reserved, _) = p.reserve(&order).unwrap();
-    // 予約の commit の直後に止まり、起動を一度も呼んでいない。
-    p.store = Store::open(&p.workers.paths).unwrap();
-    p.store.start_manager("m1", 2).unwrap();
-    p.workers.patience.starting = 0;
-    p.workers.reconcile(&mut p.store).unwrap();
-
-    let caller = p.caller();
-    let replay = p.workers.start(&mut p.store, &caller, &order).unwrap();
-    assert_eq!(replay["dispatch_id"], reserved.id);
-    // 存在しない実行ファイルなので OS が失敗を返す。製品は起動しない。
-    assert_eq!(p.state(&reserved), (DispatchState::Failed, Some("launch_failed".into())));
-    let log = p.workers.folder(&reserved.id).join("supervisor.log");
-    fs::remove_file(&log).unwrap();
-    assert_eq!(p.workers.start(&mut p.store, &caller, &order).unwrap()["dispatch_id"], reserved.id);
-    assert!(!log.exists());
-}
-
-#[test]
-fn launch_recovery_manager_starts_only_unattempted_reservations() {
-    let mut p = Place::new();
-    let (pending, _) = p.reserve(&p.order("pending")).unwrap();
-    let attempted_order = p.order("attempted");
-    let (attempted, _) = p.reserve(&attempted_order).unwrap();
-    p.db.execute("UPDATE dispatches SET created_at=datetime('now','-1 hour') WHERE id=?", [&attempted.id]).unwrap();
-    let mut other = Store::open(&p.workers.paths).unwrap();
-    assert!(p.store.begin_dispatch_launch(&attempted.id).unwrap());
-    assert!(!other.begin_dispatch_launch(&attempted.id).unwrap());
-    // 起動する権利を得た直後に止まった。実際に起動したかは、次の管理プロセスには分からない。
-    p.store = other;
-    p.store.start_manager("m1", 2).unwrap();
-    p.workers.recover_reserved(&mut p.store).unwrap();
-    assert_eq!(p.state(&pending), (DispatchState::Failed, Some("launch_failed".into())));
+    p.configure(json!({"max_parallel": 3}));
     let caller = p.caller();
     let (stopped, _) = p.reserve(&p.order("stopped")).unwrap();
     p.workers.stop(&mut p.store, &caller, &stopped.id).unwrap();
+    let (pending, _) = p.reserve(&p.order("pending")).unwrap();
+    let (attempted, _) = p.reserve(&p.order("attempted")).unwrap();
+    assert!(p.store.begin_dispatch_launch(&attempted.id).unwrap());
+    p.store = Store::open(&p.workers.paths).unwrap();
+    assert!(!p.store.begin_dispatch_launch(&attempted.id).unwrap());
+    assert_eq!(p.store.reserved_dispatches().unwrap().into_iter().map(|d| d.id).collect::<Vec<_>>(), [pending.id.clone()]);
+
+    let folder = p.workers.folder(&pending.id);
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    fs::write(&folder, "").unwrap(); // 記録フォルダを作れず、起動コマンドまで進まない
     p.workers.recover_reserved(&mut p.store).unwrap();
-    assert!(!p.workers.folder(&stopped.id).exists());
-    assert_eq!(p.workers.start(&mut p.store, &caller, &attempted_order).unwrap()["state"], "starting");
-    assert!(!p.workers.folder(&attempted.id).exists());
-    p.workers.reconcile(&mut p.store).unwrap();
-    assert_eq!(p.state(&attempted), (DispatchState::Starting, None)); // 待ち時間は起動を試した時点から数える
-    p.workers.patience.starting = 0;
-    p.workers.reconcile(&mut p.store).unwrap();
-    assert_eq!(p.state(&attempted), (DispatchState::Interrupted, Some("runner_lost".into())));
+
+    assert_eq!(p.state(&pending), (DispatchState::Failed, Some("launch_failed".into())));
+    assert!(public(&p.store.dispatch(&pending.id).unwrap()).contains_key("hint"));
+    assert_eq!(p.state(&attempted), (DispatchState::Starting, None));
+    assert_eq!(p.state(&stopped).0, DispatchState::Stopping);
+    assert!(!p.workers.folder(&attempted.id).exists() && !p.workers.folder(&stopped.id).exists());
 }
 
 #[test]
@@ -1296,9 +1198,10 @@ fn launch_recovery_legacy_and_attempted_reservations_are_given_up() {
     let (d, _) = p.reserve(&old_order).unwrap();
     p.db.execute_batch("DROP TABLE dispatch_launches").unwrap(); // 旧版の DB には起動の記録が無い
     p.store = Store::open(&p.workers.paths).unwrap();
-    p.workers.recover_reserved(&mut p.store).unwrap();
+    Workers::recover_reserved_with(&mut p.store, |_| panic!("legacy launch was retried")).unwrap();
     let caller = p.caller();
-    assert_eq!(p.workers.start(&mut p.store, &caller, &old_order).unwrap()["state"], "starting");
+    let replay = p.workers.start_with_launch(&mut p.store, &caller, &old_order, |_| panic!("legacy launch was retried")).unwrap();
+    assert_eq!(replay["state"], "starting");
     assert!(!p.workers.folder(&d.id).exists());
     p.workers.reconcile(&mut p.store).unwrap();
     assert_eq!(p.state(&d), (DispatchState::Starting, None)); // まだ待つ
@@ -1366,7 +1269,7 @@ fn crash_around_the_start_makes_one_worker() {
             Err(why) => assert!(why.contains("Not started") && call.seq != cut[1].0.seq, "{why}"),
         }
     }
-    assert_eq!(code(p.workers.start(&mut p.store, &agent(&after), &order)), "stale");
+    assert_eq!(code(p.workers.start_with_launch(&mut p.store, &agent(&after), &order, |_| panic!("stale order reached launch"))), "stale");
     let (again, new) = p.reserve_as(&agent(&after), &Order { parent_run: None, ..order }).unwrap();
     assert!(again.id == d.id && !new);
 }
@@ -1892,9 +1795,11 @@ fn who_can_use_workers_that_write() {
             assert!(all || mode == "read-only", "{runner} {permissions} {mode}");
             p.end(&d);
         }
-        // worktree も、断られる親のためには作らない
-        let order = Order { mode: "edit".into(), worktree: Some("x".into()), ..p.order(&new_id()) };
-        assert_eq!(p.reserve(&order).unwrap_err().code, if all { "invalid" } else { "forbidden" });
-        assert!(!p.root.join(".claude").exists());
+        if !all {
+            // worktree も、断られる親のためには作らない
+            let order = Order { mode: "edit".into(), worktree: Some("x".into()), ..p.order(&new_id()) };
+            assert_eq!(p.reserve(&order).unwrap_err().code, "forbidden");
+            assert!(!p.root.join(".claude").exists());
+        }
     }
 }

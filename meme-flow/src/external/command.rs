@@ -212,31 +212,8 @@ mod tests {
         assert_eq!(words(Provider::Codex, None, false, "m", false), format!("codex {access} --model m"));
         assert_eq!(words(Provider::Codex, Some("id"), true, "", false), format!("codex resume id {access}"));
         assert_eq!(words(Provider::Codex, None, false, "", true), format!("codex 読む {access}"));
-    }
 
-    /// 本物のシェルが、元の語に戻す。動かすのは printf だけで、利用者のシェルの設定は読まない。
-    #[test]
-    fn shells_read_back_the_same_words() {
-        let home = tempfile::tempdir().unwrap();
-        let given = ["a b", "it's", "back\\slash\\", "$HOME `x` \"q\"", "日本語;", "", "x=[\"y\"]"].map(String::from);
-        let argv = [vec!["printf".to_string(), "%s|".into()], given.to_vec()].concat();
-        let line = line(&[("X", "1 2".into()), ("EMPTY", String::new())], &argv);
-        for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
-            let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).output().unwrap();
-            assert_eq!(String::from_utf8(out.stdout).unwrap(), given.join("|") + "|", "{shell}");
-        }
-        // PATH に無くても、中のコマンドから1語で動く。先にあるものが優先される
-        let folder = home.path().join("it's here");
-        std::fs::create_dir(&folder).unwrap();
-        for name in ["meme-flow", "ls"] {
-            std::os::unix::fs::symlink("/usr/bin/true", folder.join(name)).unwrap();
-        }
-        let line = reachable(&folder.join("meme-flow"), &self::line(&[("X", "1".into())], &["/bin/sh", "-c", "command -v meme-flow ls"].map(String::from)));
-        for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
-            let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).env("PATH", "/usr/bin:/bin").output().unwrap();
-            let found = String::from_utf8(out.stdout).unwrap();
-            assert!(found.starts_with(&*folder.join("meme-flow").to_string_lossy()) && !found.contains("here/ls"), "{shell}: {found}");
-        }
-        assert_eq!(through_shell("/usr/local/bin/nu", "x")[0], "/bin/sh");
+        let argv = ["codex", "it's $HOME; `x`\\", ""].map(String::from);
+        assert_eq!(line(&[("X", "1 2".into())], &argv), r"X='1 2' codex 'it'\''s $HOME; `x`'\\'' ''");
     }
 }

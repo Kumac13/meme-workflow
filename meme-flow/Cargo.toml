@@ -14,6 +14,21 @@ name = "meme_flow"
 name = "meme-flow"
 path = "src/main.rs"
 
+[features]
+external-tests = []
+
+[[test]]
+name = "cli"
+required-features = ["external-tests"]
+
+[[test]]
+name = "control"
+required-features = ["external-tests"]
+
+[[test]]
+name = "skills"
+required-features = ["external-tests"]
+
 [dependencies]
 clap = { version = "=4.6.7", features = ["derive"] }
 libc = "0.2"

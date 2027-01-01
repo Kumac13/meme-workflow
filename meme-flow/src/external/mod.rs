@@ -495,7 +495,7 @@ mod tests {
     fn plans_what_to_start() {
         let temp = tempfile::tempdir().unwrap();
         let (root, homes) = (temp.path().canonicalize().unwrap(), homes(temp.path()));
-        let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
+        let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
         let mut store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
         let before = store.create_parent(&Principal::Human, &project, "m", &root.join("in"), &[]).unwrap();
         let ask = |provider, model| Open { project: &project, provider, which: Which::Last, model, cwd: None };
@@ -596,7 +596,7 @@ mod tests {
 
     /// 起動を引き受けた記録だけを作る。何も動かさない。
     fn reserved(root: &Path) -> (Store, Start) {
-        let project = Project { name: "demo".into(), root: root.into(), subdirs: vec![], default_model: String::new(), description: String::new() };
+        let project = Project { name: "demo".into(), root: root.into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
         let mut store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
         let start = plan(&Open { project: &project, provider: Provider::Codex, which: Which::New, model: None, cwd: None }, &homes(root), None, None, false).unwrap();
         store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();

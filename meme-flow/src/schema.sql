@@ -87,6 +87,7 @@ CREATE TABLE runs(
     started_at INTEGER NOT NULL, ended_at INTEGER, observed_at INTEGER NOT NULL,    -- 動いていることを最後に確かめた時刻
     target_version TEXT NOT NULL DEFAULT '',
     result_event TEXT REFERENCES events(id), error TEXT NOT NULL DEFAULT '',
+    partial TEXT NOT NULL DEFAULT '',                -- いま受け取っている途中の文
     input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
     UNIQUE(agent_id,generation));
 
@@ -96,6 +97,10 @@ CREATE TABLE messages(
     role TEXT NOT NULL CHECK(role IN ('user','assistant')), blocks TEXT NOT NULL, events TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL);
 CREATE INDEX conversation ON messages(agent_id,seq);
+-- 会話の前に送っている指示とツール。会話が続く間は変えない
+CREATE TABLE prefixes(
+    agent_id TEXT PRIMARY KEY REFERENCES agents, system TEXT NOT NULL, tools TEXT NOT NULL,
+    told TEXT NOT NULL);                             -- 最後に伝えた指示の部分。JSON の並び
 
 CREATE TABLE tool_calls(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs, agent_id TEXT NOT NULL REFERENCES agents,

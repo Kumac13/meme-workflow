@@ -4,8 +4,8 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde_json::{Value, json};
 
-use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, refuse_deep, tell_halted, work};
-use super::{Draft, Event, NATIVE, Sent, Store, agent_id, deliver, event_row, exists, insert, render, set_state};
+use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
+use super::{Draft, Event, NATIVE, Sent, Store, agent_id, deliver, event, event_row, exists, insert, render, set_state};
 use crate::types::*;
 use crate::worker::task::Reading;
 
@@ -494,6 +494,27 @@ impl Store {
         accepted(&self.db, by, &saved_key(key), digest)
     }
 
+    /// 親のツール呼び出しで始めた試行か、保存した依頼。どちらも無ければ (None, None) で、何も始めていない。
+    pub fn begun_by_call(&self, seq: i64) -> Result<(Option<Dispatch>, Option<Event>)> {
+        let agent: String = self.db.query_row("SELECT agent_id FROM tool_calls WHERE seq=?", [seq], |r| r.get(0))?;
+        let (sender, key) = (Principal::Agent { id: agent }.key(), call_key(seq));
+        let found = self.db.query_row(&format!("{DISPATCH} WHERE d.sender=? AND d.request_id=?"), [&sender, &key], dispatch_row).optional()?;
+        let saved: Option<String> =
+            self.db.query_row("SELECT id FROM events WHERE sender=? AND request_key=?", [&sender, &saved_key(&key)], |r| r.get(0)).optional()?;
+        Ok((found, saved.map(|id| event(&self.db, &id)).transpose()?))
+    }
+
+    /// 親のツールが、どの依頼のために担当を使うか。省けるのは、開いている依頼が1つのときか、担当の質問に答えるとき。
+    pub fn request_of_call(&self, parent: &str, asked: Option<&str>, worker: Option<&str>) -> Result<Option<String>> {
+        match own_request(&self.db, parent, asked) {
+            Err(e) if asked.is_none() => match worker.map(|id| open_question(&self.db, id)).transpose()?.flatten() {
+                Some(_) => Ok(None),
+                None => Err(e),
+            },
+            found => found.map(Some),
+        }
+    }
+
     /// 書く担当を準備する前に、そうしてよいかを確かめ、for_id(親のイベントか依頼)が属する、親の依頼を返す。規則は、予約のときと同じ。
     pub fn request_for_worker(&self, by: &Principal, parent: &str, for_id: Option<&str>) -> Result<Option<String>> {
         if *by != Principal::Human && !may_write(&self.db, parent)? {
@@ -963,6 +984,11 @@ pub struct Pending {
 
 /// 手動で止めた担当に続きを頼んだときの、エラーの種類。
 pub const STOPPED: &str = "stopped";
+
+/// 親のツール呼び出しから決める依頼キー。同じ呼び出しでは、担当を1つしか始めない。
+pub fn call_key(seq: i64) -> String {
+    format!("call:{seq}")
+}
 
 fn saved_key(key: &str) -> String {
     format!("worker:{key}")

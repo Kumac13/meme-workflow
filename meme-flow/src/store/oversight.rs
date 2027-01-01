@@ -43,12 +43,22 @@ pub struct Cycle {
     pub requests: Vec<(String, String)>,
 }
 
-/// まだ Master が無いときに、作るための材料。model が空なら、製品の設定のまま。
+/// まだ Master が無いときに、作るための材料。provider が無ければ、管理プロセスが動かす(native)。製品で model が空なら、製品の設定のまま。
 #[derive(Debug, Clone)]
 pub struct NewMaster {
     pub project: Project,
-    pub provider: Provider,
+    pub provider: Option<Provider>,
     pub model: String,
+}
+
+impl NewMaster {
+    fn runner(&self) -> &'static str {
+        self.provider.map_or(NATIVE, Provider::as_str)
+    }
+    /// 開くまでの状態。native は、届けば管理プロセスが動かすので、止まっていることにしない。
+    fn unopened(&self) -> AgentState {
+        if self.provider.is_none() { AgentState::Idle } else { AgentState::Stopped }
+    }
 }
 
 /// 引き継ぎで作る親。
@@ -183,12 +193,12 @@ impl Store {
         Ok(Handoff { agent_id: id, event_id, source_agent: source.map(|a| a.id), unfinished, duplicate: false })
     }
 
-    /// Master の記録。無ければ、まだ開いていないものとして作る。起動は呼ぶ側が行う。
-    /// 一度も開いていなければ、new の製品で動くものにする(循環待ちを知らせるために作ったものと、API で動いていた前のもの)。開いた後は替えない。
+    /// Master の記録。無ければ作る。製品で動くものの起動は、呼ぶ側が行う。
+    /// 一度も開いていないもの(循環待ちを知らせるために作ったもの)と、止まっているか失敗した native は、new のものに替える。それ以外は替えない。
     pub fn open_master(&mut self, by: &Principal, new: &NewMaster) -> Result<Agent> {
         not_agent(by)?;
         let project = self.project_id(&new.project)?;
-        let (runner, now) = (new.provider.as_str(), now_ms());
+        let (runner, now) = (new.runner(), now_ms());
         let found = self.master()?;
         let opened = match &found {
             Some(master) => self.external(&master.id)?,
@@ -198,19 +208,35 @@ impl Store {
         let id = match found {
             None => {
                 let id = new_id();
-                create_master(&tx, &id, &project, new, AgentState::Stopped, now)?;
+                create_master(&tx, &id, &project, new, new.unopened(), now)?;
                 id
             }
             Some(master) if master.runner == runner => master.id,
             Some(master) => {
-                if let Some(opened) = &opened {
-                    if opened.launching || opened.run.is_some() {
-                        return Err(Error::conflict(format!("The Master is a {} session. Open it without --provider", master.runner)));
-                    }
+                // 製品のものは開いたか、native は動けるかで見る。読んだ後に動き始めていることがあるので、状態はここで読み直す
+                let now_is = agent(&tx, &master.id)?;
+                let used = match &opened {
+                    Some(opened) => opened.launching || opened.run.is_some(),
+                    None => now_is.runner == NATIVE && now_is.generation > 0 && !matches!(now_is.state, AgentState::Stopped | AgentState::Failed),
+                };
+                if used || now_is.runner != master.runner {
+                    return Err(Error::conflict(format!("The Master is a {} session. Open it without --provider", now_is.runner)));
+                }
+                if opened.is_some() {
                     tx.execute("DELETE FROM external_sessions WHERE agent_id=? AND run_id IS NULL AND launch IS NULL", [&master.id])?;
                 }
-                tx.execute("UPDATE agents SET runner=?,model=?,permissions='[]' WHERE id=?", params![runner, new.model, master.id])?;
-                set_state(&tx, &master.id, AgentState::Stopped, "", now)?;
+                // native の会話は製品から見えないので、終わっていない依頼を読み直させる
+                tx.execute(
+                    &format!(
+                        "UPDATE deliveries SET presented_run=NULL,presented_at=NULL,received_at=NULL WHERE agent_id=? AND handled_at IS NULL AND moved_at IS NULL
+                         AND (received_at IS NULL OR event_id IN (SELECT e.id FROM events e JOIN requests r ON e.request_id=r.id WHERE r.state IN {OPEN}))"
+                    ),
+                    [&master.id],
+                )?;
+                tx.execute("UPDATE requests SET state='accepted' WHERE agent_id=? AND state='working'", [&master.id])?;
+                tx.execute("UPDATE agents SET runner=?,model=?,permissions='[]',retry_at=0 WHERE id=?", params![runner, new.model, master.id])?;
+                let state = if new.provider.is_none() && unfinished(&tx, &master.id)? { AgentState::Runnable } else { new.unopened() };
+                set_state(&tx, &master.id, state, "", now)?;
                 master.id
             }
         };
@@ -271,7 +297,7 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// 循環待ちを Master 宛てに残す。知らせた循環が解けるまでは1回だけで、2回目からは false を返す。Master は開かない。
+    /// 循環待ちを Master に知らせる。native なら動けるようにし、製品のものは開かない。知らせた循環が解けるまでは1回だけで、2回目からは false を返す。
     /// Master も、作る材料も無ければ、本人にだけ知らせる。
     pub fn raise_cycle(&mut self, cycle: &Cycle, new: Option<&NewMaster>) -> Result<bool> {
         let requests: BTreeSet<String> = cycle.requests.iter().map(|(r, _)| r.clone()).collect();
@@ -295,7 +321,7 @@ impl Store {
             (Some(id), ..) => Some(id),
             (None, Some(new), Some(project)) => {
                 let id = new_id();
-                create_master(&tx, &id, project, new, AgentState::Stopped, now)?;
+                create_master(&tx, &id, project, new, new.unopened(), now)?;
                 Some(id)
             }
             _ => None,
@@ -303,7 +329,8 @@ impl Store {
         let from = Principal::Program;
         let event = match &master {
             Some(master) => {
-                text += "\n\nDecide which one can go on without the other, and tell the agent that holds it with `meme-flow agent send`.";
+                let how = if agent(&tx, master)?.runner == NATIVE { "send_request" } else { "`meme-flow agent send`" };
+                text += &format!("\n\nDecide which one can go on without the other, and tell the agent that holds it with {how}.");
                 let request = new_id();
                 let draft = Draft { to: Some(master), request: Some(&request), ..Draft::new(&from, Channel::Manager, EventKind::Monitor, master, &text) };
                 let event = insert(&tx, &draft, now)?;
@@ -339,6 +366,57 @@ impl Store {
         tx.commit()?;
         self.agent(to)
     }
+
+    /// native の親(from)を、同じ場所・権限・題で model を使う新しい親に交代する。引き継ぐものは transfer と同じ。
+    /// 作成と交代は1つのトランザクションなので、できなければ何も残らない。
+    pub fn replace_parent(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
+        not_agent(by)?;
+        let now = now_ms();
+        let tx = self.tx()?;
+        let old = agent(&tx, from)?;
+        if old.role != Role::Parent || old.runner != NATIVE {
+            return Err(Error::invalid("This agent is not a native parent"));
+        }
+        if old.transferred_to.is_some() {
+            return Err(Error::conflict("This agent was already transferred"));
+        }
+        let id = copy_parent(&tx, from, model, now)?;
+        hand_over(&tx, from, &id, now)?;
+        tx.commit()?;
+        self.agent(&id)
+    }
+
+    /// 会話の写しから、model を使う新しい native の親を分岐する。終わっていない依頼・質問・担当は元に残し、写した側には引き取らせない。
+    pub fn fork(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
+        not_agent(by)?;
+        let now = now_ms();
+        let tx = self.tx()?;
+        let old = agent(&tx, from)?;
+        if old.role != Role::Parent || old.runner != NATIVE {
+            return Err(Error::invalid("Only a native parent can be forked here"));
+        }
+        let id = copy_parent(&tx, from, model, now)?;
+        tx.execute("UPDATE agents SET forked_from=? WHERE id=?", params![from, id])?;
+        // 結果の揃っていないツール呼び出しで終わる応答は、写さない
+        tx.execute(
+            "INSERT INTO messages(agent_id,run_id,role,blocks,events,created_at)
+             SELECT ?1,run_id,role,blocks,events,created_at FROM messages m WHERE agent_id=?2
+             AND NOT (role='assistant' AND seq=(SELECT max(seq) FROM messages WHERE agent_id=?2) AND EXISTS(SELECT 1 FROM tool_calls WHERE message_seq=m.seq))
+             ORDER BY seq",
+            params![id, from],
+        )?;
+        prefix::copy_prefix(&tx, from, &id)?;
+        let run: Option<String> = tx.query_row("SELECT run_id FROM messages WHERE agent_id=? ORDER BY seq DESC LIMIT 1", [&id], |r| r.get(0)).optional()?;
+        if let Some(run) = run {
+            let text = format!("[meme-flow] You are agent {id}, forked from agent {from}. Everything above is history. Open requests, questions and subs above still belong to {from}; do not work on them.");
+            tx.execute(
+                "INSERT INTO messages(agent_id,run_id,role,blocks,created_at) VALUES(?,?,'user',?,?)",
+                params![id, run, serde_json::to_string(&[Block::Text { text }])?, now],
+            )?;
+        }
+        tx.commit()?;
+        self.agent(&id)
+    }
 }
 
 /// 引き継ぎの記録の、知らせの種類。
@@ -346,13 +424,24 @@ const TAKEN_OVER: &str = "taken_over";
 /// 引き継ぎの記録に入れる、済んだ操作の数の上限。
 const DONE: usize = 50;
 
+/// from と同じ Project・場所・権限・題で model を使う、休止している親を作る。
+fn copy_parent(db: &Connection, from: &str, model: &str, now: i64) -> Result<String> {
+    let id = new_id();
+    db.execute(
+        "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
+         SELECT ?1,project_id,role,title,runner,?2,cwd,permissions,'idle',?3,?3,?3 FROM agents WHERE id=?4",
+        params![id, model, now, from],
+    )?;
+    Ok(id)
+}
+
 /// from の受け持ちを、すべて to に移す。
 fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [from], |r| r.get(0))?;
     if busy {
         return Err(Error { code: "busy", message: "A call of this agent is still running".into(), retryable: true });
     }
-    db.execute("UPDATE runs SET state='cancelled',ended_at=? WHERE agent_id=? AND state='running'", params![now, from])?;
+    db.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, from])?;
     set_state(db, from, AgentState::Stopped, "", now)?;
     db.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![to, from])?;
     // from はもう受け持たないので、止まっているという知らせは古い。前の引き継ぎの記録は、下で作り直すものに入る
@@ -393,11 +482,12 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
         let outside: bool = db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM agents WHERE id IN {LINE} AND runner<>?2)"), [from, NATIVE], |r| r.get(0))?;
         let missing = if outside { " What was done inside Claude Code or Codex, such as editing files, is not in this record, so check the files." } else { "" };
         let requests = if moved.is_empty() { "none".into() } else { moved.join(", ") };
+        let again = if agent(db, to)?.runner == NATIVE { "worktree_add" } else { "`meme-flow worker start --mode edit --worktree NAME --for REQUEST_ID`" };
         let text = format!(
             "You took over these open requests from agent {from}: {requests}. The record below says what that agent had already done and what is still waiting. \
              Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply.{missing} \
              The subs listed are yours now: their results and questions come to you, so do not start the same work again. \
-             `meme-flow worker start --mode edit --worktree NAME --for REQUEST_ID` for the same request uses the worktree listed for it.\n\n{record:#}"
+             {again} for the same request uses the worktree listed for it.\n\n{record:#}"
         );
         let draft = Draft { to: Some(to), notice: TAKEN_OVER, ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
         let event = insert(db, &draft, now)?;
@@ -548,7 +638,7 @@ fn create_master(db: &Connection, id: &str, project: &str, new: &NewMaster, stat
     db.execute(
         "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
          VALUES(?,?,'master','Master',?,?,?,'[]',?,?,?,?)",
-        params![id, project, new.provider.as_str(), new.model, new.project.root.to_string_lossy(), state, now, now, now],
+        params![id, project, new.runner(), new.model, new.project.root.to_string_lossy(), state, now, now, now],
     )?;
     Ok(())
 }

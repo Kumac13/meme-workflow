@@ -27,8 +27,8 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Paths, Project, expand, normalize};
 use crate::external::command::KEYS;
-use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED};
-use crate::store::{Sent, Store};
+use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED, call_key};
+use crate::store::{Call, Sent, Store};
 use crate::types::*;
 use process::Seen;
 use providers::Provider;
@@ -118,6 +118,11 @@ impl Caller {
         Ok(Caller { principal, owner, nested })
     }
 
+    /// 管理プロセスの中で動いている親(native)。
+    pub fn agent(id: &str) -> Caller {
+        Caller { principal: Principal::Agent { id: id.into() }, owner: Some(Owner::Agent(id.into())), nested: false }
+    }
+
     /// 依頼キーを分ける単位。外の会話は、会話ごとに分ける。
     fn sender(&self) -> String {
         match &self.owner {
@@ -183,7 +188,7 @@ impl Order {
     }
 }
 
-/// 担当の操作。
+/// 担当の操作。CLI も、native の親のツールも、ここを使う。
 #[derive(Clone)]
 pub struct Workers {
     paths: Paths,
@@ -266,6 +271,46 @@ impl Workers {
             failed = failed.and(attempt(one));
         }
         failed
+    }
+
+    /// 親のツールを1つ行う。始める操作は、同じ呼び出しでは1回だけ。
+    pub fn call(&self, store: &mut Store, parent: &str, call: &Call) -> Result<Value> {
+        let caller = Caller::agent(parent);
+        match call.name.as_str() {
+            "worker_start" | "worker_send" => {
+                let order = order_of(store, parent, call)?;
+                self.start(store, &caller, &order)
+            }
+            "worktree_add" => self.call_tree(store, parent, call),
+            "worker_stop" => self.stop(store, &caller, &needed(call, "dispatch_id")?),
+            "worker_result" => self.result(store, &caller, &needed(call, "dispatch_id")?),
+            other => Err(Error::new("invalid", format!("Unknown tool: {other}"))),
+        }
+    }
+
+    /// 結果を残す前に途切れたツールが、どうなったかを記録から確かめる。担当の起動はやり直さない。確かめられなければ None。
+    /// 始める操作は、予約が1つのトランザクションなので、予約が無ければ何も始まっていない。
+    pub fn settle(&self, store: &mut Store, call: &Call) -> Option<std::result::Result<String, String>> {
+        match call.name.as_str() {
+            // 作りかけは tidy が終わらせる。同じ依頼では1つしか作らないので、もう一度頼んでよい
+            "worktree_add" => Some(Err("Not finished: the run stopped. Call worktree_add again for the same request; it returns the worktree if it was made".into())),
+            "worker_start" | "worker_send" => Some(match store.begun_by_call(call.seq).ok()? {
+                (Some(d), _) => Ok(started(&d).to_string()),
+                (None, Some(event)) => Ok(json!({"event_id": event.id, "state": "saved"}).to_string()),
+                (None, None) => Err("Not started: the run stopped before the worker was reserved".into()),
+            }),
+            "worker_stop" => {
+                let d = match store.dispatch(call.input["dispatch_id"].as_str().unwrap_or_default()) {
+                    Ok(d) => d,
+                    Err(e) if e.code == "not_found" => return Some(Err(e.message)),
+                    Err(_) => return None,
+                };
+                let asked = d.stop_requested_at.is_some() || !d.state.active();
+                Some(if asked { Ok(Value::Object(public(&d)).to_string()) } else { Err("Not stopped: the run stopped before asking".into()) })
+            }
+            "worker_result" => Some(Err("Not finished: the run stopped. Reading changes nothing, so it can be done again".into())),
+            _ => None,
+        }
     }
 
     fn reserve(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
@@ -640,6 +685,36 @@ fn continuation(store: &Store, p: &Pending) -> Result<(Caller, Order)> {
 /// 届いたもので続けられなかった。いまは空いていないだけなら、次の回に任せる。
 fn not_continued(store: &mut Store, p: &Pending, e: &Error) -> Result<()> {
     if e.retryable || e.code == STOPPED { Ok(()) } else { store.refuse_pending(p, &e.message) }
+}
+
+fn given(call: &Call, key: &str) -> Option<String> {
+    call.input[key].as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn needed(call: &Call, key: &str) -> Result<String> {
+    given(call, key).ok_or_else(|| Error::new("invalid", format!("Missing \"{key}\"")))
+}
+
+/// 親のツール worker_start と worker_send の入力。
+fn order_of(store: &Store, parent: &str, call: &Call) -> Result<Order> {
+    let numbers = |key: &str| call.input[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>();
+    let worker_id = if call.name == "worker_send" { Some(needed(call, "worker_id")?) } else { None };
+    let base = store.agent(parent)?.cwd;
+    Ok(Order {
+        cwd: given(call, "cwd").map_or(base.clone(), |cwd| Path::new(&base).join(expand(&cwd)).to_string_lossy().into_owned()),
+        provider: given(call, "provider"),
+        model: given(call, "model"),
+        mode: given(call, "mode").unwrap_or("read-only".into()),
+        request_id: call_key(call.seq),
+        prompt: needed(call, "prompt")?,
+        title: given(call, "title"),
+        for_id: store.request_of_call(parent, given(call, "request_id").as_deref(), worker_id.as_deref())?,
+        tasks: numbers("tasks"),
+        task_next: numbers("task_next"),
+        task_report: call.input["task_report"].as_array().into_iter().flatten().map(Value::to_string).collect(),
+        worker_id,
+        ..Order::default()
+    })
 }
 
 /// 1件の失敗で、ほかの担当を止めないように、panic もエラーにする。

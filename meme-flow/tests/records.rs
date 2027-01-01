@@ -3,16 +3,16 @@
 mod world;
 
 use std::fs;
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use meme_flow::config::{Config, Paths};
 use meme_flow::external::Provider;
-use meme_flow::manager;
-use meme_flow::store::{Begin, Claim, Finish, NewMaster, NewSub, Op, Send, Store, Successor, WaitState};
+use meme_flow::store::{Begin, Claim, Finish, Limits, NewMaster, NewSub, Op, Send, Store, Successor, WaitState};
 use meme_flow::types::*;
+use meme_flow::{manager, tools};
 use serde_json::json;
 use world::*;
 
@@ -305,6 +305,39 @@ fn recorded_operations_happen_once_and_only_in_the_current_run() {
     assert_eq!(code(w.store.send(&agent, Channel::Cli, &Send { to: b, key: "x".into(), text: "頼む".into(), ..Send::default() })), "forbidden");
 }
 
+/// 欠陥4と、書き込みの判定。確かめられない結果を、成功とも失敗とも決めない。
+#[test]
+fn unknown_results_stay_unknown() {
+    let w = World::new();
+    let file = w.demo().join("a.txt");
+    let (target, input) = (file.to_string_lossy().into_owned(), json!({"content": "新しい"}));
+    fs::write(&file, "前").unwrap();
+    assert_eq!(tools::settle("write_file", &input, &target), None);
+    fs::write(&file, "新しい").unwrap();
+    assert!(tools::settle("write_file", &input, &target).unwrap().is_ok());
+    assert_eq!(tools::settle("ask_user", &json!({}), ""), None);
+    assert!(tools::settle("read_file", &json!({}), &target).unwrap().is_err());
+}
+
+/// 推論の間に届いたものは、次の推論に渡して応答が返るまで、受領にしない。
+#[test]
+fn input_that_was_not_shown_is_not_received() {
+    let mut w = World::new();
+    let a = w.parent();
+    let first = w.say(&a, "直す");
+    let run = w.begin(&a);
+    let late = w.say(&a, "別件");
+    let answer = [Block::Text { text: "答え".into() }];
+    let received = |w: &World, sent: &str| w.store.event(sent).unwrap().delivery.unwrap().received_at.is_some();
+    w.store.save_response(&run, &answer, 1, 1).unwrap();
+    assert_eq!((received(&w, &first.event.id), received(&w, &late.event.id)), (true, false));
+    assert_eq!(w.store.finish(&run, "答え").unwrap(), Finish::MoreInput);
+    w.store.take_in(&run).unwrap();
+    assert!(!received(&w, &late.event.id));
+    w.store.save_response(&run, &answer, 1, 1).unwrap();
+    assert!(received(&w, &late.event.id));
+}
+
 /// 欠陥7。前の実行が提示したものも、再開した実行が答えれば受領になる。
 #[test]
 fn receipt_is_recorded_after_a_resumed_run() {
@@ -356,7 +389,7 @@ fn lost_run_is_retried_then_fails() {
     w.begin(&a);
 }
 
-/// 止めてすぐ再開しても、前の操作の結果が残るまで次を始めない。
+/// 止めてすぐ再開しても、前の操作の結果が残るまで次を始めない。その間は、Project の枠も空かない。
 #[test]
 fn next_run_waits_for_the_running_call() {
     let mut w = World::new();
@@ -369,6 +402,7 @@ fn next_run_waits_for_the_running_call() {
     w.store.resume(&Principal::Human, &a).unwrap();
     assert!(w.store.claim("m0").unwrap().is_none());
     w.say(&b, "別件");
+    assert!(w.store.claim_within("m0", &Limits { per_project: 1, ..Limits::default() }).unwrap().is_none());
     w.store.end_call(&call, Ok("書いた")).unwrap();
     w.begin(&b);
     w.begin(&a);
@@ -491,6 +525,39 @@ fn transfer_moves_open_work_once() {
     assert_eq!(w.store.requests(&c).unwrap().last().unwrap().parent_id, ended.event.request_id);
 }
 
+/// 分岐は、会話を写すだけで、未処理のものを引き取らない。
+#[test]
+fn fork_takes_over_nothing() {
+    let mut w = World::new();
+    let a = w.parent_in("demo", &["read", "write:approval"]);
+    w.say(&a, "直す");
+    let run = w.begin(&a);
+    w.act(&run, ask("色は?")).unwrap();
+    w.act(&run, Op::Delegate { request: None, sub: NewSub { permissions: vec!["read".into()], ..sub("調査する") } }).unwrap();
+    let call = w.plan(&run, "write_file", json!({}));
+    assert_eq!(w.store.begin_approved(&run, &call, "/x", "v1", "中身", "中身").unwrap(), Begin::NotApproved);
+    w.store.save_results(&run).unwrap();
+    w.plan(&run, "write_file", json!({}));
+    let f = w.store.fork(&Principal::Human, &a, "other").unwrap();
+    assert_eq!((f.state, f.forked_from.as_deref(), f.model.as_str()), (AgentState::Idle, Some(a.as_str()), "other"));
+    assert!(w.store.requests(&f.id).unwrap().is_empty() && w.store.events(&f.id, 0).unwrap().is_empty());
+    assert!(w.store.open_questions(&f.id).unwrap().is_empty() && w.store.open_approvals(&f.id).unwrap().is_empty());
+    let messages = w.store.conversation(&f.id).unwrap();
+    assert!(!messages.last().unwrap().assistant && format!("{messages:?}").contains("do not work on them"));
+    w.say(&f.id, "別件");
+    let run = w.begin(&f.id);
+    w.store.finish(&run, "別件の答え").unwrap();
+    assert_eq!(w.request_state(&a, &w.last_request(&a)), RequestState::WaitingReply);
+
+    // 質問と承認への答えも、担当も、元の親のもの
+    let asked = (w.store.open_questions(&a).unwrap().remove(0).event_id, w.store.open_approvals(&a).unwrap().remove(0).event_id);
+    let replied = w.store.reply(&Principal::Human, Channel::Tui, &asked.0, "r", "青").unwrap();
+    let approved = w.store.approve(&Principal::Human, Channel::Tui, &asked.1, "ok", true).unwrap();
+    assert_eq!((replied.event.to_agent, approved.event.to_agent), (Some(a.clone()), Some(a.clone())));
+    assert!(w.store.agents().unwrap().iter().filter(|x| x.role == Role::Sub).all(|x| x.owner_id.as_ref() == Some(&a)));
+    assert_eq!(w.state(&f.id), AgentState::Idle);
+}
+
 fn write_approved(w: &mut World, run: &Claim, request: &str, version: &str, content: &str) -> Begin {
     let call = w.plan(run, "write_file", json!({"request_id": request}));
     let begun = w.store.begin_approved(run, &call, "/x", version, content, content).unwrap();
@@ -513,7 +580,9 @@ fn approval_covers_one_exact_operation() {
     let asked = w.store.open_approvals(&a).unwrap();
     assert_eq!(asked.len(), 1);
     let asked = &asked[0].event_id;
-    assert_eq!(code(w.store.approve(&Principal::Program, Channel::Cli, asked, "p", true)), "forbidden");
+    for other in [Principal::Program, Principal::Agent { id: a.clone() }] {
+        assert_eq!(code(w.store.approve(&other, Channel::Cli, asked, "p", true)), "forbidden");
+    }
     w.store.reply(&Principal::Human, Channel::Tui, asked, "r", "いいと思う").unwrap();
     w.store.take_in(&run).unwrap();
     assert_eq!(attempt(&mut w, "v1", "中身"), Begin::NotApproved);
@@ -655,7 +724,7 @@ fn cancel_reaches_the_work_it_caused() {
 }
 
 fn new_master(w: &World) -> NewMaster {
-    NewMaster { project: Config::load(&w.paths).project("demo").unwrap().clone(), provider: Provider::Claude, model: String::new() }
+    NewMaster { project: Config::load(&w.paths).project("demo").unwrap().clone(), provider: Some(Provider::Claude), model: String::new() }
 }
 
 /// 欠陥6。循環待ちを、本人待ち・単なる待ち・停止・観測不能と分け、Master に1回だけ知らせる。Master は開かない。
@@ -722,7 +791,7 @@ fn the_manager_leaves_the_master_closed() {
     deadlock(&mut w, &a, &b);
     let quit = AtomicBool::new(false);
     let found = thread::scope(|scope| {
-        let running = scope.spawn(|| manager::run(&w.paths, &quit));
+        let running = scope.spawn(|| manager::run(&w.paths, Arc::new(meme_flow::model::connect), &quit));
         let told = || w.store.master().unwrap().is_some_and(|m| !w.heard(&m.id).is_empty());
         let found = (0..200).any(|_| told() || { thread::sleep(Duration::from_millis(50)); false });
         thread::sleep(Duration::from_millis(1500)); // もう1回見直す間
@@ -744,13 +813,39 @@ fn the_manager_leaves_the_master_closed() {
 fn the_first_opening_decides_the_product() {
     let mut w = World::new();
     let claude = new_master(&w);
-    let codex = NewMaster { provider: Provider::Codex, ..claude.clone() };
+    let codex = NewMaster { provider: Some(Provider::Codex), ..claude.clone() };
     let first = w.store.open_master(&Principal::Human, &claude).unwrap();
     let chosen = w.store.open_master(&Principal::Human, &codex).unwrap();
     assert_eq!((&chosen.id, chosen.runner.as_str(), chosen.state), (&first.id, "codex", AgentState::Stopped));
     w.open(&first.id);
     assert_eq!(code(w.store.open_master(&Principal::Human, &claude)), "conflict");
     assert_eq!(w.store.open_master(&Principal::Human, &codex).unwrap().runner, "codex");
+}
+
+/// 管理プロセスが動かす Master は、循環待ちで動き出し、解かずに終えたら本人に1回知らせる。動いた後は、製品の Master に替えない。
+#[test]
+fn a_native_master_is_run_for_a_cycle() {
+    let mut w = World::new();
+    let (a, b) = (w.parent(), w.parent());
+    deadlock(&mut w, &a, &b);
+    let new = NewMaster { provider: None, model: "scripted".into(), ..new_master(&w) };
+    let cycle = w.store.cycles().unwrap().remove(0);
+    assert!(w.store.raise_cycle(&cycle, Some(&new)).unwrap());
+    let master = w.store.master().unwrap().unwrap();
+    assert_eq!((master.runner.as_str(), master.state), ("native", AgentState::Runnable));
+    let run = w.begin(&master.id);
+    w.store.finish(&run, "調整しました").unwrap();
+    for _ in 0..2 {
+        w.store.settle_cycles().unwrap();
+        assert!(!w.store.raise_cycle(&cycle, Some(&new)).unwrap());
+    }
+    assert_eq!(w.heard(&master.id).iter().filter(|(k, _)| *k == EventKind::Monitor).count(), 1);
+    assert_eq!(code(w.store.open_master(&Principal::Human, &new_master(&w))), "conflict");
+
+    // 止まっていれば、製品で開き直せる
+    w.store.stop(&Principal::Human, &master.id).unwrap();
+    let opened = w.store.open_master(&Principal::Human, &new_master(&w)).unwrap();
+    assert_eq!((opened.id, opened.runner.as_str()), (master.id, "claude"));
 }
 
 /// N6。Master が開いていなければ本人に1回、開いて解かずに終えたらもう1回知らせ、同じ循環では Master を起こし直さない。解けて再発したら、改めて知らせる。
@@ -1068,6 +1163,34 @@ fn handoff_makes_one_successor() {
     assert_eq!(code(w.store.handoff_on("native", &Principal::Program, Some(&id), &next, "h2", "x", "頼む")), "forbidden");
 }
 
+/// 同時実行数は全体と Project で効き、待っていたものから順に選ぶ。同じ親は2つ動かない。
+#[test]
+fn limits_and_turns() {
+    let mut w = World::new();
+    let agents = [w.parent(), w.parent(), w.parent(), w.parent_in("other", &[])];
+    for a in &agents {
+        w.say(a, "頼む");
+    }
+    w.configure(|config| {
+        config["limits"] = json!({"running": 3, "per_project": 2});
+        config["projects"][1]["max_running"] = json!(1);
+    });
+    let limits = manager::limits(&w.paths);
+    assert_eq!((limits.running, limits.per_project, limits.projects["other"]), (3, 2, 1));
+
+    let claim = |w: &mut World, limits: &Limits| w.store.claim_within("m0", limits).unwrap();
+    let first = claim(&mut w, &limits).unwrap();
+    assert_eq!(first.agent.id, agents[0]);
+    assert_eq!(claim(&mut w, &limits).unwrap().agent.id, agents[1]);
+    assert_eq!(claim(&mut w, &limits).unwrap().agent.id, agents[3], "demo の枠は埋まっている");
+    assert!(claim(&mut w, &limits).is_none());
+    // 終わってすぐ次が届いても、先に待っていたほうが先
+    w.store.take_in(&first).unwrap();
+    w.store.finish(&first, "答え").unwrap();
+    w.say(&agents[0], "次");
+    assert_eq!(claim(&mut w, &limits).unwrap().agent.id, agents[2]);
+}
+
 /// 版1の記録は、開くといまの版になる。API で動いていた親は止まり、結果の分からない操作はそう残る。作ってあった worktree は忘れない。
 /// 前の版が途中までしか見せていないものは、まだ見せていないことに戻し、全文を見せたものは変えない。
 #[test]
@@ -1081,9 +1204,7 @@ fn an_older_database_is_upgraded() {
     // 版1で違っていた所だけを、元の形に戻す
     let db = rusqlite::Connection::open(w.paths.db()).unwrap();
     db.execute_batch(
-        "ALTER TABLE runs ADD COLUMN partial TEXT NOT NULL DEFAULT '';
-         CREATE TABLE prefixes(agent_id TEXT PRIMARY KEY REFERENCES agents, system TEXT NOT NULL, tools TEXT NOT NULL, told TEXT NOT NULL);
-         DROP TABLE worktrees;
+        "DROP TABLE worktrees;
          CREATE TABLE worktrees(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents, request_id TEXT NOT NULL REFERENCES requests,
              call INTEGER NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE, main TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL,
              state TEXT NOT NULL CHECK(state IN ('making','ready','saving','saved')),
@@ -1122,6 +1243,12 @@ fn an_older_database_is_upgraded() {
     assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('external_push','external_unproven')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let broken: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
     assert_eq!(broken, 0);
+
+    // 続ければ、管理プロセスがまた動かす
+    drop(db);
+    w.store.resume(&Principal::Human, &a).unwrap();
+    let run = w.begin(&a);
+    w.store.save_partial(&run, "途中").unwrap();
 }
 
 /// 同じキーの再送は1回だけ。もう入力に入れたものを、これから届くとは言わない。止めた相手には保存だけする。

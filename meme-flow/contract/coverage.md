@@ -23,7 +23,7 @@
 | `project list` | 違う | 照会なので、ID をその場で登録しない。設定の項目は `orchestrator` と `worker` が無く、`skills` がある |
 | `project show` | 違う | `project list` と同じ |
 | `project current` | 違う | 設定の項目は `project list` と同じ。親の中では、meme-flow が開いた製品の画面の中と確かめられたときだけ `reason` が `parent` になる |
-| `parent open` | 違う | 製品を省くと、現行と同じ Claude Code。製品がすぐ終われば失敗にする。話題は持たないので `--context` は無い |
+| `parent open` | 違う | 製品を省くと、現行と同じ Claude Code。管理プロセスが動かす親(native)も選べる。製品がすぐ終われば失敗にする。話題は持たないので `--context` は無い |
 | `session list` | 違う | 項目がエージェントの記録の形になる。製品のペインと会話の ID は `session` の中に出る |
 | `session show` | 違う | `session list` と同じ。依頼・質問・承認・実行の履歴も出る |
 | `session handoff` | 違う | 指示は依頼のイベントとして残る。`--provider` を足した。省くと、現行と同じく、製品の中からは同じ製品、端末からは Claude Code。起動に失敗しても依頼を残し、同じ `--request-id` でやり直せる |
@@ -40,7 +40,7 @@
 | `skills list` | 同じ | 参照文書の名前も同じ |
 | `skills get` | 違う | 引数と出し方は同じ。中身は、話題と Note ではなく、依頼とイベントで書いた meme-flow の手順 |
 | `skills install` | 違う | skill の入口だけを入れるのは同じ。Codex の指示のファイルと承認の規則は書かないので、`--codex-parent` は無い |
-| `doctor` | 違う | 製品と tmux は場所だけを見る。管理プロセス、呼び出し元、結果の分からない操作を足した。skill の入口は見ない |
+| `doctor` | 違う | 製品と tmux は場所だけを見る。管理プロセス、モデルの設定、呼び出し元、結果の分からない操作を足した。skill の入口は見ない |
 | `adopt` | 持たない | 画面の外の tmux のセッション名を変える |
 | `adopt --dry` | 持たない | `adopt` で変わる名前を、変えずに出す |
 | `path` | 持たない | Note の場所を出す |

@@ -50,7 +50,7 @@ impl Place {
         fs::create_dir_all(root.join("nested")).unwrap();
         fs::create_dir_all(&paths.config).unwrap();
         // モデルは、プロセスの中の決まった応答だけを使う
-        let models = json!({"m": {"kind": "scripted", "model": "m", "auth": {"env": "MEME_FLOW_TEST_UNUSED"}}});
+        let models = json!({"m": {"kind": "scripted", "model": "m"}});
         let config = json!({"models": models, "worker": {"max_parallel": 2}, "projects": [{"name": "demo", "root": root}]});
         fs::write(paths.config_file(), config.to_string()).unwrap();
         let mut store = Store::open(&paths).unwrap();
@@ -912,6 +912,46 @@ fn lasting_unknown_is_told_once() {
 }
 
 // ---------- meme-flow の親と合わせる ----------
+
+/// 担当を予約する前か、予約した後に管理プロセスが落ちても、担当は1つより多くならない。
+#[test]
+fn crash_around_the_start_makes_one_worker() {
+    let mut p = Place::new();
+    let (before, after) = (p.parent.clone(), p.another_parent().sender()["agent:".len()..].to_string());
+    let mut made = None;
+    for parent in [&before, &after] {
+        p.ask(parent, "仕事");
+        let claim = p.begin(parent);
+        let call = p.plan(&claim, "worker_start", work());
+        assert!(p.store.begin_call(&claim, &call, "", "").unwrap());
+        if *parent == after {
+            let order = order_of(&p.store, parent, &call).unwrap();
+            made = Some((p.reserve_as(&agent(parent), &order).unwrap().0, order));
+        }
+    }
+    let (d, order) = made.unwrap();
+    let cut = p.store.start_manager("m1", 1).unwrap();
+    assert_eq!(cut.len(), 2);
+    for (call, ..) in &cut {
+        match p.workers.settle(&mut p.store, call).unwrap() {
+            Ok(text) => assert!(text.contains(&d.id), "{text}"),
+            Err(why) => assert!(why.contains("Not started") && call.seq != cut[1].0.seq, "{why}"),
+        }
+    }
+    let (again, new) = p.reserve_as(&agent(&after), &order).unwrap();
+    assert!(again.id == d.id && !new);
+}
+
+/// 書く操作に承認が要る親のツールは、read-only の担当だけを使える。
+#[test]
+fn tools_of_a_limited_parent_cannot_write() {
+    let p = Place::new();
+    let mut limited = p.store.agent(&p.parent).unwrap();
+    limited.permissions = vec!["read".into(), "write:approval".into()];
+    let allowed = |mode: &str| crate::tools::worker(&limited, "worker_start", &json!({"mode": mode})).unwrap().is_ok();
+    assert!(allowed("read-only") && !allowed("edit") && !allowed("inspect") && !allowed("task"));
+    assert!(crate::tools::worker(&limited, "worktree_add", &json!({"name": "x"})).unwrap().is_err());
+}
 
 /// 親の依頼の取消だけが、そのための担当を止める。ほかの終わり方なら動き続け、結果が届く。
 #[test]

@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 use super::canvas::{BOLD, DIM, PLAIN, canvas, put};
 use super::draw::{WAITING, kind_name, sender};
 use super::list::Product;
-use super::text::{clean, clip, clock, graphemes, line, pack, reveal, width, wrap};
-use crate::store::view::{Seen, Talk};
+use super::text::{clean, clip, clock, graphemes, line, pack, reveal, tail, width, wrap};
+use crate::store::view::{Said, Seen, Talk};
 use crate::store::{Approval, Event, Question, Request};
-use crate::types::{AgentState, EventKind, Origin, new_id};
+use crate::types::{AgentState, CallState, EventKind, Origin, new_id};
 
 /// 一度に読む会話の数。先頭まで戻ったら、倍に増やす。
 const PAGE: i64 = 100;
@@ -284,7 +284,7 @@ impl Chat {
     /// 利用者が会話の中に居て、新しいものまで見えていれば、読んだことにする。
     fn ack(&mut self) {
         let Some(feed) = self.feed.as_ref().filter(|_| self.inside && self.up == 0) else { return };
-        let through = feed.talk.said.iter().map(|e| e.seq).max().unwrap_or(0);
+        let through = feed.talk.said.iter().filter_map(|(_, s)| if let Said::Event(e) = s { Some(e.seq) } else { None }).max().unwrap_or(0);
         if through > self.acked.get(&self.agent).copied().unwrap_or(0) {
             self.acked.insert(self.agent.clone(), through);
             self.todo.push(Do::Ack { agent: self.agent.clone(), through });
@@ -647,32 +647,67 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
         out.push(("PageUp: older".into(), DIM));
         spaced = false;
     }
-    for event in &feed.talk.said {
+    for (at, said) in &feed.talk.said {
+        match said {
+            Said::Event(event) => {
+                gap(&mut out, &mut spaced);
+                let mut head = format!("── {}", kind_name(event.kind));
+                let mine = event.from_agent.as_deref() == Some(feed.agent.as_str());
+                if !mine {
+                    head += &format!("  {}", clip(&line(&sender(event, name)), 24));
+                } else if let Some(to) = &event.to_agent {
+                    head += &format!("  → {}", clip(&line(&name(to)), 24));
+                }
+                head += &format!("  {}", clock(*at, feed.at));
+                event.tasks.iter().for_each(|t| head += &format!("  #{t}"));
+                if event.delivery.as_ref().is_some_and(|d| d.agent_id == feed.agent && d.presented_at.is_none()) {
+                    head += match state {
+                        _ if feed.product.is_some() => feed.product.as_ref().map_or("", pending),
+                        Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown) if !unwatched => "  保存済み・再開待ち",
+                        _ if !feed.manager => "  保存済み・実行待ち",
+                        _ => "  保存済み",
+                    };
+                }
+                let head = clip(&(head + " "), room);
+                let fill = room.min(60).saturating_sub(width(&head));
+                let bad = event.origin == Origin::Program && matches!(event.kind, EventKind::Monitor | EventKind::Failed);
+                out.push((head + &"─".repeat(fill), if bad { super::draw::ink(super::list::Tone::Bad) } else { BOLD }));
+                text(&mut out, &event.body);
+                spaced = false;
+                gap(&mut out, &mut spaced);
+            }
+            Said::Text(said) => {
+                gap(&mut out, &mut spaced);
+                text(&mut out, said);
+                spaced = false;
+                gap(&mut out, &mut spaced);
+            }
+            Said::Call { name, input, state } => {
+                let path = || line(input["path"].as_str().unwrap_or_default());
+                let (kind, what) = match name.as_str() {
+                    "read_file" => ("読む", path()),
+                    "list_files" => ("探す", path()),
+                    "write_file" => ("変更", path()),
+                    other => ("ツール", line(other)),
+                };
+                let note = match state {
+                    CallState::Failed => "失敗  ",
+                    CallState::Held => "保留  ",
+                    CallState::Unknown => "結果不明  ",
+                    CallState::Started => "実行中  ",
+                    CallState::Planned | CallState::Succeeded => "",
+                };
+                let head = format!("{}  {note}{kind}  ", clock(*at, feed.at));
+                let what = tail(&what, room.saturating_sub(width(&head)).clamp(1, 70));
+                out.push((head + &what, PLAIN));
+                spaced = false;
+            }
+        }
+    }
+    if !feed.talk.partial.trim().is_empty() {
         gap(&mut out, &mut spaced);
-        let mut head = format!("── {}", kind_name(event.kind));
-        let mine = event.from_agent.as_deref() == Some(feed.agent.as_str());
-        if !mine {
-            head += &format!("  {}", clip(&line(&sender(event, name)), 24));
-        } else if let Some(to) = &event.to_agent {
-            head += &format!("  → {}", clip(&line(&name(to)), 24));
-        }
-        head += &format!("  {}", clock(event.created_at, feed.at));
-        event.tasks.iter().for_each(|t| head += &format!("  #{t}"));
-        if event.delivery.as_ref().is_some_and(|d| d.agent_id == feed.agent && d.presented_at.is_none()) {
-            head += match state {
-                _ if feed.product.is_some() => feed.product.as_ref().map_or("", pending),
-                Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown) if !unwatched => "  保存済み・再開待ち",
-                _ if !feed.manager => "  保存済み・実行待ち",
-                _ => "  保存済み",
-            };
-        }
-        let head = clip(&(head + " "), room);
-        let fill = room.min(60).saturating_sub(width(&head));
-        let bad = event.origin == Origin::Program && matches!(event.kind, EventKind::Monitor | EventKind::Failed);
-        out.push((head + &"─".repeat(fill), if bad { super::draw::ink(super::list::Tone::Bad) } else { BOLD }));
-        text(&mut out, &event.body);
+        text(&mut out, &feed.talk.partial);
         spaced = false;
-        gap(&mut out, &mut spaced);
     }
     match state {
         Some(AgentState::Running) => {

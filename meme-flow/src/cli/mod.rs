@@ -12,6 +12,7 @@ mod worker;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write, stderr, stdin, stdout};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use clap::error::ErrorKind;
 use serde_json::{Value, json};
 
 pub use args::command;
-use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Session, Skills, USAGE};
+use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Runner, Session, Skills, USAGE};
 pub(crate) use caller::{MARKS, tool};
 pub(crate) use view::{Look, Sessions};
 
@@ -28,12 +29,15 @@ use crate::config::{self, Config, Paths};
 use crate::external::command::{available, launch, which};
 use crate::external::{self, Open, Opened, Provider, Which};
 use crate::manager::{self, Status};
+use crate::model;
 use crate::store::external::Act;
-use crate::store::{Agent as Found, Claim, NewMaster, Send, Sent, Store};
+use crate::store::{Agent as Found, Claim, NATIVE, NewMaster, Send, Sent, Store};
 use crate::types::*;
 
-/// 製品を指定しないときに、親と Master を開く製品。現行と同じ。
+/// 製品を指定しないときに、親を開く製品。現行と同じ。Master は new_master で決める。
 pub(crate) const DEFAULT: Provider = Provider::Claude;
+/// 管理プロセスが動かす親(native)ができること。
+pub const PARENT_PERMISSIONS: [&str; 2] = ["read", "write"];
 const POLL: Duration = Duration::from_millis(100);
 
 /// コマンドの結果。
@@ -116,8 +120,8 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Master(Master::Open { provider }) => {
             let by = caller::writer(paths)?.principal;
             let mut store = Store::open(paths)?;
-            let opened = open_master(paths, &mut store, &by, provider)?;
-            shown_open(paths, &store, &opened)
+            let (agent, created, opened) = open_master(paths, &mut store, &by, provider)?;
+            shown_open(paths, &store, &agent, created, opened.as_ref())
         }
         Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider, new, model.as_deref()),
         Command::Agent(action) => agent(paths, action),
@@ -351,7 +355,7 @@ fn manage(paths: &Paths, action: Manager) -> Result<Out> {
                 libc::signal(libc::SIGTERM, handler);
                 libc::signal(libc::SIGINT, handler);
             }
-            manager::run(paths, &QUIT)?;
+            manager::run(paths, Arc::new(model::connect), &QUIT)?;
             Ok(Out::Silent)
         }
     }
@@ -359,7 +363,7 @@ fn manage(paths: &Paths, action: Manager) -> Result<Out> {
 
 // ---------- エージェント ----------
 
-fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool, asked: Option<&str>) -> Result<Out> {
+fn open_parent(paths: &Paths, name: &str, runner: Option<Runner>, new: bool, asked: Option<&str>) -> Result<Out> {
     if caller::delegated() {
         return Err(Error::forbidden("Workers cannot open a parent"));
     }
@@ -367,44 +371,88 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     let project = config.project(name)?;
     let by = caller::writer(paths)?.principal;
     let mut store = Store::open(paths)?;
-    let ask = Open { project, provider: provider.unwrap_or(DEFAULT), which: if new { Which::New } else { Which::Last }, model: asked, cwd: None };
+    let Some(provider) = runner.map_or(Some(DEFAULT), Runner::provider) else {
+        let (agent, created) = open_native(&config, &mut store, &by, project, new, asked)?;
+        return shown_open(paths, &store, &agent, created, None);
+    };
+    let ask = Open { project, provider, which: if new { Which::New } else { Which::Last }, model: asked, cwd: None };
     let opened = open_session(paths, &mut store, &by, &ask)?;
-    shown_open(paths, &store, &opened)
+    shown_open(paths, &store, &opened.agent, opened.created, Some(&opened))
 }
 
-/// 開いた親か Master を、出力の形にする。
-fn shown_open(paths: &Paths, store: &Store, opened: &Opened) -> Result<Out> {
+/// 管理プロセスが動かす親(native)を開く。記録の上で開くだけで、モデルは動かさない。動くのは、依頼が届いたとき。
+fn open_native(config: &Config, store: &mut Store, by: &Principal, project: &config::Project, new: bool, asked: Option<&str>) -> Result<(Found, bool)> {
+    if matches!(by, Principal::Agent { .. }) {
+        return Err(Error::forbidden("Agents cannot open a parent"));
+    }
+    let last = if new { None } else { store.last_parent_on(&project.root, NATIVE)? };
+    if let Some(last) = last {
+        if let Some(asked) = asked.filter(|m| *m != last.model) {
+            return Err(Error::conflict(format!("The last parent uses the model \"{}\", not \"{asked}\". Use --new to open another", last.model)));
+        }
+        store.select(&last.id)?;
+        return Ok((store.agent(&last.id)?, false));
+    }
+    if !project.root.is_dir() {
+        return Err(Error::unavailable(format!("Project root is missing: {}", project.root.display())));
+    }
+    let model = config.choose_model(project, asked)?;
+    Ok((store.create_parent(by, project, &model, &project.root, &PARENT_PERMISSIONS)?, true))
+}
+
+/// 開いた親か Master を、出力の形にする。製品で動くものには、起動したか(launched)も出す。
+fn shown_open(paths: &Paths, store: &Store, agent: &Found, created: bool, opened: Option<&Opened>) -> Result<Out> {
     let look = look(paths, store)?;
-    let mut value = view::agent(&opened.agent, &look)?;
-    value["created"] = opened.created.into();
-    value["launched"] = opened.launched.into();
+    let mut value = view::agent(agent, &look)?;
+    value["created"] = created.into();
+    if let Some(opened) = opened {
+        value["launched"] = opened.launched.into();
+    }
     value["manager"] = look.manager.state.into();
     Ok(Out::Data(value))
 }
 
-/// Master を製品の CLI で開く。いまの Master があれば、同じ会話を続ける。製品を省けば、いまの Master の製品か、既定の製品。
-/// Master はどの Project の仕事もしない。Project は、置き場所を決めるためだけに使う。
-pub(crate) fn open_master(paths: &Paths, store: &mut Store, by: &Principal, provider: Option<Provider>) -> Result<Opened> {
+/// 何も指定しないときの Master。models に使えるモデルがあれば native で、無ければ既定の製品で動かす。
+pub(crate) fn new_master(config: &Config, project: &config::Project) -> NewMaster {
+    match config.choose_model(project, None) {
+        Ok(model) => NewMaster { project: project.clone(), provider: None, model },
+        Err(_) => NewMaster { project: project.clone(), provider: Some(DEFAULT), model: String::new() },
+    }
+}
+
+/// Master を開く。いまの Master があれば、それを続ける。runner を省けば、いまの Master のものか、new_master のもの。返すのは、Master と、作ったかと、製品なら開いた会話。
+/// Master はどの Project の仕事もしない。Project は、置き場所とモデルの既定を決めるためだけに使う。
+pub(crate) fn open_master(paths: &Paths, store: &mut Store, by: &Principal, runner: Option<Runner>) -> Result<(Found, bool, Option<Opened>)> {
     let (config, found) = (Config::load(paths), store.master()?);
     let project = match &found {
         Some(master) => config.project(&master.project)?,
         None => here(&config).ok().or(config.projects.first()).ok_or_else(|| Error::unavailable("No project is registered. Add one with project add"))?,
     };
-    let provider = provider.or(found.as_ref().and_then(product)).unwrap_or(DEFAULT);
-    available(provider)?;
-    let master = store.open_master(by, &NewMaster { project: project.clone(), provider, model: String::new() })?;
+    let still = |state: AgentState| matches!(state, AgentState::Stopped | AgentState::Failed);
+    let on = |provider, model: &str| NewMaster { project: project.clone(), provider, model: model.into() };
+    let new = match (runner.map(Runner::provider), &found) {
+        (Some(None), _) => on(None, &config.choose_model(project, None)?),
+        (Some(provider), _) => on(provider, ""),
+        (None, Some(master)) if product(master).is_some() => on(product(master), ""),
+        (None, Some(master)) if !still(master.state) => on(None, &master.model),
+        (None, _) => new_master(&config, project),
+    };
+    if let Some(provider) = new.provider {
+        available(provider)?;
+    }
+    let master = store.open_master(by, &new)?;
+    let created = found.is_none();
+    let Some(provider) = new.provider else {
+        let master = if still(master.state) { store.resume(by, &master.id)? } else { master };
+        return Ok((master, created, None));
+    };
     let opened = open_session(paths, store, by, &Open { project, provider, which: Which::Agent(&master.id), model: None, cwd: None })?;
-    Ok(Opened { created: found.is_none(), ..opened })
+    Ok((opened.agent.clone(), created, Some(opened)))
 }
 
 /// 製品の CLI で動く親か Master なら、その製品。担当の runner も製品の名前になりうる。
 pub(crate) fn product(agent: &Found) -> Option<Provider> {
     Provider::parse(&agent.runner).filter(|_| agent.role != Role::Sub)
-}
-
-/// モデルの API で動いていた、前の版の親。記録だけが残っていて、動かす道は無い。
-pub(crate) fn retired() -> Error {
-    Error::conflict("This parent ran on the model API, which meme-flow no longer runs. Its records are kept. Open another parent")
 }
 
 /// 製品の CLI で開く。起動してすぐ終わったものは、開けたことにしない。
@@ -430,21 +478,24 @@ pub(crate) fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
 pub(crate) fn resume(paths: &Paths, store: &mut Store, by: &Principal, id: &str) -> Result<Option<Opened>> {
     let found = store.agent(id)?;
     if found.role == Role::Sub {
-        store.resume(by, id)?; // 届いているもので続けるのは、管理プロセスが行う
+        store.resume(by, id)?; // 届いているもので続けるのは、管理プロセスが行う。native も同じ
         return Ok(None);
     }
     if let Some(next) = &found.transferred_to {
         return Err(Error::conflict(format!("This agent was transferred to {next}")));
     }
-    let opened = match product(&found) {
-        _ if found.role == Role::Master => open_master(paths, store, by, None)?,
-        None => return Err(retired()),
-        Some(provider) => {
-            let config = Config::load(paths);
-            let ask = Open { project: config.project(&found.project)?, provider, which: Which::Agent(id), model: None, cwd: None };
-            open_session(paths, store, by, &ask)?
-        }
+    let native = product(&found).is_none();
+    let opened = if found.role == Role::Master && (!native || matches!(found.state, AgentState::Stopped | AgentState::Failed)) {
+        open_master(paths, store, by, None)?.2
+    } else if let Some(provider) = product(&found) {
+        let config = Config::load(paths);
+        let ask = Open { project: config.project(&found.project)?, provider, which: Which::Agent(id), model: None, cwd: None };
+        Some(open_session(paths, store, by, &ask)?)
+    } else {
+        store.resume(by, id)?;
+        None
     };
+    let Some(opened) = opened else { return Ok(None) };
     if !opened.launched {
         return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", opened.agent.runner, opened.seen.status.as_str())));
     }
@@ -628,7 +679,7 @@ fn doctor(paths: &Paths) -> Result<Out> {
     Ok(Out::Data(json!({
         "state_dir": paths.state, "config_file": paths.config_file(), "log": paths.log(), "manager": look.manager,
         "caller": {"origin": caller.principal.origin(), "reason": caller.reason},
-        "warnings": config.warnings,
+        "default_model": config.default_model, "models": config.models, "warnings": config.warnings,
         "tmux": {"path": which("tmux")},
         "providers": {"claude": {"path": which("claude")}, "codex": {"path": which("codex")}},
         "agents": stuck, "unknown": store.unknown_calls()?,

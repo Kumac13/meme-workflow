@@ -410,7 +410,7 @@ impl Store {
             ),
             params![now, me],
         )?;
-        tx.execute("UPDATE runs SET state='finished',ended_at=?,result_event=? WHERE id=?", params![now, result, claim.run])?;
+        tx.execute("UPDATE runs SET state='finished',ended_at=?,result_event=?,partial='' WHERE id=?", params![now, result, claim.run])?;
         set_state(&tx, me, AgentState::Idle, "", now)?;
         tx.commit()?;
         Ok(Finish::Idle)

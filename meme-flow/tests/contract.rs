@@ -88,7 +88,7 @@ fn outputs() {
             }
             if session.is_empty() && args.contains(&SID) {
                 // 現行の、登録に無い場所で動いていた会話に当たるもの
-                let gone = Project { name: "gone".into(), root: home.path().join("gone"), subdirs: vec![], default_model: String::new(), description: String::new() };
+                let gone = Project { name: "gone".into(), root: home.path().join("gone"), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
                 session = home.store().create_parent(&Principal::Human, &gone, "m", &gone.root, &[]).unwrap().id;
             }
             let given: Vec<String> = args.iter().map(|a| if *a == SID { session.clone() } else { a.replace("<HOME>", &root) }).collect();

@@ -21,11 +21,11 @@ pub const USAGE: &str = "Usage:
   meme-flow project list | show NAME | current
 
   meme-flow manager start | status | stop
-                              the process that watches agents and continues workers
-  meme-flow master open [--provider claude|codex]
+                              the process that runs native agents, watches the others and continues workers
+  meme-flow master open [--provider claude|codex|native]
                               opens the Master, which only settles agents that wait for each other
-  meme-flow parent open --project NAME [--provider claude|codex] [--new] [--model MODEL]
-                              opens Claude Code or Codex in tmux (claude by default)
+  meme-flow parent open --project NAME [--provider claude|codex|native] [--new] [--model MODEL]
+                              opens Claude Code or Codex in tmux (claude by default). The manager runs a native one
   meme-flow agent list | show ID | stop ID | resume ID
   meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
   meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT [--failed]
@@ -138,11 +138,11 @@ pub enum Manager {
 
 #[derive(Subcommand)]
 pub enum Master {
-    /// Open the Master in Claude Code or Codex
+    /// Open the Master in Claude Code or Codex, or let the manager run it
     Open {
-        /// The product of a Master that has never been opened (claude by default)
+        /// What runs a Master that has never been opened. Default: native if models in config.json has one to use, else claude
         #[arg(long)]
-        provider: Option<Provider>,
+        provider: Option<Runner>,
     },
 }
 
@@ -155,13 +155,32 @@ pub enum Parent {
         /// Always make a new parent
         #[arg(long)]
         new: bool,
-        /// The product whose CLI runs it, in tmux. Default: claude
+        /// The product whose CLI runs it, in tmux, or native to let the manager run it. Default: claude
         #[arg(long)]
-        provider: Option<Provider>,
-        /// A model name of that product. Default: the one used before, else the setting of the product
+        provider: Option<Runner>,
+        /// A model name of that product. Default: the one used before, else the setting of the product. For native, a name in models of config.json
         #[arg(long)]
         model: Option<String>,
     },
+}
+
+/// 親か Master を動かすもの。
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Runner {
+    Claude,
+    Codex,
+    Native,
+}
+
+impl Runner {
+    /// 製品の CLI で動くなら、その製品。native なら None。
+    pub fn provider(self) -> Option<Provider> {
+        match self {
+            Self::Claude => Some(Provider::Claude),
+            Self::Codex => Some(Provider::Codex),
+            Self::Native => None,
+        }
+    }
 }
 
 impl ValueEnum for Provider {

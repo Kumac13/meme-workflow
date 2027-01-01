@@ -84,6 +84,20 @@ impl Place {
     }
 }
 
+/// 親のツールでも、途切れた後に同じ依頼でもう一度頼めば、同じ worktree が返る。
+#[test]
+fn the_tool_returns_the_worktree_it_was_making() {
+    let (mut p, claim) = Place::with_repository();
+    let (me, t) = (p.parent.clone(), p.reserved("fix"));
+    let call = p.plan(&claim, "worktree_add", json!({"name": "fix"}));
+    assert!(p.store.begin_call(&claim, &call, "", "").unwrap());
+    assert!(p.workers.settle(&mut p.store, &call).unwrap().unwrap_err().contains("Call worktree_add again"));
+    for name in ["fix", "other"] {
+        let again = Call { input: json!({"name": name}), ..call.clone() };
+        assert_eq!(p.workers.call(&mut p.store, &me, &again).unwrap(), json!({"path": t.path, "branch": "fix", "main": p.root}));
+    }
+}
+
 /// 変更・未追跡・index・ignored を残したまま、利用者に何も求めずに片付き、親が再開すると同じ姿に戻る。
 #[test]
 fn changes_survive_the_end_of_the_parent() {

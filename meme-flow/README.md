@@ -7,6 +7,7 @@
 まだ作っている途中で、次のことはできない。
 
 - 新しい依頼や担当の結果が届いても、製品の画面で動く親には自動で渡らない。その親が `events` を読んだときに読まれる
+- 管理プロセスが動かす親(native)の推論。入力を決め、ツールを行い、答えを確定する所はあるが、モデルへの接続がまだ無い。依頼を送ると、接続が無いと出て `failed` になる
 
 ## 導入
 
@@ -36,9 +37,11 @@ meme-flow doctor
 meme-flow project add ~/work/demo
 ```
 
-`~/.config/meme-flow/config.json` に入る。モデルは、製品の中のものを製品の認証で使うので、ここでは設定しない。
+`~/.config/meme-flow/config.json` に入る。製品の画面で動く親のモデルは、製品の中のものを製品の認証で使うので、ここでは設定しない。
 
-- `limits` は省ける。`{"depth": 8, "exchanges": 10}` が既定で、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる。`exchanges` は1つの依頼のために同じ相手へ頼んだり聞いたり訂正したりする回数で、超えると本人に1回知らせるだけで、止めはしない
+- `models` と `default_model` は、native の親と Master が使うモデル。`{"models": {"名前": {"kind": "接続の種類", "model": "モデル名"}}, "default_model": "名前"}`。使える `kind` はまだ無いので、いまは書かない。書くと、Master も native で開く
+- Project の `skills` は、native の親の入力に入れる指示のファイル(Project からの場所)
+- `limits` は省ける。`{"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}` が既定で、`running` は同時に動かす native の親の数、`per_project` は Project ごとの数(Project の `max_running` で替える)、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる。`exchanges` は1つの依頼のために同じ相手へ頼んだり聞いたり訂正したりする回数で、超えると本人に1回知らせるだけで、止めはしない
 - `project add` は `projects` に足すだけで、ほかの項目は変えない
 
 手で書いたら `meme-flow doctor` の `warnings` で確かめる。
@@ -68,7 +71,7 @@ cargo install --path meme-flow --locked
 meme-flow manager start
 ```
 
-止めている間に送ったものは保存され、始めると続きから動く。記録と設定はそのまま使う。前の形の記録は、開いたときにいまの版へ直る。前の版の管理プロセスが動いている間は直さず、止め方を出す。直した後は、前の版の meme-flow では開けない。前の版で開いた Claude Code の親は、起動の引数で hook を持ったままなので、更新の前に閉じ、後で `agent resume` する。前の版の `skills install` が製品の設定(`~/.claude/settings.json`、`~/.codex/hooks.json`)に入れた hook は、いまの版では何もしないが、`--remove` でも消えない。`[ -z "$MEME_FLOW_AGENT" ]` で始まるコマンドの項目を手で消す。モデルの API で動いていた親は止まり、記録だけが残る。作っている途中なので、記録の形が変わった版では、エラーになって古い `flow.db` を読めないことがある。そのときは、管理プロセスを止めて `~/.local/state/meme-flow` を別の場所へ移し、新しく始める(前の依頼は引き継がれない)。
+止めている間に送ったものは保存され、始めると続きから動く。記録と設定はそのまま使う。前の形の記録は、開いたときにいまの版へ直る。前の版の管理プロセスが動いている間は直さず、止め方を出す。直した後は、前の版の meme-flow では開けない。前の版で開いた Claude Code の親は、起動の引数で hook を持ったままなので、更新の前に閉じ、後で `agent resume` する。前の版の `skills install` が製品の設定(`~/.claude/settings.json`、`~/.codex/hooks.json`)に入れた hook は、いまの版では何もしないが、`--remove` でも消えない。`[ -z "$MEME_FLOW_AGENT" ]` で始まるコマンドの項目を手で消す。版1の記録で動いていた native の親は止まり、`agent resume` で続けられる。作っている途中なので、記録の形が変わった版では、エラーになって古い `flow.db` を読めないことがある。そのときは、管理プロセスを止めて `~/.local/state/meme-flow` を別の場所へ移し、新しく始める(前の依頼は引き継がれない)。
 
 ## 止め方と外し方
 
@@ -149,6 +152,7 @@ Claude Code(`--provider` を省いたとき)か Codex を、tmux のセッショ
 - Codex は、ファイルを読むだけの範囲で始め、外で動かすものは画面で人が承認する。**`meme-flow` のコマンドも記録を読み書きするので、毎回、承認が要る**。承認せずに範囲の中で動かすと、記録を開けないか、親だと確かめられずに失敗する。許可の規則は用意しない。Claude Code の許可は、製品の設定のまま
 - `agent stop ID` で画面を閉じる。会話は製品の記録に残り、`agent resume ID` で続けられる
 - 別の tmux サーバー(`tmux -L` の名前)で動かすときは `MEME_FLOW_TMUX_SOCKET`
+- `--provider native` は、製品の画面を使わず、管理プロセスが動かす親を開く。開くだけではモデルを動かさない。`config.json` の `models` が要り、`--model` はその名前
 
 ### 製品の親に届いたもの
 
@@ -190,7 +194,7 @@ Claude Code の親には、開くときに案内を起動の引数で渡す。Co
 
 基盤が持つのは、記録・権利・配送の決まりだけ。仕事の進め方(テスト、commit、PR、報告の項目、Task の順序、Master の進め方など)は、この手順のほうに置く。担当には、親が依頼に写して伝える。
 
-- `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。`--provider claude` か `--provider codex` で製品を選ぶ(省けば Claude Code か、前に開いた製品)。ふだんは開かない。依頼が互いに待ち合って進めなくなると、Master 宛てに1回だけ知らせを残し、閉じていれば、画面とコマンドにそう出す。自動では開かない
+- `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。`--provider claude`・`codex`・`native` で、何で動かすかを選ぶ(省けば、前に開いたもの。初めてなら、`models` に使えるモデルがあれば native、無ければ Claude Code)。ふだんは開かない。依頼が互いに待ち合って進めなくなると、Master 宛てに1回だけ知らせを残す。native なら管理プロセスが動かす。製品のものは自動では開かず、閉じていれば、画面とコマンドにそう出す
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
   - `--provider claude` か `--provider codex` で、後継を開く製品を選ぶ。省けば、製品の中の親からは同じ製品、端末からは Claude Code になる。最初の発言として、届いた依頼を読むように渡す
   - `--model` を省けば、Claude Code では Project に登録した Model、無ければ製品の設定のまま。Codex では製品の設定のまま
@@ -229,9 +233,10 @@ Claude Code の親には、開くときに案内を起動の引数で渡す。Co
 
 引数を付けずに `meme-flow` を動かすと、専用の tmux セッションに一覧(左)と会話(右)を開く。tmux の中からでも外からでもよい。外から開いたときは、`q` で元のシェルに戻り、もう一度打つと同じ画面に戻る。管理プロセスが止まっていれば起動する。Project が1つも無ければ、`N` の欄に、打ったときのフォルダが入る。キーは meme-workflow と同じで、左の下に出る。できないときは、理由を出す。`meme-flow reload` は、開いている画面をいまの版で起動し直す。
 
-- `n`: 始める製品(Claude Code・Codex)を選んで、新しい親を開く。フォルダが2つ以上あれば、場所も選ぶ。Enter は Claude Code。Project に登録した Model があれば、Claude Code をそのモデルで始める(Codex には使わない)
+- `n`: 始めるもの(Claude Code・Codex・native)を選んで、新しい親を開く。フォルダが2つ以上あれば、場所も選ぶ。Enter は Claude Code。Project に登録した Model があれば、Claude Code をそのモデルで始める(Codex には使わない)
 - `p`: 選んでいる親を開く。Project の行では、最後に開いた Claude Code の親を開く。無ければ作る
 - `f` / `R`: モデルを選んで、会話を分ける / 受け持ちを新しい会話に移す。Claude Code の既定は、Project に登録した Model。Master は1つだけなので、分けられない
+  - native では、`models` から選ぶ。`f` は会話を写し、`R` は元を止めて続きを新しい会話で行う。下の2つは、製品の親のこと
   - `f` は製品の会話を写せないので、元の記録の場所を伝える依頼から始める
   - `R` は、元が終わったのを確かめてから後継を開く。確かめられなければ交代しない。後継を開けなかったときは、受け持ちは後継に移っているので、後継の行で `r` を押す
 - `m`: 一覧で出す Project を変える。`project assign` と `project clear` と同じ
@@ -295,7 +300,7 @@ CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べ�
 
 meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note`、`path`)、`server`、`simulator`、`adopt`。まだ決めていないもの: meme-workflow の設定の読み取り。
 
-モデルは Claude Code と Codex だけを通して使い、モデルの API は呼ばない。API で動く親(native)は取り除いた。実行・承認・道具の呼び出しを記録する層(`src/store/flow.rs` など)は、世代と承認の照合に結び付くので残してあり、いまは試験だけが書く。
+モデルの API は呼ばない。native の親と Master は、meme-flow が次の入力とツールの実行を決める(`src/runtime.rs`)。推論だけを `src/model.rs` の `Model` に任せ、接続は `connect` が `kind` で選ぶ。接続はまだ1つも無い。
 
 ## 試験
 
@@ -303,6 +308,6 @@ meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note
 cargo test --locked -- --test-threads=1
 ```
 
-一時の置き場で動かす。モデルと製品の CLI は呼ばない。製品の CLI の確認(`--help`)・起動と、それを見届けるプロセスに至るコマンド(`parent open`、`master open`、製品の親の `session handoff` と `agent resume`、`worker start` と `send`)は、代役も立てずに試験から外し、引数の組み立て・記録・状態の判定を別々に確かめる。起動は本物で確かめる。
+一時の置き場で動かす。モデルと製品の CLI は呼ばない。native の実行は、プロセスの中で決まった応答を返す模擬のモデルで確かめる(`tests/agents.rs`)。製品の CLI の確認(`--help`)・起動と、それを見届けるプロセスに至るコマンド(`parent open`、`master open`、製品の親の `session handoff` と `agent resume`、`worker start` と `send`)は、代役も立てずに試験から外し、引数の組み立て・記録・状態の判定を別々に確かめる。起動は本物で確かめる。
 
 `src/external/tmux.rs` の試験は tmux が要る。専用のサーバーで `sleep` などを動かし、終わりに止める。`src/worker/tests/worktree.rs` の試験は、一時の置き場に git リポジトリを作る。

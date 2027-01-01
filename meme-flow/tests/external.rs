@@ -9,12 +9,12 @@ use meme_flow::external::command::Start;
 use meme_flow::external::tmux::Place;
 use meme_flow::external::{Provider, Seen, Status};
 use meme_flow::store::external::{Act, Reserve};
-use meme_flow::store::{Claim, Event, NewMaster, NewSub, Op, Send, Sent, Store, Successor, WaitState};
+use meme_flow::store::{Claim, Event, Limits, NewMaster, NewSub, Op, Send, Sent, Store, Successor, WaitState};
 use meme_flow::types::*;
 use serde_json::{Value, json};
 
 fn project(home: &Home) -> Project {
-    Project { name: "demo".into(), root: home.path().join("demo"), subdirs: vec![], default_model: String::new(), description: String::new() }
+    Project { name: "demo".into(), root: home.path().join("demo"), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] }
 }
 
 fn start(project: &Project, agent: &str, conversation: Option<&str>) -> Start {
@@ -446,7 +446,7 @@ fn successors_read_what_was_done() {
     assert_eq!(store.claim("m").unwrap().unwrap().agent.id, heir);
 
     // Master は1つだけ。製品の親とは交代できない
-    let master = store.open_master(&Principal::Human, &NewMaster { project: project.clone(), provider: Provider::Codex, model: String::new() }).unwrap();
+    let master = store.open_master(&Principal::Human, &NewMaster { project: project.clone(), provider: Some(Provider::Codex), model: String::new() }).unwrap();
     let other = record(&mut store, &project);
     assert_eq!(master.runner, "codex");
     for (from, to) in [(&other, &master.id), (&master.id, &other)] {
@@ -477,7 +477,7 @@ fn waiting_for_each_other_is_found() {
     assert_eq!(store.cycles().unwrap().len(), 1);
 }
 
-/// 実行の権利は、製品で動く親には渡さない。起動の記録だけが、その親の実行になる。
+/// 管理プロセスは、製品で動く親の入力を作らず、同時実行の枠にも数えない。native の親には作る。
 #[test]
 fn the_manager_leaves_them_alone() {
     let home = Home::new();
@@ -490,12 +490,14 @@ fn the_manager_leaves_them_alone() {
         store.send(&Principal::Program, Channel::Cli, &send).unwrap();
     }
     seen(&mut store, &external, Status::Busy);
-    assert_eq!(store.claim("m").unwrap().unwrap().agent.id, native);
+    let one = Limits { running: 1, per_project: 1, ..Limits::default() };
+    assert_eq!(store.claim_within("m", &one).unwrap().unwrap().agent.id, native);
     seen(&mut store, &external, Status::Idle);
     assert!(store.claim("m").unwrap().is_none());
     store.start_manager("n", std::process::id()).unwrap();
     let runs = store.runs(&external, 9).unwrap();
     assert_eq!((runs.as_array().unwrap().len(), &runs[0]["manager_id"], &runs[0]["state"]), (1, &json!("external"), &json!("running")));
+    assert_eq!(store.last_parent_on(&project.root, "native").unwrap().unwrap().id, native);
     assert_eq!(store.last_parent_on(&project.root, "codex").unwrap().unwrap().id, external);
 }
 

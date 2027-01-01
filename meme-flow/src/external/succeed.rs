@@ -55,7 +55,7 @@ pub fn rotate(store: &mut Store, by: &Principal, from: &str, project: &Project, 
     let text = message(&old, &external, true);
     if old.role == Role::Master {
         // Master は1つだけなので、作るのと受け持ちを移すのを、1度に行う
-        let next = NewMaster { project: project.clone(), provider: external.provider, model: model.into() };
+        let next = NewMaster { project: project.clone(), provider: Some(external.provider), model: model.into() };
         let new = store.replace_master(by, from, &next).map_err(|e| kept(e.message))?;
         store.send(by, Channel::Tui, &Send { to: new.id.clone(), key: new_id(), text, ..Send::default() })?;
         return open(store, by, &new, start);
@@ -146,7 +146,7 @@ mod tests {
         fn new() -> Desk {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
-            let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
+            let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
             let paths = Paths { state: root.join("state"), config: root.join("config") };
             Desk { _temp: temp, store: Store::open(&paths).unwrap(), paths, project, socket: root.join("no-tmux").to_string_lossy().into_owned() }
         }
@@ -194,7 +194,7 @@ mod tests {
     fn the_master_is_replaced_and_stays_alone() {
         let (mut desk, me) = (Desk::new(), Principal::Human);
         let project = desk.project.clone();
-        let new = NewMaster { project: project.clone(), provider: Provider::Codex, model: String::new() };
+        let new = NewMaster { project: project.clone(), provider: Some(Provider::Codex), model: String::new() };
         let old = desk.store.open_master(&me, &new).unwrap().id;
         desk.parent(&old, None);
         assert_eq!(fork(&mut desk.store, &me, &old, &project, "", &|_, _| panic!("must not start")).unwrap_err().code, "conflict");

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use rusqlite::{Row, params};
+use serde_json::Value;
 
 use super::{AGENT, Agent, Approval, EVENT, Event, OPEN, Question, Request, Store, agent_row, event_row};
 use crate::types::*;
@@ -49,10 +50,21 @@ pub struct Situation {
     pub waiting: i64,
 }
 
-/// 会話に出す依頼・質問・返信・訂正・知らせ。
+/// 会話に出す1つ。
+#[derive(Debug, Clone)]
+pub enum Said {
+    /// 依頼・質問・返信・訂正・知らせ
+    Event(Box<Event>),
+    /// 途中で書いた文
+    Text(String),
+    Call { name: String, input: Value, state: CallState },
+}
+
 #[derive(Debug, Clone)]
 pub struct Talk {
-    pub said: Vec<Event>,
+    pub said: Vec<(i64, Said)>,
+    /// 受け取っている途中の文
+    pub partial: String,
     /// これより前がある
     pub older: bool,
 }
@@ -144,19 +156,56 @@ impl Store {
 
     /// 会話の、新しいものから limit 件ずつを、起きた順に返す。
     pub fn talk(&self, agent: &str, limit: i64) -> Result<Talk> {
-        // ほかへ出した依頼と、引き継いだ質問は、相手や前のエージェントの履歴にある
-        let mut query = self.db.prepare_cached(&format!(
-            "{EVENT} WHERE e.id IN ({HISTORY} UNION SELECT event_id FROM questions WHERE asker=?1 AND state='open'
-                 UNION SELECT r.event_id FROM requests r JOIN requests mine ON r.for_request=mine.id WHERE mine.agent_id=?1)
-             ORDER BY e.seq DESC LIMIT ?2"
-        ))?;
-        let mut said: Vec<Event> = query.query_map(params![agent, limit], event_row)?.collect::<rusqlite::Result<_>>()?;
-        let older = said.len() >= limit as usize;
-        // 同じ時刻なら、届いたもの、出したものの順
-        let outgoing = |e: &Event| e.to_agent.as_deref() != Some(agent) && e.delivery.as_ref().is_none_or(|d| d.agent_id != agent);
-        said.reverse();
-        said.sort_by_key(|e| (e.created_at, outgoing(e)));
-        Ok(Talk { said, older })
+        let (mut events, mut texts, mut calls): (Vec<_>, Vec<_>, Vec<_>) = (vec![], vec![], vec![]);
+        {
+            // ほかへ出した依頼と、引き継いだ質問は、相手や前のエージェントの履歴にある
+            let mut query = self.db.prepare_cached(&format!(
+                "{EVENT} WHERE e.id IN ({HISTORY} UNION SELECT event_id FROM questions WHERE asker=?1 AND state='open'
+                     UNION SELECT r.event_id FROM requests r JOIN requests mine ON r.for_request=mine.id WHERE mine.agent_id=?1)
+                 ORDER BY e.seq DESC LIMIT ?2"
+            ))?;
+            for event in query.query_map(params![agent, limit], event_row)? {
+                events.push(event?);
+            }
+            // 実行の最後の文は、返信として events にもある
+            let mut query = self.db.prepare_cached(
+                "SELECT m.created_at,m.blocks,coalesce(e.body,'') FROM messages m JOIN runs r ON r.id=m.run_id LEFT JOIN events e ON e.id=r.result_event
+                 WHERE m.agent_id=? AND m.role='assistant' ORDER BY m.seq DESC LIMIT ?",
+            )?;
+            for row in query.query_map(params![agent, limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                let (at, blocks, answer) = row?;
+                let blocks: Vec<Block> = serde_json::from_str(&blocks)?;
+                let text: Vec<&str> = blocks.iter().filter_map(|b| if let Block::Text { text } = b { Some(text.as_str()) } else { None }).collect();
+                texts.push((at, text.join("\n").trim().to_string(), answer));
+            }
+            let mut query = self.db.prepare_cached(
+                "SELECT coalesce(c.started_at,m.created_at),c.name,c.input,c.state FROM tool_calls c JOIN messages m ON m.seq=c.message_seq
+                 WHERE c.agent_id=? ORDER BY c.seq DESC LIMIT ?",
+            )?;
+            for row in query.query_map(params![agent, limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get(3)?)))? {
+                let (at, name, input, state) = row?;
+                calls.push((at, Said::Call { name, input: serde_json::from_str(&input).unwrap_or_default(), state }));
+            }
+        }
+        // 途中で切った並びの、いちばん古いものより前は、ほかの並びにあっても出さない
+        let full = limit as usize;
+        let cut = [
+            (events.len() >= full).then(|| events.last().map(|e| e.created_at)).flatten(),
+            (texts.len() >= full).then(|| texts.last().map(|t| t.0)).flatten(),
+            (calls.len() >= full).then(|| calls.last().map(|c| c.0)).flatten(),
+        ];
+        let cut = cut.into_iter().flatten().max();
+        let mut said: Vec<(i64, u8, Said)> = vec![];
+        for event in events.into_iter().rev() {
+            // 同じ時刻なら、届いたもの、書いた文、道具、出したものの順
+            let incoming = event.to_agent.as_deref() == Some(agent) || event.delivery.as_ref().is_some_and(|d| d.agent_id == agent);
+            said.push((event.created_at, if incoming { 0 } else { 3 }, Said::Event(Box::new(event))));
+        }
+        said.extend(texts.into_iter().rev().filter(|(_, text, answer)| !text.is_empty() && text != answer.trim()).map(|(at, text, _)| (at, 1, Said::Text(text))));
+        said.extend(calls.into_iter().rev().map(|(at, call)| (at, 2, call)));
+        said.sort_by_key(|(at, order, _)| (*at, *order));
+        let said = said.into_iter().filter(|(at, ..)| cut.is_none_or(|c| *at >= c)).map(|(at, _, s)| (at, s)).collect();
+        Ok(Talk { said, partial: self.partial(agent)?, older: cut.is_some() })
     }
 
     /// ID から、画面に出す題。

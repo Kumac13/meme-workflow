@@ -2,6 +2,7 @@
 //!
 //! ここにはエージェントと実行の権利を置く。イベントと依頼の流れは flow、待ち・Master・交代は oversight。
 
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use crate::types::*;
 pub mod external;
 mod flow;
 mod oversight;
+mod prefix;
 mod query;
 pub mod view;
 pub mod worker;
@@ -25,13 +27,14 @@ pub mod worktree;
 
 pub use flow::{Exchange, NewSub, Op};
 pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
+pub use prefix::Prefix;
 
 use flow::{Caps, Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed, tell_halted, untell_halted};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 /// "mflw"。ほかのプログラムの DB を開かない
 const APPLICATION: i64 = 0x6d66_6c77;
-/// モデルの API で動いていた親。いまは動かすものが無く、画面とコマンドからは作れない。前の記録と、記録の試験だけが使う
+/// 管理プロセスの中で動くもの。ほかの runner は、外部の CLI で動く担当
 pub const NATIVE: &str = "native";
 /// 一時的な失敗の後、次に始めるまでの間隔(ミリ秒)。使い切ったら失敗にする
 const RETRY: [i64; 4] = [5_000, 20_000, 60_000, 180_000];
@@ -197,9 +200,14 @@ pub enum Begin {
     NotApproved,
 }
 
-/// エージェントどうしの頼みごとの上限。
+/// 同時に動かす親の数と、依頼の連なりの深さ。担当は、親の数に入れない。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
+    pub running: usize,
+    /// Project ごとの既定
+    pub per_project: usize,
+    /// 名前ごとに変えたもの
+    pub projects: HashMap<String, usize>,
     /// 依頼や質問のために、さらに頼んだり聞いたりできる深さ。本人の依頼から直接頼むものが 1
     pub depth: usize,
     /// 1つの依頼のために同じ相手へ送る回数。超えたら本人に1回知らせる。止めはしない
@@ -208,7 +216,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { depth: 8, exchanges: 10 }
+        Limits { running: 4, per_project: 2, projects: HashMap::new(), depth: 8, exchanges: 10 }
     }
 }
 
@@ -364,7 +372,7 @@ impl Store {
         )?)
     }
 
-    /// 製品で動かない親を、記録の上だけに作る。コマンドと画面は、製品の親だけを作る(reserve_external、handoff_on)。
+    /// 親を作る。最初の入力が届くまで休止している。
     pub fn create_parent(&mut self, by: &Principal, project: &Project, model: &str, cwd: &Path, permissions: &[&str]) -> Result<Agent> {
         not_agent(by)?;
         let (project_id, id, now) = (self.project_id(project)?, new_id(), now_ms());
@@ -374,6 +382,13 @@ impl Store {
             params![id, project_id, NATIVE, model, cwd.to_string_lossy(), json!(permissions).to_string(), now, now, now],
         )?;
         self.agent(&id)
+    }
+
+    /// Project で最後に選んだ、管理プロセスが動かす親。止めたものは含めない。
+    pub fn last_parent(&mut self, project: &Project) -> Result<Option<Agent>> {
+        let id = self.project_id(project)?;
+        let sql = format!("{AGENT} WHERE a.project_id=? AND a.role='parent' AND a.runner=? AND a.transferred_to IS NULL AND a.state<>'stopped' ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1");
+        Ok(self.db.query_row(&sql, [id.as_str(), NATIVE], agent_row).optional()?)
     }
 
     pub fn select(&mut self, agent: &str) -> Result<()> {
@@ -416,7 +431,7 @@ impl Store {
         let now = now_ms();
         let tx = self.tx()?;
         tell_halted(&tx, id, "The user stopped it", now)?;
-        tx.execute("UPDATE runs SET state='cancelled',ended_at=? WHERE agent_id=? AND state='running'", params![now, id])?;
+        tx.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, id])?;
         set_state(&tx, id, AgentState::Stopped, "", now)?;
         tx.commit()?;
         self.agent(id)
@@ -435,7 +450,7 @@ impl Store {
             return Err(Error::conflict(format!("Agent is {}. Only stopped, failed or unknown agents can be resumed", found.state)));
         }
         // 観測できなくなっていた実行は、ここで手放す
-        tx.execute("UPDATE runs SET state='interrupted',ended_at=? WHERE agent_id=? AND state='running'", params![now, id])?;
+        tx.execute("UPDATE runs SET state='interrupted',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, id])?;
         let next = if unfinished(&tx, id)? { AgentState::Runnable } else { AgentState::Idle };
         tx.execute("UPDATE deliveries SET scheduled_at=? WHERE agent_id=? AND scheduled_at IS NULL AND moved_at IS NULL", params![now, id])?;
         tx.execute("UPDATE agents SET retry_at=0 WHERE id=?", [id])?;
@@ -510,13 +525,34 @@ impl Store {
 
     // ---------- 実行 ----------
 
-    /// 製品で動かない、実行できる親を1つ選び、実行の権利を取る。最後に動いたのが古いものから選ぶ。
+    /// 実行できる親(か Master)を1つ選び、実行の権利を取る。同時実行数は見ない。
     pub fn claim(&mut self, manager: &str) -> Result<Option<Claim>> {
+        self.claim_within(manager, &Limits { running: usize::MAX, per_project: usize::MAX, ..Limits::default() })
+    }
+
+    /// 同時実行数の中で、実行できる親(か Master)を1つ選び、実行の権利を取る。最後に動いたのが古いものから選ぶ。
+    pub fn claim_within(&mut self, manager: &str, limits: &Limits) -> Result<Option<Claim>> {
         let tx = self.tx()?;
-        let Some(id) = waiting(&tx, "a.role<>'sub' AND a.runner=?", NATIVE)?.into_iter().next() else { return Ok(None) };
-        let claim = start_run(&tx, manager, &id)?;
-        tx.commit()?;
-        Ok(Some(claim))
+        let mut busy: HashMap<String, usize> = HashMap::new();
+        // 止めた親の操作も、終わるまでは動いている
+        let active = "SELECT p.name FROM agents a JOIN projects p ON a.project_id=p.id WHERE a.role<>'sub' AND a.runner=?
+             AND (a.state='running' OR EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=a.id AND state='started'))";
+        for project in strings(&tx, active, [NATIVE])? {
+            *busy.entry(project).or_default() += 1;
+        }
+        if busy.values().sum::<usize>() >= limits.running {
+            return Ok(None);
+        }
+        for id in waiting(&tx, "a.role<>'sub' AND a.runner=?", NATIVE)? {
+            let found = agent(&tx, &id)?;
+            let limit = limits.projects.get(&found.project).copied().unwrap_or(limits.per_project);
+            if busy.get(&found.project).copied().unwrap_or(0) < limit {
+                let claim = start_run(&tx, manager, &id)?;
+                tx.commit()?;
+                return Ok(Some(claim));
+            }
+        }
+        Ok(None)
     }
 
     /// runner で動かす担当を1つ選び、実行の権利を取る。limit は、担当の同時実行数。親の枠は使わない。
@@ -623,7 +659,7 @@ impl Store {
         }
         received(&tx, claim, now)?;
         tx.execute(
-            "UPDATE runs SET observed_at=?,input_tokens=input_tokens+?,output_tokens=output_tokens+? WHERE id=?",
+            "UPDATE runs SET partial='',observed_at=?,input_tokens=input_tokens+?,output_tokens=output_tokens+? WHERE id=?",
             params![now, input_tokens, output_tokens, claim.run],
         )?;
         tx.commit()?;
@@ -635,6 +671,14 @@ impl Store {
         let tx = self.tx()?;
         guard(&tx, claim)?;
         received(&tx, claim, now_ms())?;
+        Ok(tx.commit()?)
+    }
+
+    /// 受け取っている途中の文を、画面に出すために残す。
+    pub fn save_partial(&mut self, claim: &Claim, text: &str) -> Result<()> {
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        tx.execute("UPDATE runs SET partial=?,observed_at=? WHERE id=?", params![text, now_ms(), claim.run])?;
         Ok(tx.commit()?)
     }
 
@@ -791,7 +835,7 @@ impl Store {
         let now = now_ms();
         let tx = self.tx()?;
         guard(&tx, claim)?;
-        tx.execute("UPDATE runs SET state='interrupted',ended_at=? WHERE id=?", params![now, claim.run])?;
+        tx.execute("UPDATE runs SET state='interrupted',ended_at=?,partial='' WHERE id=?", params![now, claim.run])?;
         set_state(&tx, &claim.agent.id, AgentState::Runnable, "", now)?;
         Ok(tx.commit()?)
     }
@@ -807,7 +851,7 @@ impl Store {
         tx.execute("UPDATE managers SET stopped_at=? WHERE stopped_at IS NULL", [now])?;
         tx.execute("INSERT INTO managers(id,pid,started_at) VALUES(?,?,?)", params![id, pid, now])?;
         tx.execute(
-            "UPDATE runs SET state='interrupted',ended_at=? WHERE state='running' AND agent_id IN (SELECT id FROM agents WHERE runner=?)",
+            "UPDATE runs SET state='interrupted',ended_at=?,partial='' WHERE state='running' AND agent_id IN (SELECT id FROM agents WHERE runner=?)",
             params![now, NATIVE],
         )?;
         tx.execute("UPDATE agents SET state='runnable',state_since=? WHERE state='running' AND runner=?", params![now, NATIVE])?;
@@ -854,6 +898,10 @@ impl Store {
             Ok((assistant, serde_json::from_str(&blocks)?, serde_json::from_str(&events)?))
         })
         .collect()
+    }
+
+    pub fn partial(&self, agent: &str) -> Result<String> {
+        Ok(self.db.query_row("SELECT partial FROM runs WHERE agent_id=? AND state='running'", [agent], |r| r.get(0)).optional()?.unwrap_or_default())
     }
 
     /// 実行とツールの履歴。新しいものから limit 件を、古い順に返す。
@@ -929,8 +977,11 @@ fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
         if old == 1 {
             upgrade(&tx)?;
         }
-        if old < VERSION {
+        if old < 3 {
             forget_push(&tx)?;
+        }
+        if old < VERSION {
+            tx.execute_batch(RUNTIME)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         tx.commit()?;
@@ -938,7 +989,11 @@ fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
     Ok(version(db)?)
 }
 
-/// 版1の DB を版2にする。API で動く親は、もう動かないので止める。その親だけが使っていた所を除き、依頼の無い仕事でも worktree を記録できるようにする。
+/// 版3までには無い、native の実行が使う所。schema.sql と同じ形にする。
+const RUNTIME: &str = "ALTER TABLE runs ADD COLUMN partial TEXT NOT NULL DEFAULT '';
+    CREATE TABLE prefixes(agent_id TEXT PRIMARY KEY REFERENCES agents, system TEXT NOT NULL, tools TEXT NOT NULL, told TEXT NOT NULL);";
+
+/// 版1の DB を版2にする。その時の接続で動いていた native の親は止める。続きは、本人が再開したときに始まる。版2に無い所を除き、依頼の無い仕事でも worktree を記録できるようにする。
 fn upgrade(db: &Connection) -> Result<()> {
     let (now, native) = (now_ms(), "agent_id IN (SELECT id FROM agents WHERE runner=?)");
     db.execute(&format!("UPDATE tool_calls SET state='unknown',ended_at=?,result=? WHERE state='started' AND {native}"), params![now, LOST, NATIVE])?;
@@ -1100,7 +1155,7 @@ fn fail_run(db: &Connection, claim: &Claim, message: &str, now: i64) -> Result<(
     } else {
         tell_halted(db, &me.id, &format!("Its run failed: {message}"), now)?;
     }
-    db.execute("UPDATE runs SET state='failed',ended_at=?,error=? WHERE id=?", params![now, message, claim.run])?;
+    db.execute("UPDATE runs SET state='failed',ended_at=?,error=?,partial='' WHERE id=?", params![now, message, claim.run])?;
     set_state(db, &me.id, AgentState::Failed, message, now)
 }
 
@@ -1117,7 +1172,7 @@ fn retry(db: &Connection, claim: &Claim, message: &str, progressed: bool, now: i
         |r| r.get(0),
     )?;
     let Some(delay) = RETRY.get(failures as usize) else { return fail_run(db, claim, message, now) };
-    db.execute("UPDATE runs SET state='interrupted',ended_at=?,error=? WHERE id=?", params![now, message, claim.run])?;
+    db.execute("UPDATE runs SET state='interrupted',ended_at=?,error=?,partial='' WHERE id=?", params![now, message, claim.run])?;
     db.execute("UPDATE agents SET retry_at=? WHERE id=?", params![now + delay, me])?;
     set_state(db, me, AgentState::Runnable, message, now)
 }

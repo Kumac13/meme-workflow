@@ -186,7 +186,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths { state: dir.path().join("state"), config: dir.path().join("config") };
         let (root, human) = (dir.path().canonicalize().unwrap(), Principal::Human);
-        let project = config::Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
+        let project = config::Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
         let mut store = Store::open(&paths).unwrap();
         store.start_manager("m", 1).unwrap();
         let id = store.create_parent(&human, &project, "m", &root, &["write:approval"]).unwrap().id;

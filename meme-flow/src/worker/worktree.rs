@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use super::{Workers, attempt, process};
-use crate::config::{Config, Project, normalize};
-use crate::store::Store;
+use serde_json::{Value, json};
+
+use super::{Workers, attempt, check_directory, process, project};
+use crate::config::{Config, Project, expand, normalize};
+use crate::store::{Call, Store};
 use crate::store::worktree::{NewTree, Tree, Use};
 use crate::types::*;
 
@@ -28,6 +30,21 @@ const REF: &str = "refs/meme-flow/saved/";
 const WAIT: Duration = Duration::from_secs(60);
 
 impl Workers {
+    /// 親のツール worktree_add。依頼ごとに1つなので、もうあれば、それを返す。
+    pub(super) fn call_tree(&self, store: &mut Store, parent: &str, call: &Call) -> Result<Value> {
+        let text = |key: &str| call.input[key].as_str().filter(|s| !s.is_empty());
+        let name = text("name").ok_or_else(|| Error::new("invalid", "Missing \"name\""))?;
+        let request = store.request_of_call(parent, text("request_id"), None)?.ok_or_else(|| Error::not_found("You have no open request"))?;
+        let agent = store.agent(parent)?;
+        let (project, _) = project(&self.paths, &store.project_root(&agent.project_id)?)?;
+        let folder = Path::new(&agent.cwd).join(expand(text("cwd").unwrap_or_default()));
+        let (cwd, _) = check_directory(&project, &folder.to_string_lossy())?;
+        let (_lock, t) = self.add_tree(store, parent, &project, &cwd, Some(&request), name)?;
+        // いま出しているもの。片付けている間にブランチが進んでいれば、外したまま戻るので空になる
+        let branch = branch(Path::new(&t.path), None).unwrap_or_default();
+        Ok(json!({"path": t.path, "branch": branch.trim_start_matches("refs/heads/"), "main": t.main}))
+    }
+
     /// 担当のために、フォルダ cwd のリポジトリから作る worktree。返すロックを持っている間は、片付けが始まらない。
     /// 親の依頼 request のためなら、もうあれば、名前が違ってもそれを使う。依頼が無ければ、同じ親が同じ名前で作ったものを使う。
     pub(super) fn add_tree(&self, store: &mut Store, parent: &str, project: &Project, cwd: &Path, request: Option<&str>, name: &str) -> Result<(File, Tree)> {

@@ -1,5 +1,9 @@
 //! 画面を文字の格子に描き、meme-workflow の記録(contract/tui.json)と比べる。続けて、遅い応答と着信で、操作の対象がずれないことを確かめる。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
@@ -9,12 +13,13 @@ use super::chat::{self, Chat, Feed, Mode};
 use super::list::{Key, Product, Records};
 use super::text::{pad, width};
 use super::tmux::{Layout, Pane, SESSION};
-use super::{draw, follow, read_detail, read_feed, read_records, send};
+use super::{draw, follow, read_detail, read_feed, read_records, rotate, send};
 use crate::cli::{Look, show_under};
-use crate::config::{Config, Paths, Project};
+use crate::config::{Config, ModelConfig, Paths, Project};
 use crate::external::tmux::Place;
 use crate::external::{self, Provider, Status};
 use crate::manager;
+use crate::model::{Connect, Failure, Input, Model, OnSignal, Output, Signal, Stop};
 use crate::store::view::{Seen, Situation, Talk};
 use crate::store::{Agent, Approval, Begin, Call, Claim, NewMaster, NewSub, Op, Store};
 use crate::store::external::{Act, External, Reserve};
@@ -55,9 +60,10 @@ fn agent(id: &str, title: &str, state: AgentState) -> Seen {
 
 /// contract/capture.py の画面と同じ内容の記録。サーバーの行は、まだ作らない。
 fn records() -> Records {
-    let project = |name: &str, root: &str| Project { name: name.into(), root: root.into(), subdirs: vec![], default_model: String::new(), description: String::new() };
+    let project = |name: &str, root: &str| Project { name: name.into(), root: root.into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
     let main = Project { subdirs: vec!["client".into()], default_model: "demo".into(), description: "架空の仕事".into(), ..project("main", "/usr") };
-    let config = Config { projects: vec![main, project("other", "/var")], ..Config::default() };
+    let mut config = Config { projects: vec![main, project("other", "/var")], default_model: "demo".into(), ..Config::default() };
+    config.models.insert("demo".into(), ModelConfig { kind: "none".into(), model: "x".into() });
     let mut first = agent("a1", "架空の画面を直す", AgentState::Running);
     (first.tasks, first.request) = (vec![7], Some(RequestState::Working));
     let mut helper = agent("s1", "helper detail", AgentState::Running);
@@ -212,12 +218,12 @@ const SAID: [(&str, &str, &str); 12] = [
     ("project", "p", "Starting Claude Code"),
     ("empty project", "p", "Starting Claude Code"),
     ("empty project", "Enter", "No sessions in other. Press n to start one"),
-    ("ended", "f", "Only a Claude Code or Codex session can be forked or rotated"),
-    ("ended", "R", "Only a Claude Code or Codex session can be forked or rotated"),
+    ("ended", "f", "Fork = new session from its history: \"Old 0\""),
+    ("ended", "R", "Session has ended. Press r to resume it, or f to fork from its history"),
     ("session", "x", "Close session \"架空の画面を直す\" (running)? (y/n)"),
     ("session", "r", "Only stopped, failed or unknown sessions can be resumed"),
-    ("session", "f", "Only a Claude Code or Codex session can be forked or rotated"),
-    ("session", "R", "Only a Claude Code or Codex session can be forked or rotated"),
+    ("session", "f", "Fork = new session from its history: \"架空の画面を直す\""),
+    ("session", "R", "Rotate (running) = stop it, continue in a new session: \"架空の画面を直す\""),
     ("session", "o", "This session is not in a tmux pane"),
     ("*", "a", "Showing panes without an agent"),
     ("*", "p", ""),
@@ -294,8 +300,7 @@ fn each_key_does_what_it_did() {
                 ("ended", "r" | "p") => assert!(asked(|d| matches!(d, Do::Resume { agent } if agent == "old0")), "{at}"),
                 ("project" | "empty project", "q" | "Esc") => assert!(asked(|d| matches!(d, Do::Leave(None))), "{at}"),
                 (_, "n") => assert!(matches!(app.ask, Some(Ask::Start { .. })), "{at}"),
-                // 製品の会話でのモデルの選び方は、forking_and_rotating_ask_for_the_model で見る
-                ("session" | "ended", "f" | "R") => assert!(app.ask.is_none(), "{at}"),
+                ("session" | "ended", "f") => assert!(matches!(app.ask, Some(Ask::Model { rotate: false, .. })), "{at}"),
                 ("session" | "ended", "m") => assert!(matches!(app.ask, Some(Ask::Move { .. })), "{at}"),
                 (_, "N") => assert!(matches!(app.ask, Some(Ask::Form(_))), "{at}"),
                 ("session", "e") => assert!(asked(|d| matches!(d, Do::Detail { agent, full: true } if agent == "a1")), "{at}"),
@@ -330,10 +335,10 @@ fn starting_asks_what_it_asked() {
         app
     };
     let made = |did: &[Do]| did.iter().find_map(|d| if let Do::Create { start, cwd, model, .. } = d { Some((*start, cwd.clone(), model.clone())) } else { None });
-    for (answer, start, model) in [("Enter", Provider::Claude, "demo"), ("1", Provider::Claude, "demo"), ("2", Provider::Codex, "")] {
+    for (answer, start, model) in [("Enter", Some(Provider::Claude), "demo"), ("1", Some(Provider::Claude), "demo"), ("2", Some(Provider::Codex), ""), ("3", None, "")] {
         let mut one = app();
         assert!(made(&press(&mut one, &["n"])).is_none());
-        has(&lines(&mut one, 100, 42).join("\n"), &["Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel", " PROJECTS  main"]);
+        has(&lines(&mut one, 100, 42).join("\n"), &["Start:   [1] Claude Code (default)   [2] Codex   [3] native   Esc: cancel", " PROJECTS  main"]);
         assert_eq!(made(&press(&mut one, &[answer])), Some((start, "/usr".into(), model.into())), "{answer}");
 
         let mut two = in_two_folders();
@@ -341,7 +346,7 @@ fn starting_asks_what_it_asked() {
         has(&lines(&mut two, 100, 42).join("\n"), &["Dir:", "[2] client"]);
         assert_eq!(made(&press(&mut two, &["2"])), Some((start, root.join("client"), model.into())), "{answer}");
     }
-    for answer in ["Esc", "3"] {
+    for answer in ["Esc", "4"] {
         let mut app = app();
         assert!(made(&press(&mut app, &["n", answer])).is_none());
         assert_eq!(app.ask.is_none(), answer == "Esc");
@@ -351,6 +356,10 @@ fn starting_asks_what_it_asked() {
     app.machine.available = |_| Err(Error::unavailable("not installed"));
     press(&mut app, &["n", "2"]);
     assert_eq!((app.ask.is_none(), app.message.as_str()), (true, "not installed"));
+    // native はモデルの設定が無ければ、同じように伝える
+    app.on_records(Records { config: Config { projects: records().config.projects, ..Config::default() }, at: NOW + 9, ..records() });
+    press(&mut app, &["n", "3"]);
+    assert!(app.ask.is_none() && app.message.contains("model"), "{}", app.message);
 }
 
 fn open(provider: Provider, conversation: Option<&str>) -> Product {
@@ -487,6 +496,19 @@ fn forking_and_rotating_ask_for_the_model() {
             _ => None,
         })
     };
+    // native は、config.json の models から選ぶ
+    for (name, verb) in [("f", "fork"), ("R", "rotate")] {
+        for (answer, model) in [("Enter", Some("demo")), ("1", Some("demo")), ("2", Some("second")), ("Esc", None), ("9", None)] {
+            let mut app = app();
+            let mut next = records();
+            next.config.models.insert("second".into(), ModelConfig { kind: "none".into(), model: "y".into() });
+            next.at += 1;
+            app.on_records(next);
+            assert!(asked(press(&mut app, &["j", name])).is_none());
+            has(&lines(&mut app, 100, 42).join("\n"), &["Model:", "[1] demo (default)   [2] second", &format!("main  >  {verb}")]);
+            assert_eq!(asked(press(&mut app, &[answer])), model.map(|m| (verb, "a1".to_string(), m.to_string())), "{name} {answer}");
+        }
+    }
     // 製品のモデルから選ぶ。既定は、Claude Code では Project に登録したモデルで、Codex では何も指定しない
     for (provider, shown) in [(Provider::Claude, "[1] default (demo)   [2] fable   [3] opus   [4] sonnet"), (Provider::Codex, "[1] default (codex default)   [2] gpt-x")] {
         for (name, verb) in [("f", "fork"), ("R", "rotate")] {
@@ -635,7 +657,7 @@ fn feed(agent: &str) -> Feed {
         agent: agent.into(),
         seen: None,
         titles: Default::default(),
-        talk: Talk { said: vec![], older: false },
+        talk: Talk { said: vec![], partial: String::new(), older: false },
         questions: vec![],
         approvals: vec![],
         open: vec![],
@@ -832,7 +854,7 @@ impl Desk {
         std::fs::create_dir_all(&paths.config).unwrap();
         let config = serde_json::json!({"projects": [{"name": "demo", "root": root}]});
         std::fs::write(paths.config_file(), config.to_string()).unwrap();
-        let project = Project { name: "demo".into(), root, subdirs: vec![], default_model: String::new(), description: String::new() };
+        let project = Project { name: "demo".into(), root, subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
         let mut store = Store::open(&paths).unwrap();
         store.start_manager("m", 0).unwrap();
         Desk { _temp: temp, paths, project, store, keys: 0 }
@@ -866,7 +888,7 @@ impl Desk {
         self.store.requests(agent).unwrap().last().unwrap().id.clone()
     }
     fn new_master(&self) -> NewMaster {
-        NewMaster { project: self.project.clone(), provider: Provider::Claude, model: String::new() }
+        NewMaster { project: self.project.clone(), provider: Some(Provider::Claude), model: String::new() }
     }
     /// 製品で動く親か Master を、開いたという記録だけを作り、届いたものを読ませる。
     fn open(&mut self, id: &str) -> Claim {
@@ -922,25 +944,29 @@ fn has(shown: &str, texts: &[&str]) {
     }
 }
 
-/// 交代した後は、移った仕事が後継の行に出て、後継から答えられる。元を閉じて後継を開くところは external::succeed で見る。
+/// 交代は、仕事を移して元を止める。できなければ元のまま。分岐は、元を残して仕事を持っていかない。製品の親の交代は external::succeed で見る。
 #[test]
-fn rotated_work_is_shown_on_the_successor() {
+fn rotating_moves_the_work_and_forking_leaves_it() {
     let mut desk = Desk::new();
-    let old = desk.parent("画面を直す");
+    let (old, project) = (desk.parent("画面を直す"), desk.project.clone());
     let run = desk.begin(&old);
     let sub = NewSub { title: "調べる担当".into(), runner: "cli".into(), model: "demo".into(), cwd: "/tmp".into(), permissions: vec![], text: "調べて".into(), tasks: vec![] };
     desk.act(&run, Op::Delegate { request: None, sub });
     desk.act(&run, Op::Ask { to: None, request: None, step: "色".into(), text: "何色ですか".into() });
-    // 操作の途中は、交代できない
+    // 操作の途中は、交代できない。余分な会話も作らない
     let call = desk.plan(&run);
     assert!(desk.store.begin_call(&run, &call, "/tmp/x", "1").unwrap());
-    let new = desk.store.create_parent(&Principal::Human, &desk.project, "demo", &desk.project.root, &[]).unwrap().id;
-    assert!(desk.store.transfer(&Principal::Human, &old, &new).is_err());
-    assert_eq!(desk.store.agent(&old).unwrap().state, AgentState::Running);
+    let agents = desk.store.agents().unwrap().len();
+    assert!(rotate(&mut desk.store, &old, &project, "demo").unwrap_err().message.contains("Not rotated"));
+    assert_eq!((desk.store.agents().unwrap().len(), desk.store.agent(&old).unwrap().state), (agents, AgentState::Running));
     desk.store.end_call(&call, Ok("ok")).unwrap();
     desk.store.save_results(&run).unwrap();
 
-    desk.store.transfer(&Principal::Human, &old, &new).unwrap();
+    let fork = desk.store.fork(&Principal::Human, &old, "demo").unwrap().id;
+    has(&desk.screen(&fork), &["Parent [fork] 画面を直す", "Forked from 画面を直す", "Enter: send a request"]);
+    assert!(desk.store.requests(&fork).unwrap().is_empty() && desk.store.open_questions(&fork).unwrap().is_empty());
+
+    let new = rotate(&mut desk.store, &old, &project, "demo").unwrap();
     assert!(desk.store.check(&run).is_err(), "元の実行は、もう書けない");
     assert_eq!(desk.store.agent(&old).unwrap().state, AgentState::Stopped);
     has(&desk.screen(&old), &["Rotated to "]);
@@ -952,6 +978,10 @@ fn rotated_work_is_shown_on_the_successor() {
     let Some(chat::Do::Send { agent, mode, text, .. }) = chat.todo.pop() else { panic!() };
     desk.say(&agent, &mode, &text);
     assert!(desk.store.open_questions(&new).unwrap().is_empty());
+    // もう一度は交代できず、後から作ったものは止める
+    assert!(rotate(&mut desk.store, &old, &project, "demo").is_err());
+    let running = desk.store.agents().unwrap().iter().filter(|a| a.state != AgentState::Stopped && a.role == Role::Parent).count();
+    assert_eq!(running, 2, "後継と分岐だけが残る");
 }
 
 /// 一覧で移す。コマンド(project assign)と同じ関数なので、どちらで変えても一覧に出る。
@@ -1091,6 +1121,11 @@ fn the_master_and_what_is_waited_for_are_shown() {
     app.machine.available = |_| Ok(());
     let did = press(&mut app, &["Enter"]);
     assert!(did.iter().any(|d| matches!(d, Do::Master)) && app.message == "Starting Claude Code", "{did:?}");
+    // models に使えるモデルがあれば native なので、製品は要らない
+    let mut native = self::app();
+    native.machine.available = |_| Err(Error::unavailable("not installed"));
+    let did = press(&mut native, &["g", "j", "Enter"]);
+    assert!(did.iter().any(|d| matches!(d, Do::Master)) && native.message != "not installed", "{did:?}");
     let master = desk.store.open_master(&Principal::Human, &desk.new_master()).unwrap().id;
     app.on_records(Records { at: i64::MAX, ..read_records(&desk.paths, &desk.store).unwrap() });
     app.on_done(Did::Opened { agent: master.clone(), pane: "%7".into(), group: None, said: String::new() });
@@ -1230,6 +1265,74 @@ fn a_run_nobody_watches_is_unknown() {
     assert!(!did.iter().any(|d| matches!(d, Do::Resume { .. })) && app.message.contains("manager not running"), "{}", app.message);
 }
 
+/// 返す文を2つに分けて送り、間で合図を待つモデル。通信はしない。
+struct Slow {
+    step: Arc<AtomicUsize>,
+}
+
+impl Model for Slow {
+    fn infer(&mut self, input: &Input, on: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        // 本物と同じように、続きを待つ間も受信は続く。途中の文は、そのときに保存される
+        let step = self.step.clone();
+        let mut until = |text: &str, n: usize| {
+            on(Signal::Text(text));
+            (0..600).any(|_| { std::thread::sleep(Duration::from_millis(5)); on(Signal::Alive); step.load(Ordering::Relaxed) >= n });
+        };
+        let first = input.messages.iter().filter(|m| m.assistant).count() == 0;
+        if first {
+            until("まず読み", 1);
+            until("ます", 2);
+            let read = Block::ToolCall { id: "r".into(), name: "list_files".into(), input: serde_json::json!({"path": "."}) };
+            return Ok(Output { blocks: vec![Block::Text { text: "まず読みます".into() }, read], stop: Stop::Tools, input_tokens: 1, output_tokens: 1 });
+        }
+        until("直しま", 3);
+        Ok(Output { blocks: vec![Block::Text { text: "直しました".into() }], stop: Stop::End, input_tokens: 1, output_tokens: 1 })
+    }
+}
+
+/// 管理プロセスが動いている間の、右の会話。途中の文・道具・返信が順に出て、入力中の下書きは変わらない。
+#[test]
+fn a_running_session_is_shown_as_it_works() {
+    let mut desk = Desk::new();
+    let text = std::fs::read_to_string(desk.paths.config_file()).unwrap();
+    let mut config: Value = serde_json::from_str(&text).unwrap();
+    config["models"] = serde_json::json!({"demo": {"kind": "scripted", "model": "x"}});
+    std::fs::write(desk.paths.config_file(), config.to_string()).unwrap();
+    desk.store.stop_manager("m").unwrap();
+    let id = desk.parent("直して");
+    let (step, quit) = (Arc::new(AtomicUsize::new(0)), AtomicBool::new(false));
+    let model = step.clone();
+    let connect: Arc<Connect> = Arc::new(move |_: &ModelConfig| Ok(Box::new(Slow { step: model.clone() }) as Box<dyn Model>));
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| manager::run(&desk.paths, connect, &quit));
+        let mut chat = desk.chat(&id);
+        types(&mut chat, "途中の下書き");
+        let mut wait = |text: &str| {
+            let mut shown = String::new();
+            for _ in 0..600 {
+                chat.on_feed(read_feed(&desk.paths, &desk.store, &id, 100).unwrap());
+                let (buf, _) = chat.draw(80, 40);
+                shown = (0..40).map(|y| plain(&buf, y)).collect::<Vec<_>>().join("\n");
+                if shown.contains(text) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            shown.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+        };
+        let seen = [wait("まず読み"), { step.store(1, Ordering::Relaxed); wait("まず読みます") }, { step.store(2, Ordering::Relaxed); wait("直しま") }, { step.store(3, Ordering::Relaxed); wait("── 返信") }];
+        quit.store(true, Ordering::Relaxed);
+        running.join().unwrap().unwrap();
+        has(&seen[0], &["まず読み", "作業中"]);
+        assert!(!seen[0].contains("まず読みます"), "{}", seen[0]);
+        has(&seen[1], &["まず読みます", "作業中"]);
+        has(&seen[2], &["まず読みます", "探す  .", "直しま", "作業中"]);
+        has(&seen[3], &["── 返信", "直しました"]);
+        assert!(!seen[3].contains("作業中"), "{}", seen[3]);
+        seen.iter().for_each(|s| has(s, &["途中の下書き"]));
+    });
+}
+
 /// 記録(DB)から画面までを通す。モデルも管理プロセスも動かさない。
 #[test]
 fn what_the_user_sends_is_recorded_and_shown() {
@@ -1237,7 +1340,7 @@ fn what_the_user_sends_is_recorded_and_shown() {
     let paths = Paths { state: temp.path().join("state"), config: temp.path().join("config") };
     let root = temp.path().join("demo");
     std::fs::create_dir_all(&root).unwrap();
-    let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
+    let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
     let (mut store, me) = (Store::open(&paths).unwrap(), Principal::Human);
     let id = store.create_parent(&me, &project, "demo", &root, &["read"]).unwrap().id;
     let screen = |store: &Store| {

@@ -37,11 +37,12 @@
   "agent withdraw": "meme-flow で増えたコマンド。製品の中の親が、自分の質問を取り下げる",
   "session handoff --provider": "後継を開く製品を選べるようにした。省けば現行と同じく、呼んだ会話と同じ製品(端末からは Claude Code)",
   "agent approve": "meme-flow で増えたコマンド。本人だけができる、操作1つの承認",
-  "manager start": "meme-flow で増えたコマンド。製品の親の状態を写し、担当を見届けて片付ける管理プロセス",
-  "manager status": "meme-flow で増えたコマンド。製品の親の状態を写し、担当を見届けて片付ける管理プロセス",
-  "manager stop": "meme-flow で増えたコマンド。製品の親の状態を写し、担当を見届けて片付ける管理プロセス",
+  "manager start": "meme-flow で増えたコマンド。native の親と Master を動かし、製品の親の状態を写し、担当を見届けて片付ける管理プロセス",
+  "manager status": "meme-flow で増えたコマンド。native の親と Master を動かし、製品の親の状態を写し、担当を見届けて片付ける管理プロセス",
+  "manager stop": "meme-flow で増えたコマンド。native の親と Master を動かし、製品の親の状態を写し、担当を見届けて片付ける管理プロセス",
   "manager run": "meme-flow で増えたコマンド。manager start が内部で使う。ヘルプには出さない",
-  "master open": "meme-flow で増えたコマンド。親どうしの調整をする Master を、製品の CLI で開く",
+  "master open": "meme-flow で増えたコマンド。親どうしの調整をする Master を開く",
+  "parent open --provider": "管理プロセスが動かす親(native)も選べる。省けば現行と同じ Claude Code",
   "events --agent": "話題(context)ではなく、エージェントごとに読む",
   "events --context": "話題(context)は持たせないと、本人が決めた",
   "events --timeout": "events wait の待つ秒数",
@@ -69,34 +70,34 @@
  },
  "outputs": {
   "cli-project 15: project list --json": {
-   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)",
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、native の親の入力に入れる指示のファイル skills がある",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"projects\": [{\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"id\": \"<ID>\"}, {\"name\": \"other\", \"root\": \"<HOME>/other\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"id\": \"<ID>\"}], \"warnings\": []}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"projects\": [{\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\"}, {\"name\": \"other\", \"root\": \"<HOME>/other\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\"}], \"warnings\": []}}\n",
     "stderr": ""
    }
   },
   "cli-project 16: project list": {
-   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)",
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、native の親の入力に入れる指示のファイル skills がある",
    "now": {
     "exit": 0,
-    "stdout": "{\n  \"projects\": [\n    {\n      \"name\": \"demo\",\n      \"root\": \"<HOME>/demo\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"id\": \"<ID>\"\n    },\n    {\n      \"name\": \"other\",\n      \"root\": \"<HOME>/other\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"id\": \"<ID>\"\n    }\n  ],\n  \"warnings\": []\n}\n",
+    "stdout": "{\n  \"projects\": [\n    {\n      \"name\": \"demo\",\n      \"root\": \"<HOME>/demo\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"skills\": [],\n      \"id\": \"<ID>\"\n    },\n    {\n      \"name\": \"other\",\n      \"root\": \"<HOME>/other\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"skills\": [],\n      \"id\": \"<ID>\"\n    }\n  ],\n  \"warnings\": []\n}\n",
     "stderr": ""
    }
   },
   "cli-project 17: project show demo --json": {
-   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)",
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、native の親の入力に入れる指示のファイル skills がある",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"id\": \"<ID>\", \"reason\": \"name\"}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\", \"reason\": \"name\"}}\n",
     "stderr": ""
    }
   },
   "cli-project 21: project current --json": {
-   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)",
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、native の親の入力に入れる指示のファイル skills がある",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"id\": \"<ID>\", \"reason\": \"cwd\"}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\", \"reason\": \"cwd\"}}\n",
     "stderr": ""
    }
   },
@@ -205,10 +206,10 @@
    }
   },
   "cli-other 20: doctor --json": {
-   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の入口は見ない。管理プロセス、呼び出し元、結果の分からない操作を足した",
+   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の入口は見ない。管理プロセス、モデルの設定、呼び出し元、結果の分からない操作を足した",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"default_model\": \"\", \"models\": {}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
     "stderr": ""
    }
   }

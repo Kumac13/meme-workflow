@@ -99,9 +99,12 @@ impl Store {
         Ok(query.query_map([], external_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Project で最後に選んだ、runner(製品の名前)の親。終わっていても続けられるので含める。
+    /// Project で最後に選んだ、runner(native か製品の名前)の親。native は、止めたものを含めない。製品のものは、終わっていても続けられるので含める。
     pub fn last_parent_on(&self, root: &Path, runner: &str) -> Result<Option<Agent>> {
-        let sql = format!("{AGENT} WHERE p.root=? AND a.role='parent' AND a.runner=? AND a.transferred_to IS NULL ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1");
+        let sql = format!(
+            "{AGENT} WHERE p.root=? AND a.role='parent' AND a.runner=? AND a.transferred_to IS NULL AND (a.runner<>'native' OR a.state<>'stopped')
+             ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1"
+        );
         Ok(self.db.query_row(&sql, params![root.to_string_lossy(), runner], agent_row).optional()?)
     }
 

@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::external::command::KEYS;
+
 /// 終わりと停止の要求を見に行く間隔。
 const TICK: Duration = Duration::from_millis(150);
 
@@ -209,6 +211,10 @@ pub fn which(name: &str) -> Option<PathBuf> {
 pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> String {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null());
+    // 製品の確かめにも使う
+    for name in KEYS {
+        command.env_remove(name);
+    }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

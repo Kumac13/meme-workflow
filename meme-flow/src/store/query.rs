@@ -29,7 +29,7 @@ impl Store {
             0 => Self::empty(),
             _ if number("application_id")? != APPLICATION => Err(Error::new("unsupported", "This is not a meme-flow database")),
             VERSION => Ok(Store { db, lock: Some(paths.lock()), caps: (&Limits::default()).into() }),
-            n if n > VERSION => Err(Error::new("unsupported", "State was written by a newer meme-flow")),
+            n if n > VERSION => Err(Error::new("unsupported", "State was written by a newer meme-flow. Update meme-flow, or use another folder with MEME_FLOW_STATE_DIR")),
             _ => Err(Error::new("unsupported", "State was written by an older meme-flow. Run manager start to update it")),
         }
     }

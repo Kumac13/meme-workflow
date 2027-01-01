@@ -1,5 +1,7 @@
 //! 左の画面を、文字の格子に描く。上から一覧、区切り線、選んでいるものの情報、知らせ、居る場所、キーの案内。
 
+use std::path::Path;
+
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Style};
 
@@ -7,6 +9,7 @@ use super::app::{App, Ask, Detail, Level, MOVE_KEYS, STARTS};
 use super::canvas::{BOLD, DIM, PLAIN, REVERSE, canvas, put};
 use super::list::{Group, Key, Kind, Records, Row, Tone, join, label_of, project_lines, wait_name};
 use super::text::{clean, clip, clock, elapsed, line, pack, pad, tail, width, wrap};
+use crate::config::short_path;
 use crate::store::Event;
 use crate::store::view::Seen;
 use crate::types::{AgentState, EventKind, Origin, RequestState, Role};
@@ -246,10 +249,22 @@ fn draw_note(app: &mut App, buf: &mut Buffer, y: usize, w: usize, height: usize)
     }
 }
 
+/// Project が1つも無いときに、下段に出すこと。
+fn first_steps(records: &Records) -> Vec<String> {
+    let folder = records.from.as_deref().map(|f| short_path(Path::new(f))).filter(|f| f != "~");
+    let mut out = vec!["# No projects".to_string(), "Press N to register a project.".into()];
+    out.extend(folder.map(|f| format!("It is filled in with {f}")));
+    out.extend([String::new(), "Then press n to start a session in it.".into()]);
+    out
+}
+
 fn note_of(app: &App, room: usize) -> Note {
     let hint = |title, text: &str| Note { title, tags: vec![], lines: if text.is_empty() { vec![] } else { vec![text.to_string()] }, hint: true };
     if app.level == Level::Projects {
-        let lines = app.group().map(|g| project_lines(g, room)).unwrap_or_default();
+        let lines = match app.records.as_ref().filter(|r| r.config.projects.is_empty()) {
+            Some(records) => first_steps(records),
+            None => app.group().map(|g| project_lines(g, room)).unwrap_or_default(),
+        };
         return Note { title: "PROJECT", tags: vec![], lines, hint: false };
     }
     let Some(row) = app.current() else {

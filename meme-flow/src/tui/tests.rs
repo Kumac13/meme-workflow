@@ -161,6 +161,23 @@ fn translate_list(lines: &[String], w: usize) -> Vec<String> {
     out
 }
 
+/// Project が1つも無ければ、することを出し、N の欄に、画面を開いたフォルダを入れておく。1つでもあれば、入れない。
+#[test]
+fn the_first_project_is_the_folder_it_was_opened_in() {
+    let mut app = app();
+    let from = Some("/usr/lib".to_string());
+    app.on_records(Records { from: from.clone(), at: NOW + 1, ..records() });
+    press(&mut app, &["N"]);
+    assert!(!lines(&mut app, 80, 24).join("\n").contains("/usr/lib"));
+    press(&mut app, &["Esc"]);
+    app.on_records(Records { config: Config::default(), from, at: NOW + 2, ..Records::default() });
+    app.level = Level::Projects;
+    assert!(lines(&mut app, 80, 24).join("\n").contains("Press N to register a project."));
+    press(&mut app, &["N"]);
+    let form = lines(&mut app, 80, 24).join("\n");
+    assert!(form.contains("   /usr/lib") && form.contains("Name         lib"), "{form}");
+}
+
 #[test]
 fn the_screen_matches_the_recorded_one() {
     let mut compared = 0;

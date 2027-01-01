@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Provider, product};
+use super::{Provider, hook, product};
 use crate::config::{Paths, Project};
 use crate::store::write_whole;
 use crate::types::{Error, Result, digest};
@@ -12,6 +12,8 @@ use crate::worker::{DISPATCH_ENV, TOKEN_ENV};
 pub const AGENT_ENV: &str = "MEME_FLOW_AGENT";
 /// どの起動か。開き直した後に、前の起動から残ったコマンドを見分ける。
 pub const RUN_ENV: &str = "MEME_FLOW_RUN";
+/// 親を開いた meme-flow の場所。hook は、これを動かす。
+pub const PROGRAM_ENV: &str = "MEME_FLOW_PROGRAM";
 
 /// 別の親や担当の中だと示すもの。meme-workflow のものと、meme-flow の担当のもの。
 /// tmux サーバーの環境に残っていると、開いた製品がそれを引き継ぎ、どちらの記録でも取り違えられる。
@@ -58,22 +60,32 @@ pub fn first_message(agent: &str) -> String {
 /// 利用者のシェルを通す。認証や指示を足す関数を、シェルに定義していることがあるため。
 pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<String>> {
     available(start.provider)?;
-    let guide = match start.provider {
-        Provider::Claude => Some(guide(paths)?),
+    // Codex の hook は、起動の引数では渡せない。skills install で入れる
+    let files = match start.provider {
+        Provider::Claude => Some([keep(paths, "guide", "md", &guide_text()?)?, keep(paths, "hooks", "json", &hook::settings())?]),
         Provider::Codex => None,
     };
-    Ok(through_shell(&std::env::var("SHELL").unwrap_or_default(), &line(&environment(paths, start)?, &argv(project, start, guide.as_deref()))))
+    let line = reachable(&std::env::current_exe()?, &line(&environment(paths, start)?, &argv(project, start, files.as_ref())));
+    Ok(through_shell(&std::env::var("SHELL").unwrap_or_default(), &line))
 }
 
 /// 製品に渡す環境変数。シェルの関数を通すので env -u は使えない。消す代わりに空にする(どちらのコマンドも、空は無いものとして扱う)。
 fn environment(paths: &Paths, start: &Start) -> Result<Vec<(&'static str, String)>> {
-    let own = [(AGENT_ENV, start.agent.clone()), (RUN_ENV, start.run.clone())];
+    let program = std::env::current_exe()?.to_string_lossy().into_owned();
+    let own = [(AGENT_ENV, start.agent.clone()), (RUN_ENV, start.run.clone()), (PROGRAM_ENV, program)];
     let places = paths.env()?.map(|(name, dir)| (name, dir.to_string_lossy().into_owned()));
     // 鍵は、ログインシェルの設定や、前からある tmux サーバーの環境からも入りうる
     Ok(OTHERS.into_iter().chain(KEYS).map(|name| (name, String::new())).chain(own).chain(places).collect())
 }
 
-fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {
+/// 中の AI が `meme-flow` の1語で動かせるよう、この実行ファイルのフォルダを PATH の最後に足す。先にあるものは隠さない。
+fn reachable(program: &Path, line: &str) -> String {
+    let folder = program.parent().unwrap_or(Path::new("/")).to_string_lossy();
+    format!("PATH=\"$PATH\":{} {line}", quote(&folder))
+}
+
+/// files は、Claude Code に渡す案内と、hook の設定。
+fn argv(project: &Project, start: &Start, files: Option<&[PathBuf; 2]>) -> Vec<String> {
     let mut out = vec![start.provider.as_str().to_string()];
     let mut add = |words: &[&str]| out.extend(words.iter().map(|w| w.to_string()));
     if let Some(prompt) = &start.prompt {
@@ -85,8 +97,8 @@ fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {
             if let Some(id) = &start.conversation {
                 add(&[if start.resume { "--resume" } else { "--session-id" }, id]);
             }
-            if let Some(guide) = guide {
-                add(&["--append-system-prompt-file", &guide.to_string_lossy()]);
+            if let Some([guide, hooks]) = files {
+                add(&["--append-system-prompt-file", &guide.to_string_lossy(), "--settings", &hooks.to_string_lossy()]);
             }
         }
         Provider::Codex => {
@@ -116,7 +128,7 @@ fn line(env: &[(&str, String)], argv: &[String]) -> String {
 }
 
 /// sh と fish のどちらでも、同じ1つの語になる書き方。fish は '' の中の \ も読むので、外に出す。
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         return word.to_string();
@@ -139,16 +151,20 @@ fn through_shell(shell: &str, line: &str) -> Vec<String> {
     [shell, "-l", "-i", "-c", line].map(String::from).to_vec()
 }
 
-/// 起動時に渡す、親としての案内。名前に中身のハッシュを入れ、別の版が、開いている親のものを書き換えないようにする。
-fn guide(paths: &Paths) -> Result<PathBuf> {
-    let text = include_str!("guide.md").replace("{command}", &std::env::current_exe()?.to_string_lossy());
+/// 起動時に渡すファイル。名前に中身のハッシュを入れ、別の版が、開いている親のものを書き換えないようにする。
+fn keep(paths: &Paths, name: &str, kind: &str, text: &str) -> Result<PathBuf> {
     let folder = std::path::absolute(&paths.state)?.join("external");
     std::fs::create_dir_all(&folder)?;
-    let path = folder.join(format!("guide-{}.md", &digest(text.as_bytes())[..16]));
+    let path = folder.join(format!("{name}-{}.{kind}", &digest(text.as_bytes())[..16]));
     if !path.is_file() {
         write_whole(&path, text.as_bytes())?;
     }
     Ok(path)
+}
+
+/// 親としての案内の文。Codex には、会話が開いたときの hook で渡す。
+pub(super) fn guide_text() -> Result<String> {
+    Ok(include_str!("guide.md").replace("{command}", &std::env::current_exe()?.to_string_lossy()))
 }
 
 /// PATH の中の場所。見つけるだけで、動かさない。
@@ -186,15 +202,15 @@ mod tests {
         // ほかの親や担当の印は、引き継がせない
         let env = environment(&Paths { state: root.join("s"), config: root.join("c") }, &start).unwrap();
         assert!(OTHERS.iter().chain(&KEYS).all(|name| env.contains(&(name, String::new()))) && env.contains(&(AGENT_ENV, "a".into())));
-        argv(&project(&root), &start, Some(Path::new("/g"))).join(" ").replace(&*root.parent().unwrap().to_string_lossy(), "")
+        argv(&project(&root), &start, Some(&["/g".into(), "/h".into()])).join(" ").replace(&*root.parent().unwrap().to_string_lossy(), "")
     }
 
     #[test]
     fn product_arguments() {
-        assert_eq!(words(Provider::Claude, Some("id"), false, "", false), "claude --session-id id --append-system-prompt-file /g --add-dir /out");
-        assert_eq!(words(Provider::Claude, Some("id"), true, "m", false), "claude --resume id --append-system-prompt-file /g --model m --add-dir /out");
+        assert_eq!(words(Provider::Claude, Some("id"), false, "", false), "claude --session-id id --append-system-prompt-file /g --settings /h --add-dir /out");
+        assert_eq!(words(Provider::Claude, Some("id"), true, "m", false), "claude --resume id --append-system-prompt-file /g --settings /h --model m --add-dir /out");
         // 引き継ぎ。始める場所の外になるメインのフォルダも渡す
-        assert_eq!(words(Provider::Claude, Some("id"), false, "", true), "claude 読む --session-id id --append-system-prompt-file /g --add-dir /demo --add-dir /out");
+        assert_eq!(words(Provider::Claude, Some("id"), false, "", true), "claude 読む --session-id id --append-system-prompt-file /g --settings /h --add-dir /demo --add-dir /out");
         let access = "-c tui.terminal_title=[\"thread-id\",\"run-state\",\"activity\"] --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=\"user\"";
         assert_eq!(words(Provider::Codex, None, false, "m", false), format!("codex {access} --model m"));
         assert_eq!(words(Provider::Codex, Some("id"), true, "", false), format!("codex resume id {access}"));
@@ -211,6 +227,18 @@ mod tests {
         for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
             let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).output().unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), given.join("|") + "|", "{shell}");
+        }
+        // PATH に無くても、中のコマンドから1語で動く。先にあるものが優先される
+        let folder = home.path().join("it's here");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["meme-flow", "ls"] {
+            std::os::unix::fs::symlink("/usr/bin/true", folder.join(name)).unwrap();
+        }
+        let line = reachable(&folder.join("meme-flow"), &self::line(&[("X", "1".into())], &["/bin/sh", "-c", "command -v meme-flow ls"].map(String::from)));
+        for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
+            let out = std::process::Command::new(shell).args(["-c", &line]).env_clear().env("HOME", home.path()).env("PATH", "/usr/bin:/bin").output().unwrap();
+            let found = String::from_utf8(out.stdout).unwrap();
+            assert!(found.starts_with(&*folder.join("meme-flow").to_string_lossy()) && !found.contains("here/ls"), "{shell}: {found}");
         }
         assert_eq!(through_shell("/usr/local/bin/nu", "x")[0], "/bin/sh");
     }

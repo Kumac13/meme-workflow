@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Paths, Project, expand, normalize};
+use crate::external::command::KEYS;
 use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED};
 use crate::store::{Sent, Store};
 use crate::types::*;
@@ -433,6 +434,9 @@ impl Workers {
         let mut command = Command::new(&self.program);
         command.args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
         command.envs(self.paths.env()?);
+        for name in KEYS {
+            command.env_remove(name);
+        }
         Ok(command)
     }
 

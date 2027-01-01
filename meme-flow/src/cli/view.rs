@@ -82,7 +82,8 @@ impl Look {
                 "resume" if agent.role == Role::Parent && super::product(agent).is_none() => Some(super::retired().message),
                 "resume" if self.session(agent).is_some() => Some(format!("the {} session is not open. Resume it with: meme-flow agent resume {id}", agent.runner)),
                 "resume" => Some(format!("the agent is {state}. Resume it with: meme-flow agent resume {id}")),
-                "next_input" => Some(format!("{} reads it at its next input, when it runs meme-flow events. Nothing is typed into its screen", agent.runner)),
+                "next_input" if agent.runner == "claude" => Some("claude is given it at the next step of its work. While it waits for input, the running manager wakes it".to_string()),
+                "next_input" => Some(format!("{} reads it at its next input, or at the next step of its work. Nothing is typed into its screen", agent.runner)),
                 "observe" => Some(format!("whether the {} session is open cannot be observed now", agent.runner)),
                 _ => None,
             })

@@ -39,8 +39,8 @@
 | `events ack` | 違う | `--through` で読んだ位置を進めるのは同じ。`--context` の代わりに `--agent` を指定する。製品の中の親が自分の分を ack すると、届いた依頼を受け取ったことにもなる |
 | `skills list` | 同じ | 参照文書の名前も同じ |
 | `skills get` | 違う | 引数と出し方は同じ。中身は、話題と Note ではなく、依頼とイベントで書いた meme-flow の手順 |
-| `skills install` | 未対応 | 製品への導入。後で作る |
-| `doctor` | 違う | 製品と tmux は場所だけを見る。管理プロセス、呼び出し元、結果の分からない操作を足した。skill の導入は見ない |
+| `skills install` | 違う | skill の入口に加えて、新着を親に渡す hook を、Claude Code の `settings.json` と Codex の `hooks.json` に入れる。`--remove` で外す。Codex の指示のファイルと承認の規則は書かないので、`--codex-parent` は無い |
+| `doctor` | 違う | 製品と tmux は場所だけを見る。管理プロセス、呼び出し元、結果の分からない操作、hook が入っているか(`hooks`)、開いている親に届けられるか(`delivery`)を足した。skill の入口は見ない |
 | `adopt` | 持たない | 画面の外の tmux のセッション名を変える |
 | `adopt --dry` | 持たない | `adopt` で変わる名前を、変えずに出す |
 | `path` | 持たない | Note の場所を出す |

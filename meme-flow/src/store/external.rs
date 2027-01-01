@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::flow::{self, OPEN, Op};
-use super::{AGENT, Agent, Claim, Event, Sent, Store, agent, agent_row, event, exists, not_agent, unfinished};
+use super::{AGENT, Agent, Claim, Event, Sent, Store, agent, agent_row, event, exists, not_agent, push, unfinished};
 use crate::config::Project;
 use crate::external::command::Start;
 use crate::external::tmux::Place;
@@ -193,7 +193,7 @@ impl Store {
     }
 
     /// ペインを開いてから記録するまでの間に落ちた起動。見つけたペインを、その起動のものとして残す。
-    pub fn adopt(&mut self, before: &External, place: &Place, pid: Option<u32>, started: &str) -> Result<()> {
+    pub fn recover_launch(&mut self, before: &External, place: &Place, pid: Option<u32>, started: &str) -> Result<()> {
         let token: Option<String> = self
             .db
             .query_row("SELECT launch FROM external_sessions WHERE agent_id=? AND launched_at=?", params![before.agent, before.launched_at], |r| r.get(0))
@@ -305,9 +305,11 @@ impl Store {
     pub fn external_show(&mut self, claim: &Claim, after: i64) -> Result<Vec<Event>> {
         const UNREAD: &str = "agent_id=? AND moved_at IS NULL AND received_at IS NULL";
         let (now, me) = (now_ms(), &claim.agent.id);
+        push::prepare(&self.db)?;
         let tx = self.tx()?;
         guard(&tx, claim)?;
         let unread = flow::ids(&tx, &format!("SELECT event_id FROM deliveries WHERE {UNREAD}"), me)?;
+        push::shown_whole(&tx, claim)?;
         tx.execute(
             &format!("UPDATE deliveries SET presented_run=?,presented_at=?,scheduled_at=coalesce(scheduled_at,?) WHERE {UNREAD}"),
             params![claim.run, now, now, me],
@@ -323,15 +325,17 @@ impl Store {
         Ok(found)
     }
 
-    /// 製品の中の親が、見せたものを seq まで読んだ。まだ見せていないものは、番号が前でも、受け取ったことにしない。
+    /// 製品の中の親が、見せたものを seq まで読んだ。まだ見せていないものと、途中までしか見せていないものは、番号が前でも、受け取ったことにしない。
     /// 読んだだけでは、依頼は終わらない。終わっていない依頼に結んでいないものだけが、読めば終わる。
     pub fn external_read(&mut self, claim: &Claim, through: i64) -> Result<()> {
         let (now, me) = (now_ms(), &claim.agent.id);
+        push::prepare(&self.db)?;
         let tx = self.tx()?;
         guard(&tx, claim)?;
         tx.execute(
             "UPDATE deliveries SET received_at=?1
-             WHERE agent_id=?2 AND moved_at IS NULL AND presented_run IS NOT NULL AND received_at IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?3)",
+             WHERE agent_id=?2 AND moved_at IS NULL AND presented_run IS NOT NULL AND received_at IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?3)
+             AND event_id NOT IN (SELECT event_id FROM external_unproven WHERE agent_id=?2 AND whole=0)",
             params![now, me, through],
         )?;
         tx.execute(
@@ -347,6 +351,7 @@ impl Store {
     /// 決まりは、管理プロセスが動かすエージェントの操作と同じ。返すのは、結果のイベントと、操作の結果の文。
     pub fn act_external(&mut self, claim: &Claim, key: &str, act: &Act) -> Result<(Sent, String)> {
         let (now, caps, me) = (now_ms(), self.caps, claim.agent.id.as_str());
+        push::prepare(&self.db)?;
         let mut tx = self.tx()?;
         guard(&tx, claim)?;
         let done = flow::once(&mut tx, claim, key, &json!(act), caps, now, |db| {
@@ -356,7 +361,10 @@ impl Store {
                 }
                 Act::Reply { to_event, done, text } => {
                     let request = answerable(db, me, to_event)?;
-                    if shown_only(db, me, &request)? {
+                    if push::cut_short(db, me, &request)? {
+                        return Err(Error::conflict("Not answered: input about this request was shown only in part. Read all of it with meme-flow events, run events ack, and decide again"));
+                    }
+                    if shown_only(db, claim, &request)? {
                         return Err(Error::conflict("Not answered: input about this request was shown but not acknowledged. Read it, run events ack, and decide again"));
                     }
                     Op::Complete { request, done: *done, text: text.to_string() }
@@ -379,7 +387,7 @@ impl Store {
 }
 
 /// claim が、いま開いている起動か。製品が発言を待っている間も書けるので、エージェントの状態は見ない。
-fn guard(db: &Connection, claim: &Claim) -> Result<()> {
+pub(super) fn guard(db: &Connection, claim: &Claim) -> Result<()> {
     if let Some(next) = agent(db, &claim.agent.id)?.transferred_to {
         return Err(Error { message: format!("This parent was transferred to {next}. Nothing was changed"), ..Error::stale() });
     }
@@ -417,12 +425,14 @@ fn answerable(db: &Connection, me: &str, to_event: &str) -> Result<String> {
 }
 
 /// 依頼 request に答える前に読むべきものが、見せただけで、読んだとはまだ言われていないか。見せてもいないものは、flow が断る。
-fn shown_only(db: &Connection, me: &str, request: &str) -> Result<bool> {
+/// この起動の hook が全文を見せたものは、モデルの入力に入っているので、答えを妨げない。
+fn shown_only(db: &Connection, claim: &Claim, request: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
-         WHERE d.agent_id=? AND d.moved_at IS NULL AND d.presented_run IS NOT NULL AND d.received_at IS NULL AND d.handled_at IS NULL
-         AND e.kind NOT IN ('progress','request','question') AND (e.request_id IS NULL OR e.request_id=?))",
-        [me, request],
+         WHERE d.agent_id=?1 AND d.moved_at IS NULL AND d.presented_run IS NOT NULL AND d.received_at IS NULL AND d.handled_at IS NULL
+         AND e.kind NOT IN ('progress','request','question') AND (e.request_id IS NULL OR e.request_id=?2)
+         AND (d.presented_run<>?3 OR EXISTS(SELECT 1 FROM external_unproven u WHERE u.event_id=d.event_id AND u.agent_id=?1)))",
+        [&claim.agent.id, request, &claim.run],
         |r| r.get(0),
     )?)
 }
@@ -437,7 +447,7 @@ fn sent(db: &Connection, id: &str, duplicate: bool) -> Result<Sent> {
 }
 
 /// 終わっていない依頼に結んでいないものは、読んであれば処理済みにする。答えた依頼は、読んだ記録が無くても読んである。
-fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
+pub(super) fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
     db.execute(
         "UPDATE deliveries SET presented_run=coalesce(presented_run,(SELECT run_id FROM external_sessions WHERE agent_id=?1)),presented_at=coalesce(presented_at,?2),received_at=?2
          WHERE agent_id=?1 AND moved_at IS NULL AND received_at IS NULL AND event_id IN (

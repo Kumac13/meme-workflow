@@ -30,6 +30,7 @@ use ratatui::crossterm::terminal;
 
 use crate::cli::{self, Look};
 use crate::config::{Config, Paths};
+use crate::external::command::which;
 use crate::external::product::Homes;
 use crate::external::{self, Open, Opened, Provider, Which, locks, succeed};
 use crate::manager;
@@ -60,19 +61,38 @@ const VIEW: &str = "tui";
 
 // ---------- 入口 ----------
 
-/// 画面を開く。専用のセッションが無ければ作り、いまの端末をそこへ移す。
+/// 画面を開く。専用のセッションが無ければ作り、いまの端末をそこへ移す。tmux の外なら、つなぐ。
+/// 管理プロセスが止まっていれば、起動する。起動できなくても画面は開き、閉じた後の端末に理由を出す。
 pub fn open(paths: &Paths) -> Result<()> {
-    if std::env::var_os("TMUX").is_none_or(|t| t.is_empty()) {
-        return Err(Error::unavailable("run this inside tmux"));
+    let tmux = Tmux::here();
+    if tmux.outside() && terminal_only().is_err() {
+        return Err(Error::forbidden("There is no terminal here to show the screen in. Open a terminal, then run: meme-flow"));
     }
-    let tmux = Tmux;
+    if which("tmux").is_none() {
+        return Err(Error::unavailable("tmux is not installed. Install it (brew install tmux), then run meme-flow again"));
+    }
+    if !tmux.outside() && !tmux.shown() {
+        return Err(Error::unavailable("No terminal is showing the tmux this was run from, so there is no screen to switch. Open a terminal, then run: meme-flow"));
+    }
+    // 記録を開けなければ、画面を作る前に、この端末に理由を出す
+    let store = Store::open(paths).map_err(|e| {
+        // 版の違いなら、することは理由の中にある
+        let next = if ["unsupported", "conflict"].contains(&e.code) { "" } else { ". Repair or move the file, then run meme-flow again" };
+        Error { message: format!("Could not open {}: {}{next}", paths.db().display(), e.message), ..e }
+    })?;
+    if let Ok(folder) = std::env::current_dir() {
+        tmux::write_from(paths, &folder)?;
+    }
     tmux.prepare(paths, &std::env::current_exe()?)?;
-    tmux.switch()
+    let started = manager::start(paths, &store);
+    drop(store);
+    tmux.enter()?;
+    started.map(drop).map_err(|e| Error { message: format!("{}. Nothing runs until you start it: meme-flow manager start", e.message), ..e })
 }
 
 /// 開いている画面の、左と右のプログラムを、いまの版で起動し直す。
 pub fn reload(paths: &Paths) -> Result<()> {
-    Tmux.reload(paths, &std::env::current_exe()?)
+    Tmux::here().reload(paths, &std::env::current_exe()?)
 }
 
 /// 左の画面を、この端末に描く。
@@ -82,7 +102,7 @@ pub fn ui(paths: &Paths) -> Result<()> {
     let (want, wants) = channel();
     let (right, rights) = channel();
     let turn = Arc::new(AtomicU64::new(0));
-    let tmux = Tmux;
+    let tmux = Tmux::default();
 
     let view = Store::open(paths)?.view(VIEW)?;
     let mut app = App::new(paths.clone(), view.as_deref());
@@ -266,7 +286,7 @@ fn read_records(paths: &Paths, store: &Store) -> Result<Records> {
     let products = seen.iter_mut().filter_map(|s| Some((s.agent.id.clone(), as_seen(s, &look)?))).collect();
     let master = seen.iter().find(|s| s.agent.role == Role::Master && s.agent.transferred_to.is_none());
     let calls = master.map(|m| store.called(&m.agent.id)).transpose()?.unwrap_or_default();
-    Ok(Records { calls, products, moved: store.shown_under()?, seen, config: Config::load(paths), manager: look.manager.running(), waits: store.waits()?, holders: store.holders()?, at })
+    Ok(Records { calls, products, moved: store.shown_under()?, seen, config: Config::load(paths), manager: look.manager.running(), waits: store.waits()?, holders: store.holders()?, from: tmux::read_from(paths), at })
 }
 
 /// 製品の CLI で動く親なら、記録の状態を、いま見えた状態に替える。管理プロセスが居なくても、分からなくはならない。

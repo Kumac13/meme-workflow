@@ -2,6 +2,7 @@
 //!
 //! ここにはエージェントと実行の権利を置く。イベントと依頼の流れは flow、待ち・Master・交代は oversight。
 
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use crate::types::*;
 pub mod external;
 mod flow;
 mod oversight;
+pub mod push;
 mod query;
 pub mod view;
 pub mod worker;
@@ -197,9 +199,14 @@ pub enum Begin {
     NotApproved,
 }
 
-/// エージェントどうしの頼みごとの上限。
+/// 新着を知らせて同時に動かす親の数と、エージェントどうしの頼みごとの上限。担当は、親の数に入れない。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
+    pub running: usize,
+    /// Project ごとの既定
+    pub per_project: usize,
+    /// 名前ごとに変えたもの
+    pub projects: HashMap<String, usize>,
     /// 依頼や質問のために、さらに頼んだり聞いたりできる深さ。本人の依頼から直接頼むものが 1
     pub depth: usize,
     /// 1つの依頼のために同じ相手へ送る回数。超えたら本人に1回知らせる。止めはしない
@@ -208,7 +215,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { depth: 8, exchanges: 10 }
+        Limits { running: 4, per_project: 2, projects: HashMap::new(), depth: 8, exchanges: 10 }
     }
 }
 
@@ -326,7 +333,7 @@ impl Store {
         // WAL への切り替えは、busy_timeout の間も待たずに混雑を返すことがある
         let until = Instant::now() + BUSY;
         let found = loop {
-            match prepare(&mut db) {
+            match prepare(&mut db, paths) {
                 Err(e) if e.retryable && Instant::now() < until => thread::sleep(Duration::from_millis(10)),
                 done => break done?,
             }
@@ -335,7 +342,7 @@ impl Store {
             return Err(Error::new("unsupported", "This is not a meme-flow database"));
         }
         if found > VERSION {
-            return Err(Error::new("unsupported", "State was written by a newer meme-flow"));
+            return Err(Error::new("unsupported", "State was written by a newer meme-flow. Update meme-flow, or use another folder with MEME_FLOW_STATE_DIR"));
         }
         db.execute_batch(include_str!("worker/schema.sql"))?;
         Ok(Store { db, lock: Some(paths.lock()), caps: Caps::from(&crate::manager::limits(paths)) })
@@ -904,8 +911,8 @@ impl Store {
 const HELD: &str = "Not executed: new input arrived before this call. Read it below and decide again.";
 const LOST: &str = "Result unknown: the run stopped during this call. Check the target before deciding whether to do it again.";
 
-/// 新しい DB なら表を作り、版を返す。
-fn prepare(db: &mut Connection) -> Result<i64> {
+/// 新しい DB なら表を作り、古い DB なら直して、版を返す。
+fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
     let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
     if version(db)? == 0 {
         db.pragma_update(None, "journal_mode", "wal")?;
@@ -918,6 +925,12 @@ fn prepare(db: &mut Connection) -> Result<i64> {
         tx.commit()?;
     }
     if version(db)? == 1 {
+        // 前の版の管理プロセスが使っている表を、動いている間に変えない。直し終わるまで、新しいものも始めさせない
+        let Some(_lock) = crate::manager::acquire(paths)? else {
+            let pid: Option<i64> = db.query_row("SELECT pid FROM managers WHERE stopped_at IS NULL ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+            let how = pid.map_or(String::new(), |pid| format!(" with: kill {pid}"));
+            return Err(Error::conflict(format!("The manager of an older meme-flow is still running, so its records were left as they are. Stop it{how}, then run this again")));
+        };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if version(&tx)? == 1 {
             upgrade(&tx)?;

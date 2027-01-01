@@ -7,7 +7,7 @@ use crate::config::{Config, Paths};
 use crate::types::{Error, Result};
 
 /// 入口。(呼ぶ名前、skill の名前、本文)
-const SKILLS: [(&str, &str, &str); 2] = [
+pub const SKILLS: [(&str, &str, &str); 2] = [
     ("operations", "meme-flow", include_str!("../../skills/operations.md")),
     ("orchestration", "meme-flow-orchestration", include_str!("../../skills/orchestration.md")),
 ];

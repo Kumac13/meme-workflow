@@ -47,7 +47,8 @@
   "events --timeout": "events wait の待つ秒数",
   "events action": "wait を足した。見るだけで、配送の条件ではない",
   "parent open --context": "話題(context)は持たせないと、本人が決めた",
-  "skills install": "まだ無い。後で作る",
+  "skills install --codex-parent": "Codex の指示のファイルと承認の規則は書かない。案内は、会話が開いたときの hook で渡す",
+  "skills install --remove": "入れたものを外す",
   "worker start --context": "担当は話題(context)を持たない。Project は --cwd から決まる",
   "worker start --for": "親の、どの依頼かイベントのための作業かを結ぶ。依頼を取り消すと、そのための担当も止まる",
   "worker start --task": "照合の要らない、関連する Task の番号",
@@ -172,18 +173,42 @@
    }
   },
   "cli-other 19: skills install --agent both --dry-run --json": {
-   "reason": "まだ無い。後で作る",
+   "reason": "新着を親に渡す hook も入れるので、製品ごとに hooks の行がある",
    "now": {
-    "exit": 2,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument action: invalid choice: 'install' (choose from 'list', 'get')\", \"retryable\": false}}\n",
+    "exit": 0,
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"dry_run\": true, \"skills\": [{\"agent\": \"claude\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.claude/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.claude/skills/meme-flow-orchestration\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"hooks\", \"path\": \"<HOME>/.claude/settings.json\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.agents/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.agents/skills/meme-flow-orchestration\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"hooks\", \"path\": \"<HOME>/.codex/hooks.json\", \"action\": \"create\", \"next\": \"Codex runs new or changed hooks only after you trust them: open Codex and use /hooks\"}]}}\n",
     "stderr": ""
    }
   },
+  "cli-project 0: ": {
+   "reason": "tmux の外の端末からも画面を開く。断るのは、端末でないときだけ",
+   "now": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "meme-flow: There is no terminal here to show the screen in. Open a terminal, then run: meme-flow\n"
+   }
+  },
+  "cli-other 21: reload --json": {
+   "reason": "画面は、tmux の外からも開ける",
+   "now": {
+    "exit": 1,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"No manager. Run meme-flow to open it.\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 22: reload": {
+   "reason": "画面は、tmux の外からも開ける",
+   "now": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "meme-flow: No manager. Run meme-flow to open it.\n"
+   }
+  },
   "cli-other 20: doctor --json": {
-   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の導入は無い。管理プロセス、呼び出し元、結果の分からない操作を足した",
+   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の入口は見ない。管理プロセス、呼び出し元、結果の分からない操作、hook が入っているか、開いている親に届けられるかを足した",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"hooks\": {\"claude\": {\"path\": \"<HOME>/.claude/settings.json\", \"state\": \"at_launch\", \"next\": \"\"}, \"codex\": {\"path\": \"<HOME>/.codex/hooks.json\", \"state\": \"missing\", \"next\": \"meme-flow skills install --agent codex\"}}, \"delivery\": [], \"agents\": [], \"unknown\": []}}\n",
     "stderr": ""
    }
   }
@@ -204,7 +229,7 @@
   "parent open は、製品の記録を読めないか、同じ会話がほかで開いているか確かめられなければ、起動せずに失敗にする。現行は、新しい会話で始めるか、もう1つ開く",
   "events は、製品の中の親が自分の分を読むと、まだ受け取っていないものを --after より前でも出し、出したことを記録に残す",
   "parent open は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
-  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。Codex の許可の規則も作らず(本人が決めた)、meme-flow のコマンドごとに人の承認が要る",
+  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。skills install が入れるのは、新着を渡す hook だけ。Codex の許可の規則も作らず(本人が決めた)、meme-flow のコマンドごとに人の承認が要る",
   "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く",
   "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
   "session handoff は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"

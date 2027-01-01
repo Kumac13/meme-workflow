@@ -3,6 +3,7 @@
 mod args;
 mod caller;
 mod control;
+mod install;
 mod screen;
 mod skills;
 mod view;
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 
 pub use args::command;
 use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Session, Skills, USAGE};
-pub(crate) use caller::tool;
+pub(crate) use caller::{MARKS, delegated, tool};
 pub(crate) use view::{Look, Sessions};
 
 use crate::config::{self, Config, Paths};
@@ -56,6 +57,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
     let as_json = given.iter().any(|a| a == "--json");
     let args: Vec<String> = given.into_iter().filter(|a| a != "--json").collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["hook", provider] = words[..] {
+        // 製品の hook から呼ばれる。製品の仕事を止めないよう、何があっても 0 で終わる
+        std::panic::set_hook(Box::new(|_| {}));
+        if let Ok(Some(out)) = std::panic::catch_unwind(|| external::hook::run(Provider::parse(provider)?)) {
+            print(&mut stdout(), &out);
+        }
+        return 0;
+    }
     if matches!(words[..], ["--help" | "-h"] | ["project", "--help" | "-h"]) {
         print(&mut stderr(), USAGE);
         return 2;
@@ -134,6 +143,10 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Skills(Skills::Get { name, full, reference, current_project }) => {
             let text = skills::get(paths, &name, full, reference.as_deref(), current_project)?;
             Ok(Out::Text(text.clone(), text.into()))
+        }
+        Command::Skills(Skills::Install { agent, dry_run, remove }) => {
+            let agents = Provider::parse(&agent).map_or(vec![Provider::Claude, Provider::Codex], |one| vec![one]);
+            Ok(Out::Data(install::install(&agents, remove, dry_run)?))
         }
         Command::Doctor => doctor(paths),
         Command::Reload => screen::reload(paths).map(|()| Out::Silent),
@@ -626,6 +639,7 @@ fn doctor(paths: &Paths) -> Result<Out> {
         "warnings": config.warnings,
         "tmux": {"path": which("tmux")},
         "providers": {"claude": {"path": which("claude")}, "codex": {"path": which("codex")}},
+        "hooks": install::status(), "delivery": external::delivery(&store, &look.sessions)?,
         "agents": stuck, "unknown": store.unknown_calls()?,
     })))
 }

@@ -1093,6 +1093,14 @@ fn an_older_database_is_upgraded() {
     db.execute("INSERT INTO worktrees(id,agent_id,request_id,call,path,main,branch,head,state) VALUES('t',?,?,1,'/tree','/main','refs/heads/b','h','ready')", [&a, &request]).unwrap();
     drop(db);
     assert!(Store::open_to_read(&w.paths).is_err(), "読むだけでは直さない");
+    // 前の版の管理プロセスが動いている間は、記録に触らず、止め方を伝える
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(w.paths.lock()).unwrap();
+    lock.lock().unwrap();
+    let refused = Store::open(&w.paths).err().unwrap();
+    assert!(refused.code == "conflict" && refused.message.contains("Stop it with: kill "), "{refused}");
+    let version = |db: &rusqlite::Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(version(&rusqlite::Connection::open(w.paths.db()).unwrap()), 1);
+    drop(lock);
 
     w.store = Store::open(&w.paths).unwrap();
     assert_eq!(w.state(&a), AgentState::Stopped);

@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::DEFAULT;
-use crate::config::{Config, Paths};
-use crate::external;
+use crate::config::{Config, Paths, normalize};
+use crate::external::{self, command::KEYS};
 use crate::store::{Cycle, Limits, NewMaster, Store};
 use crate::types::{Error, Result, new_id};
 use crate::worker::Workers;
@@ -44,7 +44,7 @@ fn lock_file(paths: &Paths) -> Result<File> {
 }
 
 /// ロックを取る。別の管理プロセスが持っていれば None。
-fn acquire(paths: &Paths) -> Result<Option<File>> {
+pub(crate) fn acquire(paths: &Paths) -> Result<Option<File>> {
     let file = lock_file(paths)?;
     let until = Instant::now() + Duration::from_secs(1);
     loop {
@@ -80,6 +80,9 @@ pub fn start(paths: &Paths, store: &Store) -> Result<(Status, bool)> {
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["manager", "run"]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     command.envs(paths.env()?);
+    for name in KEYS {
+        command.env_remove(name);
+    }
     // SAFETY: fork の後に呼んでよい setsid だけを使う。端末を閉じても止まらないようにする
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -117,23 +120,39 @@ pub fn stop(paths: &Paths, store: &mut Store) -> Result<(Status, bool)> {
     Err(Error { code: "busy", message: "The manager did not stop yet".into(), retryable: true })
 }
 
-/// エージェントどうしの頼みごとの上限の設定。config.json の limits を読む。
+/// 新着を知らせて同時に動かす親の数と、エージェントどうしの頼みごとの上限の設定。config.json の limits と、Project ごとの max_running を読む。
 ///
-/// {"limits": {"depth": 8, "exchanges": 10}}
+/// {"limits": {"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}, "projects": [{"name": "demo", "max_running": 1}]}
 pub fn limits(paths: &Paths) -> Limits {
     let raw: Value = fs::read_to_string(paths.config_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let count = |key: &str| raw["limits"][key].as_u64().filter(|n| *n > 0).map(|n| n as usize);
-    let usual = Limits::default();
-    Limits { depth: count("depth").unwrap_or(usual.depth), exchanges: count("exchanges").unwrap_or(usual.exchanges) }
+    let count = |v: &Value| v.as_u64().filter(|n| *n > 0).map(|n| n as usize);
+    let mut out = Limits::default();
+    out.running = count(&raw["limits"]["running"]).unwrap_or(out.running);
+    out.per_project = count(&raw["limits"]["per_project"]).unwrap_or(out.per_project);
+    out.depth = count(&raw["limits"]["depth"]).unwrap_or(out.depth);
+    out.exchanges = count(&raw["limits"]["exchanges"]).unwrap_or(out.exchanges);
+    let own: Vec<(&str, usize)> =
+        raw["projects"].as_array().into_iter().flatten().filter_map(|e| Some((e["root"].as_str()?, count(&e["max_running"])?))).collect();
+    if !own.is_empty() {
+        // 名前を省いた Project もあるので、名前の決め方は設定の側に合わせる
+        let projects = Config::load(paths).projects;
+        for (root, n) in own {
+            if let Some(project) = projects.iter().find(|p| p.root == normalize(root)) {
+                out.projects.insert(project.name.clone(), n);
+            }
+        }
+    }
+    out
 }
 
 /// 管理プロセスの本体。止めるよう頼まれるか、quit が立つまで動く。
 pub fn run(paths: &Paths, quit: &AtomicBool) -> Result<()> {
     let workers = Arc::new(Workers::new(paths)?);
+    // 古い記録は、ロックが空いている間に直すので、先に開く
+    let mut store = Store::open(paths)?;
     let Some(_lock) = acquire(paths)? else {
         return Err(Error::conflict("Another manager is running for this state directory"));
     };
-    let mut store = Store::open(paths)?;
     let id = new_id();
     for (call, ..) in store.start_manager(&id, std::process::id())? {
         store.lose_call(&call)?;

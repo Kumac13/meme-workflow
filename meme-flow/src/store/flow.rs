@@ -601,7 +601,8 @@ pub(super) fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects:
     // 訂正は、元の依頼に結ぶ。元の依頼が終わっていれば、それに続く新しい依頼にする
     let (request, fresh, previous) = continues(db, previous.as_deref(), &agent)?;
     let kind = if corrects.is_some() { EventKind::Correction } else { draft.kind };
-    let id = insert(db, &Draft { to: Some(to), about: &agent, kind, request: Some(&request), corrects, ..draft }, now)?;
+    let draft = Draft { to: Some(to), about: &agent, kind, request: Some(&request), corrects, ..draft };
+    let id = insert(db, &draft, now)?;
     if fresh {
         new_request(db, &request, &agent, &id, previous.as_deref(), mine, now)?;
     } else if corrects.is_some() {
@@ -621,6 +622,9 @@ pub(super) fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects:
         set_state(db, &agent, AgentState::Idle, "", now)?;
     }
     let applies = deliver(db, &id, &agent, to, true, now)?;
+    if kind == EventKind::Correction && !fresh {
+        worker::forward_correction(db, &request, &id, &draft, now)?;
+    }
     if let (Some(mine), Some(me)) = (&mine, agent_id(draft.from)) {
         watch_exchanges(db, me, mine, &agent, now)?;
     }

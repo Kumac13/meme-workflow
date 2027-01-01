@@ -4,7 +4,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, named_params, params};
 use serde_json::{Value, json};
 
-use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
+use super::flow::{Caps, Mine, OPEN, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
 use super::{Claim, Draft, Event, NATIVE, Sent, Store, agent_id, deliver, event, event_row, exists, guard, insert, render, set_state};
 use crate::types::*;
 use crate::worker::task::{Completion, Reading};
@@ -783,6 +783,32 @@ impl Store {
 
 fn is_parent(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND role<>'sub')", [id], |r| r.get(0))?)
+}
+
+/// 親への訂正と同時に、同じ依頼のために予約された担当の入力に原文を残す。
+pub(super) fn forward_correction(db: &Connection, request: &str, source: &str, draft: &Draft, now: i64) -> Result<()> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT r.id,r.agent_id,r.event_id FROM requests r WHERE r.for_request=? AND r.state IN {OPEN}
+         AND EXISTS(SELECT 1 FROM dispatches d WHERE d.request=r.id AND d.worker_id=r.agent_id AND d.for_request=r.for_request)
+         ORDER BY r.rowid"
+    ))?;
+    let recipients = query.query_map([request], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (request, worker, original) in recipients {
+        let forwarded = Draft {
+            to: Some(&worker),
+            about: &worker,
+            request: Some(&request),
+            corrects: Some(&original),
+            reply_to: Some(source),
+            key: None,
+            ..draft.clone()
+        };
+        let id = insert(db, &forwarded, now)?;
+        db.execute("INSERT INTO event_tasks SELECT ?1,task FROM event_tasks WHERE event_id=?2", params![id, source])?;
+        deliver(db, &id, &worker, &worker, true, now)?;
+    }
+    Ok(())
 }
 
 /// Runtime が判断してから、使う依頼への訂正や取消が届いていれば予約しない。

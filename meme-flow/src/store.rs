@@ -1344,7 +1344,11 @@ fn render(e: &Event, me: &str) -> String {
         head += &format!("; request {request}");
     }
     if let Some(original) = &e.reply_to {
-        head += &format!("; answers event {original}");
+        if e.kind == EventKind::Correction {
+            head += &format!("; forwarded from correction event {original}; apply where it changes this worker's assignment");
+        } else {
+            head += &format!("; answers event {original}");
+        }
     }
     if let Some(original) = &e.corrects {
         head += &format!("; replaces what event {original} said, where they differ");

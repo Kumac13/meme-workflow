@@ -1239,33 +1239,74 @@ fn worker_reservation_rechecks_parent_after_probe() {
 }
 
 #[test]
-fn worker_reservation_exposes_the_event_for_parent_corrections() {
-    for already_running in [false, true] {
+fn parent_correction_reaches_its_reserved_and_running_workers() {
+    for phase in ["reserved", "prepared", "running"] {
         let mut p = Place::new();
+        p.configure(json!({"max_parallel": 4}));
         let parent = p.parent.clone();
         let (event, request) = p.ask(&parent, "赤で作る");
+        let (_, unrelated) = p.ask(&parent, "別件を進める");
         let claim = p.begin(&parent);
-        let worker = p.employ(&claim, work()).unwrap();
-        let started = started(&worker);
-        let other = p.employ(&claim, work()).unwrap();
-        let running = already_running.then(|| p.run(&worker));
+        let employ = |p: &mut Place, request: &str| {
+            let mut input = work();
+            input["for"] = json!(request);
+            p.employ(&claim, input).unwrap()
+        };
+        let worker = employ(&mut p, &request);
+        let peer = employ(&mut p, &request);
+        let other = employ(&mut p, &unrelated);
+        let finished = employ(&mut p, &request);
+        let done = p.run(&finished);
+        p.finish(done, answer("完了"));
+        assert_eq!(started(&worker)["event_id"], json!(worker.request_event));
+        let prepared = (phase == "prepared").then(|| {
+            let d = run::take(&mut p.store, &worker.id, TOKEN).unwrap().unwrap();
+            let (_, inputs) = p.prepare(&d).unwrap();
+            (d, inputs)
+        });
+        let running = (phase == "running").then(|| p.run(&worker));
 
-        let send = crate::store::Send { to: parent.clone(), key: "change".into(), text: "青で作る".into(), corrects: Some(event), ..Default::default() };
-        p.store.send(&Principal::Human, Channel::Cli, &send).unwrap();
-        p.store.take_in(&claim).unwrap();
-        let input = json!({"to": started["worker_id"], "corrects": started["event_id"], "request_id": request, "text": "青で作る"});
-        assert!(started["event_id"].is_string());
-        let op = crate::tools::op("send_request", &input).unwrap().unwrap();
-        p.act(&claim, op);
+        let original = "青で作る\n  画面だけ変える";
+        let send = crate::store::Send {
+            to: parent.clone(), key: "change".into(), text: original.into(), corrects: Some(event), tasks: vec![7],
+        };
+        let mut incoming = Store::open(&p.workers.paths).unwrap();
+        let source = incoming.send(&Principal::Human, Channel::Tui, &send).unwrap().event;
+        let repeated = incoming.send(&Principal::Human, Channel::Tui, &send).unwrap();
+        assert!(repeated.duplicate && repeated.event.id == source.id);
+        assert_eq!(p.store.dispatch(&other.id).unwrap().state, DispatchState::Starting);
         assert!(p.store.worker_inputs(&other).unwrap().is_empty());
+        assert!(p.store.worker_inputs(&finished).unwrap().is_empty());
+        assert_eq!(p.store.dispatches(None, Some(&parent)).unwrap().len(), 4);
 
+        for d in [&worker, &peer] {
+            let inputs = p.store.worker_inputs(d).unwrap();
+            assert_eq!(inputs.len(), 1, "{phase}");
+            let correction = p.store.event(&inputs[0].0).unwrap();
+            assert_eq!(correction.kind, EventKind::Correction);
+            assert_eq!((correction.origin, correction.channel, correction.tasks), (source.origin, source.channel, source.tasks.clone()));
+            assert_eq!(correction.body, original);
+            assert_eq!(correction.request_id.as_deref(), Some(p.store.requests(&d.worker.id).unwrap()[0].id.as_str()));
+            assert_eq!(correction.corrects, d.request_event);
+            assert_eq!(correction.reply_to.as_deref(), Some(source.id.as_str()));
+            assert!(inputs[0].1.contains(&format!("forwarded from correction event {}", source.id)));
+        }
+        assert_eq!(p.run(&peer).prompt.matches(original).count(), 1);
         if let Some(running) = running {
-            assert!(!running.prompt.contains("青で作る"));
+            assert!(!running.prompt.contains(original));
             p.finish(running, answer("赤で作った"));
-            let next = p.go_on().remove(0);
-            assert!(p.run(&next).prompt.contains("青で作る"));
+            let next = p.go_on();
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].worker.id, worker.worker.id);
+            assert_eq!(p.run(&next[0]).prompt.matches(original).count(), 1);
+        } else if let Some((d, inputs)) = prepared {
+            assert_eq!(code(run::begin::<()>(&mut p.store, &d, &inputs, || panic!("old input launched"))), "worker_inputs_changed");
+            let (_, fresh) = p.prepare(&d).unwrap();
+            let prompt = fs::read_to_string(p.workers.folder(&d.id).join("prompt.txt")).unwrap();
+            assert_eq!(prompt.matches(original).count(), 1);
+            run::begin(&mut p.store, &d, &fresh, || Ok(())).unwrap();
         } else {
-            assert!(p.run(&worker).prompt.contains("青で作る"));
+            assert_eq!(p.run(&worker).prompt.matches(original).count(), 1);
         }
     }
 }

@@ -76,7 +76,7 @@ fn calls_wait_for_the_whole_answer_and_results_go_back_with_new_input() {
     assert_eq!(found, [(json!(8), json!(true), json!("one")), (json!(9), json!(false), json!("Not executed"))]);
 
     let entered = |steer: &Value| note("item/started", json!({"item": {"type": "userMessage", "clientId": steer["params"]["clientUserMessageId"]}}));
-    assert_eq!(feed(&mut talk, [entered(&steer), said("はい"), complete()]), Ok(vec![Step::Taken]));
+    assert_eq!(feed(&mut talk, [entered(&steer), said("はい"), complete()]), Ok(vec![Step::Entered, Step::Taken]));
     assert!(matches!(&talk.read(&ended("completed", Value::Null)).unwrap()[..], [Step::Done(out)] if out.blocks == [say("はい")] && out.stop == Stop::End));
     let steps = talk.proceed(&[say("次")]).unwrap();
     assert_eq!((&sent(&steps)[0]["method"], &sent(&steps)[0]["params"]["input"][0]["text"]), (&json!("turn/start"), &json!("次")));
@@ -173,6 +173,48 @@ fn a_conversation_that_differs_or_ended_is_made_again_from_the_records() {
     let messages = vec![user(vec![say("一")]), model(vec![call("a", "1")]), user(vec![result("a", "済み", false)]), model(yes()), user(vec![say("落ちる")])];
     assert!(matches!(infer(messages), Err(Failure::Temporary(_))));
     assert_eq!(made("thread/start").len(), 3);
+}
+
+/// 要約の知らせが、ツールの要求より前・後・完了と同時のどれで届いても、要求を動かさずに返し、原文を結果と一緒に渡す。
+/// 原文が要約の後に入っていれば、止めない。
+#[test]
+fn calls_made_after_a_summary_wait_for_the_exact_words() {
+    fn answer(_: usize, line: &Value) -> Vec<Value> {
+        let entered = || note("item/started", json!({"item": {"type": "userMessage", "clientId": line["params"]["clientUserMessageId"]}}));
+        let ok = || json!({"id": line["id"], "result": {"turn": {"id": "u"}}});
+        if line["method"] == "turn/steer" {
+            return vec![ok(), entered()];
+        }
+        if line["method"].is_null() {
+            return vec![said("はい"), complete(), ended("completed", Value::Null)];
+        }
+        if line["method"] != "turn/start" {
+            return react(1, line);
+        }
+        let summary = || note("item/completed", json!({"item": {"type": "contextCompaction"}}));
+        let (used, asks) = (used("a"), asks(100, "a", "1"));
+        let order = match line["params"]["input"][0]["text"].as_str().unwrap() {
+            "前" => vec![entered(), summary(), used, asks, complete()],
+            "後" => vec![entered(), used, asks, summary(), complete()],
+            "同時" => vec![entered(), used, asks, complete(), summary()],
+            _ => vec![summary(), entered(), used, asks, complete()],
+        };
+        [vec![ok()], order].concat()
+    }
+    for (order, held) in [("前", true), ("後", true), ("同時", true), ("要約の後に入った", false)] {
+        let (mut connection, log) = connect(|_| Box::new(Codex::new("")), answer);
+        let mut infer = |messages: &[Message]| connection.infer(&Input { originals: vec![order.into()], ..input(messages.to_vec()) }, &mut |_| true).unwrap();
+        let mut messages = vec![user(vec![say(order)])];
+        let out = infer(&messages);
+        assert_eq!((out.stop, &out.blocks), (if held { Stop::Summarized } else { Stop::Tools }, &vec![call("a", "1")]), "{order}");
+        messages.extend([model(out.blocks), user(vec![result("a", "Not executed", true)])]);
+        assert_eq!(infer(&messages).stop, Stop::End, "{order}");
+        let log = log.lock().unwrap();
+        let steered: Vec<&str> = log.iter().filter(|(_, l)| l["method"] == "turn/steer").map(|(_, l)| l["params"]["input"][0]["text"].as_str().unwrap()).collect();
+        assert_eq!(steered.len(), usize::from(held), "{order}");
+        assert!(steered.iter().all(|t| t.contains("was summarized") && t.ends_with(order)), "{steered:?}");
+        assert!(log.iter().all(|(n, _)| *n == 1), "{order}");
+    }
 }
 
 /// 分離とログインを確かめられなければ、会話を渡さずに失敗する。

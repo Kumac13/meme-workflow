@@ -98,6 +98,8 @@ pub enum Op {
     Delegate { request: Option<String>, sub: NewSub },
     /// ほかのエージェントの一覧
     Agents,
+    /// 自分の会話を読み返す。番号が after より後で through までを、offset 文字目から
+    Events { after: usize, through: Option<usize>, offset: usize },
 }
 
 impl Op {
@@ -566,6 +568,7 @@ fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, caps: Caps, now: 
                 rows.iter().map(|a| json!({"id": a.id, "role": a.role, "project": a.project, "title": a.title, "state": a.state})).collect();
             Ok(Value::Array(list).to_string())
         }
+        Op::Events { after, through, offset } => reread(db, &claim.agent.id, *after, *through, *offset),
     }
 }
 

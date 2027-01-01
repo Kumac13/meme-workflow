@@ -41,6 +41,8 @@ pub enum Step {
     Taken,
     /// 製品が、会話を自分で要約した。本人の言葉が、そのままの形では残っていない
     Compacted,
+    /// 最後に渡した入力の文が、いま会話に入った。要約の後なら、そのままの形で残っている
+    Entered,
     Done(Output),
     /// 製品の会話が、記録と食い違った。捨てて組み直す
     Rebuild(&'static str),
@@ -82,6 +84,8 @@ struct Live {
     system: String,
     tools: Vec<ToolSpec>,
     sent: Vec<Message>,
+    /// 最後に渡したもの
+    given: Vec<Block>,
     /// 要約された後、まだ原文を渡し直していない
     compacted: bool,
 }
@@ -90,16 +94,24 @@ impl Live {
     /// 記録と同じ会話なら、差分から続ける。待つ間に終わったか食い違っていれば None。
     fn proceed(&mut self, input: &Input) -> Option<Vec<Step>> {
         let more = self.unsent(input)?;
-        // 待つ間に届いた、要約や終わりの知らせを先に読む
+        self.catch_up(input)?;
+        let reminder = if std::mem::take(&mut self.compacted) { remind(input, more) } else { None };
+        self.given = reminder.map(|text| Block::Text { text }).into_iter().chain(more.iter().cloned()).collect();
+        self.talk.proceed(&self.given)
+    }
+
+    /// もう届いている、要約や終わりの知らせを読む。会話を続けられなくなっていれば None。
+    fn catch_up(&mut self, input: &Input) -> Option<()> {
         loop {
             match self.wire.receive(Duration::ZERO) {
-                Received::Nothing => break,
+                Received::Nothing => return Some(()),
                 Received::Closed => return None,
                 Received::Line(line) => {
                     for step in self.talk.read(&line).ok()? {
                         match step {
                             Step::Send(line) => self.wire.send(&line),
                             Step::Compacted => self.compacted = true,
+                            Step::Entered => self.entered(input),
                             Step::Text(_) | Step::Taken => {}
                             Step::Done(_) | Step::Rebuild(_) => return None,
                         }
@@ -107,11 +119,11 @@ impl Live {
                 }
             }
         }
-        let reminder = if std::mem::take(&mut self.compacted) { remind(input, more) } else { None };
-        match reminder {
-            Some(text) => self.talk.proceed(&[vec![Block::Text { text }], more.to_vec()].concat()),
-            None => self.talk.proceed(more),
-        }
+    }
+
+    /// 渡した文が会話に入った。要約の後で、原文が全部その中にあれば、渡し直さなくてよい。
+    fn entered(&mut self, input: &Input) {
+        self.compacted = self.compacted && remind(input, &self.given).is_some();
     }
 
     /// まだ送っていない分。会話が記録と食い違っていれば None。
@@ -137,7 +149,7 @@ impl Connection {
         Connection { start, live: None }
     }
 
-    fn turn(live: &mut Live, mut steps: Vec<Step>, continued: bool, on: &mut OnSignal) -> Result<Turn, Failure> {
+    fn turn(live: &mut Live, input: &Input, mut steps: Vec<Step>, continued: bool, on: &mut OnSignal) -> Result<Turn, Failure> {
         let mut heard = Instant::now();
         loop {
             for step in std::mem::take(&mut steps) {
@@ -154,6 +166,7 @@ impl Connection {
                         }
                     }
                     Step::Compacted => live.compacted = true,
+                    Step::Entered => live.entered(input),
                     Step::Done(output) => return Ok(Turn::Done(output)),
                     Step::Rebuild(reason) => return Ok(Turn::Rebuild(reason)),
                 }
@@ -205,12 +218,22 @@ impl Model for Connection {
                 None => {
                     let (wire, mut talk) = (self.start)(input)?;
                     let steps = talk.open(&fit(input));
-                    (Live { wire, talk, system: input.system.clone(), tools: input.tools.clone(), sent: vec![], compacted: false }, steps)
+                    // 前の会話は、別の形で入ることがあるので、最後の入力だけを、そのまま渡したものとする
+                    let given = input.messages.last().map(|m| m.blocks.clone()).unwrap_or_default();
+                    (Live { wire, talk, system: input.system.clone(), tools: input.tools.clone(), sent: vec![], given, compacted: false }, steps)
                 }
             };
-            match Connection::turn(&mut live, steps, continued, on)? {
-                Turn::Done(output) => {
-                    if matches!(output.stop, Stop::End | Stop::Tools) && !output.blocks.is_empty() {
+            match Connection::turn(&mut live, input, steps, continued, on)? {
+                Turn::Done(mut output) => {
+                    let mut going = true;
+                    if output.stop == Stop::Tools {
+                        // 要約の知らせが、答えの完了と並んで届いていることがある
+                        going = live.catch_up(input).is_some();
+                        if live.compacted && !input.originals.is_empty() {
+                            output.stop = Stop::Summarized;
+                        }
+                    }
+                    if going && matches!(output.stop, Stop::End | Stop::Tools | Stop::Summarized) && !output.blocks.is_empty() {
                         live.sent = input.messages.clone();
                         live.sent.push(Message { assistant: true, blocks: output.blocks.clone() });
                         self.live = Some(live);
@@ -297,7 +320,7 @@ pub mod script {
 
     pub fn input(messages: Vec<Message>) -> Input {
         let tool = |name: &str| ToolSpec { name: name.into(), description: String::new(), schema: serde_json::json!({"type": "object"}) };
-        Input { agent: "A".into(), system: "rules".into(), messages, tools: vec![tool("read_file"), tool("write_file")], originals: vec![] }
+        Input { system: "rules".into(), messages, tools: vec![tool("read_file"), tool("write_file")], originals: vec![] }
     }
 
     pub fn say(text: &str) -> Block {

@@ -132,6 +132,8 @@ pub struct Claude {
     unread: Option<String>,
     /// 最後に送った入力が、次の応答より前に会話に入ったと言える
     entered: bool,
+    /// その入力が会話に入った知らせが、もう届いた
+    replayed: bool,
     /// 入った後の応答が始まった
     taken: bool,
     /// 契約の上限に達したと知らされた
@@ -154,6 +156,7 @@ impl Claude {
             texts: vec![],
             unread: None,
             entered: true,
+            replayed: false,
             taken: false,
             limited: false,
             input_tokens: 0,
@@ -163,7 +166,7 @@ impl Claude {
 
     fn say(&mut self, text: &str) -> Step {
         let id = new_id();
-        self.unread = Some(id.clone());
+        (self.unread, self.replayed) = (Some(id.clone()), false);
         // client_composed で、文の中の @ や / を、製品に解釈させない
         Step::Send(json!({
             "type": "user", "uuid": id, "message": {"role": "user", "content": text}, "parent_tool_use_id": null,
@@ -431,8 +434,19 @@ impl Talk for Claude {
             "control_cancel_request" if self.asked.iter().any(|a| a.request == line["request_id"]) => {
                 return Ok(vec![Step::Rebuild("it gave up waiting for a tool")]);
             }
-            "user" if line["isReplay"] == true && self.unread.as_deref().is_some_and(|sent| line["uuid"] == sent) => self.entered = true,
-            "system" if line["subtype"] == "compact_boundary" => return Ok(vec![Step::Compacted]),
+            "user" if line["isReplay"] == true && self.unread.as_deref().is_some_and(|sent| line["uuid"] == sent) => {
+                self.entered = true;
+                // 同じ知らせが後でもう一度届いても、要約の後に入ったとは見ない
+                if !std::mem::replace(&mut self.replayed, true) {
+                    return Ok(vec![Step::Entered]);
+                }
+            }
+            "system" if line["subtype"] == "compact_boundary" => {
+                // 要約から外して、そのまま残した発言
+                let kept = line["compact_metadata"]["preserved_messages"]["uuids"].as_array();
+                let stays = kept.zip(self.unread.as_deref()).is_some_and(|(kept, sent)| kept.iter().any(|id| id == sent));
+                return Ok(if stays { vec![Step::Compacted, Step::Entered] } else { vec![Step::Compacted] });
+            }
             "system" if line["subtype"] == "init" => self.check(line)?,
             "system" if line["subtype"] == "api_retry" => {
                 let kind = line["error"].as_str().unwrap_or_default();

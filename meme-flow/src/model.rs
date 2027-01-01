@@ -25,7 +25,6 @@ pub struct ToolSpec {
 
 #[derive(Debug, Clone)]
 pub struct Input {
-    pub agent: String,
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
@@ -49,6 +48,8 @@ pub enum Stop {
     End,
     /// ツールの結果を待っている
     Tools,
+    /// ツールの結果を待っているが、会話が要約された後、開いている依頼の原文を読まずに決めた。動かさずに返すと、原文が一緒に渡る
+    Summarized,
     /// 出力の上限で切れた
     Limit,
     Refused,

@@ -10,7 +10,7 @@ CREATE TABLE agents(
     permissions TEXT NOT NULL,                       -- JSON の並び
     state TEXT NOT NULL CHECK(state IN ('stopped','runnable','running','idle','failed','unknown')),
     state_since INTEGER NOT NULL,
-    generation INTEGER NOT NULL DEFAULT 0,           -- 実行を始めるたびに増える。古い世代の書き込みは拒む
+    generation INTEGER NOT NULL DEFAULT 0,           -- 実行を始めるたびと、native を止めるたびに増える。古い世代の書き込みは拒む
     failure TEXT NOT NULL DEFAULT '',
     retry_at INTEGER NOT NULL DEFAULT 0,             -- 一時的な失敗の後、この時刻までは始めない
     transferred_to TEXT REFERENCES agents, forked_from TEXT REFERENCES agents,

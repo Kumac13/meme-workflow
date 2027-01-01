@@ -103,7 +103,7 @@ fn steps(
                 sent
             }
         };
-        let input = Input { agent: claim.agent.id.clone(), system, messages, tools, originals: store.originals(&claim.agent.id)? };
+        let input = Input { system, messages, tools, originals: store.originals(&claim.agent.id)? };
         let output = match infer(store, lease.model.as_mut(), &input, claim, stopping) {
             Ok(output) => output,
             Err(Failure::Cancelled) if stopping.load(Ordering::Relaxed) => return Ok(End::Interrupted),
@@ -114,7 +114,7 @@ fn steps(
         match output.stop {
             Stop::Limit => return Ok(End::Failed("The answer reached the output limit of the model and was not used".into())),
             Stop::Refused => return Ok(End::Failed("The model refused to answer".into())),
-            Stop::End | Stop::Tools => {}
+            Stop::End | Stop::Tools | Stop::Summarized => {}
         }
         if output.blocks.is_empty() {
             return Ok(End::Failed("The model returned nothing".into()));
@@ -126,7 +126,10 @@ fn steps(
                 Finish::MoreInput => continue,
             }
         }
-        for call in &calls {
+        if output.stop == Stop::Summarized {
+            store.hold_summarized(claim, &calls)?;
+        }
+        for call in calls.iter().filter(|_| output.stop != Stop::Summarized) {
             if stopping.load(Ordering::Relaxed) {
                 return Ok(End::Interrupted);
             }

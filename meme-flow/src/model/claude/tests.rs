@@ -92,7 +92,7 @@ fn calls_wait_for_the_whole_answer_and_results_go_back_with_new_input() {
         let more = [vec![asks("r2", "2"), replay, start("m2")], block("m2", used("c", "3")), stop("tool_use")].concat();
         let steps = feed(&mut talk, more).unwrap();
         match shown {
-            true => assert!(matches!(&steps[1..], [Step::Taken, Step::Done(out)] if out.blocks == [call("c", "3")]), "{steps:?}"),
+            true => assert!(matches!(&steps[1..], [Step::Entered, Step::Taken, Step::Done(out)] if out.blocks == [call("c", "3")]), "{steps:?}"),
             false => assert!(matches!(&steps[1..], [Step::Rebuild(_)]), "{steps:?}"),
         }
     }
@@ -132,17 +132,64 @@ fn only_own_tools_and_the_login_are_accepted() {
     assert!(matches!(feed(&mut Claude::new(&[]), [limited, failed(429)]), Err(Failure::Limit(_))));
 }
 
+/// 始める要求への、準備ができたという返事。
+fn ready() -> Vec<Value> {
+    let request = |id: &str, method: &str| {
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"protocolVersion": "x"}});
+        json!({"type": "control_request", "request_id": id, "request": {"subtype": "mcp_message", "server_name": "meme", "message": message}})
+    };
+    let ready = json!({"subtype": "success", "request_id": INITIALIZE, "response": {"account": {"apiProvider": "firstParty"}}});
+    vec![request("i", "initialize"), json!({"type": "control_response", "response": ready}), request("l", "tools/list")]
+}
+
+/// 要約の知らせが、ツールの要求より前・後・完了と同時のどれで届いても、要求を動かさずに返し、原文を結果と一緒に渡す。
+/// 原文が要約の後に入ったか、要約から外して残されていれば、止めない。
+#[test]
+fn calls_made_after_a_summary_wait_for_the_exact_words() {
+    fn react(_: usize, line: &Value) -> Vec<Value> {
+        if line["type"] == "control_request" {
+            return ready();
+        }
+        if line["response"]["request_id"] == "r1" {
+            return [answer("m2", "はい"), vec![json!({"type": "result", "subtype": "success", "is_error": false})]].concat();
+        }
+        if line["type"] != "user" {
+            return vec![];
+        }
+        let replay = || vec![json!({"type": "user", "isReplay": true, "uuid": line["uuid"]})];
+        let summary = |kept: Value| vec![json!({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"preserved_messages": {"uuids": kept}}})];
+        let (begun, calls, end) = (vec![start("m1")], [block("m1", used("a", "1")), vec![asks("r1", "1")]].concat(), stop("tool_use"));
+        match line["message"]["content"].as_str().unwrap() {
+            "前" => [replay(), summary(json!([])), begun, calls, end].concat(),
+            "後" => [replay(), begun, calls, summary(json!([])), end].concat(),
+            "同時" => [replay(), begun, calls, end, summary(json!([]))].concat(),
+            "要約の後に入った" => [summary(json!([])), replay(), begun, calls, end].concat(),
+            "残された" => [replay(), summary(json!([line["uuid"]])), begun, calls, end].concat(),
+            _ => replay(),
+        }
+    }
+    for (order, held) in [("前", true), ("後", true), ("同時", true), ("要約の後に入った", false), ("残された", false)] {
+        let (mut connection, log) = connect(|input| Box::new(Claude::new(&input.tools)), react);
+        let mut infer = |messages: &[Message]| connection.infer(&Input { originals: vec![order.into()], ..input(messages.to_vec()) }, &mut |_| true).unwrap();
+        let mut messages = vec![user(vec![say(order)])];
+        let out = infer(&messages);
+        assert_eq!((out.stop, &out.blocks), (if held { Stop::Summarized } else { Stop::Tools }, &vec![call("a", "1")]), "{order}");
+        messages.extend([model(out.blocks), user(vec![result("a", "Not executed", true)])]);
+        assert_eq!(infer(&messages).stop, Stop::End, "{order}");
+        let log = log.lock().unwrap();
+        let told: Vec<&str> = log.iter().filter(|(_, l)| l["type"] == "user").map(|(_, l)| l["message"]["content"].as_str().unwrap()).collect();
+        assert_eq!(told.len(), 1 + usize::from(held), "{order}");
+        assert!(told[1..].iter().all(|t| t.contains("was summarized") && t.ends_with(order)), "{told:?}");
+        assert!(log.iter().all(|(n, _)| *n == 1), "{order}");
+    }
+}
+
 /// 準備ができるまで会話を渡さない。要約されたら、次の入力に原文を1回だけ足す。記録と食い違うか、落ちていたら、新しい会話に記録の全部を渡し直す。
 #[test]
 fn a_conversation_that_differs_or_ended_is_told_again_from_the_records() {
     fn react(_: usize, line: &Value) -> Vec<Value> {
-        let request = |id: &str, method: &str| {
-            let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"protocolVersion": "x"}});
-            json!({"type": "control_request", "request_id": id, "request": {"subtype": "mcp_message", "server_name": "meme", "message": message}})
-        };
         if line["type"] == "control_request" {
-            let ready = json!({"subtype": "success", "request_id": INITIALIZE, "response": {"account": {"apiProvider": "firstParty"}}});
-            return vec![request("i", "initialize"), json!({"type": "control_response", "response": ready}), request("l", "tools/list")];
+            return ready();
         }
         if line["type"] == "user" {
             let mut lines = [answer("m", "はい"), vec![json!({"type": "result", "subtype": "success", "is_error": false})]].concat();

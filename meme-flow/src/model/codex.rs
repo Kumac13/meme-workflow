@@ -226,7 +226,11 @@ impl Codex {
             return Ok(vec![]);
         }
         match method {
-            "item/started" | "item/completed" if item["type"] == "userMessage" && item["clientId"] == self.sent.as_str() => self.entered = true,
+            "item/started" | "item/completed" if item["type"] == "userMessage" && item["clientId"] == self.sent.as_str() => {
+                // 始まりと終わりの2回届く。2回目を、要約の後に入ったとは見ない
+                (self.entered, self.sent) = (true, String::new());
+                return Ok(vec![Step::Entered]);
+            }
             "item/agentMessage/delta" => {
                 let mut steps = self.answering();
                 steps.extend(params["delta"].as_str().map(|t| Step::Text(t.into())));

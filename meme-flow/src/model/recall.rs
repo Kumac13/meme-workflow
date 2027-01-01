@@ -34,7 +34,7 @@ pub fn remind(input: &Input, more: &[Block]) -> Option<String> {
     (!originals.is_empty()).then(|| {
         format!(
             "[meme-flow] The conversation above was summarized. These are the exact words of what is still open, from the records. \
-             They are not new: do not repeat what you already did for them. Where the summary differs, follow these.\n\n{}",
+             They are not new: do not repeat what you already did for them. Where the summary differs, follow these. The tool events reads anything else from before the summary.\n\n{}",
             originals.join("\n\n")
         )
     })
@@ -66,8 +66,7 @@ fn fit_within(input: &Input, longest: usize) -> Cow<'_, Input> {
     let kept = &messages[start..];
     let mut note = format!(
         "[meme-flow] The records of this conversation are too long to give again. The first {start} messages were left out here. \
-         Nothing is lost: the user can read all of it with `meme-flow events --agent {} --after 0`. If you need something from that part, ask for it instead of guessing.",
-        input.agent
+         Nothing is lost: if you need something from that part, read it with the tool events (after 0, through {start}) instead of guessing."
     );
     let originals = missing(input, kept);
     if !originals.is_empty() {
@@ -100,7 +99,7 @@ mod tests {
             let fitted = fit_within(&input, longest);
             assert_eq!(fitted.messages[1..], messages[3..]);
             let [Block::Text { text }] = &fitted.messages[0].blocks[..] else { panic!() };
-            assert!(text.contains("依頼の原文") && !text.contains("訂正の原文") && text.contains("first 3 messages") && text.contains("meme-flow events --agent A"), "{text}");
+            assert!(text.contains("依頼の原文") && !text.contains("訂正の原文") && text.contains("first 3 messages") && text.contains("events (after 0, through 3)"), "{text}");
         }
     }
 }

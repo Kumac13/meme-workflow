@@ -68,6 +68,14 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
             json!({"request_id": text("The request you sent"), "reason": text("Why")}),
         ),
         tool("list_agents", "List the other agents, with what each is working on.", &[], json!({})),
+        tool(
+            "events",
+            "Read your own record again: the events you were given, what you said, your calls and their results, as JSON lines. Messages are numbered from 1, oldest first. Use it when an earlier part was summarized or left out.",
+            &[],
+            json!({"after": {"type": "integer", "minimum": 0, "description": "Only messages after this number. Default: 0"},
+                "through": {"type": "integer", "minimum": 0, "description": "Up to and including this number. Default: the latest"},
+                "offset": {"type": "integer", "minimum": 0, "description": "Characters of this range to skip, as told where the last reading was cut"}}),
+        ),
     ];
     if grant(agent, "read") != Grant::Denied {
         let path = text("Absolute, or relative to the working directory");
@@ -159,6 +167,13 @@ pub fn op(name: &str, input: &Value) -> Option<Result<Op, String>> {
             "withdraw_question" => Op::Withdraw { question: text("event_id")? },
             "cancel_request" => Op::Cancel { request: text("request_id")?, text: text("reason")? },
             "list_agents" => Op::Agents,
+            "events" => {
+                let number = |key: &str| match &input[key] {
+                    Value::Null => Ok(None),
+                    given => given.as_u64().map(|n| Some(n as usize)).ok_or_else(|| format!("\"{key}\" must be a whole number, 0 or more")),
+                };
+                Op::Events { after: number("after")?.unwrap_or(0), through: number("through")?, offset: number("offset")?.unwrap_or(0) }
+            }
             _ => return Ok(None),
         }))
     };

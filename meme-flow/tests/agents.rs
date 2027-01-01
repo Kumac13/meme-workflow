@@ -423,7 +423,8 @@ struct Numbered {
 impl Model for Numbered {
     fn infer(&mut self, input: &Input, on: &mut OnSignal) -> std::result::Result<Output, Failure> {
         let store = Store::open(&self.paths).unwrap();
-        let presented = || store.events(&input.agent, 0).unwrap().iter().rfind(|e| e.origin == Origin::Human).unwrap().delivery.as_ref().unwrap().presented_at.is_some();
+        let agent = input.system.split_once("\nagent: ").unwrap().1.lines().next().unwrap();
+        let presented = || store.events(agent, 0).unwrap().iter().rfind(|e| e.origin == Origin::Human).unwrap().delivery.as_ref().unwrap().presented_at.is_some();
         let before = presented();
         if input.messages.last().is_some_and(|m| format!("{m:?}").contains("落ちる")) && self.n == 3 {
             self.seen.lock().unwrap().push((self.n, vec![before], input.originals.clone()));
@@ -453,8 +454,9 @@ fn a_connection_is_kept_only_while_nothing_changed() {
     assert_eq!(run_with(&mut w, &pool), End::Idle);
     assert_eq!(used(), [1, 1]);
 
-    // 管理プロセスは、止めたエージェントの接続を見つけて捨てる
-    pool.sweep(|agent, _| agent != a);
+    // 管理プロセスが見に来る前に再開しても、止める前の接続は使わない
+    w.store.stop(&Principal::Human, &a).unwrap();
+    w.store.resume(&Principal::Human, &a).unwrap();
     w.say(&a, "三");
     assert_eq!(run_with(&mut w, &pool), End::Idle);
     fs::write(w.demo().join("skill.md"), "色は青").unwrap();
@@ -473,6 +475,109 @@ fn a_connection_is_kept_only_while_nothing_changed() {
     for (_, _, originals) in &seen[3..] {
         assert!(matches!(&originals[..], [one] if one.contains(&sent) && one.contains("落ちる")), "{originals:?}");
     }
+}
+
+/// 捨てられたことを数えるモデル。
+struct Counted(Arc<AtomicUsize>);
+
+impl Model for Counted {
+    fn infer(&mut self, _: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        Ok(Output { blocks: vec![say("答え")], stop: Stop::End, input_tokens: 1, output_tokens: 1 })
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// 管理プロセスは、待っている親の接続を残し、止めた親の接続だけを捨てる。
+#[test]
+fn the_manager_drops_the_connection_of_a_stopped_agent() {
+    let mut w = native();
+    let (a, b) = (w.parent(), w.parent());
+    w.say(&a, "一");
+    w.say(&b, "一");
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let count = dropped.clone();
+    let connect: Arc<Connect> = Arc::new(move |_: &_| Ok(Box::new(Counted(count.clone())) as Box<dyn Model>));
+    let mut other = Store::open(&w.paths).unwrap();
+    let since = Mutex::new((None::<Instant>, false));
+    let after = |t: &Option<Instant>| t.is_some_and(|t| t.elapsed() > Duration::from_millis(500));
+    let other = Mutex::new(&mut other);
+    manage(&w, &connect, |store| {
+        let (at, stopped) = &mut *since.lock().unwrap();
+        if at.is_none() && [&a, &b].into_iter().all(|x| store.agent(x).unwrap().state == AgentState::Idle) {
+            *at = Some(Instant::now());
+        }
+        if !*stopped && after(at) {
+            assert_eq!(dropped.load(Ordering::Relaxed), 0);
+            other.lock().unwrap().stop(&Principal::Human, &a).unwrap();
+            (*at, *stopped) = (Some(Instant::now()), true);
+        }
+        *stopped && after(at) && {
+            assert_eq!(dropped.load(Ordering::Relaxed), 1);
+            true
+        }
+    });
+}
+
+/// 1回目は、要約された後に決めた書き込みを返すモデル。
+struct Summarized(Arc<Mutex<Vec<Input>>>);
+
+impl Model for Summarized {
+    fn infer(&mut self, input: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(input.clone());
+        let (blocks, stop) = if seen.len() == 1 { (vec![write("赤"), write("青")], Stop::Summarized) } else { (vec![say("終わり")], Stop::End) };
+        Ok(Output { blocks, stop, input_tokens: 1, output_tokens: 1 })
+    }
+}
+
+/// 要約の後、原文を読まずに決めた操作は、1つも動かさずに返す。
+#[test]
+fn calls_made_after_a_summary_do_not_run() {
+    let mut w = native();
+    let a = w.parent();
+    w.say(&a, "書く");
+    let seen = Arc::new(Mutex::new(vec![]));
+    let log = seen.clone();
+    let connect: Arc<Connect> = Arc::new(move |_: &_| Ok(Box::new(Summarized(log.clone())) as Box<dyn Model>));
+    assert_eq!(run(&mut w, &connect), End::Idle);
+    assert!(!w.demo().join("out.txt").exists());
+    let seen = seen.lock().unwrap();
+    let held = seen[1].messages[2].blocks.iter().filter(|b| matches!(b, Block::ToolResult { text, error: true, .. } if text.contains("had been summarized")));
+    assert_eq!((held.count(), seen[1].originals.len()), (2, 1));
+}
+
+/// 自分の会話を、番号の範囲で読み返せる。長ければ切れ、示されたとおりに呼べば続きが読める。ほかの親のものは出ない。
+#[test]
+fn an_agent_reads_its_own_record_again() {
+    let mut w = native();
+    let (a, b) = (w.parent(), w.parent());
+    w.say(&b, "ほかの親の話");
+    w.begin(&b);
+    w.say(&a, &"長".repeat(30_000));
+    let claim = w.begin(&a);
+    let mut read = |input: Value| -> String {
+        let call = w.plan(&claim, "events", input);
+        let op = meme_flow::tools::op("events", &call.input).unwrap().unwrap();
+        assert!(w.store.act(&claim, &call, &op).unwrap());
+        w.store.save_results(&claim).unwrap();
+        w.store.calls(&a, 1).unwrap()[0]["result"].as_str().unwrap().to_string()
+    };
+    let first = read(json!({}));
+    let (part, next) = first.rsplit_once("\n[cut here: ").unwrap();
+    assert!(next.ends_with("call events with after 0, through 2, offset 20000]"), "{next}");
+    let rest = read(json!({"after": 0, "through": 2, "offset": 20000}));
+    assert_eq!(format!("{part}{rest}").matches('長').count(), 30_000);
+    // 前に読み返した結果は、もう一度は載せない
+    let own = read(json!({"after": 1}));
+    assert!(own.contains(r#""call":"events""#) && own.contains("an earlier reading") && !own.contains('長'), "{own}");
+    assert!(![first, rest, own].iter().any(|t| t.contains("ほかの親の話")));
+    assert!(read(json!({"after": 99})).contains("messages 1 to 8"));
+    assert!(meme_flow::tools::op("events", &json!({"after": -1})).unwrap().is_err());
 }
 
 /// 推論の接続が無ければ、何が無いかを示して失敗にする。依頼は開いたまま残る。

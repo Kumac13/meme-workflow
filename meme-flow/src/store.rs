@@ -432,6 +432,8 @@ impl Store {
         let tx = self.tx()?;
         tell_halted(&tx, id, "The user stopped it", now)?;
         tx.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, id])?;
+        // 世代を進めて、すぐに再開しても、止める前の接続と続いて見えないようにする
+        tx.execute("UPDATE agents SET generation=generation+1 WHERE id=? AND runner=?", params![id, NATIVE])?;
         set_state(&tx, id, AgentState::Stopped, "", now)?;
         tx.commit()?;
         self.agent(id)
@@ -647,21 +649,7 @@ impl Store {
 
     /// 会話を、モデルに渡す形で返す。
     pub fn conversation(&self, agent: &str) -> Result<Vec<Message>> {
-        let mut query = self.db.prepare_cached("SELECT role,blocks FROM messages WHERE agent_id=? ORDER BY seq")?;
-        let mut out: Vec<Message> = vec![];
-        for row in query.query_map([agent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (role, blocks) = row?;
-            let (assistant, blocks) = (role == "assistant", serde_json::from_str::<Vec<Block>>(&blocks)?);
-            if blocks.is_empty() {
-                continue; // 思考だけの応答から、思考を除いた
-            }
-            match out.last_mut() {
-                // ツールの結果と、その後に届いた入力は、1つの入力にまとめる
-                Some(last) if last.assistant == assistant => last.blocks.extend(blocks),
-                _ => out.push(Message { assistant, blocks }),
-            }
-        }
-        Ok(out)
+        conversation(&self.db, agent)
     }
 
     /// モデルが返したものを残す。ツール呼び出しは、実行する前に「予定」として記録する。
@@ -794,6 +782,16 @@ impl Store {
         held(&reason)?;
         tx.commit()?;
         Ok(Begin::NotApproved)
+    }
+
+    /// 会話が要約された後、原文を読まずに決めた操作を、どれも動かさずに返す。
+    pub fn hold_summarized(&mut self, claim: &Claim, calls: &[Call]) -> Result<()> {
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        for call in calls {
+            tx.execute("UPDATE tool_calls SET state='held',result=? WHERE seq=? AND state='planned'", params![SUMMARIZED, call.seq])?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// ツールの結果を残す。実行した事実は消えないので、途中で止められた実行からも受け付ける。
@@ -973,6 +971,9 @@ impl Store {
 }
 
 const HELD: &str = "Not executed: new input arrived before this call. Read it below and decide again.";
+/// 自分の記録を1回に読める文字数。
+const REREAD: usize = 20_000;
+const SUMMARIZED: &str = "Not executed: the conversation had been summarized before this call, so words of the user may have been missed. Read the exact words of what is still open again, then decide again.";
 const LOST: &str = "Result unknown: the run stopped during this call. Check the target before deciding whether to do it again.";
 
 /// 新しい DB なら表を作り、古い DB なら直して、版を返す。
@@ -1198,6 +1199,62 @@ fn retry(db: &Connection, claim: &Claim, message: &str, progressed: bool, now: i
     db.execute("UPDATE runs SET state='interrupted',ended_at=?,error=?,partial='' WHERE id=?", params![now, message, claim.run])?;
     db.execute("UPDATE agents SET retry_at=? WHERE id=?", params![now + delay, me])?;
     set_state(db, me, AgentState::Runnable, message, now)
+}
+
+fn conversation(db: &Connection, agent: &str) -> Result<Vec<Message>> {
+    let mut query = db.prepare_cached("SELECT role,blocks FROM messages WHERE agent_id=? ORDER BY seq")?;
+    let mut out: Vec<Message> = vec![];
+    for row in query.query_map([agent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (role, blocks) = row?;
+        let (assistant, blocks) = (role == "assistant", serde_json::from_str::<Vec<Block>>(&blocks)?);
+        if blocks.is_empty() {
+            continue; // 思考だけの応答から、思考を除いた
+        }
+        match out.last_mut() {
+            // ツールの結果と、その後に届いた入力は、1つの入力にまとめる
+            Some(last) if last.assistant == assistant => last.blocks.extend(blocks),
+            _ => out.push(Message { assistant, blocks }),
+        }
+    }
+    Ok(out)
+}
+
+/// エージェント自身の会話を、古い順の番号の範囲で、1件ずつ JSON の行にして返す。長ければ offset 文字目から切り、続きの読み方を付ける。
+fn reread(db: &Connection, agent: &str, after: usize, through: Option<usize>, offset: usize) -> Result<String> {
+    let messages = conversation(db, agent)?;
+    let through = through.unwrap_or(messages.len()).min(messages.len());
+    let (mut lines, mut reading) = (vec![], vec![]);
+    for (n, message) in messages.iter().enumerate().map(|(i, m)| (i + 1, m)).take(through) {
+        for block in &message.blocks {
+            let line = match block {
+                Block::Text { text } if message.assistant => json!({"message": n, "you": text}),
+                Block::Text { text } => json!({"message": n, "input": text}),
+                Block::ToolCall { id, name, input } => {
+                    if name == "events" {
+                        reading.push(id);
+                    }
+                    json!({"message": n, "call": name, "id": id, "arguments": input})
+                }
+                // 前に読み返したものまで載せると、読むたびに長くなって終わらない
+                Block::ToolResult { id, .. } if reading.contains(&id) => json!({"message": n, "result": "(left out: an earlier reading of this record)", "id": id}),
+                Block::ToolResult { id, text, error } => json!({"message": n, "result": text, "id": id, "error": error}),
+                Block::Opaque { .. } => continue,
+            };
+            if n > after {
+                lines.push(line.to_string());
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(format!("Nothing in this range. Your conversation has messages 1 to {}.", messages.len()));
+    }
+    let whole = lines.join("\n");
+    let (total, end) = (whole.chars().count(), offset.saturating_add(REREAD));
+    let mut out: String = whole.chars().skip(offset).take(REREAD).collect();
+    if end < total {
+        out += &format!("\n[cut here: {end} of {total} characters were shown. For the rest, call events with after {after}, through {through}, offset {end}]");
+    }
+    Ok(out)
 }
 
 fn append(db: &Connection, claim: &Claim, role: &str, blocks: &[Block], events: &[&str], now: i64) -> Result<i64> {

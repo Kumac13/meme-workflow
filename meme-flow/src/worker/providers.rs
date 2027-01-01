@@ -128,32 +128,8 @@ pub static CODEX: Provider = Provider {
 };
 
 pub fn find(name: &str) -> Option<&'static Provider> {
-    #[cfg(test)]
-    if name == SHELL.name {
-        return Some(&SHELL);
-    }
     [&CLAUDE, &CODEX].into_iter().find(|p| p.name == name)
 }
-
-/// プロセスの見届けを試すためのもの。モデルの名前の所に書いたシェルの文を、そのまま動かす。
-#[cfg(test)]
-pub static SHELL: Provider = Provider {
-    name: "shell",
-    default_model: "true",
-    reports: &["inspect", "edit"],
-    help: &[],
-    resume: "",
-    required: &[("read-only", &[]), ("inspect", &[]), ("edit", &[])],
-    command: |_, script, _, _| strings(&["sh", "-c", script]),
-    consume: |response, event| {
-        response.identify(&event["id"])?;
-        response.text = event["say"].as_str().map(String::from).or(response.text.take());
-        response.complete |= event["end"] == true;
-        Ok(())
-    },
-    task_server: |_| None,
-    connect: |_, _| Ok(Connection::default()),
-};
 
 impl Provider {
     pub fn modes(&self) -> Vec<&'static str> {

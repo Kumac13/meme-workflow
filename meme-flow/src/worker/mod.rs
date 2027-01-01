@@ -13,8 +13,7 @@ mod text;
 mod worktree;
 
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,11 +25,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Paths, Project, expand, normalize};
-use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Reservation, STOPPED, call_key};
+use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED, call_key};
 use crate::store::{Call, Sent, Store};
 use crate::types::*;
 use process::Seen;
-use providers::{Probe, Provider};
+use providers::Provider;
 use task::Reading;
 
 pub const MODES: [&str; 4] = ["read-only", "inspect", "edit", "task"];
@@ -172,6 +171,11 @@ pub struct Order {
 }
 
 impl Order {
+    /// 止められた担当への依頼を保存するときの、内容の照合。
+    fn saved_digest(&self) -> String {
+        digest(json!([self.worker_id, self.prompt, self.for_id, self.tasks, self.task_next, self.task_report]).to_string().as_bytes())
+    }
+
     /// 関連するすべての Task と、番号の合う照合。
     fn checked_tasks(&self, mode: &str) -> Result<(Vec<i64>, Vec<Reading>)> {
         let tasks = [&self.tasks[..], &self.task_next].concat();
@@ -196,36 +200,53 @@ impl Order {
 #[derive(Clone)]
 pub struct Workers {
     paths: Paths,
-    probe: fn(&Provider) -> Probe,
-    /// 見届けるプロセスの起動の仕方。後ろに worker supervise ID が付く
-    program: Vec<OsString>,
+    /// この meme-flow。見届けるプロセスも、これで動かす
+    program: PathBuf,
     patience: Patience,
     /// フォルダの中を使っているプロセス
     opened: fn(&Path) -> Result<Vec<String>>,
 }
 
+/// 確かめ終わった依頼。まだ何も記録していない。
+struct Plan {
+    provider: &'static Provider,
+    model: String,
+    mode: String,
+    owner: Option<Owner>,
+    project: Project,
+    limit: i64,
+    cwd: PathBuf,
+    checkout: PathBuf,
+    sender: String,
+    digest: String,
+    tasks: Vec<i64>,
+    readings: Vec<Reading>,
+    /// 予約を書くまで、作業場所の worktree が片付かないようにするロック
+    _tree: Option<File>,
+}
+
+enum Planned {
+    /// 同じ依頼を、もう受け付けている
+    Before(Box<Dispatch>),
+    New(Box<Plan>),
+}
+
 impl Workers {
     pub fn new(paths: &Paths) -> Result<Workers> {
-        let program = vec![std::env::current_exe()?.into()];
-        Ok(Workers { paths: paths.clone(), probe: Provider::probe, program, patience: PATIENCE, opened: worktree::opened })
+        Ok(Workers { paths: paths.clone(), program: std::env::current_exe()?, patience: PATIENCE, opened: worktree::opened })
     }
 
     /// 新しい担当か、同じ担当への続きを始める。同じキー・同じ内容なら、前に始めた試行を返す。
     /// 手動で止められている担当への続きは、保存だけして、そのことを返す。
     pub fn start(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
-        let saved = digest(json!([order.worker_id, order.prompt, order.for_id, order.tasks, order.task_next, order.task_report]).to_string().as_bytes());
         if order.worker_id.is_some()
-            && let Some(sent) = store.saved_for_worker(&caller.principal, &order.request_id, &saved)?
+            && let Some(sent) = store.saved_for_worker(&caller.principal, &order.request_id, &order.saved_digest())?
         {
             return Ok(kept(&sent));
         }
-        let (d, new) = match (self.reserve(store, caller, order), &order.worker_id) {
-            (Err(e), Some(worker)) if e.code == STOPPED => {
-                let tasks = order.checked_tasks(&store.worker(worker)?.mode)?.0;
-                let sent = store.save_for_worker(&caller.principal, worker, &order.request_id, &saved, &order.prompt, &tasks, order.for_id.as_deref())?;
-                return Ok(kept(&sent));
-            }
-            (reserved, _) => reserved?,
+        let (d, new) = match self.reserve(store, caller, order) {
+            Err(e) if e.code == STOPPED => return save(store, caller, order),
+            reserved => reserved?,
         };
         if new {
             self.launch_or_end(store, &d)?;
@@ -248,20 +269,11 @@ impl Workers {
         let mut failed = Ok(());
         for p in store.pending_workers()? {
             let one = || -> Result<()> {
-                let caller = Caller { principal: Principal::Program, owner: store.worker(&p.worker)?.owner, nested: false };
-                let order = Order {
-                    worker_id: Some(p.worker.clone()),
-                    request_id: format!("pending:{}", p.event),
-                    prompt: text::GO_ON.into(),
-                    title: text::headline(None, &p.text),
-                    pending: Some(p.request.clone()),
-                    ..Order::default()
-                };
+                let (caller, order) = continuation(store, &p)?;
                 match self.reserve(store, &caller, &order) {
                     Ok((d, true)) => self.launch_or_end(store, &d),
                     Ok((_, false)) => Ok(()),
-                    Err(e) if e.retryable || e.code == STOPPED => Ok(()),
-                    Err(e) => store.refuse_pending(&p, &e.message),
+                    Err(e) => not_continued(store, &p, &e),
                 }
             };
             failed = failed.and(attempt(one));
@@ -272,34 +284,14 @@ impl Workers {
     /// 親のツールを1つ行う。始める操作は、同じ呼び出しでは1回だけ。
     pub fn call(&self, store: &mut Store, parent: &str, call: &Call) -> Result<Value> {
         let caller = Caller::agent(parent);
-        let text = |key: &str| call.input[key].as_str().filter(|s| !s.is_empty()).map(String::from);
-        let needed = |key: &str| text(key).ok_or_else(|| Error::new("invalid", format!("Missing \"{key}\"")));
-        let numbers = |key: &str| call.input[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>();
         match call.name.as_str() {
             "worker_start" | "worker_send" => {
-                let worker_id = if call.name == "worker_send" { Some(needed("worker_id")?) } else { None };
-                let base = store.agent(parent)?.cwd;
-                let cwd = text("cwd").map_or(base.clone(), |cwd| Path::new(&base).join(expand(&cwd)).to_string_lossy().into_owned());
-                let order = Order {
-                    cwd,
-                    provider: text("provider"),
-                    model: text("model"),
-                    mode: text("mode").unwrap_or("read-only".into()),
-                    request_id: call_key(call.seq),
-                    prompt: needed("prompt")?,
-                    title: text("title"),
-                    for_id: store.request_for_worker(parent, text("request_id").as_deref(), worker_id.as_deref())?,
-                    tasks: numbers("tasks"),
-                    task_next: numbers("task_next"),
-                    task_report: call.input["task_report"].as_array().into_iter().flatten().map(Value::to_string).collect(),
-                    worker_id,
-                    pending: None,
-                };
+                let order = order_of(store, parent, call)?;
                 self.start(store, &caller, &order)
             }
             "worktree_add" => self.add_tree(store, parent, call),
-            "worker_stop" => self.stop(store, &caller, &needed("dispatch_id")?),
-            "worker_result" => self.result(store, &caller, &needed("dispatch_id")?),
+            "worker_stop" => self.stop(store, &caller, &needed(call, "dispatch_id")?),
+            "worker_result" => self.result(store, &caller, &needed(call, "dispatch_id")?),
             other => Err(Error::new("invalid", format!("Unknown tool: {other}"))),
         }
     }
@@ -329,6 +321,17 @@ impl Workers {
     }
 
     fn reserve(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
+        match self.plan(store, caller, order)? {
+            Planned::Before(d) => Ok((*d, false)),
+            Planned::New(plan) => {
+                usable(&plan, order.worker_id.is_some())?;
+                self.book(store, caller, order, &plan)
+            }
+        }
+    }
+
+    /// 依頼が規則に合うかを、記録と設定とファイルから確かめる。製品の CLI は動かさない。
+    fn plan(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Planned> {
         let invalid = |message: &str| Error::new("invalid", message);
         if caller.nested {
             return Err(Error::forbidden("Nested workers are not supported"));
@@ -364,7 +367,7 @@ impl Workers {
         ]);
         let (sender, digest) = (caller.sender(), digest(key.to_string().as_bytes()));
         if let Some(previous) = store.same_request(&sender, &order.request_id, &digest)? {
-            return Ok((previous, false));
+            return Ok(Planned::Before(Box::new(previous)));
         }
 
         let (tasks, readings) = order.checked_tasks(mode)?;
@@ -375,8 +378,8 @@ impl Workers {
                 project(&self.paths, &Config::load(&self.paths).project_at(&normalize(path)).ok_or_else(outside)?.root.to_string_lossy())?
             }
         };
-        // 予約を書くまで持つ。片付けてあれば、ここで戻る
-        let _tree = self.hold_tree(store, path)?;
+        // 片付けてあれば、ここで戻る
+        let tree = self.hold_tree(store, path)?;
         let (cwd, checkout) = check_directory(&project, path)?;
         if mode == "edit" {
             check_editable(&checkout)?;
@@ -394,59 +397,59 @@ impl Workers {
         if model.starts_with('-') {
             return Err(invalid("Invalid model"));
         }
-        let probe = (self.probe)(found);
-        if probe.path.is_none() {
-            return Err(Error::unavailable(format!("Install {name}")));
-        }
         settings.command_prefix(name)?;
         if !found.modes().contains(&mode.as_str()) {
             return Err(Error::new("unsupported", format!("{name} does not support --mode {mode}. Choose from: {}", found.modes().join(", "))));
         }
-        if mode == "task" && !found.has_task_server(&cwd) {
-            return Err(Error::unavailable(format!("Task workers need the meme-gtd MCP server registered in {name}")));
-        }
-        if !probe.modes.contains(&mode.as_str()) || (worker.is_some() && !probe.resume) {
-            return Err(Error::new("unsupported", "CLI does not advertise required execution or permission flags"));
-        }
+        Ok(Planned::New(Box::new(Plan {
+            provider: found,
+            model: model.into(),
+            mode: mode.clone(),
+            owner: owner.cloned(),
+            project,
+            limit: settings.max_parallel,
+            cwd,
+            checkout,
+            sender,
+            digest,
+            tasks,
+            readings,
+            _tree: tree,
+        })))
+    }
+
+    /// 確かめ終わった依頼を予約する。
+    fn book(&self, store: &mut Store, caller: &Caller, order: &Order, plan: &Plan) -> Result<(Dispatch, bool)> {
         self.reconcile(store)?;
-        let project_id = store.project_id(&project)?;
+        let project_id = store.project_id(&plan.project)?;
         store.reserve(&Reservation {
             by: &caller.principal,
-            sender: &sender,
-            owner,
+            sender: &plan.sender,
+            owner: plan.owner.as_ref(),
             project_id: &project_id,
             worker: order.worker_id.as_deref(),
-            provider: name,
-            model,
-            mode,
-            cwd: &cwd.to_string_lossy(),
-            checkout: &checkout.to_string_lossy(),
+            provider: plan.provider.name,
+            model: &plan.model,
+            mode: &plan.mode,
+            cwd: &plan.cwd.to_string_lossy(),
+            checkout: &plan.checkout.to_string_lossy(),
             request_id: &order.request_id,
-            digest: &digest,
+            digest: &plan.digest,
             prompt: &order.prompt,
             title: text::headline(order.title.as_deref(), &order.prompt).as_deref(),
             for_id: order.for_id.as_deref(),
             pending: order.pending.as_deref(),
-            tasks: &tasks,
-            readings: &readings,
+            tasks: &plan.tasks,
+            readings: &plan.readings,
             // 会話の分からないプログラムは、誰が読み直したかも分からない
-            issuer: (caller.principal == Principal::Human || caller.owner.is_some()).then_some(sender.as_str()),
-            limit: settings.max_parallel,
+            issuer: (caller.principal == Principal::Human || caller.owner.is_some()).then_some(plan.sender.as_str()),
+            limit: plan.limit,
         })
     }
 
     /// 見届けるプロセスを、呼んだ側から切り離して起動する。予約した側が、1回だけ呼ぶ。
     fn launch(&self, d: &Dispatch) -> Result<()> {
-        let folder = self.folder(&d.id);
-        DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
-        let log = process::private(&folder.join("supervisor.log"))?;
-        let (program, args) = self.program.split_first().ok_or_else(|| Error::unavailable("No supervisor"))?;
-        let mut command = Command::new(program);
-        command.args(args).args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&self.paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&self.paths.config)?);
-        for name in NOT_INHERITED {
-            command.env_remove(name);
-        }
+        let mut command = self.supervisor(d)?;
         // SAFETY: fork の後に呼んでよい setsid だけを使う
         unsafe {
             command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -454,6 +457,20 @@ impl Workers {
         let mut child = command.spawn()?;
         thread::spawn(move || child.wait()); // 呼んだ側が長く動くとき、終わったプロセスを残さない
         Ok(())
+    }
+
+    /// 見届けるプロセスのコマンド。
+    fn supervisor(&self, d: &Dispatch) -> Result<Command> {
+        let folder = self.folder(&d.id);
+        DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
+        let log = process::private(&folder.join("supervisor.log"))?;
+        let mut command = Command::new(&self.program);
+        command.args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&self.paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&self.paths.config)?);
+        for name in NOT_INHERITED {
+            command.env_remove(name);
+        }
+        Ok(command)
     }
 
     fn folder(&self, dispatch: &str) -> PathBuf {
@@ -607,6 +624,78 @@ impl Workers {
             },
         }
     }
+}
+
+/// この環境の製品の CLI で動かせるか。製品を `--help` などで動かして確かめる。モデルは呼ばない。
+fn usable(plan: &Plan, resumes: bool) -> Result<()> {
+    let probe = plan.provider.probe();
+    if probe.path.is_none() {
+        return Err(Error::unavailable(format!("Install {}", plan.provider.name)));
+    }
+    if plan.mode == "task" && !plan.provider.has_task_server(&plan.cwd) {
+        return Err(Error::unavailable(format!("Task workers need the meme-gtd MCP server registered in {}", plan.provider.name)));
+    }
+    if !probe.modes.contains(&plan.mode.as_str()) || (resumes && !probe.resume) {
+        return Err(Error::new("unsupported", "CLI does not advertise required execution or permission flags"));
+    }
+    Ok(())
+}
+
+/// 本人が止めた担当への依頼を、保存だけする。
+fn save(store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
+    let worker = order.worker_id.as_deref().unwrap_or_default();
+    let tasks = order.checked_tasks(&store.worker(worker)?.mode)?.0;
+    let sent = store.save_for_worker(&caller.principal, worker, &order.request_id, &order.saved_digest(), &order.prompt, &tasks, order.for_id.as_deref())?;
+    Ok(kept(&sent))
+}
+
+/// 担当に届いたもので続ける依頼。頼むのは、担当の親のため。
+fn continuation(store: &Store, p: &Pending) -> Result<(Caller, Order)> {
+    let caller = Caller { principal: Principal::Program, owner: store.worker(&p.worker)?.owner, nested: false };
+    let order = Order {
+        worker_id: Some(p.worker.clone()),
+        request_id: format!("pending:{}", p.event),
+        prompt: text::GO_ON.into(),
+        title: text::headline(None, &p.text),
+        pending: Some(p.request.clone()),
+        ..Order::default()
+    };
+    Ok((caller, order))
+}
+
+/// 届いたもので続けられなかった。いまは空いていないだけなら、次の回に任せる。
+fn not_continued(store: &mut Store, p: &Pending, e: &Error) -> Result<()> {
+    if e.retryable || e.code == STOPPED { Ok(()) } else { store.refuse_pending(p, &e.message) }
+}
+
+fn given(call: &Call, key: &str) -> Option<String> {
+    call.input[key].as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn needed(call: &Call, key: &str) -> Result<String> {
+    given(call, key).ok_or_else(|| Error::new("invalid", format!("Missing \"{key}\"")))
+}
+
+/// 親のツール worker_start と worker_send の入力。
+fn order_of(store: &Store, parent: &str, call: &Call) -> Result<Order> {
+    let numbers = |key: &str| call.input[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>();
+    let worker_id = if call.name == "worker_send" { Some(needed(call, "worker_id")?) } else { None };
+    let base = store.agent(parent)?.cwd;
+    Ok(Order {
+        cwd: given(call, "cwd").map_or(base.clone(), |cwd| Path::new(&base).join(expand(&cwd)).to_string_lossy().into_owned()),
+        provider: given(call, "provider"),
+        model: given(call, "model"),
+        mode: given(call, "mode").unwrap_or("read-only".into()),
+        request_id: call_key(call.seq),
+        prompt: needed(call, "prompt")?,
+        title: given(call, "title"),
+        for_id: store.request_for_worker(parent, given(call, "request_id").as_deref(), worker_id.as_deref())?,
+        tasks: numbers("tasks"),
+        task_next: numbers("task_next"),
+        task_report: call.input["task_report"].as_array().into_iter().flatten().map(Value::to_string).collect(),
+        worker_id,
+        pending: None,
+    })
 }
 
 /// 1件の失敗で、ほかの担当を止めないように、panic もエラーにする。

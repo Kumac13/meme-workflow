@@ -3,7 +3,24 @@
 use std::process::Command;
 
 use super::*;
+use crate::model::{Failure, Input, Model, OnSignal, Output, Stop};
+use crate::runtime;
 use crate::store::worktree::{NewTree, Tree};
+
+/// 途切れた worktree_add の結果を読んだ後、もう一度頼んで終わる、決まった応答。
+struct Scripted;
+
+impl Model for Scripted {
+    fn infer(&mut self, input: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        let seen = |made: &str| input.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { text, .. } if text.contains(made)));
+        let (blocks, stop) = match (seen(r#""created":true"#), seen(r#""created":false"#)) {
+            (true, false) => (vec![Block::ToolCall { id: new_id(), name: "worktree_add".into(), input: json!({"name": "again"}) }], Stop::Tools),
+            (true, true) => (vec![Block::Text { text: "終わり".into() }], Stop::End),
+            _ => (vec![Block::Text { text: "結果が無い".into() }], Stop::End),
+        };
+        Ok(Output { blocks, stop, input_tokens: 1, output_tokens: 1 })
+    }
+}
 
 fn git(folder: &Path, args: &[&str]) -> String {
     let who = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"];
@@ -87,12 +104,17 @@ fn changes_survive_the_end_of_the_parent() {
     let again = p.tool(&claim, "worktree_add", json!({"name": "other"})).unwrap();
     assert_eq!((again["path"].clone(), again["created"].as_bool()), (json!(top), Some(false)));
 
-    let script = format!("echo two >>kept.txt; git add kept.txt; echo three >>kept.txt; echo new >new.txt; mkdir ignored; echo x >ignored/data; {DONE}");
-    let edit = |cwd: &str| json!({"prompt": "work", "provider": "shell", "model": script, "mode": "edit", "cwd": cwd});
-    assert!(p.tool(&claim, "worker_start", edit("")).unwrap_err().message.contains("worktree add")); // 本体は断る
-    let row = p.tool(&claim, "worker_start", edit(&top.to_string_lossy())).unwrap();
-    assert_eq!(p.ended(&row).state, DispatchState::Succeeded);
-    assert_eq!(git(&p.root, &["diff", "HEAD"]), "");
+    let edit = |cwd: &str| json!({"prompt": "work", "provider": "claude", "mode": "edit", "cwd": cwd});
+    assert!(p.employ(&claim, "worker_start", edit("")).unwrap_err().message.contains("worktree add")); // 本体は断る
+    let d = p.employ(&claim, "worker_start", edit(&top.to_string_lossy())).unwrap();
+    assert_eq!(d.checkout, top.to_string_lossy());
+    fs::write(top.join("kept.txt"), "one\ntwo\n").unwrap();
+    git(&top, &["add", "kept.txt"]);
+    fs::write(top.join("kept.txt"), "one\ntwo\nthree\n").unwrap();
+    fs::write(top.join("new.txt"), "new\n").unwrap();
+    fs::create_dir(top.join("ignored")).unwrap();
+    fs::write(top.join("ignored/data"), "x\n").unwrap();
+    p.end(&d);
     let before = look(&top);
     assert!(before[2].contains("MM kept.txt") && before[2].contains("?? new.txt") && before[2].contains("!! ignored/data"), "{before:?}");
 
@@ -133,8 +155,8 @@ fn committed_work_is_made_again_when_a_worker_needs_it() {
 
     // 人がブランチを消していても、commit から戻る
     git(&p.root, &["branch", "-q", "-D", "fix"]);
-    let order = Order { mode: "edit".into(), cwd: top.to_string_lossy().into(), ..p.order("more", "true") };
-    let (d, _) = p.workers.reserve(&mut p.store, &human(), &order).unwrap();
+    let order = Order { mode: "edit".into(), cwd: top.to_string_lossy().into(), ..p.order("more") };
+    let (d, _) = p.reserve_as(&human(), &order).unwrap();
     assert_eq!(look(&top), before);
     assert_eq!(p.tidy(), "");
     assert!(top.exists()); // 担当が動いている
@@ -165,7 +187,7 @@ fn what_is_in_use_or_not_ours_stays() {
     let before = look(&top);
 
     // 本物の lsof で、中を作業フォルダにしたプロセスを見つける
-    p.workers.opened = Workers::new(&p.workers.paths).unwrap().opened;
+    p.workers.opened = super::super::worktree::opened;
     let mut user = Command::new("sleep").arg("60").current_dir(&top).spawn().unwrap();
     let why = p.tidy();
     user.kill().unwrap();
@@ -195,8 +217,8 @@ fn what_is_in_use_or_not_ours_stays() {
     fs::write(&config, kept).unwrap();
 
     // meme-flow の外の会話が使ったら、終わったかどうか分からない
-    let order = Order { cwd: top.to_string_lossy().into(), ..p.order("outside", "true") };
-    let (d, _) = p.workers.reserve(&mut p.store, &program(Some("abcdef12")), &order).unwrap();
+    let order = Order { cwd: top.to_string_lossy().into(), ..p.order("outside") };
+    let (d, _) = p.reserve_as(&program(Some("abcdef12")), &order).unwrap();
     p.end(&d);
     assert!(p.tidy().is_empty() && top.exists());
     p.db.execute("DELETE FROM dispatches", []).unwrap();
@@ -234,18 +256,17 @@ fn crash_while_making_leaves_one_worktree() {
             "made" => p.workers.tidy(&mut p.store).unwrap(), // 結果を残す前に落ちた
             _ => {}
         }
+        let told = p.workers.settle(&mut p.store, &call).unwrap().unwrap();
+        assert!(told.contains("\"path\""), "{stage}: {told}");
         if stage == "half" {
-            // 管理プロセスが起動したときに終わらせ、親は結果を読んで続ける。もう一度頼んでも同じもの
-            let reply = |_: &str, _: usize, text: &str| match (text.contains(r#""created":true"#), text.contains(r#""created":false"#)) {
-                (true, true) => vec![says("終わり")],
-                (true, false) => vec![calls("worktree_add", json!({"name": "again"}))],
-                _ => vec![says("結果が無い")],
-            };
-            manage(&mut p, reply, |p| p.store.agent(&p.parent).unwrap().state == AgentState::Idle);
+            // 親は、途切れたツールの結果を読んで続ける。もう一度頼んでも同じもの
+            assert_eq!(p.store.start_manager("m1", 1).unwrap().len(), 1);
+            p.store.end_call(&call, Ok(&told)).unwrap();
+            let claim = p.store.claim("m1").unwrap().unwrap();
+            let connect = |_: &_| Ok(Box::new(Scripted) as Box<dyn Model>);
+            let end = runtime::run(&mut p.store, &Config::load(&p.workers.paths), &connect, &p.workers, &claim, &false.into()).unwrap();
+            assert_eq!(end, runtime::End::Idle);
             assert_eq!(p.store.events(&p.parent, 0).unwrap().last().unwrap().body, "終わり");
-        } else {
-            let told = p.workers.settle(&mut p.store, &call).unwrap().unwrap();
-            assert!(told.contains("\"path\""), "{stage}: {told}");
         }
         let list = git(&p.root, &["worktree", "list", "--porcelain"]);
         assert!(list.matches("worktree ").count() == 2 && !list.contains("locked"), "{stage}: {list}");

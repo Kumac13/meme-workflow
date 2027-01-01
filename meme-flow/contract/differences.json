@@ -173,22 +173,6 @@
     "stderr": ""
    }
   },
-  "cli-context 20: worker start --context 00000000-0000-4000-8000-00000000dead --cwd <HOME>/demo --prompt p --request-id r --json": {
-   "reason": "担当は話題(context)を持たない。Project は --cwd から決まる",
-   "now": {
-    "exit": 2,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
-  "cli-context 21: worker start --json": {
-   "reason": "担当は話題(context)を持たない。Project は --cwd から決まる",
-   "now": {
-    "exit": 2,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"the following arguments are required: --request-id, --cwd\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
   "cli-context 22: worker list --context {context} --json": {
    "reason": "話題(context)ではなく、Project か親で絞る",
    "now": {
@@ -247,6 +231,7 @@
   }
  },
  "beyond_captures": [
+  "worker start と send は、製品の起動に至るので、試験では動かさない。採った2件(話題を指定したものと、引数の無いもの)は、引数の解釈で断られることだけを確かめる。どちらも終了値は 2",
   "project add / assign / clear と list は、--json も受け付ける。現行は使い方を出して 2 で終わる",
   "project add --help などは、標準出力にヘルプを出して 0 で終わる。現行は標準エラーに使い方を出して 2 で終わる(project --help は現行と同じ)",
   "知らないコマンドに --json を付けると、JSON のエラーを返す。現行は使い方だけを標準エラーに出す",

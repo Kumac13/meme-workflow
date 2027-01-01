@@ -7,10 +7,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// 終わりと停止の要求を見に行く間隔。
+const TICK: Duration = Duration::from_millis(150);
 
 /// プロセスを見た結果。確かめられないことは、消えたことと区別する。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,6 +125,23 @@ fn started(pid: i32) -> io::Result<Option<Duration>> {
     }
 }
 
+/// spawn で始めた子を、終わるまで見る。間隔ごとに stop を呼び、真なら、まとまりごと止める。返すのは、終わり方と、こちらが止めたか。
+pub fn watch(child: &mut Child, mut stop: impl FnMut() -> bool) -> (Option<ExitStatus>, bool) {
+    loop {
+        thread::sleep(TICK);
+        let unwanted = stop();
+        match child.try_wait() {
+            Ok(Some(status)) => return (Some(status), false),
+            Ok(None) => {}
+            Err(e) => eprintln!("meme-flow: {e}"),
+        }
+        if unwanted {
+            terminate(child);
+            return (child.wait().ok(), true);
+        }
+    }
+}
+
 /// 自分が始めた、まだ回収していないプロセスのまとまりを止める。記録から読んだ pid には使わない。
 pub fn terminate(child: &mut Child) {
     let signal = |child: &Child, signal| {
@@ -214,5 +234,75 @@ pub fn finish(command: &mut Command, limit: Duration) -> io::Result<Output> {
                 return Err(e);
             }
         }
+    }
+}
+
+/// 子プロセスの管理だけを、ふつうのコマンドで確かめる。製品の名前・引数・設定は通さない。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alive(group: u32) -> bool {
+        // SAFETY: シグナル 0 は、何も送らずに有無だけを確かめる
+        unsafe { libc::kill(-(group as i32), 0) == 0 }
+    }
+
+    #[test]
+    fn child_is_watched_to_its_end_or_stopped_with_its_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let mark = temp.path().join("child");
+        let mut child = spawn(&mut Command::new("false"), &mark).unwrap();
+        let (status, stopped) = watch(&mut child, || false);
+        assert_eq!((status.unwrap().code(), stopped, spawned(&mark)), (Some(1), false, Seen::Gone));
+
+        // 孫も同じまとまりで止まる
+        let mut child = spawn(Command::new("sh").args(["-c", "sleep 60 & wait"]), &mark).unwrap();
+        let mut ticks = 0;
+        let (status, stopped) = watch(&mut child, || {
+            ticks += 1;
+            assert_eq!(spawned(&mark), Seen::Alive);
+            ticks == 2
+        });
+        assert!(stopped && !status.unwrap().success());
+        let until = Instant::now() + Duration::from_secs(5);
+        while alive(child.id()) {
+            assert!(Instant::now() < until, "the group is still there");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(spawn(&mut Command::new("/none/program"), &mark).is_err() && !mark.exists());
+    }
+
+    #[test]
+    fn same_number_is_not_the_same_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let mark = temp.path().join("child");
+        let mut child = spawn(Command::new("sleep").arg("60"), &mark).unwrap();
+        // SAFETY: 読むだけ
+        assert_eq!(unsafe { libc::getsid(child.id() as i32) }, child.id() as i32); // 起動した側から切り離されている
+        assert_eq!(spawned(&mark), Seen::Alive);
+        // 前に書いた印なら、番号が同じでも別のプロセス
+        File::options().write(true).open(&mark).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let seen = spawned(&mark);
+        terminate(&mut child);
+        assert_eq!(seen, if cfg!(target_os = "macos") { Seen::Gone } else { Seen::Unclear });
+    }
+
+    #[test]
+    fn lock_shows_whether_its_holder_is_there() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lock");
+        assert_eq!(holder(&path), Seen::Unclear);
+        let lock = hold(&path, Duration::ZERO).unwrap().unwrap();
+        assert!(holder(&path) == Seen::Alive && hold(&path, Duration::ZERO).unwrap().is_none());
+        drop(lock);
+        assert!(holder(&path) == Seen::Gone && hold(&path, Duration::ZERO).unwrap().is_some());
+    }
+
+    #[test]
+    fn short_command_is_read_or_stopped_in_time() {
+        let out = finish(Command::new("echo").arg("x"), Duration::from_secs(5)).unwrap();
+        assert_eq!(out.stdout, b"x\n");
+        let late = finish(Command::new("sleep").arg("60"), Duration::from_millis(50));
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

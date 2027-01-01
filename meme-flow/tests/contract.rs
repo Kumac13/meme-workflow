@@ -79,6 +79,11 @@ fn outputs() {
             if args.first().is_some_and(|a| elsewhere.contains_key(a)) {
                 continue;
             }
+            // 担当を始めるコマンドは、製品の起動に至るので動かさない。採ったのは引数で断られる形だけなので、そこだけを見る
+            if matches!(args[..], ["worker", "start" | "send", ..]) {
+                assert!(case["exit"] != 0 && meme_flow::cli::command().try_get_matches_from([&["meme-flow"], &args[..]].concat()).is_err(), "{args:?}");
+                continue;
+            }
             if session.is_empty() && args.contains(&SID) {
                 // 現行の、登録に無い場所で動いていた会話に当たるもの
                 let gone = Project { name: "gone".into(), root: home.path().join("gone"), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };

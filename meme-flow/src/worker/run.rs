@@ -19,8 +19,6 @@ use crate::store::Store;
 use crate::store::worker::{Dispatch, DispatchState};
 use crate::types::*;
 
-/// 終わりと停止の要求を見に行く間隔。
-const TICK: Duration = Duration::from_millis(150);
 /// 終わった後に消すファイル。依頼、製品の出力、接続の設定には、秘密が混ざりうる。
 const WORKING: [&str; 4] = ["prompt.txt", "output.jsonl", "errors.log", "mcp.json"];
 
@@ -53,22 +51,33 @@ pub fn supervise(paths: &Paths, dispatch: &str, quit: &AtomicBool) -> Result<()>
     let mut store = Store::open(paths)?;
     // 資格は、この試行の担当だけに渡す。記録には、確かめるための値だけを残す
     let token = new_id() + &new_id();
-    let Some(d) = store.claim_dispatch(dispatch, std::process::id(), &digest(token.as_bytes()))? else {
-        let d = store.dispatch(dispatch)?;
-        if d.state == DispatchState::Stopping && d.pid.is_none() {
-            store.end_dispatch(dispatch, None, &ending(&d, &Response::default(), None))?;
-        }
-        return Ok(());
-    };
+    let Some(d) = take(&mut store, dispatch, &token)? else { return Ok(()) };
     let (response, code) = match providers::find(&d.worker.provider) {
         Some(provider) => work(paths, &mut store, &d, provider, &folder, &token, quit),
         None => (Response { error: Some("launch_failed".into()), ..Response::default() }, None),
     };
-    if let Err(e) = save(&folder, &response, code) {
-        eprintln!("meme-flow: could not write the result of {dispatch}: {e}");
+    conclude(&mut store, &d, &folder, &response, code)
+}
+
+/// 試行を引き受ける。None なら、起動してはいけない。始まる前に止められていれば、終わりを記録する。
+pub(super) fn take(store: &mut Store, dispatch: &str, token: &str) -> Result<Option<Dispatch>> {
+    let taken = store.claim_dispatch(dispatch, std::process::id(), &digest(token.as_bytes()))?;
+    if taken.is_none() {
+        let d = store.dispatch(dispatch)?;
+        if d.state == DispatchState::Stopping && d.pid.is_none() {
+            store.end_dispatch(dispatch, None, &ending(&d, &Response::default(), None))?;
+        }
     }
-    record(&mut store, &d, &response, code)?;
-    clean(&folder);
+    Ok(taken)
+}
+
+/// 終わりを、ファイル、記録の順に残して、途中のファイルを消す。
+pub(super) fn conclude(store: &mut Store, d: &Dispatch, folder: &Path, response: &Response, code: Option<i64>) -> Result<()> {
+    if let Err(e) = save(folder, response, code) {
+        eprintln!("meme-flow: could not write the result of {}: {e}", d.id);
+    }
+    record(store, d, response, code)?;
+    clean(folder);
     Ok(())
 }
 
@@ -126,28 +135,18 @@ fn work(paths: &Paths, store: &mut Store, d: &Dispatch, provider: &Provider, fol
     }
     let mut response = Response::default();
     let mut saved = d.worker.provider_id.is_some(); // 続きの依頼では、もう入っている
-    let mut stopped = false;
-    let mut status = None;
-    while status.is_none() && !stopped {
-        thread::sleep(TICK);
+    let mut quitting = false;
+    let (status, stopped) = process::watch(&mut child, || {
         tail.read(provider, &mut response, false);
         if let Some(conversation) = response.conversation.as_deref().filter(|_| !saved) {
             saved = store.save_conversation(d, conversation).is_ok(); // 混んでいれば、次の回か終わりに残す
         }
-        match child.try_wait() {
-            Ok(found) => status = found,
-            Err(e) => eprintln!("meme-flow: {e}"),
-        }
-        if status.is_none() && quit.load(Ordering::Relaxed) {
-            response.error = Some("interrupted".into());
-            stopped = true;
-        }
+        quitting = quit.load(Ordering::Relaxed);
         // 記録を読めないときは、次の回に確かめる
-        stopped |= store.dispatch(&d.id).is_ok_and(|now| now.state == DispatchState::Stopping);
-    }
-    if status.is_none() {
-        process::terminate(&mut child);
-        status = child.wait().ok();
+        quitting || store.dispatch(&d.id).is_ok_and(|now| now.state == DispatchState::Stopping)
+    });
+    if stopped && quitting {
+        response.error = Some("interrupted".into());
     }
     tail.read(provider, &mut response, true);
     let code = status.map(exit_code);
@@ -155,8 +154,8 @@ fn work(paths: &Paths, store: &mut Store, d: &Dispatch, provider: &Provider, fol
     (response, code)
 }
 
-/// 起動するコマンドと、依頼と一緒に渡す届いていたものの ID。作業フォルダが頼まれたときと違えば None。
-fn prepare(paths: &Paths, store: &Store, d: &Dispatch, provider: &Provider, folder: &Path, token: &str) -> Result<Option<(Command, Vec<String>)>> {
+/// 起動するコマンドと、依頼と一緒に渡す届いていたものの ID。作業フォルダが頼まれたときと違えば None。起動はしない。
+pub(super) fn prepare(paths: &Paths, store: &Store, d: &Dispatch, provider: &Provider, folder: &Path, token: &str) -> Result<Option<(Command, Vec<String>)>> {
     let (project, settings) = project(paths, &store.project_root(&d.worker.project_id)?)?;
     let same = |(cwd, checkout): (std::path::PathBuf, std::path::PathBuf)| cwd == Path::new(&d.worker.cwd) && checkout == Path::new(&d.checkout);
     if !check_directory(&project, &d.worker.cwd).is_ok_and(same) {

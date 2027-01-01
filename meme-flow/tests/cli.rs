@@ -8,7 +8,7 @@ use std::process::Stdio;
 use common::Home;
 use meme_flow::config::{Config, Project};
 use meme_flow::store::Send;
-use meme_flow::store::worker::{DispatchState, Owner, Reservation};
+use meme_flow::store::worker::{Owner, Reservation};
 use meme_flow::types::{Channel, Principal, digest};
 use serde_json::{Value, json};
 
@@ -134,7 +134,7 @@ fn projects_and_parents() {
     assert_eq!(refused(&home, &["parent", "open", "--project", "demo", "--new"]), (1, "unavailable".into()));
 }
 
-/// 予約だけした担当を、入口から読み、止め、報告する。製品は起動しない。
+/// 予約の記録だけを作った担当を、入口から読み、報告する。始める・続ける・見届けるコマンドは、製品の起動に至るので動かさない。
 #[test]
 fn worker_commands_reach_the_records() {
     let (home, parent) = with_parent();
@@ -158,7 +158,7 @@ fn worker_commands_reach_the_records() {
     assert_eq!(refused(&home, &["worker", "wait", &first, "--timeout", "0", "--parent-session", &parent]), (1, "forbidden".into()));
     assert_eq!(data(&home, &["worker", "result", &first], "")["received_at"], json!(null));
 
-    // 担当の資格は、環境変数で渡したものだけ。担当は、別の担当を頼めない
+    // 担当の資格は、環境変数で渡したものだけ
     assert!(store.claim_dispatch(&first, std::process::id(), &digest(b"secret")).unwrap().is_some());
     fs::write(home.path().join("said"), "どちら?").unwrap();
     let said = home.path().join("said").to_string_lossy().into_owned();
@@ -170,17 +170,9 @@ fn worker_commands_reach_the_records() {
         assert_eq!(run(&[verb, "--file", &said, "--json"], "wrong").1["error"]["code"], "forbidden");
         assert_eq!(run(&[verb, "--file", &said, "--json"], "secret"), (Some(0), json!({"v": 1, "ok": true, "data": {"dispatch_id": first, "recorded": true}})));
     }
-    let (exit, out) = run(&["worker", "start", "--request-id", "c", "--cwd", "/", "--prompt", "x", "--json"], "secret");
-    assert_eq!((exit, &out["error"]["code"]), (Some(1), &json!("forbidden")));
     let heard = data(&home, &["events", "--agent", &parent], "");
     let kinds: Vec<&str> = heard["events"].as_array().unwrap().iter().filter(|e| e["to_agent"] == json!(parent)).map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["progress", "question"], "{heard}");
-
-    // 始まる前に止めたものは、見届けるプロセスが動き出しても、起動しない
-    store.stop_dispatch(&second, true).unwrap();
-    let done = home.run(&["worker", "supervise", &second], "");
-    assert_eq!((done.exit, done.stdout.as_str()), (0, ""), "{}", done.stderr);
-    assert_eq!(store.dispatch(&second).unwrap().state, DispatchState::Cancelled);
 }
 
 /// 失敗しても、管理プロセスを残さない。

@@ -148,10 +148,7 @@ struct Job {
 
 /// 管理プロセスの本体。止めるよう頼まれるか、quit が立つまで動く。
 pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()> {
-    run_with(paths, connect, Arc::new(Workers::new(paths)?), quit)
-}
-
-pub(crate) fn run_with(paths: &Paths, connect: Arc<Connect>, workers: Arc<Workers>, quit: &AtomicBool) -> Result<()> {
+    let workers = Arc::new(Workers::new(paths)?);
     let Some(_lock) = acquire(paths)? else {
         return Err(Error::conflict("Another manager is running for this state directory"));
     };

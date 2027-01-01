@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::config::{Paths, Project};
 use crate::types::*;
 
+pub mod external;
 mod flow;
 mod oversight;
 mod query;
@@ -376,11 +377,11 @@ impl Store {
         self.agent(&id)
     }
 
-    /// Project で最後に選んだ親。止めたものは含めない。
+    /// Project で最後に選んだ、管理プロセスが動かす親。止めたものは含めない。
     pub fn last_parent(&mut self, project: &Project) -> Result<Option<Agent>> {
         let id = self.project_id(project)?;
-        let sql = format!("{AGENT} WHERE a.project_id=? AND a.role='parent' AND a.state<>'stopped' ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1");
-        Ok(self.db.query_row(&sql, [id], agent_row).optional()?)
+        let sql = format!("{AGENT} WHERE a.project_id=? AND a.role='parent' AND a.runner=? AND a.transferred_to IS NULL AND a.state<>'stopped' ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1");
+        Ok(self.db.query_row(&sql, [id.as_str(), NATIVE], agent_row).optional()?)
     }
 
     pub fn select(&mut self, agent: &str) -> Result<()> {
@@ -526,9 +527,9 @@ impl Store {
         let tx = self.tx()?;
         let mut busy: HashMap<String, usize> = HashMap::new();
         // 止めた親の操作も、終わるまでは動いている
-        let active = "SELECT p.name FROM agents a JOIN projects p ON a.project_id=p.id WHERE a.role<>'sub'
+        let active = "SELECT p.name FROM agents a JOIN projects p ON a.project_id=p.id WHERE a.role<>'sub' AND a.runner=?
              AND (a.state='running' OR EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=a.id AND state='started'))";
-        for project in strings(&tx, active, params![])? {
+        for project in strings(&tx, active, [NATIVE])? {
             *busy.entry(project).or_default() += 1;
         }
         if busy.values().sum::<usize>() >= limits.running {

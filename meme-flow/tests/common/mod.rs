@@ -43,6 +43,8 @@ impl Home {
         Paths { state: self.path.join("config/state"), config: self.path.join("config") }
     }
 
+    /// 使わない試験もある
+    #[allow(dead_code)]
     pub fn store(&self) -> Store {
         Store::open(&self.paths()).unwrap()
     }

@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod external;
 pub mod manager;
 pub mod model;
 pub mod runtime;

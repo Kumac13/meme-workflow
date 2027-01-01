@@ -158,6 +158,37 @@ fn arguments() {
     assert!(unlisted.is_empty() && stale.is_empty(), "not in differences.json: {unlisted:#?}\nno longer differs: {stale:#?}");
 }
 
+/// 比較の表に、現行のコマンドが全部あり、対応の書き方が引数の定義と合う。作っている途中のものは、入ると起動に進みうるので、動かさない。
+#[test]
+fn coverage_lists_every_command() {
+    let text = include_str!("../contract/coverage.md");
+    let rows: BTreeMap<&str, &str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `")?.split_once("` | "))
+        .map(|(name, rest)| (name, rest.split(" |").next().unwrap()))
+        .collect();
+    let arguments = load("cli-args.json");
+    // argparse を通さずに読む入口と、引数で動きが変わるものは、採った引数の表に無い
+    let apart = [
+        "(引数なし)", "-h", "ui", "placeholder", "list", "adopt", "adopt --dry", "path", "project add", "project assign", "project clear",
+        "events ack", "server start --all", "server autostart install", "server autostart remove",
+    ];
+    let expected: BTreeSet<&str> = arguments["data"].as_object().unwrap().keys().map(String::as_str).chain(apart).collect();
+    assert_eq!(rows.keys().copied().collect::<BTreeSet<_>>(), expected);
+    for (name, status) in rows.into_iter().filter(|(name, _)| !["(引数なし)", "-h"].contains(name)) {
+        let mut at = Some(meme_flow::cli::command());
+        for word in name.split(' ') {
+            // worker は、残りの引数をそのまま受け取る
+            at = at.and_then(|c| if c.has_subcommands() { c.find_subcommand(word).cloned() } else { Some(c) });
+        }
+        match status {
+            "同じ" | "違う" | "未対応" => assert!(at.is_some(), "{name}"),
+            "要判断" => assert!(at.is_none(), "{name}"),
+            other => panic!("{name}: {other}"),
+        }
+    }
+}
+
 /// 持たせるかが決まっていないコマンドは、引数の誤りとして断る。できたようには見せない。
 #[test]
 fn undecided_commands_are_refused() {

@@ -43,6 +43,8 @@
   "agent send": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent reply": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent cancel": "meme-flow で増えたコマンド。依頼の取消",
+  "agent withdraw": "meme-flow で増えたコマンド。製品の中の親が、自分の質問を取り下げる",
+  "session handoff --provider": "後継を製品の CLI で開く指定。現行は、呼んだ会話と同じ製品(端末からは Claude Code)に決まる。meme-flow には管理プロセスが動かす親もあるので、選べるようにした",
   "agent approve": "meme-flow で増えたコマンド。本人だけができる、操作1つの承認",
   "manager start": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager status": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
@@ -54,11 +56,6 @@
   "events --timeout": "events wait の待つ秒数",
   "events action": "wait を足した。見るだけで、配送の条件ではない",
   "parent open --context": "話題(context)を持たせるかを、本人がまだ決めていない",
-  "parent open --provider": "製品の CLI ではなく、config.json の models から --model で選ぶ",
-  "skills get --current-project": "委任の手順(orchestration)がまだ無いので、それだけに使う指定も無い",
-  "skills get --full": "references がまだ無い",
-  "skills get --reference": "references がまだ無い",
-  "skills get name": "操作の手順(operations)だけがある。委任の手順(orchestration)は無い",
   "skills install": "meme-flow に持たせるかを、本人がまだ決めていない",
   "list": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
   "ui": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
@@ -117,7 +114,7 @@
    }
   },
   "cli-project 30: parent open --project demo --json": {
-   "reason": "製品の CLI を起動しないので、要るのは config.json のモデルの設定になる",
+   "reason": "--provider を省くと、製品の CLI ではなく管理プロセスが動かす親になり、config.json のモデルの設定が要る。--provider を付ければ現行と同じく製品を探す",
    "now": {
     "exit": 1,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
@@ -164,22 +161,6 @@
     "stderr": ""
    }
   },
-  "cli-other 17: skills list --json": {
-   "reason": "meme-flow の操作の手順だけがある。現行の委任の手順は meme-workflow のコマンドを使うので、そのまま載せない",
-   "now": {
-    "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"skills\": {\"operations\": \"meme-flow\"}, \"references\": []}}\n",
-    "stderr": ""
-   }
-  },
-  "cli-other 18: skills get missing --json": {
-   "reason": "meme-flow の操作の手順だけがある。現行の委任の手順は meme-workflow のコマンドを使うので、そのまま載せない",
-   "now": {
-    "exit": 2,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument name: invalid choice: 'missing' (choose from 'operations')\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
   "cli-other 19: skills install --agent both --dry-run --json": {
    "reason": "meme-flow に持たせるかを、本人がまだ決めていない",
    "now": {
@@ -204,8 +185,13 @@
   "照会は記録を書き換えず、置き場も作らない。現行の project list は、Project の ID をその場で登録する。そのため、config.json に手で書いて一度も使っていない Project の id は null になる",
   "project assign は、無い ID を not_found で断る。現行は、無いセッションにも Note を作る。変わるのは一覧での表示だけで、作業場所と権限は変わらない(現行と同じ)",
   "引数の値の誤りと、待つ秒数・本文の誤りの code は、どれも invalid_input。現行は invalid も使う。終了値は同じ 2",
-  "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。pane、pid、provider_id は無い",
-  "session handoff は、窓を開かずに記録の上で親を作る。そのため、起動を待たず、返る state はエージェントの状態(管理プロセスが止まっていれば runnable)で、pane と prompt_file は無い。指示は依頼のイベント(event_id)に残る。model は、省いても選ばれたモデルの名前になる。--cwd は Project のフォルダの中だけを受け付ける",
-  "parent open は、止めてある(stopped)親を開き直さず、新しい親を作る。続けるときは agent resume を使う"
+  "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。製品で動く親のペインと会話の ID は、session の place と conversation_id に出す。meme-flow が開いていない製品の会話は出ない",
+  "管理プロセスが動かす親は、止めてある(stopped)ものを parent open で開き直さず、新しい親を作る。続けるときは agent resume を使う。製品で動く親は、現行と同じく、終わっていても同じ会話を続ける",
+  "parent open --provider は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
+  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。導入の仕方を、本人がまだ決めていない",
+  "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く。担当の操作は、使えるようになるまで「まだ使えない」と書く",
+  "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
+  "session handoff は、製品の中の親から呼べば同じ製品で、端末からは管理プロセスが動かす親で始める。現行は、端末からは Claude Code で始める。製品を省いたときにどれで始めるかは、parent open と同じく、本人に判断してもらう。管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",
+  "session handoff --provider は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"
  ]
 }

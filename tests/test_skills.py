@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from meme_workflow import cli
+from meme_workflow import cli, skills_cli
 from test_orchestration import run
 
 NODE = shutil.which("node")
@@ -108,21 +108,47 @@ class SkillsTests(unittest.TestCase):
         target.chmod(0o640)
         config = home / "config.toml"
         config.write_text('developer_instructions="personal"')
+        rules = home / "rules/meme-workflow.rules"
+        other = home / "rules/default.rules"
+        other.parent.mkdir()
+        other.write_text("personal")
         args = ("install", "--agent", "codex", "--json")
         env = dict(CODEX_HOME=str(home))
         self.cli(*args, **env)
         self.cli(*args, "--codex-parent", "--dry-run", **env)
         self.assertEqual(target.read_bytes(), b"personal\r\nno newline")
+        first = self.cli(*args, "--codex-parent", **env)
+        self.assertIn("after-hook", first)
+        self.assertFalse(rules.exists())            # hook が働く前に入れると、確認が抜ける
+        self.assertTrue((home / "hooks/meme-workflow-guard.py").exists())       # 登録より先に置く
+        hook = dict(type="command", command="python3 -I ~/.codex/hooks/meme-workflow-guard.py --codex")
+        (home / "hooks.json").write_text(json.dumps(dict(hooks=dict(PreToolUse=[dict(matcher="Bash", hooks=[hook])]))))
         self.cli(*args, "--codex-parent", **env)
+        self.assertFalse(rules.exists())            # 登録しただけで、信頼していない
+        config.write_text('developer_instructions="personal"\n[hooks.state."%s/hooks.json:pre_tool_use:0:0"]\ntrusted_hash = "x"\n' % home)
+        trusted = config.read_text()
         self.assertTrue(target.read_bytes().startswith(b"personal\r\nno newline\n"))
         self.assertEqual(target.stat().st_mode & 0o777, 0o640)
-        self.assertEqual(config.read_text(), 'developer_instructions="personal"')
         self.assertFalse((self.home / ".codex").exists())
         original = target.read_bytes() + b"\nafter"
         target.write_bytes(original)
         ino = target.stat().st_ino
         self.cli(*args, "--codex-parent", **env)
         self.assertEqual(target.stat().st_ino, ino)
+        self.assertEqual(sorted(p.name for p in rules.parent.iterdir()), ["default.rules", "meme-workflow.rules"])
+        self.assertEqual([p.name for p in (home / "hooks").iterdir()], ["meme-workflow-guard.py"])      # 規則の抜けを塞ぐ
+        self.assertEqual(other.read_text(), "personal")         # ほかの rules には触れない
+        self.assertEqual(config.read_text(), trusted)
+        with patch.dict(os.environ, env):
+            self.assertEqual(skills_cli.status()[-1]["action"], "installed")
+            config.write_text(trusted + "enabled = false\n")
+            self.assertEqual(skills_cli.status()[-1]["action"], "unguarded")     # 規則だけが残ったことを doctor が知らせる
+            config.write_text(trusted)
+        written = rules.read_bytes()
+        rules.write_bytes(written + b"edited")
+        self.assertEqual(json.loads(self.cli(*args, "--codex-parent", code=1, **env))["error"]["code"], "conflict")
+        self.assertEqual(rules.read_bytes(), written + b"edited")
+        rules.write_bytes(written)
         marker = b"<!-- meme-workflow:codex-parent"
         previous = marker + b" sha256=" + hashlib.sha256(b"old\n").hexdigest().encode()
         target.write_bytes(original.split(marker)[0] + previous + b" -->\nold\n" + marker + b":end -->\n\nafter")
@@ -171,7 +197,7 @@ class SkillsTests(unittest.TestCase):
             self.assertLess(guide.index("update_task"), guide.index("## 担当に渡す"))
             self.assertIn("--reference task", guide)
             self.assertIn("--task-next N", guide)
-            self.assertIn("--mode task", guide)
+            self.assertIn("--speaker parent", guide)
         self.assertEqual(self.cli(*args, MEME_WORKFLOW_DISPATCH="worker"), "")
         self.assertEqual(self.cli(*args, CODEX_SESSION_ID="root", CODEX_THREAD_ID="child"), "")
         self.assertFalse((self.home / ".local/state").exists())

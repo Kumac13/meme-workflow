@@ -159,7 +159,7 @@ def open_parent(db, name, context_id=None, new=False, provider=None, model=None,
                 product = ["Codex"]
                 if row["provider_id"] and not codex_threads.exists(row["provider_id"]):
                     row["provider_id"] = None       # 一度も発言していない会話は再開できない。新しく始める
-                argv = providers.codex.parent_argv(row["provider_id"], row["model"], data.outer_dirs(cfg))
+                argv = providers.codex.parent_argv(row["provider_id"], row["model"])
             else:
                 argv = providers.claude.parent_argv(row["provider_id"], row["model"], bool(old), data.outer_dirs(cfg))
             # n と同じく利用者のシェルに打ち込む。シェルの claude 関数(認証や利用者の指示を足すもの)を通すため

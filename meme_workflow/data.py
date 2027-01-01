@@ -206,6 +206,16 @@ def load_live_sessions() -> dict:
     return live
 
 
+def source_version() -> str:
+    """パッケージの *.py の内容から決まる値。動いている一覧と裏の処理のコードと、いまのソースを比べるのに使う。"""
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        body = path.read_bytes()
+        digest.update(("%s %d\n" % (path.relative_to(root), len(body))).encode() + body)
+    return digest.hexdigest()
+
+
 def known_closed(session_id: str) -> bool:
     """稼働中の一覧に無い Claude Code のセッションが、閉じているか。一覧を読めないか、セッションの記録が無ければ、分からないので偽。"""
     return os.access(claude_home() / "sessions", os.R_OK | os.X_OK) and bool(
@@ -971,11 +981,46 @@ PARENT_GUIDE = Path(__file__).resolve().parent / "parent_guide.md"
 
 
 def guide_args() -> list:
-    """対話セッションに、親として動く指示を起動時に渡す引数。
+    """対話セッションに、親として動く指示と、親の権限(parent_guard.py)を起動時に渡す引数。
 
     --append-system-prompt は利用者のシェルの claude 関数が使っていることがあり、重ねると片方が消える。-file 版は両方届く。
+    --settings は再開では引き継がれないので、開くたびに渡す。
     """
-    return ["--append-system-prompt-file", str(PARENT_GUIDE)] if PARENT_GUIDE.is_file() else []
+    return ["--append-system-prompt-file", str(PARENT_GUIDE), "--settings", str(parent_settings())] if PARENT_GUIDE.is_file() else []
+
+
+def parent_settings() -> Path:
+    """親にだけ渡す設定のファイル。起動の行が長くなると打ち込む途中で切れるので、行には入れない。
+
+    名前に中身のハッシュを入れる。別の版の meme-workflow が、開いている親の設定を書き換えないようにするため。
+    hook も、その時点の写しを置いて指す。checkout の中のファイルを指すと、それが無いブランチに切り替えたときに、
+    開いている親の操作がすべて止まる。
+    """
+    from . import parent_guard
+    return keep_settings("parent", parent_guard.settings)
+
+
+def worker_settings() -> Path:
+    """Claude の担当に渡す設定のファイル。"""
+    from . import parent_guard
+    return keep_settings("worker", parent_guard.worker_settings)
+
+
+def keep_settings(role, settings) -> Path:
+    """hook の写しを置き、settings(写しのパス) を書いたファイルを返す。"""
+    from . import parent_guard, store
+
+    def keep(name, content):
+        path = store.state_dir() / (name % hashlib.sha256(content).hexdigest()[:12])
+        if not path.is_file() or path.read_bytes() != content:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            draft = path.with_name("%s.%d" % (path.name, os.getpid()))
+            draft.write_bytes(content)
+            os.replace(draft, path)
+        return path
+
+    guard = keep("parent-guard-%s.py", Path(parent_guard.__file__).read_bytes())
+    return keep(role + "-settings-%s.json", json.dumps(settings(guard), ensure_ascii=False, indent=1).encode("utf-8"))
 
 
 def guide_env() -> dict:
@@ -1480,7 +1525,7 @@ def add_project(path: str, name: str = "", config=None, subdirs=None, default_mo
 @dataclass
 class Row:
     session_id: str
-    state: str            # busy / idle / ended
+    state: str            # busy / idle / ended。開いたばかりの Claude Code の親は starting(sessions.dashboard が入れる)
     task: str = ""
     status: str = ""
     purpose: str = ""
@@ -1578,13 +1623,16 @@ def build_rows(ended_subagents: bool = False) -> list:
 
 
 def row_order(row):
-    """返事待ち(idle が長い順)→ 作業中 → 終了(新しい順)"""
-    return ({"idle": 0, "busy": 1, "ended": 2}[row.state],
+    """返事待ち(idle が長い順)→ 作業中と起動中 → 終了(新しい順)"""
+    return ({"idle": 0, "busy": 1, "starting": 1, "ended": 2}[row.state],
             -row.since_ms if row.state == "ended" else row.since_ms, row.session_id)
 
 
 def add_codex(rows: list, found: list, is_codex) -> list:
-    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。is_codex は、ID が Codex の会話のものか。"""
+    """rows に Codex の会話の行 found を差し込む。元の行どうしの並びは変えない。is_codex は、ID が Codex の会話のものか。
+
+    起動中の親だけは、Note だけの行として並べた後に state が変わっている(sessions.dashboard)ので、差し込み直す。
+    """
     # Codex の会話の Note は、終了した Claude Code のセッションとして rows に入っている。Note から読んだものを会話の行に移す
     notes = {r.session_id: r for r in rows if r.state == "ended" and is_codex(r.session_id)}
     for row in found:
@@ -1595,7 +1643,9 @@ def add_codex(rows: list, found: list, is_codex) -> list:
             row.worktree = note.worktree or row.worktree     # Note に書かれていれば、会話記録より優先する
             if row.state == "ended":
                 row.since_ms = note.since_ms
-    return list(heapq.merge([r for r in rows if r.session_id not in notes], sorted(found, key=row_order), key=row_order))
+    rows = [r for r in rows if r.session_id not in notes]
+    starting = [r for r in rows if r.state == "starting"]
+    return list(heapq.merge([r for r in rows if r.state != "starting"], sorted(found + starting, key=row_order), key=row_order))
 
 
 # ---------- 表示用 ----------

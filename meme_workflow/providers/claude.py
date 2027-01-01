@@ -11,8 +11,8 @@ _COMMON = ["--print", "--output-format", "stream-json", "--verbose", "--permissi
            "--model", "--tools", "--strict-mcp-config", "--disallowedTools"]
 REQUIRED = {
     "read-only": _COMMON + ["--restricted", "dontAsk"],
-    "inspect": _COMMON + ['"auto"', "--allowedTools"],
-    "edit": _COMMON + ['"auto"', "--allowedTools"],
+    "inspect": _COMMON + ['"auto"', "--allowedTools", "--settings"],
+    "edit": _COMMON + ['"auto"', "--allowedTools", "--settings"],
     "task": _COMMON + ["--restricted", "dontAsk", "--allowedTools", "--mcp-config"],
 }
 # meme-workflow report / ask を実行できる mode。ほかは最終応答で返す
@@ -28,6 +28,7 @@ TOOL_HINTS = {
     "task": "Bash で動かせるのは `meme-workflow skills get`、`meme-workflow report`、`meme-workflow ask`、`gh pr view` だけ。",
 }
 _REPORTING = ["Bash(meme-workflow report *)", "Bash(meme-workflow ask *)"]
+_NO_MERGE = "Bash(gh pr merge *)"       # merge は、ユーザの許可を得た親だけが行う
 
 
 def parent_argv(session_id, model, resume, extra_dirs):
@@ -67,6 +68,7 @@ def connect(mode, cwd, folder):
 
 
 def command(mode, model, resume, connection=()):
+    from .. import data
     args = ["claude", "--print", "--verbose", "--output-format", "stream-json", "--strict-mcp-config", *connection]
     if mode == "task":
         # dontAsk は、--allowedTools に無いものをすべて拒否する
@@ -75,12 +77,13 @@ def command(mode, model, resume, connection=()):
                      "--allowedTools", *("mcp__%s__%s" % (gtd.SERVER, tool) for tool in gtd.TOOLS),
                      "Bash(meme-workflow skills get *)", "Bash(gh pr view *)", *_REPORTING])
     else:
-        args.extend(["--disallowedTools", "mcp__*"])
+        args.extend(["--disallowedTools", "mcp__*", _NO_MERGE])
     if mode == "read-only":
         args.extend(["--restricted", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"])
     elif mode != "task":
         # acceptEdits は --print ではテストの実行も report も拒否する。auto は1つずつ判定して通す
-        args.extend(["--tools", _TOOLS[mode], "--permission-mode", "auto", "--allowedTools", *_REPORTING])
+        args.extend(["--tools", _TOOLS[mode], "--permission-mode", "auto", "--allowedTools", *_REPORTING,
+                     "--settings", str(data.worker_settings())])         # シミュレータの直接の作成を断る hook
     if model:
         args.extend(["--model", model])
     if resume:

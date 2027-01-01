@@ -1,6 +1,8 @@
 """Codex exec. Parent exec options (notably --sandbox) precede resume."""
 import json
+import re
 
+from .. import codex_threads
 from . import gtd
 
 HELP = ["exec", "--help"]
@@ -20,13 +22,27 @@ TOOL_HINTS = {}
 TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
 
 
-def parent_argv(session_id, model, extra_dirs):
+def parent_access():
+    """親の権限。ファイルは書けず、サンドボックスの外で動かすものは人が承認する。
+
+    読むだけのサンドボックスはどのフォルダも読めるので、--add-dir は渡さない(併用すると Codex が起動しない)。
+    """
+    args = ["--sandbox", "read-only", "--ask-for-approval", "on-request", "-c", 'approvals_reviewer="user"']
+    try:
+        config = (codex_threads.home() / "config.toml").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        config = ""
+    # 登録の無いサーバーに設定だけを渡すと、Codex が起動しない
+    if re.search(r'^\s*\[mcp_servers\."?%s"?\]' % re.escape(gtd.SERVER), config, re.M):
+        args.extend(["-c", 'mcp_servers.%s.default_tools_approval_mode="approve"' % gtd.SERVER])
+    return args
+
+
+def parent_argv(session_id, model):
     """対話の Codex CLI。session_id があれば、その会話を再開する。"""
-    args = ["codex", *(["resume", session_id] if session_id else []), "-c", TITLE]
+    args = ["codex", *(["resume", session_id] if session_id else []), "-c", TITLE, *parent_access()]
     if model:
         args.extend(["--model", model])
-    for path in extra_dirs:
-        args.extend(["--add-dir", str(path)])
     return args
 
 

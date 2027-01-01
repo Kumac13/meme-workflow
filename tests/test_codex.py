@@ -2,24 +2,29 @@
 import argparse
 from contextlib import closing
 import curses
+import io
 import json
 import os
 import re
 import shlex
 import sqlite3
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import test_orchestration
 import test_original_tui
 import test_wake
-from meme_workflow import codex_threads, data, journal, notice, sessions, store, tui, wake
+from meme_workflow import codex_threads, data, journal, notice, providers, runner, sessions, store, tui, wake, workers
+from meme_workflow.providers import codex
 
 CLI, APP, CHILD, PAST = ("01a2b0b7-%s-72c3-9e4f-da849947025a" % n for n in ("224a", "224b", "224c", "224d"))
 CLAUDE = CLI[:14] + "4" + CLI[15:]      # Claude Code の ID は、UUID の版が 4
 DESKTOP = "/Applications/Some App.app/Contents/Resources/codex-cli/codex -c features.x=true app-server --analytics-default-enabled"
 TITLE = 'tui.terminal_title=["thread-id","run-state","activity"]'
+# 親は、ファイルを書けず、サンドボックスの外で動かすものを人が承認する
+ACCESS = "--sandbox read-only --ask-for-approval on-request -c 'approvals_reviewer=\"user\"'"
 
 
 class Case(unittest.TestCase):
@@ -183,8 +188,7 @@ class Codex(Case):
         with patch.object(wake, "ensure") as ensure:
             self.press("r")
             self.launch.assert_called_once_with("main", str(self.main / "src"),
-                                                "codex resume %s -c '%s' --add-dir '%s'" % (
-                                                    CLI, TITLE, self.home / "shared repo"), "Codex")
+                                                "codex resume %s -c '%s' %s" % (CLI, TITLE, ACCESS), "Codex")
             ensure.assert_not_called()                      # 起こさない。閉じている間に終わった分は、次の発言のときに hook が渡す
             self.pane(CLI + " | Ready")
             self.assertIn("Only ended sessions can be resumed", self.press("r"))
@@ -208,6 +212,30 @@ class Codex(Case):
                     wait.assert_called_once_with([12])
         self.tmux.assert_any_call("if-shell", "-F", "-t", "%5", "#{m:started*,#{@mw_pane}}", "set-option -p -t %5 @mw_pane 'closing'")
 
+    def test_running_worker_is_not_a_conversation(self):
+        """担当の会話の ID は動いている間に保存され、担当の行だけになる。"""
+        self.thread(CLI, name="[meme-workflow] あなたは", source="exec")
+        self.lock(CLI)
+        self.held = {"50": ("?? codex", [CLI])}
+        self.delegate(("%7", "running", None, "Work", False))
+        self.assertEqual(self.only().row.session_id, CLI)
+        shown = []
+
+        def poll():                     # 会話の行が消えるまで動き続け、消えなければ10回で終わる
+            shown.append(len(self.items()))
+            return None if shown[-1] and len(shown) < 10 else 0
+        process = Mock(pid=1, returncode=0, poll=poll, stdin=MagicMock(), stderr=io.BytesIO(), stdout=io.BytesIO(
+            json.dumps(dict(type="thread.started", thread_id=CLI)).encode()))
+        with closing(store.connect()) as db:
+            db.execute("UPDATE workers SET provider='codex'")
+            db.execute("UPDATE dispatches SET pid=?,checkout=?", (os.getpid(), str(self.main)))
+            with patch.object(providers, "probe", return_value=dict(modes=["edit"])), \
+                    patch.object(runner.subprocess, "Popen", return_value=process):
+                runner.execute(db, workers.attempt(db, "d7"), "topic", providers.Response(), "token", threading.Event(), Mock())
+            row = workers.attempt(db, "d7")
+        self.assertEqual((row["state"], row["provider_id"], shown[-1]), ("running", CLI, 0))
+        self.assertTrue(any("Work" in line for line in self.listed()))
+
     def test_new_asks_what_to_start(self):
         """設定が既定の Project で、Claude Code と Codex のどちらでも始められる。"""
         which = self.replace(tui.shutil, "which", return_value="/bin/codex")
@@ -220,20 +248,40 @@ class Codex(Case):
         self.assertIsNone(self.screen.starter)
         self.launch.assert_not_called()
         self.press("n", "2")
-        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s'" % TITLE, "Codex")
+        self.launch.assert_called_once_with("other", str(self.home / "other"), "codex -c '%s' %s" % (TITLE, ACCESS), "Codex")
         for key in ("1", "\n", "\r", curses.KEY_ENTER):
             with self.subTest(key):
                 self.press("n", key)
                 self.launch.assert_called_with("other", str(self.home / "other"), data.claude_command(None))
         self.assertIn("Dir:", self.press("g", "n", "2"))        # 場所の選び方は Claude Code と同じ
         self.press("2")
-        self.launch.assert_called_with("main", str(self.main / "src"), "codex -c '%s' --add-dir '%s'" % (
-            TITLE, self.home / "shared repo"), "Codex")         # default_model は Claude Code のものなので渡さない
+        self.launch.assert_called_with("main", str(self.main / "src"), "codex -c '%s' %s" % (
+            TITLE, ACCESS), "Codex")         # default_model は Claude Code のものなので渡さない
         self.launch.reset_mock()
         which.return_value = None
         self.assertIn("Codex CLI executable not found", self.press("n", "2"))
         self.assertEqual((self.screen.starter, self.screen.picker), (None, None))
         self.launch.assert_not_called()
+
+    def test_claude_parent_that_is_starting(self):
+        """p の直後は、Note だけの行の state が起動中に変わる。並べ替えで落ちず、作業中のものと並べる。"""
+        def note(sid, since):
+            return data.Row(sid, "ended", name=sid, cwd=str(self.main), since_ms=since)
+        self.thread(CLI, name="Fix")
+        self.delegate()
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO parents(id,project_id,provider_id,cwd,pane,selected,state) "
+                       "VALUES('p','p','opened',?,'%9',1,'starting')", (str(self.main),))
+        self.panes.append(data.TmuxPane("mw-main", 0, 0, "%9", "sh", str(self.main), False, 80, 24))
+        self.replace(sessions, "tmux", side_effect=lambda *a: "p|%d|1\n" % time.time() if "%9" in a else "")
+        for title, first in (("Ready", [(CLI, "idle"), ("opened", "starting")]),
+                             ("Working", [("opened", "starting"), (CLI, "busy")])):
+            self.pane(CLI + " | " + title)
+            for since in (3, 2, 1):                             # ほかの Note の前、間、後ろ
+                with self.subTest(title=title, since=since):
+                    self.rows[:] = sorted([note("opened", since), note("a", 2), note("b", 1)], key=data.row_order)
+                    self.screen.reload()
+                    self.assertEqual([(r.session_id, r.state) for r in self.screen.rows], first + [("a", "ended"), ("b", "ended")])
 
     def test_desktop_conversation(self):
         """開いている間は、アプリがほかの会話と一緒に持っているので閉じられない。閉じた後は、Claude Code と同じく r で再開できる。"""
@@ -604,9 +652,12 @@ class Parent(test_wake.Case):
         self.db.execute("INSERT INTO contexts(id,project_id,title) VALUES('c',?,'話題')", (store.project(self.db, "demo")["id"],))
         parent = sessions.open_parent(self.db, "demo", "c", provider="codex", model="gpt")
         self.assertEqual(self.opened, [("demo", str(self.root), "MEME_WORKFLOW_PARENT_ID=%s MEME_WORKFLOW_CLAUDE_HOME=%s "
-                                        "codex -c '%s' --model gpt --add-dir '/x y'" % (parent["id"], self.home, TITLE), "Codex")])
+                                        "codex -c '%s' %s --model gpt" % (parent["id"], self.home, TITLE, ACCESS), "Codex")])
         self.assertEqual((parent["provider"], parent["provider_id"], parent["state"], parent["context_id"], parent["pane"]),
                          ("codex", None, "starting", "c", "%11"))
+        self.home.joinpath("codex").mkdir(exist_ok=True)
+        self.home.joinpath("codex/config.toml").write_text("[mcp_servers.meme-gtd]\ncommand='x'\n")       # 登録があるときだけ、確認なしで通す
+        self.assertIn('mcp_servers.meme-gtd.default_tools_approval_mode="approve"', codex.parent_argv(None, ""))
         self.assertEqual(self.state(), ("starting", None, "%11"))       # まだシェルが前にいる
         self.shown(CLI)
         self.assertEqual(self.state(), ("idle", CLI, "%11"))            # 最初の発言の前でも ID が分かる

@@ -150,6 +150,31 @@ class WorkerRules(unittest.TestCase):
                 self.assertEqual(result["artifacts"], [{"ref": "file", "version": "v1"}])
             self.assertEqual(follow["title"], "続きを 調べる")
 
+    def test_codex_names_its_model(self):
+        """指定が無い Codex の担当を、利用者の Codex の既定(astra)で動かさない。"""
+        def model(row):
+            argv = self.execute(row, b"")[0][0][0]
+            self.assertEqual(argv.count("--model"), 1, argv)
+            self.end(row)
+            return argv[argv.index("--model") + 1]
+        default = workers.DEFAULT_MODELS["codex"]
+        self.assertFalse([word for word in workers.PARENT_ONLY_MODELS if word in default])
+        row = self.start("default", provider="codex")
+        self.assertEqual((row["model"], model(row)), (default, default))
+        # モデルを決めずに始めた前の版の担当の続き。Project の設定があれば、そちらを使う
+        for key, own, expected in (("old", {}, default), ("old-set", dict(provider="codex", model="gpt-set"), "gpt-set")):
+            self.configure(own=own)
+            self.db.execute("UPDATE workers SET model=NULL WHERE id=?", (row["worker_id"],))
+            follow = self.send(row, key)
+            self.assertEqual(model(follow), expected)
+            self.assertEqual(self.send(row, key)["dispatch_id"], follow["dispatch_id"])     # 出し直しは同じ試行
+        own = self.start("own", provider="codex", model="gpt-own")
+        self.assertEqual(model(own), "gpt-own")
+        self.assertEqual(model(self.send(own, "own-next")), "gpt-own")      # 担当のモデルを保つ
+        self.configure(own=dict(provider="codex", model="gpt-6.3-astra"))
+        with self.refused("invalid", "astra"):
+            self.start("banned", provider="codex")
+
     def test_stopped_or_lost_runner(self):
         row = self.start("stopped")
         self.running(row)
@@ -279,6 +304,10 @@ class WorkerRules(unittest.TestCase):
             self.send(row, "more")
         waited = workers.handle(self.parser.parse_args(["worker", "wait", a, "--timeout", "0"]))
         self.assertTrue(waited["timed_out"])
+        other = self.start("other", cwd=self.root / "nested")["dispatch_id"]
+        self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (other,))
+        waited = workers.handle(self.parser.parse_args(["worker", "wait", a, other, "--timeout", "5"]))        # どれかが終わると返る
+        self.assertEqual((waited["dispatch_id"], waited["timed_out"], waited["waiting"]), (other, False, [a]))
         self.running(row)                       # この PID は、担当の runner ではない
         with self.refused("unknown"):
             workers.stop(self.db, a)

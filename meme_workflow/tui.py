@@ -12,7 +12,6 @@ from __future__ import annotations
 import atexit
 import curses
 import fcntl
-import hashlib
 import json
 import locale
 import os
@@ -178,16 +177,6 @@ def set_option(name: str, value: str) -> None:
     tmux("set-option", "-t", "=" + MANAGER + ":", name, value)
 
 
-def source_version() -> str:
-    """パッケージの *.py の内容から決まる値。動いている一覧のコードと、いまのソースを比べるのに使う。"""
-    root = Path(__file__).resolve().parent
-    digest = hashlib.sha256()
-    for path in sorted(root.rglob("*.py")):
-        body = path.read_bytes()
-        digest.update(("%s %d\n" % (path.relative_to(root), len(body))).encode() + body)
-    return digest.hexdigest()
-
-
 @contextmanager
 def manager_lock():
     """管理画面を作る・入れ替える処理を、同時に1つだけにする。"""
@@ -339,7 +328,7 @@ def replace_ui(ui: str) -> None:
         raise store.Error("conflict", "Could not find the list pane in the manager")
     if not own_command(details[4], "ui"):
         raise store.Error("conflict", "Refusing to replace an unrecognized pane")
-    source = source_version()      # 起動より先に求める。間にソースが変わったら、次の実行でもう一度入れ替わる
+    source = data.source_version()      # 起動より先に求める。間にソースが変わったら、次の実行でもう一度入れ替わる
     if not tmux_ok("set-option", "-p", "-t", ui, "remain-on-exit", "on"):     # 止めてもペインを残す
         raise store.Error("unavailable", "Could not reload the manager")
     if details[2] != "1":
@@ -367,7 +356,7 @@ def reload_manager():
 def ui_outdated(ui: str) -> bool:
     """一覧が落ちているか、いまのソースと違うコードで動いているか。記録の無い前の版は、違うものとして扱う。"""
     dead = tmux("display-message", "-p", "-t", ui, "#{pane_dead}").strip() == "1"
-    return dead or option("@mw_source") != source_version()
+    return dead or option("@mw_source") != data.source_version()
 
 
 def open_manager() -> bool:
@@ -409,7 +398,7 @@ def prepare_manager() -> bool:
             sys.stderr.write("meme-workflow: %s\n" % e)
             return False
     if not tmux_ok("has-session", "-t", "=" + MANAGER):
-        source = source_version()
+        source = data.source_version()
         ui = tmux("new-session", "-d", "-s", MANAGER, "-c", os.path.expanduser("~"),
                   "-P", "-F", "#{pane_id}", self_command("ui")).strip()
         if not ui:
@@ -810,7 +799,7 @@ def codex_command(project, cwd: str = "", thread_id: str = "", prompt: str = "",
     if thread_id and codex_threads.shared(thread_id):
         return shlex.join(["codex", "resume", thread_id])
     model = model or ("" if thread_id else codex_default(project))
-    name, *options = codex.parent_argv(thread_id, model, data.add_dirs(project, cwd))
+    name, *options = codex.parent_argv(thread_id, model)
     return shlex.join([name, *([prompt] if prompt else []), *options])
 
 

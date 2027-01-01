@@ -38,8 +38,8 @@ CREATE TABLE IF NOT EXISTS artifacts(
 ACTIVE = ("starting", "running", "stopping", "unknown")
 # 作業は fable や astra にさせない(親のためのモデル)。名前にこれを含むモデルの Worker は起動しない
 PARENT_ONLY_MODELS = ("fable", "astra")
-# モデルの指定が無いときに Worker に使うモデル。無い製品は、その CLI の既定のモデルで動く
-DEFAULT_MODELS = {"claude": "opus"}
+# モデルの指定が無いときに Worker に使うモデル。CLI の既定に任せると、fable や astra で動くことがある
+DEFAULT_MODELS = {"claude": "opus", "codex": "gpt-6.2-sol"}
 # 1つの親が同時に動かせる担当の数。projects.json の一番上の階層の worker.max_parallel で変えられる
 MAX_PARALLEL = 5
 # 失敗したときに、親が次に何をすればよいか
@@ -70,8 +70,8 @@ def register(subparsers):
         p.add_argument("--task-next", type=int, metavar="NUMBER",
                        help="Task number for a linked edit")
         p.add_argument("--task-report", metavar="ENTRY_ID",
-                       help="fresh task-worker verification entry for --task-next")
-        p.add_argument("--prompt-file", required=True)
+                       help="fresh verification entry of next for --task-next")
+        add_text(p, "--prompt-file", "--prompt", "instructions")
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
             p.add_argument("worker_id")
@@ -85,11 +85,21 @@ def register(subparsers):
         p.add_argument("--parent-session", help="session to tell about the result (default: the calling Claude Code or Codex session)")
     for action in ("stop", "wait", "result"):
         p = commands.add_parser(action)
-        p.add_argument("dispatch_id")
+        p.add_argument("dispatch_id", **(dict(nargs="+", help="with several IDs, returns when any of them ends") if action == "wait" else {}))
         if action == "wait":
             p.add_argument("--timeout", type=float, required=True)
         if action != "stop":
             p.add_argument("--parent-session")
+
+
+def add_text(parser, file_option, option, what):
+    """文を、ファイル(- は標準入力)か、引数そのもので受け取る。
+
+    Codex の rules は heredoc を含むコマンドに一致せず、毎回承認になる。引数で渡せば一致する。
+    """
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(file_option, help="%s; - reads standard input" % what)
+    group.add_argument(option, metavar="TEXT", help="%s, given directly" % what)
 
 
 def migrate(db):
@@ -224,12 +234,13 @@ def stop(db, dispatch):
         return public(attempt(db, dispatch))
 
 
-def read_body(path):
-    try:
-        raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
-        text = raw.decode("utf-8")
-    except (OSError, UnicodeError) as e:
-        raise Error("invalid", "Could not read UTF-8 input") from e
+def read_body(path, text=None):
+    if text is None:
+        try:
+            raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeError) as e:
+            raise Error("invalid", "Could not read UTF-8 input") from e
     if not text.strip():
         raise Error("invalid", "Empty input")
     return text
@@ -298,16 +309,8 @@ def delegated():
     return bool(os.getenv("MEME_WORKFLOW_DISPATCH") or (session and thread and session != thread))
 
 
-def check_task_report(db, context, task, entry_id):
-    """Check a recorded Task worker readback, not live MCP state. Called under the reservation lock."""
-    reports = db.execute("""SELECT e.*, EXISTS(SELECT 1 FROM entries correction
-                            WHERE correction.supersedes=e.id) AS corrected
-                            FROM entries e WHERE context_id=? AND speaker IN ('task-worker','task-child')
-                            ORDER BY seq DESC""", (context,))
-    latest = next(reports, None)
-    if not latest or latest["id"] != entry_id or latest["corrected"]:
-        raise Error("conflict", "Expected the latest task-worker report in this context")
-
+def check_task_report(db, context, task, entry_id, parent_session=None):
+    """Check a recorded Task readback by the parent or a Task worker, not live MCP state. Called under the reservation lock."""
     def read(row):
         try:
             value = json.loads(row["body"])
@@ -315,13 +318,24 @@ def check_task_report(db, context, task, entry_id):
             return {}
         return value if isinstance(value, dict) else {}
 
+    # 親の記録には、Task の再読のほかに動作確認の結果なども入る
+    reports = (row for row in db.execute("""SELECT e.*, EXISTS(SELECT 1 FROM entries correction
+                            WHERE correction.supersedes=e.id) AS corrected
+                            FROM entries e WHERE context_id=? AND speaker IN ('parent','task-worker','task-child')
+                            ORDER BY seq DESC""", (context,)) if row["speaker"] != "parent" or "phase" in read(row))
+    latest = next(reports, None)
+    if not latest or latest["id"] != entry_id or latest["corrected"]:
+        raise Error("conflict", "Expected the latest Task report in this context")
+    if latest["speaker"] == "parent" and (not parent_session or latest["source"] != parent_session):
+        raise Error("conflict", "A parent's Task report must have the calling session as its source")
+
     report = read(latest)
     if (latest["kind"] != "verification" or not (latest["source"] or "").strip()
             or report.get("contextId") != context or type(report.get("id")) is not int or report["id"] != task
             or report.get("phase") != "start" or report.get("confirmed") is not True
             or report.get("before") not in ("inbox", "open", "next", "waiting", "scheduled", "someday")
             or report.get("after") != "next"):
-        raise Error("invalid", "Expected a Task worker verification of next for this Task and context")
+        raise Error("invalid", "Expected a verification of next for this Task and context")
     for row in reports:
         previous = read(row)
         if (not row["corrected"] and previous.get("id") == task
@@ -330,7 +344,7 @@ def check_task_report(db, context, task, entry_id):
     if db.execute("""SELECT 1 FROM dispatches d JOIN workers w ON w.id=d.worker_id
                      WHERE d.context_id=? AND w.mode='edit' AND d.history_seq>=? LIMIT 1""",
                   (context, latest["seq"])).fetchone():
-        raise Error("conflict", "Have the Task worker read next again before each edit")
+        raise Error("conflict", "Read the Task again and record next before each edit")
 
 
 def reserve(db, args, prompt, parent_session=None):
@@ -348,17 +362,22 @@ def reserve(db, args, prompt, parent_session=None):
     else:
         context = args.context
         name, model, mode, path = args.provider, args.model, args.mode, args.cwd
-    key = [worker_id, prompt, name, model, mode, os.path.abspath(os.path.expanduser(path))]
-    if args.task_next is not None:
-        key.append(args.task_next)
-    if args.task_report is not None:
-        key.append(args.task_report)
-    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+    def digest_of(model):
+        key = [worker_id, prompt, name, model, mode, os.path.abspath(os.path.expanduser(path))]
+        if args.task_next is not None:
+            key.append(args.task_next)
+        if args.task_report is not None:
+            key.append(args.task_report)
+        return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    digest = digest_of(model)
+    # モデルの無かった担当には、続きを頼んだときにモデルが決まる。その前の依頼の出し直しも、同じ入力とみなす
+    same = {digest, digest_of(None)} if worker_id is not None else {digest}
 
     def existing():
         row = db.execute(JOIN + "WHERE d.context_id=? AND d.request_id=?",
                          (context, args.request_id)).fetchone()
-        if row and row["digest"] != digest:
+        if row and row["digest"] not in same:
             raise Error("conflict", "Request ID already used with different input")
         return row
 
@@ -372,7 +391,7 @@ def reserve(db, args, prompt, parent_session=None):
     if args.task_report is not None and args.task_next is None:
         raise Error("invalid", "--task-report requires --task-next")
     if mode == "edit" and task is not None and not args.task_report:
-        raise Error("invalid", "Have the Task worker verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
+        raise Error("invalid", "Read the Task to verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
     from . import worktrees         # 消してある worktree なら、変更ごと戻してから使う
     worktrees.bring_back(db, path)
     cwd, checkout = check_directory(project, path)
@@ -383,7 +402,8 @@ def reserve(db, args, prompt, parent_session=None):
     default = settings.get("provider", parent)
     if not worker_id:
         name = name or default
-        model = model or (settings.get("model") if name == default else None) or DEFAULT_MODELS.get(name)
+    # 続きは、担当のモデルのまま。モデルを決めずに始めた前の版の担当には、ここで決める
+    model = model or (settings.get("model") if name == default else None) or DEFAULT_MODELS.get(name)
     if isinstance(model, str) and any(word in model.lower() for word in PARENT_ONLY_MODELS):
         raise Error("invalid", "Workers do not run on fable or astra. Choose another model")
     limit = settings.get("max_parallel", MAX_PARALLEL)
@@ -413,7 +433,7 @@ def reserve(db, args, prompt, parent_session=None):
         if previous:
             return previous, False
         if args.task_report:
-            check_task_report(db, context, task, args.task_report)
+            check_task_report(db, context, task, args.task_report, parent_session)
         active = db.execute(JOIN + "WHERE d.state IN (?,?,?,?)", ACTIVE).fetchall()
         if worker_id:
             if any(r["worker_id"] == worker_id for r in active):
@@ -429,6 +449,8 @@ def reserve(db, args, prompt, parent_session=None):
             worker_id = str(uuid.uuid4())
             db.execute("""INSERT INTO workers(id,context_id,project_id,cwd,provider,mode,model)
                           VALUES (?,?,?,?,?,?,?)""", (worker_id, context, project["id"], cwd, name, mode, model))
+        else:
+            db.execute("UPDATE workers SET model=? WHERE id=? AND model IS NULL", (model, worker_id))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
                       checkout,parent_session,title,worktree,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting',
@@ -482,7 +504,7 @@ def handle(args):
         return report(db, args)
     if args.action in ("start", "send"):
         parent = wake.caller(args.parent_session)
-        row, new = reserve(db, args, read_body(args.prompt_file), parent)
+        row, new = reserve(db, args, read_body(args.prompt_file, args.prompt), parent)
         result = launch(db, row) if new else public(row)
         if result["state"] not in ACTIVE:
             received(db, attempt(db, row["id"]), parent)    # 起動の失敗などは、この応答で伝わる
@@ -501,14 +523,18 @@ def handle(args):
         until = time.monotonic() + args.timeout
         check = 0.0
         while True:
-            row = attempt(db, dispatch)
-            if row["state"] not in ACTIVE:
-                received(db, row, parent)
-                return dict(public(row), timed_out=False, **conflicts_for(db, parent))
+            rows = [attempt(db, one) for one in dict.fromkeys(dispatch)]
+            done = next((row for row in rows if row["state"] not in ACTIVE), None)
+            # まだ受け取っていない担当。続けて待つ相手。同時に終わったものも含める
+            others = {"waiting": [row["id"] for row in rows if row is not done]} if len(rows) > 1 else {}
+            if done:
+                received(db, done, parent)
+                return dict(public(done), timed_out=False, **others, **conflicts_for(db, parent))
             if time.monotonic() >= until:
-                return dict(public(row), timed_out=True)
+                return dict(public(rows[0]), timed_out=True, **others)
             if time.monotonic() >= check:
-                reconcile(db, row["project_id"])
+                for project in {row["project_id"] for row in rows}:
+                    reconcile(db, project)
                 check = time.monotonic() + 2
             time.sleep(min(0.1, max(0, until - time.monotonic())))
     reconcile(db)

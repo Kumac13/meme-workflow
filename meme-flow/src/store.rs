@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use crate::config::{Paths, Project};
 use crate::types::*;
 
+pub mod view;
+
 const VERSION: i64 = 1;
 /// "mflw"。ほかのプログラムの DB を開かない
 const APPLICATION: i64 = 0x6d66_6c77;

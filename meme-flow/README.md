@@ -6,7 +6,6 @@
 
 まだ作っている途中で、次のものは入っていない。呼ぶと `unsupported` のエラーになり、何も変えない。
 
-- 画面(引数なし、`ui`、`placeholder`、`reload`)
 - 担当の実行(`worker`、`report`、`ask`)
 
 ## 作る
@@ -62,6 +61,13 @@ meme-flow agent show AGENT_ID
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
 - `agent cancel --request REQUEST_ID --request-id KEY --text 理由`: 依頼と、そのために頼んだものを取り消す。済んだ操作は残る。本人の依頼は本人だけが取り消せる
 - `agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]`: 求められた操作1つを承認するか断る。本人だけができる。何を承認するかは、先に `agent show` の `approvals`(`action`・`target`・`version`・`body`)で確かめる。対象・版・中身が変われば効かない
+
+### 画面
+
+tmux の中で、引数を付けずに `meme-flow` を動かすと、専用のセッションに一覧(左)と会話(右)を開く。キーは meme-workflow と同じで、左の下に出る。できないキーは「未対応」と出る。`meme-flow reload` は、開いている画面をいまの版で起動し直す。
+
+- `n` / `f` / `R`: モデルを選んで、新しい会話を始める / 履歴を写した会話を分ける / 受け持ちを新しい会話に移す。Master は1つだけなので、分けられない
+- 右で Tab: 承認・質問への返信・訂正・取消を切り替える
 
 ### 出力
 

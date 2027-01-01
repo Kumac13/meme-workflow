@@ -11,7 +11,10 @@ use crate::types::*;
 /// 一覧の1行になるエージェント。
 #[derive(Debug, Clone)]
 pub struct Seen {
+    /// state は、記録のままではなく、画面に出す状態(shown_state)
     pub agent: Agent,
+    /// 記録では実行中だが、管理プロセスが居ないので、動いているか分からない。管理プロセスが動けば、続きから始まる
+    pub unwatched: bool,
     /// Project のメインフォルダ。設定の Project と結ぶのに使う
     pub root: String,
     /// 処理の済んでいない最後の依頼。無ければ、最後の依頼
@@ -93,9 +96,14 @@ impl Store {
         let row = |r: &Row| {
             let tasks: String = r.get("tasks")?;
             let (request, approvals) = (r.get("request_state")?, r.get("approvals")?);
-            Ok(Seen { agent: agent_row(r)?, root: r.get("root")?, request, tasks: serde_json::from_str(&tasks).unwrap_or_default(), approvals })
+            Ok(Seen { agent: agent_row(r)?, unwatched: false, root: r.get("root")?, request, tasks: serde_json::from_str(&tasks).unwrap_or_default(), approvals })
         };
-        Ok(query.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+        let mut all: Vec<Seen> = query.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
+        for seen in &mut all {
+            let shown = self.shown_state(&seen.agent)?;
+            (seen.unwatched, seen.agent.state) = (shown != seen.agent.state, shown);
+        }
+        Ok(all)
     }
 
     pub fn situation(&self, agent: &str) -> Result<Situation> {
@@ -136,18 +144,6 @@ impl Store {
     pub fn holders(&self) -> Result<HashMap<String, (String, String)>> {
         let mut query = self.db.prepare_cached(&format!("SELECT r.id,r.agent_id,substr(e.body,1,80) FROM requests r JOIN events e ON e.id=r.event_id WHERE r.state IN {OPEN}"))?;
         Ok(query.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// エージェントと、その Project のメインフォルダ。
-    pub fn place(&self, agent: &str) -> Result<(Agent, String)> {
-        let found = self.agent(agent)?;
-        let root = self.db.query_row("SELECT root FROM projects WHERE id=?", [&found.project_id], |r| r.get(0))?;
-        Ok((found, root))
-    }
-
-    /// ツールを実行している途中か。交代は、終わるまでできない。
-    pub fn calling(&self, agent: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [agent], |r| r.get(0))?)
     }
 
     /// 本人が訂正できる、自分が出したもの。引き継いだものも含む。新しい順。
@@ -214,9 +210,7 @@ impl Store {
 
     /// ID から、画面に出す題。
     pub fn titles(&self) -> Result<HashMap<String, String>> {
-        // 交代したばかりで題の無いものは、前のエージェントの題で出す
-        let mut query =
-            self.db.prepare_cached("SELECT id,CASE WHEN title<>'' THEN title ELSE coalesce((SELECT b.title FROM agents b WHERE b.transferred_to=a.id LIMIT 1),'') END FROM agents a")?;
+        let mut query = self.db.prepare_cached("SELECT id,title FROM agents")?;
         let row = |r: &Row| {
             let (id, title): (String, String) = (r.get(0)?, r.get(1)?);
             let shown = if title.is_empty() { id.chars().take(8).collect() } else { title };

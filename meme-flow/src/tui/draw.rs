@@ -3,7 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Style};
 
-use super::app::{App, Ask, Detail, Level};
+use super::app::{App, Ask, Detail, Level, Start};
 use super::canvas::{BOLD, DIM, PLAIN, REVERSE, canvas, put};
 use super::list::{Group, Key, Kind, Records, Row, Tone, join, project_lines, wait_name};
 use super::text::{clean, clip, clock, elapsed, line, pack, pad, tail, width, wrap};
@@ -57,7 +57,7 @@ fn help(app: &App) -> Vec<String> {
 /// 問いの選択肢。
 fn choices(ask: &Ask) -> Option<Vec<String>> {
     let (head, names) = match ask {
-        Ask::Model { default, models, rotate, .. } => (if rotate.is_some() { "Rotate:" } else { "Start:" },models.iter().map(|m| if m == default { format!("{m} (default)") } else { m.clone() }).take(9).collect::<Vec<_>>()),
+        Ask::Model { default, models, start, .. } => (if matches!(start, Start::New) { "Start:" } else { "Model:" }, models.iter().map(|m| if m == default { format!("{m} (default)") } else { m.clone() }).take(9).collect::<Vec<_>>()),
         Ask::Folder { dirs, .. } => ("Dir:", dirs.iter().map(|(label, _)| label.clone()).collect()),
         _ => return None,
     };
@@ -103,6 +103,8 @@ pub fn draw(app: &mut App, columns: u16, rows: u16) -> Buffer {
     let label = format!(" {} ", app.level.name());
     put(&mut buf, y + 1, 0, &label, REVERSE.patch(BOLD));
     let mut place = match &app.ask {
+        Some(Ask::Model { start: Start::Fork { .. }, .. }) => format!("{}  >  fork", app.project.as_deref().unwrap_or_default()),
+        Some(Ask::Model { start: Start::Rotate { .. }, .. }) => format!("{}  >  rotate", app.project.as_deref().unwrap_or_default()),
         Some(Ask::Model { group, .. } | Ask::Folder { group, .. }) => group.clone(),
         _ if app.level == Level::Projects => String::new(),
         _ => app.project.clone().unwrap_or_default(),
@@ -295,12 +297,12 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
     let mut out: Vec<String> = vec![];
 
     out.push("# Next".into());
-    let waiting = !records.manager && (s.waiting > 0 || a.state == AgentState::Runnable);
+    let waiting = seen.unwatched || (!records.manager && (s.waiting > 0 || a.state == AgentState::Runnable));
     if waiting {
         out.push(format!("  {WAITING} (manager not running)"));
     }
     match a.state {
-        AgentState::Failed | AgentState::Unknown => {
+        AgentState::Failed | AgentState::Unknown if !seen.unwatched => {
             out.extend(body(if a.failure.is_empty() { a.state.as_str() } else { &a.failure }));
             out.push("  r: resume".into());
         }
@@ -311,7 +313,7 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
         _ if a.unread > 0 => out.push(format!("  Enter: read {} unread", a.unread)),
         AgentState::Running => out.push("  Running".into()),
         AgentState::Runnable if !waiting => out.push("  Starts soon".into()),
-        AgentState::Runnable => {}
+        AgentState::Runnable | AgentState::Failed | AgentState::Unknown => {}
         AgentState::Idle => out.push("  Enter: send a request".into()),
     }
     let before = records.before(&a.id).map(|b| ("Rotated from", b.agent.id.as_str()));

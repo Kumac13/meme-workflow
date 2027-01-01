@@ -310,20 +310,36 @@ impl Store {
         self.agent(to)
     }
 
-    /// 会話の写しから、新しい親を分岐する。終わっていない依頼・質問・担当は元に残し、写した側には引き取らせない。
-    pub fn fork(&mut self, by: &Principal, from: &str) -> Result<Agent> {
+    /// 親(from)を、同じ場所・権限・題で model を使う新しい親に交代する。引き継ぐものは transfer と同じ。
+    /// 作成と交代は1つのトランザクションなので、できなければ何も残らない。
+    pub fn replace_parent(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
         not_agent(by)?;
-        let (id, now) = (new_id(), now_ms());
+        let now = now_ms();
+        let tx = self.tx()?;
+        let old = agent(&tx, from)?;
+        if old.role != Role::Parent {
+            return Err(Error::invalid("This agent is not a parent"));
+        }
+        if old.transferred_to.is_some() {
+            return Err(Error::conflict("This agent was already transferred"));
+        }
+        let id = copy_parent(&tx, from, model, now)?;
+        hand_over(&tx, from, &id, now)?;
+        tx.commit()?;
+        self.agent(&id)
+    }
+
+    /// 会話の写しから、model を使う新しい親を分岐する。終わっていない依頼・質問・担当は元に残し、写した側には引き取らせない。
+    pub fn fork(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
+        not_agent(by)?;
+        let now = now_ms();
         let tx = self.tx()?;
         let old = agent(&tx, from)?;
         if old.role != Role::Parent {
             return Err(Error::invalid("Only a parent can be forked"));
         }
-        tx.execute(
-            "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,forked_from,selected_at,created_at)
-             SELECT ?1,project_id,role,title,runner,model,cwd,permissions,'idle',?2,id,?2,?2 FROM agents WHERE id=?3",
-            params![id, now, from],
-        )?;
+        let id = copy_parent(&tx, from, model, now)?;
+        tx.execute("UPDATE agents SET forked_from=? WHERE id=?", params![from, id])?;
         // 結果の揃っていないツール呼び出しで終わる応答は、写さない
         tx.execute(
             "INSERT INTO messages(agent_id,run_id,role,blocks,events,created_at)
@@ -343,6 +359,17 @@ impl Store {
         tx.commit()?;
         self.agent(&id)
     }
+}
+
+/// from と同じ Project・場所・権限・題で model を使う、休止している親を作る。
+fn copy_parent(db: &Connection, from: &str, model: &str, now: i64) -> Result<String> {
+    let id = new_id();
+    db.execute(
+        "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
+         SELECT ?1,project_id,role,title,runner,?2,cwd,permissions,'idle',?3,?3,?3 FROM agents WHERE id=?4",
+        params![id, model, now, from],
+    )?;
+    Ok(id)
 }
 
 /// from の受け持ちを、すべて to に移す。

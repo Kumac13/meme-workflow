@@ -32,6 +32,8 @@ pub struct Records {
     pub holders: HashMap<String, (String, String)>,
     /// Master が出した依頼。終わっていないものが先
     pub calls: Vec<Called>,
+    /// エージェントの ID → Codex Desktop がいま開いている会話の ID
+    pub desktop: HashMap<String, String>,
     pub at: i64,
 }
 
@@ -44,9 +46,7 @@ impl Records {
         self.seen.iter().find(|s| s.agent.transferred_to.as_deref() == Some(id))
     }
     pub fn title(&self, id: &str) -> String {
-        let named = |s: &Seen| Some(line(&s.agent.title)).filter(|t| !t.is_empty());
-        // 交代したばかりで題の無いものは、前のエージェントの題で出す
-        self.seen(id).and_then(named).or_else(|| self.before(id).and_then(named)).unwrap_or_else(|| id.chars().take(8).collect())
+        self.seen(id).map(|s| line(&s.agent.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| id.chars().take(8).collect())
     }
     /// いちばん先に伝える待ち。並びは、異常から順。
     fn wait(&self, agent: &str) -> Option<&Wait> {
@@ -137,6 +137,8 @@ pub struct Row {
     pub ended: bool,
     /// 右に借りてくる tmux のペイン。無ければ、右の会話の画面に出す
     pub pane: Option<String>,
+    /// Codex Desktop が開いている会話の ID。この間は、右ではなく Desktop で開く
+    pub desktop: Option<String>,
     pub folder: String,
 }
 
@@ -243,6 +245,7 @@ fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Opti
         state: Some(a.state),
         ended,
         pane: pane.map(|p| p.id.clone()),
+        desktop: records.desktop.get(&a.id).cloned(),
         folder: a.cwd.clone(),
     }
 }
@@ -260,6 +263,7 @@ fn beneath(agent: &str, left: String, shown: &str, tone: Tone, done: bool) -> Ro
         state: None,
         ended: done,
         pane: None,
+        desktop: None,
         folder: String::new(),
     }
 }
@@ -389,6 +393,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
             state: None,
             ended: false,
             pane: None,
+            desktop: None,
             folder: String::new(),
         });
     }
@@ -417,6 +422,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
                 state: None,
                 ended: false,
                 pane: Some(pane.id.clone()),
+                desktop: None,
                 folder: pane.path.clone(),
             });
         }
@@ -428,7 +434,8 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
             shown[at] += 1;
             let row = session(seen, records, groups[at].project.as_ref(), pane_of(&seen.agent.id));
             groups[at].rows.push(row);
-            if seen.agent.role == Role::Master {
+            // 交代した前の Master の下に、いまの Master の呼び出し先を出さない
+            if seen.agent.role == Role::Master && seen.agent.transferred_to.is_none() {
                 groups[at].rows.extend(calls(records, all_ended));
             }
             groups[at].rows.extend(take(&seen.agent.id));

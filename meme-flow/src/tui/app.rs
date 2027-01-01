@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 
+use super::draw::WAITING;
 use super::form::{Form, Step};
 use super::list::{Group, Key, Kind, MASTER, OTHER, RECENT_ENDED, Records, Row, build, hold};
 use super::text::clip;
@@ -63,8 +64,11 @@ pub enum Do {
     Resume { agent: String },
     /// Master を開く。無ければ作る
     Master { project: Project, model: String },
-    Fork { agent: String, title: String },
-    Rotate { agent: String, title: String, model: String },
+    Fork { agent: String, title: String, model: String },
+    /// project は、Master の置き場所に使う
+    Rotate { agent: String, title: String, project: Project, model: String },
+    /// Codex Desktop で、その会話を開く
+    Desktop(String),
     /// 名前を直した Project を、記録にも伝える
     Rename(Project),
     /// 最後に入った会話として覚える
@@ -85,13 +89,20 @@ pub enum Did {
     Said(String),
 }
 
+/// モデルを選んだ後に始める会話。
+#[derive(Debug, Clone)]
+pub enum Start {
+    New,
+    Fork { agent: String, title: String },
+    Rotate { agent: String, title: String },
+}
+
 /// 答えを待っている問い。
 #[derive(Debug, Clone)]
 pub enum Ask {
     Close { key: Key, title: String },
-    Fork { agent: String, title: String },
-    /// 新しい会話のモデル。rotate があれば、その (エージェント, 題) を引き継ぐ
-    Model { group: String, project: Project, default: String, models: Vec<String>, rotate: Option<(String, String)> },
+    /// 新しい会話のモデル
+    Model { group: String, project: Project, default: String, models: Vec<String>, start: Start },
     /// 新しい会話の場所
     Folder { group: String, project: Project, model: String, dirs: Vec<(String, std::path::PathBuf)> },
     Form(Form),
@@ -463,7 +474,6 @@ impl App {
     fn on_requests(&mut self, asked: Vec<(char, String)>) {
         let doing = match &self.ask {
             Some(Ask::Close { .. }) => Some("Waiting for y or n to close. Press n"),
-            Some(Ask::Fork { .. }) => Some("Waiting for y or n to fork. Press n"),
             Some(Ask::Model { .. }) => Some("Choosing a model. Press Esc"),
             Some(Ask::Folder { .. }) => Some("Choosing a folder for a new session. Press Esc"),
             Some(Ask::Form(_)) => Some("Editing a project. Press Esc"),
@@ -667,7 +677,9 @@ impl App {
         }
         match (code, agent) {
             (KeyCode::Enter | KeyCode::Char('i'), _) => {
-                if row.ended {
+                if let Some(id) = &row.desktop {
+                    self.todo.push(Do::Desktop(id.clone()));
+                } else if row.ended {
                     self.message = "Session has ended. Press r to resume".into();
                 } else {
                     self.enter(self.target());
@@ -693,26 +705,27 @@ impl App {
                     self.message = "Only stopped, failed or unknown sessions can be resumed".into();
                 }
             }
-            (KeyCode::Char('f' | 'R'), Some(agent)) if self.role(&agent) == Some(Role::Master) => {
-                self.message = if code == KeyCode::Char('f') { "未対応: f (only a parent can be forked)" } else { "未対応: R (there is only one Master)" }.into();
+            (KeyCode::Char('f'), Some(agent)) if self.master(&agent) => self.message = "There is only one Master, so it cannot be forked. Press R to rotate it".into(),
+            (KeyCode::Char('R'), Some(agent)) if row.ended => {
+                self.message = if self.master(&agent) { "Session has ended. Press r to resume it" } else { "Session has ended. Press r to resume it, or f to fork from its history" }.into();
             }
-            (KeyCode::Char('f'), Some(agent)) => {
-                self.message = format!("Fork = new session from its history: \"{}\"? (y/n)", clip(&row.title, 40));
-                self.ask = Some(Ask::Fork { agent, title: row.title.clone() });
-            }
-            (KeyCode::Char('R'), Some(_)) if row.ended => self.message = "Session has ended. Press r to resume it, or f to fork from its history".into(),
-            (KeyCode::Char('R'), Some(agent)) => self.rotate(agent, row),
+            (KeyCode::Char('f' | 'R'), Some(agent)) => self.succeed(agent, row, code == KeyCode::Char('R')),
             // 記録の側の操作が、まだ無い
             (KeyCode::Char('m'), _) => self.message = "未対応: m (move project)".into(),
             _ => {}
         }
     }
 
-    fn role(&self, agent: &str) -> Option<Role> {
-        Some(self.records.as_ref()?.seen(agent)?.agent.role)
+    fn master(&self, agent: &str) -> bool {
+        self.records.as_ref().and_then(|r| r.seen(agent)).is_some_and(|s| s.agent.role == Role::Master)
     }
 
     fn resume(&mut self, agent: String) {
+        let seen = self.records.as_ref().and_then(|r| r.seen(&agent));
+        if seen.is_some_and(|s| s.unwatched) {
+            self.message = format!("{WAITING} (manager not running)");
+            return;
+        }
         let next = self.records.as_ref().and_then(|r| Some(r.title(r.seen(&agent)?.agent.transferred_to.as_ref()?)));
         match next {
             Some(title) => self.message = format!("Rotated to \"{}\". It continues there", clip(&title, 40)),
@@ -720,15 +733,19 @@ impl App {
         }
     }
 
-    /// R。引き継ぐ新しい会話のモデルを選ばせる。
-    fn rotate(&mut self, agent: String, row: &Row) {
-        let Some(seen) = self.records.as_ref().and_then(|r| r.seen(&agent)) else { return };
-        // 設定から外れた Project の会話も、記録にある場所のまま引き継ぐ
-        let here = self.group().and_then(|g| g.project.clone());
-        let project = here.unwrap_or_else(|| Project { name: seen.agent.project.clone(), root: seen.root.clone().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] });
-        let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
-        let message = format!("Rotate{busy} = stop it, continue in a new session: \"{}\"", clip(&row.title, 40));
-        self.choose(project, Some((agent, row.title.clone())), message);
+    /// f / R。元の会話に続く新しい会話のモデルを選ばせる。
+    fn succeed(&mut self, agent: String, row: &Row, rotate: bool) {
+        let Some((records, seen)) = self.records.as_ref().and_then(|r| Some((r, r.seen(&agent)?))) else { return };
+        // Master の行には Project が無い。設定から外れた Project の会話も、記録にある場所のまま引き継ぐ
+        let here = self.group().and_then(|g| g.project.as_ref()).or_else(|| records.config.projects.iter().find(|p| p.root.as_os_str() == seen.root.as_str()));
+        let project = here.cloned().unwrap_or_else(|| Project { name: seen.agent.project.clone(), root: seen.root.clone().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] });
+        let (title, short) = (row.title.clone(), clip(&row.title, 40));
+        if rotate {
+            let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
+            self.choose(project, Start::Rotate { agent, title }, format!("Rotate{busy} = stop it, continue in a new session: \"{short}\""));
+        } else {
+            self.choose(project, Start::Fork { agent, title }, format!("Fork = new session from its history: \"{short}\""));
+        }
     }
 
     /// Master を開く。まだ無ければ、モデルの決まる最初の Project で作る。
@@ -774,12 +791,12 @@ impl App {
             return;
         };
         match group.project.clone() {
-            Some(project) => self.choose(project, None, String::new()),
+            Some(project) => self.choose(project, Start::New, String::new()),
             None => self.message = "Select a project to start a session".into(),
         }
     }
 
-    fn choose(&mut self, project: Project, rotate: Option<(String, String)>, message: String) {
+    fn choose(&mut self, project: Project, start: Start, message: String) {
         let Some(records) = &self.records else { return };
         let default = records.config.choose_model(&project, None);
         let mut models: Vec<String> = records.config.models.keys().cloned().collect();
@@ -790,7 +807,7 @@ impl App {
         let default = default.unwrap_or_default();
         models.sort_by_key(|m| *m != default);
         self.message = message;
-        self.ask = Some(Ask::Model { group: project.name.clone(), project, default, models, rotate });
+        self.ask = Some(Ask::Model { group: project.name.clone(), project, default, models, start });
     }
 
     /// 問いの途中のキー。
@@ -830,23 +847,20 @@ impl App {
                     Key::Master => {}
                 }
             }
-            Ask::Fork { agent, title } => {
-                if key.code == KeyCode::Char('y') {
-                    self.message.clear();
-                    self.todo.push(Do::Fork { agent, title });
-                } else {
-                    self.message = "Cancelled".into();
-                }
-            }
-            Ask::Model { group, project, default, models, rotate } => {
+            Ask::Model { group, project, default, models, start } => {
                 let chosen = if enter { Some(default.clone()).filter(|d| !d.is_empty()) } else { number.and_then(|n| models.get(n)).cloned() };
                 let Some(model) = chosen else {
-                    self.ask = Some(Ask::Model { group, project, default, models, rotate });
+                    self.ask = Some(Ask::Model { group, project, default, models, start });
                     return;
                 };
-                if let Some((agent, title)) = rotate {
+                let todo = match start {
+                    Start::New => None,
+                    Start::Fork { agent, title } => Some(Do::Fork { agent, title, model: model.clone() }),
+                    Start::Rotate { agent, title } => Some(Do::Rotate { agent, title, project: project.clone(), model: model.clone() }),
+                };
+                if let Some(todo) = todo {
                     self.message.clear();
-                    self.todo.push(Do::Rotate { agent, title, model });
+                    self.todo.push(todo);
                     return;
                 }
                 let mut dirs = project.folders();

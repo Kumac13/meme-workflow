@@ -17,6 +17,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::io::{self, IsTerminal};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal;
 
+use crate::cli::PARENT_PERMISSIONS;
 use crate::config::{Config, Paths, Project};
 use crate::manager;
 use crate::store::{NewMaster, Send, Sent, Store};
@@ -48,8 +50,6 @@ const SETTLE: Duration = Duration::from_millis(40);
 const REST: Duration = Duration::from_millis(1000);
 /// 右の画面が、出す相手を確かめる間隔。
 const AIM: Duration = Duration::from_millis(30);
-/// 新しい会話に渡す権限。
-const PERMISSIONS: [&str; 2] = ["read", "write"];
 
 /// 左の画面で選んでいたもの。
 const VIEW: &str = "tui";
@@ -260,7 +260,9 @@ fn read_records(paths: &Paths, store: &Store) -> Result<Records> {
     let seen = store.overview()?;
     let master = seen.iter().find(|s| s.agent.role == Role::Master && s.agent.transferred_to.is_none());
     let calls = master.map(|m| store.called(&m.agent.id)).transpose()?.unwrap_or_default();
-    Ok(Records { calls, seen, config: Config::load(paths), manager: manager::status(paths, store)?.running(), waits: store.waits()?, holders: store.holders()?, at })
+    // 製品の会話の ID と、Desktop が開いているかは、まだ記録に無い。外部の CLI の会話を一覧に出すときに、ここで入れる
+    let desktop = HashMap::new();
+    Ok(Records { calls, desktop, seen, config: Config::load(paths), manager: manager::status(paths, store)?.running(), waits: store.waits()?, holders: store.holders()?, at })
 }
 
 fn read_detail(store: &Store, agent: &str, full: bool) -> Result<Detail> {
@@ -335,19 +337,19 @@ fn write_records(paths: &Paths, out: &Sender<Msg>, jobs: &Receiver<Do>) {
                     if !cwd.is_dir() {
                         return Err(Error::unavailable(format!("Directory not found: {}", crate::config::short_path(cwd))));
                     }
-                    let agent = store.create_parent(&me, project, model, cwd, &PERMISSIONS)?;
+                    let agent = store.create_parent(&me, project, model, cwd, &PARENT_PERMISSIONS)?;
                     Some(opened(agent.id, Some(project)))
                 }
                 Do::Master { project, model } => {
                     let agent = store.open_master(&me, &NewMaster { project: project.clone(), model: model.clone() })?;
                     Some(Did::Opened { agent: agent.id, group: Some(list::MASTER.into()), said: String::new() })
                 }
-                Do::Fork { agent, title } => {
-                    let new = store.fork(&me, agent)?;
+                Do::Fork { agent, title, model } => {
+                    let new = store.fork(&me, agent, model)?;
                     Some(Did::Opened { agent: new.id, group: None, said: format!("Forked \"{title}\"") })
                 }
-                Do::Rotate { agent, title, model } => {
-                    let new = rotate(store, agent, model)?;
+                Do::Rotate { agent, title, project, model } => {
+                    let new = rotate(store, agent, project, model)?;
                     Some(Did::Opened { agent: new, group: None, said: format!("Rotated \"{title}\"") })
                 }
                 Do::Parent(project) => {
@@ -355,7 +357,7 @@ fn write_records(paths: &Paths, out: &Sender<Msg>, jobs: &Receiver<Do>) {
                         Some(agent) => agent,
                         None => {
                             let model = Config::load(paths).choose_model(project, None)?;
-                            store.create_parent(&me, project, &model, &project.root, &PERMISSIONS)?
+                            store.create_parent(&me, project, &model, &project.root, &PARENT_PERMISSIONS)?
                         }
                     };
                     Some(opened(agent.id, Some(project)))
@@ -385,25 +387,14 @@ fn opened(agent: String, project: Option<&Project>) -> Did {
     Did::Opened { agent, group: project.map(|p| p.name.clone()), said: String::new() }
 }
 
-/// 同じ場所と権限の新しい親を作り、元の仕事を引き継がせる。引き継げなければ元のまま残し、作ったほうを止める。
-fn rotate(store: &mut Store, from: &str, model: &str) -> Result<String> {
+/// 新しい会話を作り、元の仕事を引き継がせる。引き継げなければ、元のまま何も残らない。
+fn rotate(store: &mut Store, from: &str, project: &Project, model: &str) -> Result<String> {
     let me = Principal::Human;
-    // 実行中の操作があれば引き継げない。余分な会話を作る前に確かめる
-    if store.calling(from)? {
-        return Err(Error::conflict("A call of this session is still running. Not rotated. Press R again once it has ended"));
-    }
-    let (old, root) = store.place(from)?;
-    let project = Project { name: old.project.clone(), root: root.into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
-    let permissions: Vec<&str> = old.permissions.iter().map(String::as_str).collect();
-    let new = store.create_parent(&me, &project, model, std::path::Path::new(&old.cwd), &permissions)?.id;
-    match store.transfer(&me, from, &new) {
-        Ok(_) => Ok(new),
-        Err(mut why) => {
-            store.stop(&me, &new)?;
-            why.message += ". Not rotated";
-            Err(why)
-        }
-    }
+    let done = match store.agent(from)?.role {
+        Role::Master => store.replace_master(&me, from, &NewMaster { project: project.clone(), model: model.into() }),
+        _ => store.replace_parent(&me, from, model),
+    };
+    done.map(|new| new.id).map_err(|why| Error { message: format!("{}. Not rotated", why.message), ..why })
 }
 
 fn look(tmux: &Tmux, turn: &AtomicU64, out: &Sender<Msg>) {
@@ -455,6 +446,7 @@ fn move_panes(paths: &Paths, tmux: &Tmux, turn: &AtomicU64, out: &Sender<Msg>, j
                 tmux.notify(&text);
                 None
             }
+            Do::Desktop(id) => (!open_desktop(&id)).then(|| Did::Said("Could not open the session".into())),
             Do::Type(keys) => {
                 tmux.type_keys(&keys.iter().filter_map(key_name).collect::<Vec<_>>());
                 None
@@ -488,6 +480,16 @@ fn key_name(key: &KeyEvent) -> Option<(bool, String)> {
         KeyCode::End => named("End"),
         _ => None,
     }
+}
+
+/// Codex Desktop で会話を開くときの URL。
+fn desktop_url(id: &str) -> String {
+    format!("codex://threads/{id}")
+}
+
+/// Codex Desktop で、その会話を開く。
+fn open_desktop(id: &str) -> bool {
+    Command::new("open").arg(desktop_url(id)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 fn open_tool(tmux: &Tmux, target: &Target, tool: &str, folder: &str, args: &[String]) -> Result<()> {

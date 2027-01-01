@@ -29,7 +29,7 @@ const FOREIGN: [&str; 2] = ["meme-workflow", "mw-"];
 
 const FIELDS: [&str; 17] = [
     "pane_id", "session_name", "?#{&&:#{pane_active},#{window_active}},1,", "session_attached", "window_width", "pane_dead", "@mf_ui", "@mf_slot", "@mf_owner", "@mf_side", "@mf_flag",
-    "@mf_borrowed", "@mf_agent", "@mf_request", "pane_width", "pane_height", "pane_current_command",
+    "@mf_borrowed", "@mflow_agent", "@mf_request", "pane_width", "pane_height", "pane_current_command",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -46,7 +46,7 @@ pub struct Pane {
     pub side: String,
     flag: String,
     pub borrowed: bool,
-    /// このペインで動いているエージェント。起動した側が @mf_agent に書く
+    /// このペインで動いているエージェント。起動した側が @mflow_agent に書く
     pub agent: String,
     size: (usize, usize),
     pub command: String,

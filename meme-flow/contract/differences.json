@@ -68,14 +68,6 @@
   "project clear": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ"
  },
  "outputs": {
-  "cli-project 0: ": {
-   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
-   "now": {
-    "exit": 1,
-    "stdout": "",
-    "stderr": "meme-flow: The manager screen is not in this build yet\n"
-   }
-  },
   "cli-project 15: project list --json": {
    "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、毎回の入力に入れる指示のファイル skills がある",
    "now": {
@@ -202,22 +194,6 @@
     "exit": 0,
     "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"default_model\": \"\", \"models\": {}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
     "stderr": ""
-   }
-  },
-  "cli-other 21: reload --json": {
-   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
-   "now": {
-    "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unsupported\", \"message\": \"The manager screen is not in this build yet\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
-  "cli-other 22: reload": {
-   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
-   "now": {
-    "exit": 1,
-    "stdout": "",
-    "stderr": "meme-flow: The manager screen is not in this build yet\n"
    }
   }
  },

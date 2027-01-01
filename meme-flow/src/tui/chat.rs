@@ -624,6 +624,7 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
     let mut spaced = true;
     let name = |id: &str| feed.titles.get(id).cloned().unwrap_or_else(|| id.chars().take(8).collect());
     let state = feed.seen.as_ref().map(|s| s.agent.state);
+    let unwatched = feed.seen.as_ref().is_some_and(|s| s.unwatched);
     let gap = |out: &mut Vec<(String, Style)>, spaced: &mut bool| {
         if !*spaced {
             out.push((String::new(), PLAIN));
@@ -650,7 +651,7 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
                 event.tasks.iter().for_each(|t| head += &format!("  #{t}"));
                 if event.delivery.as_ref().is_some_and(|d| d.agent_id == feed.agent && d.presented_at.is_none()) {
                     head += match state {
-                        Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown) => "  保存済み・再開待ち",
+                        Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown) if !unwatched => "  保存済み・再開待ち",
                         _ if !feed.manager => "  保存済み・実行待ち",
                         _ => "  保存済み",
                     };
@@ -701,7 +702,7 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
             gap(&mut out, &mut spaced);
             out.push(("作業中".into(), DIM));
         }
-        Some(AgentState::Runnable) if !feed.manager => {
+        _ if unwatched || (state == Some(AgentState::Runnable) && !feed.manager) => {
             gap(&mut out, &mut spaced);
             out.push((format!("{WAITING} (manager not running)"), BOLD));
         }

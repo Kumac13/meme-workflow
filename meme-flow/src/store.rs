@@ -19,10 +19,12 @@ use crate::types::*;
 pub mod external;
 mod flow;
 mod oversight;
+mod prefix;
 mod query;
 
 pub use flow::{Exchange, NewSub, Op};
 pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
+pub use prefix::Prefix;
 
 use flow::{Caps, Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed, tell_halted, untell_halted};
 
@@ -623,6 +625,9 @@ impl Store {
         for row in query.query_map([agent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (role, blocks) = row?;
             let (assistant, blocks) = (role == "assistant", serde_json::from_str::<Vec<Block>>(&blocks)?);
+            if blocks.is_empty() {
+                continue; // 思考だけの応答から、思考を除いた
+            }
             match out.last_mut() {
                 // ツールの結果と、その後に届いた入力は、1つの入力にまとめる
                 Some(last) if last.assistant == assistant => last.blocks.extend(blocks),

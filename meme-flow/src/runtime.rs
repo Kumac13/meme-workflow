@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, Project, expand};
 use crate::model::{Connect, Failure, Input, Model, Output, Signal, Stop};
-use crate::store::{Begin, Call, Claim, Finish, Store};
+use crate::store::{Begin, Call, Claim, Finish, Prefix, Store};
 use crate::tools;
 use crate::types::{Block, Error, Result, Role};
 
@@ -56,10 +56,11 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim, s
     let system = system(project, claim)?;
     let specs = tools::specs(&claim.agent);
     let mut model: Option<Box<dyn Model>> = None;
+    let mut prefix: Option<Prefix> = None;
 
     for _ in 0..MAX_TURNS {
         store.take_in(claim)?;
-        let messages = store.conversation(&claim.agent.id)?;
+        let mut messages = store.conversation(&claim.agent.id)?;
         // 前の実行が、答えを受け取った後、確定する前に終わっていた
         if let Some(last) = messages.last().filter(|m| m.assistant) {
             match store.finish(claim, &text_of(&last.blocks))? {
@@ -78,7 +79,16 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim, s
                 }
             }
         };
-        let input = Input { system: system.clone(), messages, tools: specs.clone() };
+        let Prefix { system, tools } = match &prefix {
+            Some(prefix) => prefix.clone(),
+            None => {
+                let sent = prefix.insert(store.prefix(claim, &system, &specs)?).clone();
+                // 変わった指示が、会話に足されていることがある
+                messages = store.conversation(&claim.agent.id)?;
+                sent
+            }
+        };
+        let input = Input { system, messages, tools };
         let output = match infer(store, model.as_mut(), &input, claim, stopping) {
             Ok(output) => output,
             Err(Failure::Cancelled) if stopping.load(Ordering::Relaxed) => return Ok(End::Interrupted),
@@ -171,24 +181,26 @@ const RULES: &str = "- Every event starts with `[event ID] KIND from SENDER; req
 - Several requests can be open at once. Close each with complete_request, which sends the answer to whoever asked. If a step needs an answer, ask and keep working on the rest. If a request cannot go on until another one ends, use hold_request.
 - When nothing more can be done now, end with text and no tool call. If the only open request is from the user and nothing is pending, that text is the answer. Otherwise it is only shown to the user as a note and closes nothing. Report what you did, what you did not do, and what is waiting.";
 
-fn system(project: &Project, claim: &Claim) -> Result<String> {
+/// いまの設定から作る指示。変わったところだけを後から伝えられるように、部分に分ける。
+fn system(project: &Project, claim: &Claim) -> Result<Vec<String>> {
     let agent = &claim.agent;
     let role = match agent.role {
         Role::Parent => "You are a parent agent of meme-flow. You work on one project for the user, and only the user decides what you are asked to do.",
         Role::Master => "You are the Master of meme-flow. You only coordinate between parents, and are started when the user calls you or when parents wait for each other. Do not do their work. Tell the right agent what to do with send_request.",
         Role::Sub => "You are a sub agent of meme-flow. You do the work your parent gave you, and report to it.",
     };
-    let mut out = format!(
-        "{role}\n\n{RULES}\n\n# Project\n\nagent: {}\nname: {}\nmain folder: {}\nworking directory: {}\npermissions: {}\n",
+    let mut about = format!(
+        "# Project\n\nagent: {}\nname: {}\nmain folder: {}\nworking directory: {}\npermissions: {}",
         agent.id, project.name, project.root.display(), agent.cwd, agent.permissions.join(", ")
     );
     if !project.description.is_empty() {
-        out += &format!("description: {}\n", project.description);
+        about += &format!("\ndescription: {}", project.description);
     }
+    let mut out = vec![format!("{role}\n\n{RULES}"), about];
     for skill in &project.skills {
         let path = project.root.join(expand(skill));
         let text = fs::read_to_string(&path).map_err(|e| Error::unavailable(format!("Could not read the skill {} ({e})", path.display())))?;
-        out += &format!("\n# Skill: {skill}\n\n{}\n", text.trim());
+        out.push(format!("# Skill: {skill}\n\n{}", text.trim()));
     }
     Ok(out)
 }

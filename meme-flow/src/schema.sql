@@ -97,6 +97,10 @@ CREATE TABLE messages(
     role TEXT NOT NULL CHECK(role IN ('user','assistant')), blocks TEXT NOT NULL, events TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL);
 CREATE INDEX conversation ON messages(agent_id,seq);
+-- 会話の前に送っている指示とツール。会話が続く間は変えない
+CREATE TABLE prefixes(
+    agent_id TEXT PRIMARY KEY REFERENCES agents, system TEXT NOT NULL, tools TEXT NOT NULL,
+    told TEXT NOT NULL);                             -- 最後に伝えた指示の部分。JSON の並び
 
 CREATE TABLE tool_calls(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs, agent_id TEXT NOT NULL REFERENCES agents,

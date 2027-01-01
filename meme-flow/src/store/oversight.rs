@@ -338,6 +338,7 @@ impl Store {
              ORDER BY seq",
             params![id, from],
         )?;
+        prefix::copy_prefix(&tx, from, &id)?;
         let run: Option<String> = tx.query_row("SELECT run_id FROM messages WHERE agent_id=? ORDER BY seq DESC LIMIT 1", [&id], |r| r.get(0)).optional()?;
         if let Some(run) = run {
             let text = format!("[meme-flow] You are agent {id}, forked from agent {from}. Everything above is history. Open requests, questions and subs above still belong to {from}; do not work on them.");

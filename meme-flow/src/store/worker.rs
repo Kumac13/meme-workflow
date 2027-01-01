@@ -4,7 +4,8 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde_json::{Value, json};
 
-use super::{Draft, Event, Store, accepted, agent_id, deliver, event, event_row, insert, render, set_state};
+use super::flow::{accepted, cancel, close, deliver_request, new_request, own_request, work};
+use super::{Draft, Event, Sent, Store, agent_id, deliver, event, event_row, exists, insert, render, set_state};
 use crate::types::*;
 use crate::worker::task::Reading;
 
@@ -67,7 +68,8 @@ impl DispatchState {
             Self::Unknown => AgentState::Unknown,
             Self::Succeeded | Self::WaitingInput => AgentState::Idle,
             Self::Failed | Self::Interrupted => AgentState::Failed,
-            Self::Cancelled => AgentState::Stopped,
+            // 本人が止めた担当は、止めるよう頼んだときに stopped にしてある
+            Self::Cancelled => AgentState::Idle,
         }
     }
 }
@@ -110,6 +112,8 @@ pub struct Dispatch {
     pub tasks: Vec<i64>,
     pub for_event: Option<String>,
     pub for_request: Option<String>,
+    /// この試行で進める、担当の側の依頼
+    request: Option<String>,
     digest: String,
     pub prompt: String,
     pub title: Option<String>,
@@ -162,6 +166,7 @@ fn dispatch_row(r: &Row) -> rusqlite::Result<Dispatch> {
         tasks: serde_json::from_str(&tasks).unwrap_or_default(),
         for_event: r.get("for_event")?,
         for_request: r.get("for_request")?,
+        request: r.get("request")?,
         digest: r.get("digest")?,
         prompt: r.get("prompt")?,
         title: r.get("title")?,
@@ -207,6 +212,8 @@ pub struct Reservation<'a> {
     pub title: Option<&'a str>,
     /// 親の、どのイベントか依頼のためか
     pub for_id: Option<&'a str>,
+    /// 担当に届いているものだけで続けるとき、その依頼。新しい依頼は作らない
+    pub pending: Option<&'a str>,
     pub tasks: &'a [i64],
     /// Task を読み直した結果と、それを出した送り手(接続元が分からなければ None)
     pub readings: &'a [Reading],
@@ -300,6 +307,10 @@ impl Store {
             Ok(tx.query_row(&sql, [value], |r| r.get(0))?)
         };
         if let Some(worker) = r.worker {
+            // 手動で止めた担当を動かせるのは、本人だけ
+            if parent.is_some() && *r.by != Principal::Human && exists(&tx, worker)? == AgentState::Stopped {
+                return Err(Error::new(STOPPED, "This worker was stopped by the user"));
+            }
             if taken("d.worker_id=?", worker)? > 0 {
                 return Err(busy("Worker is running"));
             }
@@ -337,14 +348,21 @@ impl Store {
                 id
             }
         };
-        let asked = parent.map(|_| request(&tx, r, &worker, now)).transpose()?;
+        let (for_event, mine) = origin.unzip();
+        let (request, asked) = match (r.pending, parent) {
+            (Some(request), _) => (Some(work(&tx, request)?.id), None),
+            (None, Some(_)) => {
+                let (request, event) = ask_worker(&tx, r, &worker, mine.flatten().as_deref(), now)?;
+                (Some(request), Some(event))
+            }
+            (None, None) => (None, None),
+        };
         let id = new_id();
-        let (for_event, for_request) = origin.unzip();
         tx.execute(
-            "INSERT INTO dispatches(id,worker_id,sender,request_id,digest,prompt,title,checkout,for_event,for_request,request_event,state)
-             VALUES(:id,:worker,:sender,:key,:digest,:prompt,:title,:checkout,:for_event,:for_request,:event,'starting')",
+            "INSERT INTO dispatches(id,worker_id,sender,request_id,digest,prompt,title,checkout,for_event,for_request,request,request_event,state)
+             VALUES(:id,:worker,:sender,:key,:digest,:prompt,:title,:checkout,:for_event,(SELECT for_request FROM requests WHERE id=:request),:request,:event,'starting')",
             named_params! {":id": id, ":worker": worker, ":sender": r.sender, ":key": r.request_id, ":digest": r.digest, ":prompt": r.prompt,
-                ":title": r.title, ":checkout": r.checkout, ":for_event": for_event, ":for_request": for_request.flatten(), ":event": asked},
+                ":title": r.title, ":checkout": r.checkout, ":for_event": for_event, ":request": request, ":event": asked},
         )?;
         for (task, reading) in &checks {
             let (issuer, used) = (r.issuer.filter(|_| reading.is_some()), reading.as_ref().map(|_| now));
@@ -357,7 +375,9 @@ impl Store {
                 tx.execute("INSERT INTO event_tasks VALUES(?,?)", params![event, task])?;
             }
         }
-        sync_agent(&tx, &worker, DispatchState::Starting, "", now)?;
+        if parent.is_some() {
+            set_state(&tx, &worker, AgentState::Running, "", now)?;
+        }
         let made = dispatch(&tx, &id)?;
         tx.commit()?;
         Ok((made, true))
@@ -374,25 +394,103 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        if let Some(event) = &claimed.request_event {
-            tx.execute("UPDATE requests SET state='working',updated_at=? WHERE event_id=? AND state='accepted'", params![now_ms(), event])?;
-        }
+        tx.execute("UPDATE requests SET state='working',updated_at=? WHERE id=? AND state='accepted'", params![now_ms(), claimed.request])?;
         tx.commit()?;
         Ok(Some(claimed))
     }
 
-    /// 前の試行の後に担当へ届いて、まだ入力に入れていないもの(質問への返事など)。受け付けた順の (ID, 文)。
+    /// この試行の依頼に届いて、まだ入力に入れていないもの(質問への返事や訂正など)。受け付けた順の (ID, 文)。
+    /// ほかの依頼に届いたものは、その依頼を進める試行に渡す。
     pub fn worker_inputs(&self, d: &Dispatch) -> Result<Vec<(String, String)>> {
-        let sql = format!("{} WHERE d.agent_id=?1 AND d.presented_at IS NULL AND e.id IS NOT ?2 ORDER BY e.seq", super::EVENT);
+        let sql = format!(
+            "{} WHERE d.agent_id=?1 AND d.presented_at IS NULL AND d.handled_at IS NULL AND e.id IS NOT ?2 AND (e.request_id IS NULL OR e.request_id=?3) ORDER BY e.seq",
+            super::EVENT
+        );
         let mut query = self.db.prepare_cached(&sql)?;
-        let events: Vec<Event> = query.query_map(params![d.worker.id, d.request_event], event_row)?.collect::<rusqlite::Result<_>>()?;
-        events
-            .into_iter()
-            .map(|e| {
-                let corrected = e.corrects.as_deref().map(|id| event(&self.db, id)).transpose()?;
-                Ok((e.id.clone(), render(&e, corrected.as_ref())))
-            })
-            .collect()
+        let events: Vec<Event> = query.query_map(params![d.worker.id, d.request_event, d.request], event_row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(events.into_iter().map(|e| (e.id.clone(), render(&e, &d.worker.id))).collect())
+    }
+
+    /// 動かす理由のある担当の、次に進める依頼。続ける試行が無くなった担当は、休止に戻す。
+    pub fn pending_workers(&mut self) -> Result<Vec<Pending>> {
+        let now = now_ms();
+        let tx = self.tx()?;
+        let runnable = super::strings(&tx, "SELECT a.id FROM agents a JOIN workers w ON w.id=a.id WHERE a.state='runnable' ORDER BY a.state_since,a.rowid", [])?;
+        let mut out = vec![];
+        for id in runnable {
+            let sql = format!("SELECT e.request_id,e.id,e.body {UNREAD} ORDER BY e.seq LIMIT 1");
+            let row = |r: &Row| Ok(Pending { worker: id.clone(), request: r.get(0)?, event: r.get(1)?, text: r.get(2)? });
+            match tx.query_row(&sql, [&id], row).optional()? {
+                Some(found) => out.push(found),
+                None => set_state(&tx, &id, AgentState::Idle, "", now)?,
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// 届いたもので続けられなかった。その依頼を失敗として終わらせ、親に伝える。
+    pub fn refuse_pending(&mut self, p: &Pending, why: &str) -> Result<()> {
+        let now = now_ms();
+        let tx = self.tx()?;
+        let owner: Option<String> = tx.query_row("SELECT owner_id FROM agents WHERE id=?", [&p.worker], |r| r.get(0))?;
+        if let (Ok(one), Some(owner)) = (work(&tx, &p.request), owner) {
+            let text = format!("Worker {} did not read event {}: {why}\n\nTo go on, give it the input again with worker_send (worker send in the CLI).", p.worker, p.event);
+            let from = Principal::Agent { id: p.worker.clone() };
+            let draft = Draft {
+                to: Some(&owner),
+                request: one.for_request.as_deref(),
+                reply_to: Some(&one.event),
+                ..Draft::new(&from, Channel::Manager, EventKind::Failed, &p.worker, &text)
+            };
+            let told = insert(&tx, &draft, now)?;
+            finish_request(&tx, &p.worker, &one.id, RequestState::Failed, &told, now)?;
+            deliver(&tx, &told, &owner, &owner, true, now)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// 手動で止められている担当への依頼を、保存だけする。本人が再開した後に、担当の入力になる。
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_for_worker(&mut self, by: &Principal, worker: &str, key: &str, digest: &str, text: &str, tasks: &[i64], for_id: Option<&str>) -> Result<Sent> {
+        let now = now_ms();
+        let tx = self.tx()?;
+        let key = saved_key(key);
+        if let Some(sent) = accepted(&tx, by, &key, digest)? {
+            return Ok(sent);
+        }
+        let mine = for_id.map(|id| origin(&tx, id, agent_id(by))).transpose()?.and_then(|(_, request)| request);
+        let channel = if agent_id(by).is_some() { Channel::Runtime } else { Channel::Cli };
+        let draft = Draft { key: Some(&key), digest, ..Draft::new(by, channel, EventKind::Request, "", text) };
+        let sent = deliver_request(&tx, draft, worker, None, tasks, mine.as_deref(), now)?;
+        tx.commit()?;
+        Ok(sent)
+    }
+
+    /// 前に save_for_worker で保存したもの。
+    pub fn saved_for_worker(&self, by: &Principal, key: &str, digest: &str) -> Result<Option<Sent>> {
+        accepted(&self.db, by, &saved_key(key), digest)
+    }
+
+    /// 親のツール呼び出しで始めた試行か、保存した依頼。どちらも無ければ (None, None) で、何も始めていない。
+    pub fn begun_by_call(&self, seq: i64) -> Result<(Option<Dispatch>, Option<Event>)> {
+        let agent: String = self.db.query_row("SELECT agent_id FROM tool_calls WHERE seq=?", [seq], |r| r.get(0))?;
+        let (sender, key) = (Principal::Agent { id: agent }.key(), call_key(seq));
+        let found = self.db.query_row(&format!("{DISPATCH} WHERE d.sender=? AND d.request_id=?"), [&sender, &key], dispatch_row).optional()?;
+        let saved: Option<String> =
+            self.db.query_row("SELECT id FROM events WHERE sender=? AND request_key=?", [&sender, &saved_key(&key)], |r| r.get(0)).optional()?;
+        Ok((found, saved.map(|id| event(&self.db, &id)).transpose()?))
+    }
+
+    /// 親のツールが、どの依頼のために担当を使うか。省けるのは、開いている依頼が1つのときか、担当の質問に答えるとき。
+    pub fn request_for_worker(&self, parent: &str, asked: Option<&str>, worker: Option<&str>) -> Result<Option<String>> {
+        match own_request(&self.db, parent, asked) {
+            Err(e) if asked.is_none() => match worker.map(|id| open_question(&self.db, id)).transpose()?.flatten() {
+                Some(_) => Ok(None),
+                None => Err(e),
+            },
+            found => found.map(Some),
+        }
     }
 
     /// 製品を起動した。この時点で、依頼と届いていたものが担当の入力になる。
@@ -427,7 +525,7 @@ impl Store {
             tx.execute(&format!("UPDATE dispatches SET {field}=? WHERE id=?"), params![body, id])?;
             if question {
                 ask(&tx, &d, body, now)?;
-            } else if let Some(event) = tell(&tx, &d, EventKind::Progress, d.request_event.as_deref(), &format!("{}\n\n{body}", heading(&d, "reported")), now)? {
+            } else if let Some(event) = tell(&tx, &d, EventKind::Progress, None, &format!("{}\n\n{body}", heading(&d, "reported")), false, now)? {
                 tx.execute("UPDATE dispatches SET report_event=? WHERE id=?", params![event, id])?;
             }
         }
@@ -435,13 +533,15 @@ impl Store {
     }
 
     /// 止めるよう頼む。終わったことは、見届けるプロセスが別に記録する。
-    pub fn stop_dispatch(&mut self, id: &str) -> Result<Dispatch> {
+    /// 本人が止めたなら(manual)、担当はその後、本人が再開するまで動かない。
+    pub fn stop_dispatch(&mut self, id: &str, manual: bool) -> Result<Dispatch> {
         let tx = self.tx()?;
-        tx.execute(
-            "UPDATE dispatches SET state='stopping',stop_requested_at=CURRENT_TIMESTAMP,error=NULL,updated_at=CURRENT_TIMESTAMP
-             WHERE id=? AND state IN ('starting','running')",
-            [id],
-        )?;
+        if ask_to_stop(&tx, "id=?", id)? && manual {
+            let worker = dispatch(&tx, id)?.worker.id;
+            if external(&tx, &worker)? {
+                set_state(&tx, &worker, AgentState::Stopped, "", now_ms())?;
+            }
+        }
         let d = dispatch(&tx, id)?;
         tx.commit()?;
         Ok(d)
@@ -488,28 +588,22 @@ impl Store {
                 tx.execute("INSERT INTO artifacts VALUES(?,?,?)", params![id, reference, version])?;
             }
         }
-        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), now)?;
+        if good {
+            tx.execute("UPDATE deliveries SET received_at=?1 WHERE agent_id=?2 AND presented_at IS NOT NULL AND received_at IS NULL", params![now, d.worker.id])?;
+        }
+        // 動いている間に、同じ依頼への訂正が届いていれば、この結果は前の前提で書かれている。依頼は開いたままにして、続きで終わらせる
+        let more = state == DispatchState::Succeeded && unread(&tx, &d.worker.id, d.request.as_deref())?;
+        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more, now)?;
         tx.execute("UPDATE dispatches SET end_event=? WHERE id=?", params![told, id])?;
-        if let Some(asked) = &d.request_event {
-            let request = match state {
-                DispatchState::Succeeded => RequestState::Done,
-                DispatchState::WaitingInput => RequestState::WaitingReply,
-                DispatchState::Cancelled => RequestState::Cancelled,
-                _ => RequestState::Failed,
-            };
-            // 質問にはもう返事が届いていることがある。そのときは、待ちに戻さない
-            tx.execute(
-                "UPDATE requests SET state=?1,result_event=?2,updated_at=?3 WHERE event_id=?4 AND NOT (?1='waiting_reply'
-                 AND EXISTS(SELECT 1 FROM questions WHERE request_id=requests.id AND state='answered')
-                 AND NOT EXISTS(SELECT 1 FROM questions WHERE request_id=requests.id AND state='open'))",
-                params![request, told, now, asked],
-            )?;
-            if good {
-                tx.execute(
-                    "UPDATE deliveries SET received_at=?1,handled_at=?1,outcome=?2 WHERE agent_id=?3 AND presented_at IS NOT NULL AND handled_at IS NULL",
-                    params![now, state, d.worker.id],
-                )?;
-            }
+        let request = match state {
+            _ if more => None,
+            DispatchState::Succeeded => Some(RequestState::Done),
+            DispatchState::WaitingInput => None,
+            DispatchState::Cancelled => Some(RequestState::Cancelled),
+            _ => Some(RequestState::Failed),
+        };
+        if let (Some(mine), Some(request), Some(told)) = (&d.request, request, &told) {
+            finish_request(&tx, &d.worker.id, mine, request, told, now)?;
         }
         sync_agent(&tx, &d.worker.id, state, error.as_deref().unwrap_or_default(), now)?;
         tx.commit()?;
@@ -528,9 +622,12 @@ impl Store {
                 params![state, seen.id, seen.state, seen.pid],
             )?;
         }
+        // 本人がエージェントとして止めたか、確かめられない間に依頼が取り消された
+        let unwanted = "id=? AND (EXISTS(SELECT 1 FROM agents a WHERE a.id=worker_id AND a.state='stopped')
+            OR EXISTS(SELECT 1 FROM requests r WHERE r.id=request AND r.state='cancelled'))";
+        ask_to_stop(&tx, unwanted, &seen.id)?;
         let d = dispatch(&tx, &seen.id)?;
         if d.state.active() {
-            // 管理プロセスの起動が、担当の状態を書き換えることがある
             sync_agent(&tx, &d.worker.id, d.state, "", now)?;
         }
         // 一時的に確かめられないだけのことがある。続いたときだけ、1回伝える
@@ -541,8 +638,8 @@ impl Store {
             let (from, key) = (Principal::Agent { id: d.worker.id.clone() }, format!("unknown:{}", d.id));
             if accepted(&tx, &from, &key, "")?.is_none() {
                 let body = format!("{}\n\nIt may still be working. Do not start the same work again until it ends.", heading(&d, "cannot be observed"));
-                let id = insert(&tx, &Draft { key: Some(&key), ..draft(&d, &from, parent, EventKind::Monitor, d.request_event.as_deref(), &body) }, now)?;
-                deliver(&tx, &id, parent, now)?;
+                let id = insert(&tx, &Draft { key: Some(&key), ..draft(&d, &from, parent, EventKind::Monitor, None, &body) }, now)?;
+                deliver(&tx, &id, parent, parent, true, now)?;
             }
         }
         Ok(tx.commit()?)
@@ -593,18 +690,28 @@ fn is_parent(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND role<>'sub')", [id], |r| r.get(0))?)
 }
 
-/// 依頼の元。イベントか依頼の ID から、親のイベントと、それが属する親の依頼を決める。
+/// 依頼の元。イベントか依頼の ID から、親のイベントと、それが属する親の依頼を決める。前の親から引き継いだものも使える。
 fn origin(db: &Connection, id: &str, parent: Option<&str>) -> Result<(String, Option<String>)> {
     let Some(parent) = parent else {
         return Err(Error::new("invalid", "--for needs a meme-flow parent"));
     };
-    let found = db.query_row(
-        "SELECT e.id,(SELECT id FROM requests r WHERE r.agent_id=?2 AND (r.id=e.request_id OR r.event_id=e.id) ORDER BY r.rowid DESC LIMIT 1)
-         FROM events e WHERE e.id=coalesce((SELECT event_id FROM requests WHERE id=?1 AND agent_id=?2),?1) AND ?2 IN (e.to_agent,e.from_agent,e.about_agent)",
-        [id, parent],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    );
-    found.optional()?.ok_or_else(|| Error::not_found("Unknown event or request of this parent"))
+    let found: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT e.id,(SELECT id FROM requests r WHERE r.agent_id=?2 AND (r.id=e.request_id OR r.event_id=e.id) ORDER BY r.rowid DESC LIMIT 1)
+             FROM events e WHERE e.id=coalesce((SELECT event_id FROM requests WHERE id=?1 AND agent_id=?2),?1) AND (?2 IN (e.to_agent,e.from_agent,e.about_agent)
+                OR EXISTS(SELECT 1 FROM deliveries d WHERE d.event_id=e.id AND d.agent_id=?2 AND d.moved_at IS NULL)
+                OR EXISTS(SELECT 1 FROM requests r WHERE r.agent_id=?2 AND r.event_id=e.id))",
+            [id, parent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (event, request) = found.ok_or_else(|| Error::not_found("Unknown event or request of this parent"))?;
+    if let Some(request) = &request
+        && db.query_row("SELECT state='cancelled' FROM requests WHERE id=?", [request], |r| r.get(0))?
+    {
+        return Err(Error::conflict("This request was cancelled"));
+    }
+    Ok((event, request))
 }
 
 /// 読み直した結果と、読んだ時刻(ミリ秒)。
@@ -665,113 +772,205 @@ fn create_agent(db: &Connection, r: &Reservation, worker: &str, parent: &str, no
     Ok(())
 }
 
-/// 担当への依頼を、イベントと依頼の記録にする。
-fn request(db: &Connection, r: &Reservation, worker: &str, now: i64) -> Result<String> {
-    // 質問で止まっていた担当への続きは、その質問への答えになる
-    let asked: Option<String> =
-        db.query_row("SELECT event_id FROM questions WHERE asker=? AND state='open' ORDER BY rowid DESC LIMIT 1", [worker], |r| r.get(0)).optional()?;
-    let request = new_id();
+/// 担当への依頼を記録する。返すのは (担当の側の依頼, イベント)。mine は、頼んだ親の依頼。
+/// 質問で止まっていた担当への続きは、その質問への答えになり、質問した依頼の続きになる。
+fn ask_worker(db: &Connection, r: &Reservation, worker: &str, mine: Option<&str>, now: i64) -> Result<(String, String)> {
+    let asked = open_question(db, worker)?;
+    let request = asked.as_ref().map_or_else(new_id, |q| q.request.clone());
+    let channel = if agent_id(r.by).is_some() { Channel::Runtime } else { Channel::Cli };
     let draft = Draft {
-        from: r.by,
-        run: None,
-        channel: if agent_id(r.by).is_some() { Channel::Runtime } else { Channel::Cli },
         to: Some(worker),
-        about: worker,
-        kind: EventKind::Request,
         request: Some(&request),
-        reply_to: asked.as_deref(),
-        corrects: None,
-        body: r.prompt,
-        key: None,
+        reply_to: asked.as_ref().map(|q| q.event.as_str()),
         digest: r.digest,
+        ..Draft::new(r.by, channel, if asked.is_some() { EventKind::Reply } else { EventKind::Request }, worker, r.prompt)
     };
     let id = insert(db, &draft, now)?;
-    db.execute(
-        "INSERT INTO requests(id,agent_id,event_id,state,created_at,updated_at) VALUES(?,?,?,'accepted',?,?)",
-        params![request, worker, id, now, now],
-    )?;
+    match &asked {
+        None => new_request(db, &request, worker, &id, None, mine, now)?,
+        Some(q) => {
+            db.execute("UPDATE questions SET state='answered',answer_event=? WHERE event_id=?", params![id, q.event])?;
+            // 親の側では、質問に答える依頼が終わる
+            if let Some(Ok(theirs)) = q.theirs.as_deref().map(|id| work(db, id)) {
+                close(db, &theirs, RequestState::Done, Some(&id), now)?;
+            }
+        }
+    }
+    // すぐにこの試行の入力になるので、担当を動かす予約はしない
     db.execute("INSERT INTO deliveries(event_id,agent_id,original_agent,stored_at,scheduled_at) VALUES(?,?,?,?,?)", params![id, worker, worker, now, now])?;
-    db.execute("UPDATE questions SET state='answered',answer_event=? WHERE asker=? AND state='open'", params![id, worker])?;
-    Ok(id)
+    Ok((request, id))
 }
 
+/// 答えを待っている、担当の質問。
+struct Open {
+    event: String,
+    /// 質問した担当の依頼
+    request: String,
+    /// 質問に答える、親の側の依頼
+    theirs: Option<String>,
+}
+
+fn open_question(db: &Connection, worker: &str) -> Result<Option<Open>> {
+    let sql = "SELECT q.event_id,q.request_id,e.request_id FROM questions q JOIN events e ON e.id=q.event_id WHERE q.asker=? AND q.state='open' ORDER BY q.rowid DESC LIMIT 1";
+    Ok(db.query_row(sql, [worker], |r| Ok(Open { event: r.get(0)?, request: r.get(1)?, theirs: r.get(2)? })).optional()?)
+}
+
+/// 担当の依頼を終わらせる。途中で取り消されて、もう終わっていることもある。まだ読んでいないものも、もう担当の入力にはしない。
+fn finish_request(db: &Connection, worker: &str, request: &str, state: RequestState, result: &str, now: i64) -> Result<()> {
+    if let Ok(one) = work(db, request) {
+        close(db, &one, state, Some(result), now)?;
+    }
+    db.execute(
+        "UPDATE deliveries SET handled_at=?1,outcome=(SELECT state FROM requests WHERE id=?2)
+         WHERE agent_id=?3 AND handled_at IS NULL AND event_id IN (SELECT id FROM events WHERE request_id=?2)",
+        params![now, request, worker],
+    )?;
+    Ok(())
+}
+
+/// 届いていて、まだ入力に入れていない、担当を動かす理由になるもの。?1 は担当。
+const UNREAD: &str = "FROM deliveries d JOIN events e ON e.id=d.event_id JOIN requests r ON r.id=e.request_id
+    WHERE d.agent_id=?1 AND d.presented_at IS NULL AND d.handled_at IS NULL AND d.moved_at IS NULL
+    AND r.state IN ('accepted','working','waiting_reply') AND e.kind NOT IN ('progress','cancel')";
+
+fn unread(db: &Connection, worker: &str, request: Option<&str>) -> Result<bool> {
+    Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 {UNREAD} AND (?2 IS NULL OR r.id=?2))"), params![worker, request], |r| r.get(0))?)
+}
+
+/// 試行の状態を、担当のエージェントとしての状態に写す。本人が止めたものは、本人が再開するまで変えない。
 fn sync_agent(db: &Connection, worker: &str, state: DispatchState, failure: &str, now: i64) -> Result<()> {
     let before: Option<AgentState> = db.query_row("SELECT state FROM agents WHERE id=?", [worker], |r| r.get(0)).optional()?;
-    match before {
-        Some(before) if before != state.agent() => set_state(db, worker, state.agent(), failure, now),
-        _ => Ok(()),
-    }
+    let Some(before) = before.filter(|s| *s != AgentState::Stopped) else { return Ok(()) };
+    let after = if !state.active() && unread(db, worker, None)? { AgentState::Runnable } else { state.agent() };
+    if before == after { Ok(()) } else { set_state(db, worker, after, failure, now) }
+}
+
+/// 外部の CLI で動く担当か。
+pub(super) fn external(db: &Connection, agent: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN workers w ON w.id=a.id WHERE a.id=?)", [agent], |r| r.get(0))?)
+}
+
+/// 取り消された依頼のために動いている試行に、止まるよう頼む。終わったことは、見届けるプロセスが別に記録する。
+pub(super) fn stop_cancelled(db: &Connection, request: &str) -> Result<()> {
+    ask_to_stop(db, "request=?", request).map(drop)
+}
+
+fn ask_to_stop(db: &Connection, condition: &str, value: &str) -> Result<bool> {
+    let sql = format!(
+        "UPDATE dispatches SET state='stopping',stop_requested_at=CURRENT_TIMESTAMP,error=NULL,updated_at=CURRENT_TIMESTAMP
+         WHERE state IN ('starting','running') AND {condition}"
+    );
+    Ok(db.execute(&sql, [value])? > 0)
+}
+
+/// 担当に届いていて、続きを始める理由になるもの。
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub worker: String,
+    pub request: String,
+    pub event: String,
+    pub text: String,
+}
+
+/// 手動で止めた担当に続きを頼んだときの、エラーの種類。
+pub const STOPPED: &str = "stopped";
+
+/// 親のツール呼び出しから決める依頼キー。同じ呼び出しでは、担当を1つしか始めない。
+pub fn call_key(seq: i64) -> String {
+    format!("call:{seq}")
+}
+
+fn saved_key(key: &str) -> String {
+    format!("worker:{key}")
 }
 
 fn heading(d: &Dispatch, what: &str) -> String {
     format!("[dispatch {}] {} {what}", d.id, d.title.as_deref().unwrap_or("(untitled)"))
 }
 
-/// 担当から親への知らせ。reply_to で試行の依頼に、request で、それを頼んだ元の親の依頼に結ぶ。
+/// 担当から親への知らせ。request で、それを頼んだ元の親の依頼に結ぶ。
 fn draft<'a>(d: &'a Dispatch, from: &'a Principal, parent: &'a str, kind: EventKind, reply_to: Option<&'a str>, body: &'a str) -> Draft<'a> {
-    Draft {
-        from,
-        run: None,
-        channel: Channel::Runtime,
-        to: Some(parent),
-        about: &d.worker.id,
-        kind,
-        request: d.for_request.as_deref(),
-        reply_to,
-        corrects: None,
-        body,
-        key: None,
-        digest: "",
-    }
+    Draft { to: Some(parent), request: d.for_request.as_deref(), reply_to, ..Draft::new(from, Channel::Runtime, kind, &d.worker.id, body) }
 }
 
 /// 親に知らせる。meme-flow の親がいなければ、何もしない(試行の記録には残っている)。
-fn tell(db: &Connection, d: &Dispatch, kind: EventKind, reply_to: Option<&str>, body: &str, now: i64) -> Result<Option<String>> {
+/// reply_to を省けば、担当への依頼に結ぶ。wake でないものは、届けるだけで親を動かさない。
+#[allow(clippy::too_many_arguments)]
+fn tell(db: &Connection, d: &Dispatch, kind: EventKind, reply_to: Option<&str>, body: &str, wake: bool, now: i64) -> Result<Option<String>> {
     let Some(Owner::Agent(parent)) = &d.worker.owner else { return Ok(None) };
     let from = Principal::Agent { id: d.worker.id.clone() };
-    let id = insert(db, &draft(d, &from, parent, kind, reply_to, body), now)?;
-    deliver(db, &id, parent, now)?;
+    let asked: Option<String> = db.query_row("SELECT event_id FROM requests WHERE id=?", [&d.request], |r| r.get(0)).optional()?;
+    let id = insert(db, &draft(d, &from, parent, kind, reply_to.or(asked.as_deref()), body), now)?;
+    deliver(db, &id, parent, parent, wake, now)?;
     Ok(Some(id))
 }
 
-/// 担当の質問を、親に答えてもらう質問として残す。前の質問は、新しいものに替える。
+/// 担当の質問を、親の側の依頼として届ける。親がその依頼に答えると、担当の続きの入力になる。前の質問は、新しいものに替える。
 fn ask(db: &Connection, d: &Dispatch, body: &str, now: i64) -> Result<Option<String>> {
-    let text = format!("{}\n\n{body}", heading(d, "asks"));
-    let Some(event) = tell(db, d, EventKind::Question, d.request_event.as_deref(), &text, now)? else { return Ok(None) };
-    db.execute("UPDATE questions SET state='cancelled' WHERE asker=? AND state='open'", [&d.worker.id])?;
+    let mut text = format!("{}\n\n{body}", heading(d, "asks"));
+    if d.worker.mode == "edit" && !d.tasks.is_empty() {
+        text += "\n\n[meme-flow] This worker edits files for a Task. Read the Task again, then answer with worker_send (worker send in the CLI) and task_next.";
+    }
+    let (Some(Owner::Agent(parent)), Some(mine)) = (&d.worker.owner, &d.request) else { return Ok(None) };
+    let Ok(mine) = work(db, mine) else { return tell(db, d, EventKind::Question, None, &text, true, now) };
+    let from = Principal::Agent { id: d.worker.id.clone() };
+    if let Some(before) = open_question(db, &d.worker.id)? {
+        db.execute("UPDATE questions SET state='cancelled' WHERE event_id=?", [&before.event])?;
+        if let Some(Ok(theirs)) = before.theirs.as_deref().map(|id| work(db, id)) {
+            let replaced = Draft::new(&from, Channel::Runtime, EventKind::Cancel, "", "The worker asked another question instead.");
+            cancel(db, replaced, &theirs, false, now)?;
+        }
+    }
+    let theirs = new_id();
+    let event = insert(db, &Draft { request: Some(&theirs), ..draft(d, &from, parent, EventKind::Question, Some(&mine.event), &text) }, now)?;
+    new_request(db, &theirs, parent, &event, None, Some(&mine.id), now)?;
+    deliver(db, &event, parent, parent, true, now)?;
     db.execute(
-        "INSERT INTO questions(event_id,request_id,asker,answerer,step,state) SELECT ?,id,?,?,'continue','open' FROM requests WHERE event_id=?",
-        params![event, d.worker.id, d.worker.owner.as_ref().map(Owner::id), d.request_event],
+        "INSERT INTO questions(event_id,request_id,asker,answerer,step,state) VALUES(?,?,?,?,'continue','open')",
+        params![event, mine.id, d.worker.id, parent],
     )?;
-    db.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE event_id=?", params![now, d.request_event])?;
+    db.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE id=?", params![now, mine.id])?;
     db.execute("UPDATE dispatches SET question_event=? WHERE id=?", params![event, d.id])?;
     Ok(Some(event))
 }
 
-fn tell_end(db: &Connection, d: &Dispatch, state: DispatchState, error: Option<&str>, result: Option<&str>, question: Option<&str>, now: i64) -> Result<Option<String>> {
+/// 終わりを親に伝える。more なら、同じ依頼の続きがあるので、途中の様子として届ける。
+#[allow(clippy::too_many_arguments)]
+fn tell_end(
+    db: &Connection,
+    d: &Dispatch,
+    state: DispatchState,
+    error: Option<&str>,
+    result: Option<&str>,
+    question: Option<&str>,
+    more: bool,
+    now: i64,
+) -> Result<Option<String>> {
     let head = heading(d, state.as_str());
-    let asked = d.request_event.as_deref();
     match state {
         DispatchState::Succeeded => {
             // 途中の報告と同じなら、本文を繰り返さずに元を指す
             let (reply_to, body) = match &d.report_event {
                 Some(event) if d.report.as_deref() == result => (Some(event.as_str()), format!("The report is event {event}.")),
-                _ => (asked, result.unwrap_or_default().to_string()),
+                _ => (None, result.unwrap_or_default().to_string()),
             };
-            tell(db, d, EventKind::Completed, reply_to, &format!("{head}\n\n{body}"), now)
+            let (kind, note) = if more { (EventKind::Progress, "\n\nIt goes on with the input that arrived meanwhile.") } else { (EventKind::Completed, "") };
+            tell(db, d, kind, reply_to, &format!("{head}\n\n{body}{note}"), !more, now)
         }
         DispatchState::WaitingInput => match &d.question_event {
-            Some(event) => {
-                let body = format!("{head}\n\nIt ended with the question in event {event}. The answer becomes its input with the next worker send.");
-                tell(db, d, EventKind::Monitor, Some(event), &body, now)
-            }
+            // 質問は、もう届いている
+            Some(event) => tell(db, d, EventKind::Monitor, Some(event), &format!("{head}\n\nIt ended with the question in event {event}."), false, now),
             None => ask(db, d, question.unwrap_or_default(), now),
         },
-        DispatchState::Cancelled => tell(db, d, EventKind::Monitor, asked, &head, now),
+        DispatchState::Cancelled => {
+            // 依頼を取り消した側は、もう知っている
+            let open = d.request.as_deref().is_some_and(|id| work(db, id).is_ok());
+            tell(db, d, EventKind::Monitor, None, &head, open, now)
+        }
         _ => {
             let error = error.unwrap_or_default();
             let hint = crate::worker::hint(error).unwrap_or_default();
-            tell(db, d, EventKind::Failed, asked, format!("{head}: {error}\n\n{hint}").trim_end(), now)
+            tell(db, d, EventKind::Failed, None, format!("{head}: {error}\n\n{hint}").trim_end(), true, now)
         }
     }
 }

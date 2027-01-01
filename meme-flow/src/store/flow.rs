@@ -1,0 +1,860 @@
+//! イベントと依頼の流れ。送信・返信・訂正・取消・承認と、エージェントが自分の依頼を進める操作。
+
+use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
+use serde_json::json;
+
+use super::*;
+
+/// 答えないまま終わろうとした依頼を、差し戻す回数の上限。
+const RETURNS: i64 = 2;
+pub(super) const OPEN: &str = "('accepted','working','waiting_reply')";
+
+/// 新しいイベントの中身。to が None のものは、本人(か、元の依頼を出したプログラム)に向けたもの。
+#[derive(Clone)]
+pub(super) struct Draft<'a> {
+    pub from: &'a Principal,
+    pub run: Option<&'a str>,
+    pub channel: Channel,
+    pub to: Option<&'a str>,
+    pub about: &'a str,
+    pub kind: EventKind,
+    pub request: Option<&'a str>,
+    pub reply_to: Option<&'a str>,
+    pub corrects: Option<&'a str>,
+    pub body: &'a str,
+    pub key: Option<&'a str>,
+    pub digest: &'a str,
+}
+
+impl<'a> Draft<'a> {
+    pub fn new(from: &'a Principal, channel: Channel, kind: EventKind, about: &'a str, body: &'a str) -> Self {
+        Draft { from, run: None, channel, to: None, about, kind, request: None, reply_to: None, corrects: None, body, key: None, digest: "" }
+    }
+}
+
+/// エージェントに任せる新しい担当。実際に動かす方法は runner が決める。
+#[derive(Debug, Clone, Default)]
+pub struct NewSub {
+    pub title: String,
+    pub runner: String,
+    pub model: String,
+    pub cwd: String,
+    pub permissions: Vec<String>,
+    pub text: String,
+    pub tasks: Vec<i64>,
+}
+
+/// 実行中のエージェントが、記録の上で行う操作。request は、その操作が属する自分の依頼。開いているのが1つなら省ける。
+#[derive(Debug, Clone)]
+pub enum Op {
+    /// 質問する。to が None なら本人(担当なら、任せた親)
+    Ask { to: Option<String>, request: Option<String>, step: String, text: String },
+    /// 別のエージェントに頼む。corrects は、前に自分が送ったイベント
+    Request { to: String, request: Option<String>, text: String, corrects: Option<String>, tasks: Vec<i64> },
+    /// 依頼に答えて終わらせる。done が偽なら、できなかったと答える
+    Complete { request: String, done: bool, text: String },
+    /// 自分の依頼 request を、on が終わるまで止める
+    Hold { request: String, on: String },
+    /// 自分の質問を取り下げる
+    Withdraw { question: String },
+    /// 自分が頼んだ依頼を取り消す
+    Cancel { request: String, text: String },
+    /// 担当を作って任せる
+    Delegate { request: Option<String>, sub: NewSub },
+    /// ほかのエージェントの一覧
+    Agents,
+}
+
+/// 開いている依頼。
+pub(super) struct Work {
+    pub id: String,
+    pub event: String,
+    agent: String,
+    state: RequestState,
+    returned: i64,
+    pub for_request: Option<String>,
+    from_agent: Option<String>,
+}
+
+impl Store {
+    /// 本人かプログラムが、依頼か訂正を送る。保存と実行の予約は、1つのトランザクションで行う。
+    pub fn send(&mut self, by: &Principal, channel: Channel, send: &Send) -> Result<Sent> {
+        not_agent(by)?;
+        let digest = digest(json!([send.to, send.corrects, send.tasks, send.text]).to_string().as_bytes());
+        check_text(&send.key, &send.text)?;
+        let tx = self.tx()?;
+        if let Some(sent) = accepted(&tx, by, &send.key, &digest)? {
+            return Ok(sent);
+        }
+        let draft = Draft { key: Some(&send.key), digest: &digest, ..Draft::new(by, channel, EventKind::Request, "", &send.text) };
+        let sent = deliver_request(&tx, draft, &send.to, send.corrects.as_deref(), &send.tasks, None, now_ms())?;
+        tx.commit()?;
+        Ok(sent)
+    }
+
+    /// 本人が、自分に向けたものに返事をする。質問への返事なら、待っていた工程を再開できるようにする。
+    /// 質問でないものへの返事は、その依頼の続きになる。承認にはならない。
+    pub fn reply(&mut self, by: &Principal, channel: Channel, to_event: &str, key: &str, text: &str) -> Result<Sent> {
+        not_agent(by)?;
+        let digest = digest(json!(["reply", to_event, text]).to_string().as_bytes());
+        check_text(key, text)?;
+        let tx = self.tx()?;
+        if let Some(sent) = accepted(&tx, by, key, &digest)? {
+            return Ok(sent);
+        }
+        let original = event(&tx, to_event)?;
+        if original.to_agent.is_some() {
+            return Err(Error::forbidden("Only the agent that received this can reply to it"));
+        }
+        if *by != Principal::Human {
+            return Err(Error::forbidden("Only the user can answer this. Use the TUI, or run this in a terminal"));
+        }
+        let now = now_ms();
+        let agent = resolve(&tx, original.from_agent.as_deref().unwrap_or(&original.about_agent))?;
+        let question: Option<(String, String)> =
+            tx.query_row("SELECT state,request_id FROM questions WHERE event_id=?", [to_event], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (request, fresh, previous) = match question {
+            Some((state, _)) if state != "open" => return Err(Error::conflict(format!("This question is already {state}"))),
+            Some((_, request)) => (request, false, None),
+            None => continues(&tx, original.request_id.as_deref(), &agent)?,
+        };
+        let draft = Draft {
+            to: Some(&agent),
+            request: Some(&request),
+            reply_to: Some(to_event),
+            key: Some(key),
+            digest: &digest,
+            ..Draft::new(by, channel, EventKind::Reply, &agent, text)
+        };
+        let id = insert(&tx, &draft, now)?;
+        if fresh {
+            new_request(&tx, &request, &agent, &id, previous.as_deref(), None, now)?;
+        }
+        tx.execute("UPDATE questions SET state='answered',answer_event=? WHERE event_id=?", params![id, to_event])?;
+        release(&tx, &request, now)?;
+        let applies = deliver(&tx, &id, &agent, &agent, true, now)?;
+        let event = event(&tx, &id)?;
+        tx.commit()?;
+        Ok(Sent { event, duplicate: false, applies: Some(applies) })
+    }
+
+    /// 本人かプログラムが、依頼を取り消す。その依頼のために頼んだものも取り消す。実行済みの操作は残る。
+    pub fn cancel(&mut self, by: &Principal, channel: Channel, request: &str, key: &str, text: &str) -> Result<Sent> {
+        not_agent(by)?;
+        let digest = digest(json!(["cancel", request, text]).to_string().as_bytes());
+        check_text(key, text)?;
+        let tx = self.tx()?;
+        if let Some(sent) = accepted(&tx, by, key, &digest)? {
+            return Ok(sent);
+        }
+        let work = work(&tx, request)?;
+        let origin = event(&tx, &work.event)?;
+        if *by != Principal::Human && origin.origin != Origin::Program {
+            return Err(Error::forbidden("Only the user or the sender can cancel a request"));
+        }
+        let draft = Draft { key: Some(key), digest: &digest, ..Draft::new(by, channel, EventKind::Cancel, "", text) };
+        let sent = cancel(&tx, draft, &work, true, now_ms())?;
+        tx.commit()?;
+        Ok(sent)
+    }
+
+    /// 本人が、求められた承認に答える。効くのは、求めたときの対象・操作・版・中身に対して1回だけ。
+    pub fn approve(&mut self, by: &Principal, channel: Channel, asked: &str, key: &str, granted: bool) -> Result<Sent> {
+        if *by != Principal::Human {
+            return Err(Error::forbidden("Only the user can approve. Use the TUI, or run this in a terminal"));
+        }
+        let text = if granted { "Approved" } else { "Refused" };
+        let digest = digest(json!(["approve", asked, granted]).to_string().as_bytes());
+        check_text(key, text)?;
+        let tx = self.tx()?;
+        if let Some(sent) = accepted(&tx, by, key, &digest)? {
+            return Ok(sent);
+        }
+        let found: Option<(String, Option<String>, String)> = tx
+            .query_row("SELECT agent_id,request_id,state FROM approvals WHERE event_id=?", [asked], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let (agent, request, state) = found.ok_or_else(|| Error::not_found("This event does not ask for an approval"))?;
+        if state != "requested" {
+            return Err(Error::conflict(format!("This approval is already {state}")));
+        }
+        let now = now_ms();
+        let draft = Draft {
+            to: Some(&agent),
+            request: request.as_deref(),
+            reply_to: Some(asked),
+            key: Some(key),
+            digest: &digest,
+            ..Draft::new(by, channel, EventKind::Approval, &agent, text)
+        };
+        let id = insert(&tx, &draft, now)?;
+        tx.execute("UPDATE approvals SET state=?,answer_event=? WHERE event_id=?", params![if granted { "active" } else { "refused" }, id, asked])?;
+        if let Some(request) = &request {
+            release(&tx, request, now)?;
+        }
+        let applies = deliver(&tx, &id, &agent, &agent, true, now)?;
+        let event = event(&tx, &id)?;
+        tx.commit()?;
+        Ok(Sent { event, duplicate: false, applies: Some(applies) })
+    }
+
+    // ---------- 実行中のエージェントの操作 ----------
+
+    /// 記録の上だけで済むツールを行う。前提を変えうる入力が届いていれば、行わずに false を返す。
+    /// 開始・本体・結果は1つのトランザクションなので、途中で落ちても、二重にも結果不明にもならない。
+    pub fn act(&mut self, claim: &Claim, call: &Call, op: &Op) -> Result<bool> {
+        let now = now_ms();
+        let mut tx = self.tx()?;
+        guard(&tx, claim)?;
+        let planned: bool = tx.query_row("SELECT state='planned' FROM tool_calls WHERE seq=?", [call.seq], |r| r.get(0))?;
+        if !planned {
+            return Ok(true);
+        }
+        if premise_changed(&tx, &claim.agent.id)? {
+            hold_call(&tx, call)?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let step = tx.savepoint()?;
+        let (state, result) = match perform(&step, claim, &format!("call:{}", call.seq), op, now) {
+            Ok(text) => {
+                step.commit()?;
+                (CallState::Succeeded, text)
+            }
+            // DB の問題は、操作の失敗として記録しない
+            Err(e) if e.code == "unavailable" => return Err(e),
+            Err(e) => {
+                drop(step);
+                (CallState::Failed, e.message)
+            }
+        };
+        tx.execute("UPDATE tool_calls SET state=?,result=?,started_at=?,ended_at=? WHERE seq=?", params![state, result, now, now, call.seq])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// ツール呼び出しを通さずに操作する。外部の CLI で動く担当が使う。同じ key の操作は、1回だけ行う。
+    pub fn act_with_key(&mut self, claim: &Claim, key: &str, op: &Op) -> Result<String> {
+        if key.trim().is_empty() {
+            return Err(Error::invalid("Empty request ID"));
+        }
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let text = perform(&tx, claim, key, op, now_ms())?;
+        tx.commit()?;
+        Ok(text)
+    }
+
+    /// 本人(担当なら、任せた親)に質問する。止まるのは request の、この工程だけ。
+    pub fn ask(&mut self, claim: &Claim, request: Option<&str>, step: &str, text: &str) -> Result<Event> {
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let id = ask(&tx, claim, None, request, step, text, None, now_ms())?;
+        let event = event(&tx, &id)?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// 途中の様子を残す。担当のものは任せた親に届くが、それだけでは親を起こさない。
+    pub fn progress(&mut self, claim: &Claim, text: &str) -> Result<Event> {
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let id = note(&tx, claim, text, now_ms())?;
+        let event = event(&tx, &id)?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// 言い終えたので、休止に移る。新着の確認と休止への遷移は、1つのトランザクションで行う。
+    ///
+    /// 開いている依頼が本人の1件だけで、待っているものも無ければ、text をその答えにする。ほかのときは、text を途中の様子として残す。
+    /// 答えていない依頼があれば差し戻し、それでも答えなければ、答えが無かったと送り主に知らせて終わらせる。
+    pub fn finish(&mut self, claim: &Claim, text: &str) -> Result<Finish> {
+        let now = now_ms();
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let me = claim.agent.id.as_str();
+        let more = new_input(&tx, me, "e.kind<>'progress'")?;
+        // 訂正か取消が届いていれば、この文は前の前提で書かれている
+        if new_input(&tx, me, "e.kind IN ('correction','cancel')")? {
+            return Ok(Finish::MoreInput);
+        }
+        let mut result = None;
+        if !text.trim().is_empty() {
+            let open = started(&tx, me)?;
+            let single = match open.as_slice() {
+                [one] if one.from_agent.is_none() || claim.agent.role == Role::Sub => (!blocked(&tx, &one.id)?).then_some(one),
+                _ => None,
+            };
+            result = Some(match single {
+                Some(one) => answer(&tx, Some(claim), one, RequestState::Done, text, None, now)?,
+                None => note(&tx, claim, text, now)?,
+            });
+        }
+        if more {
+            tx.commit()?;
+            return Ok(Finish::MoreInput);
+        }
+        loop {
+            let mut left = vec![];
+            for one in started(&tx, me)? {
+                if !blocked(&tx, &one.id)? {
+                    left.push(one);
+                }
+            }
+            if left.is_empty() {
+                break;
+            }
+            let again: Vec<&Work> = left.iter().filter(|w| w.returned < RETURNS).collect();
+            if !again.is_empty() {
+                let ids = again.iter().map(|w| w.id.as_str()).collect::<Vec<_>>().join(", ");
+                for one in &again {
+                    tx.execute("UPDATE requests SET returned=returned+1,state='working' WHERE id=?", [&one.id])?;
+                }
+                let text = format!(
+                    "[meme-flow] These requests are still open: {ids}. For each, answer it with complete_request, ask what you need, or hold it. Plain text does not answer them."
+                );
+                append(&tx, claim, "user", &[Block::Text { text }], &[], now)?;
+                tx.commit()?;
+                return Ok(Finish::MoreInput);
+            }
+            for one in &left {
+                answer(&tx, None, one, RequestState::Failed, "The agent stopped without answering this request.", None, now)?;
+            }
+        }
+        // 残っているのは、返事を待っている依頼だけ
+        tx.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE agent_id=? AND state='working'", params![now, me])?;
+        tx.execute(
+            &format!(
+                "UPDATE deliveries SET handled_at=?1,outcome=coalesce((SELECT r.state FROM events e JOIN requests r ON e.request_id=r.id WHERE e.id=event_id),'read')
+                 WHERE agent_id=?2 AND moved_at IS NULL AND handled_at IS NULL AND presented_run IS NOT NULL
+                 AND NOT EXISTS(SELECT 1 FROM events e JOIN requests r ON e.request_id=r.id WHERE e.id=event_id AND r.state IN {OPEN})"
+            ),
+            params![now, me],
+        )?;
+        tx.execute("UPDATE runs SET state='finished',ended_at=?,result_event=?,partial='' WHERE id=?", params![now, result, claim.run])?;
+        set_state(&tx, me, AgentState::Idle, "", now)?;
+        tx.commit()?;
+        Ok(Finish::Idle)
+    }
+}
+
+// ---------- 操作の本体。どれも、呼ぶ側のトランザクションの中で動く ----------
+
+fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, now: i64) -> Result<String> {
+    let from = Principal::Agent { id: claim.agent.id.clone() };
+    match op {
+        Op::Ask { to, request, step, text } => {
+            let id = ask(db, claim, to.as_deref(), request.as_deref(), step, text, Some(key), now)?;
+            Ok(format!("Asked (event {id}). The answer arrives later as an event. Hold only the step that needs it."))
+        }
+        Op::Request { to, request, text, corrects, tasks } => {
+            check_text(key, text)?;
+            let to = resolve(db, to)?;
+            reachable(db, &claim.agent, &to)?;
+            let mine = own_request(db, &claim.agent.id, request.as_deref())?;
+            let digest = digest(json!([to, corrects, tasks, text, mine]).to_string().as_bytes());
+            let sent = match accepted(db, &from, key, &digest)? {
+                Some(sent) => sent,
+                None => {
+                    let draft = Draft { run: Some(&claim.run), key: Some(key), digest: &digest, ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", text) };
+                    deliver_request(db, draft, &to, corrects.as_deref(), tasks, Some(&mine), now)?
+                }
+            };
+            let when = match sent.applies {
+                Some(Applies::WaitingResume) => "It is saved, but that agent is stopped and will not read it until the user resumes it.",
+                _ => "The answer arrives later as an event.",
+            };
+            Ok(format!("Sent (event {}, request {}). {when}", sent.event.id, sent.event.request_id.unwrap_or_default()))
+        }
+        Op::Complete { request, done, text } => {
+            check_text(key, text)?;
+            let one = work(db, request)?;
+            if one.agent != claim.agent.id {
+                return Err(Error::forbidden("This request belongs to another agent"));
+            }
+            if *done && waiting_for_others(db, &one.id)? {
+                return Err(Error::conflict("This request still waits for a question, an approval or another request. Wait for it, or withdraw or cancel it first"));
+            }
+            let id = answer(db, Some(claim), &one, if *done { RequestState::Done } else { RequestState::Failed }, text, Some(key), now)?;
+            Ok(format!("Answered (event {id})"))
+        }
+        Op::Hold { request, on } => {
+            let one = own_request(db, &claim.agent.id, Some(request))?;
+            let other = work(db, on)?;
+            if one == other.id {
+                return Err(Error::invalid("A request cannot wait for itself"));
+            }
+            db.execute("UPDATE requests SET waits_on=?,state='waiting_reply',updated_at=? WHERE id=?", params![other.id, now, one])?;
+            Ok(format!("Request {one} waits until request {on} ends"))
+        }
+        Op::Withdraw { question } => {
+            let request: Option<String> = db
+                .query_row("SELECT request_id FROM questions WHERE event_id=? AND asker=? AND state='open'", params![question, claim.agent.id], |r| r.get(0))
+                .optional()?;
+            let request = request.ok_or_else(|| Error::not_found("No open question of yours with this event ID"))?;
+            let asked = event(db, question)?;
+            db.execute("UPDATE questions SET state='cancelled' WHERE event_id=?", [question])?;
+            // 答える側がエージェントなら、その依頼も取り消す
+            if let (Some(_), Some(theirs)) = (&asked.to_agent, &asked.request_id)
+                && let Ok(theirs) = work(db, theirs)
+            {
+                let draft = Draft { run: Some(&claim.run), ..Draft::new(&from, Channel::Runtime, EventKind::Cancel, "", "The question was withdrawn.") };
+                cancel(db, draft, &theirs, false, now)?;
+            }
+            release(db, &request, now)?;
+            Ok("Withdrawn".into())
+        }
+        Op::Cancel { request, text } => {
+            check_text(key, text)?;
+            let theirs = work(db, request)?;
+            let asked_by_me = match &theirs.from_agent {
+                Some(agent) => resolve(db, agent)? == claim.agent.id,
+                None => false,
+            };
+            if !asked_by_me {
+                return Err(Error::forbidden("Only the sender can cancel a request"));
+            }
+            let draft = Draft { run: Some(&claim.run), key: Some(key), ..Draft::new(&from, Channel::Runtime, EventKind::Cancel, "", text) };
+            cancel(db, draft, &theirs, false, now)?;
+            Ok("Cancelled. What was already done stays done.".into())
+        }
+        Op::Delegate { request, sub } => delegate(db, claim, key, request.as_deref(), sub, now),
+        Op::Agents => {
+            let mut query = db.prepare(&format!("{AGENT} WHERE a.transferred_to IS NULL AND (a.role<>'sub' OR a.owner_id=?1) AND a.id<>?1 ORDER BY a.rowid"))?;
+            let rows: Vec<Agent> = query.query_map([&claim.agent.id], agent_row)?.collect::<rusqlite::Result<_>>()?;
+            let list: Vec<Value> =
+                rows.iter().map(|a| json!({"id": a.id, "role": a.role, "project": a.project, "title": a.title, "state": a.state})).collect();
+            Ok(Value::Array(list).to_string())
+        }
+    }
+}
+
+/// 依頼か訂正を届ける。mine は、頼んだ側の依頼。draft の to と about と kind は、ここで決める。
+pub(super) fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects: Option<&str>, tasks: &[i64], mine: Option<&str>, now: i64) -> Result<Sent> {
+    if tasks.iter().any(|t| *t < 1) {
+        return Err(Error::invalid("Expected positive task numbers"));
+    }
+    exists(db, to)?;
+    let agent = resolve(db, to)?;
+    let previous = match corrects {
+        None => None,
+        Some(id) => {
+            let original = event(db, id)?;
+            if original.delivery.as_ref().map(|d| d.agent_id.as_str()) != Some(&agent) {
+                return Err(Error::invalid("Correction must refer to an event sent to the same agent"));
+            }
+            let sender = match &original.from_agent {
+                Some(sender) => Some(resolve(db, sender)?),
+                None => None,
+            };
+            if draft.from.origin() != original.origin || sender.as_deref() != agent_id(draft.from) {
+                return Err(Error::forbidden("Only the sender can correct an event"));
+            }
+            original.request_id
+        }
+    };
+    // 訂正は、元の依頼に結ぶ。元の依頼が終わっていれば、それに続く新しい依頼にする
+    let (request, fresh, previous) = continues(db, previous.as_deref(), &agent)?;
+    let kind = if corrects.is_some() { EventKind::Correction } else { draft.kind };
+    let id = insert(db, &Draft { to: Some(to), about: &agent, kind, request: Some(&request), corrects, ..draft }, now)?;
+    if fresh {
+        new_request(db, &request, &agent, &id, previous.as_deref(), mine, now)?;
+    }
+    for task in tasks {
+        db.execute("INSERT OR IGNORE INTO event_tasks VALUES(?,?)", params![id, task])?;
+    }
+    db.execute("UPDATE agents SET title=? WHERE id=? AND title=''", params![headline(draft.body), agent])?;
+    // 失敗した担当は、任せた親が続きを頼めば動く。前の依頼は失敗として返してあり、本人の再開を待つものは残っていない。
+    // 手動で止めた担当は、保存だけする
+    let owner: Option<String> = db.query_row("SELECT owner_id FROM agents WHERE id=? AND state='failed'", [&agent], |r| r.get(0)).optional()?.flatten();
+    if owner.is_some() && owner.as_deref() == agent_id(draft.from) {
+        db.execute("UPDATE agents SET retry_at=0 WHERE id=?", [&agent])?;
+        set_state(db, &agent, AgentState::Idle, "", now)?;
+    }
+    let applies = deliver(db, &id, &agent, to, true, now)?;
+    Ok(Sent { event: event(db, &id)?, duplicate: false, applies: Some(applies) })
+}
+
+/// previous の続きを入れる依頼の (ID, 新しく作るか, 前の依頼)。previous が agent の開いている依頼なら、それ自身。
+fn continues(db: &Connection, previous: Option<&str>, agent: &str) -> Result<(String, bool, Option<String>)> {
+    let found: Option<(RequestState, String)> = match previous {
+        Some(id) => db.query_row("SELECT state,agent_id FROM requests WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?,
+        None => None,
+    };
+    Ok(match (found, previous) {
+        (Some((state, owner)), Some(id)) if !state.finished() && owner == agent => (id.to_string(), false, None),
+        (found, previous) => (new_id(), true, found.and(previous).map(String::from)),
+    })
+}
+
+pub(super) fn new_request(db: &Connection, id: &str, agent: &str, event: &str, parent: Option<&str>, mine: Option<&str>, now: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO requests(id,agent_id,event_id,parent_id,for_request,state,created_at,updated_at) VALUES(?,?,?,?,?,'accepted',?,?)",
+        params![id, agent, event, parent, mine, now, now],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ask(db: &Connection, claim: &Claim, to: Option<&str>, request: Option<&str>, step: &str, text: &str, key: Option<&str>, now: i64) -> Result<String> {
+    if text.trim().is_empty() || step.trim().is_empty() {
+        return Err(Error::invalid("Give both the question and the step that needs the answer"));
+    }
+    let me = &claim.agent;
+    let mine = own_request(db, &me.id, request)?;
+    let from = Principal::Agent { id: me.id.clone() };
+    let to = match to.or(me.owner_id.as_deref()) {
+        Some(to) => Some(resolve(db, to)?),
+        None => None,
+    };
+    let digest = digest(json!(["ask", to, mine, step, text]).to_string().as_bytes());
+    if let Some(key) = key
+        && let Some(sent) = accepted(db, &from, key, &digest)?
+    {
+        return Ok(sent.event.id);
+    }
+    let theirs = new_id();
+    let draft = Draft {
+        run: Some(&claim.run),
+        to: to.as_deref(),
+        request: Some(if to.is_some() { &theirs } else { &mine }),
+        key,
+        digest: &digest,
+        ..Draft::new(&from, Channel::Runtime, EventKind::Question, to.as_deref().unwrap_or(&me.id), text)
+    };
+    if let Some(to) = &to {
+        reachable(db, me, to)?;
+    }
+    let id = insert(db, &draft, now)?;
+    if let Some(to) = &to {
+        new_request(db, &theirs, to, &id, None, Some(&mine), now)?;
+        deliver(db, &id, to, to, true, now)?;
+    }
+    db.execute("INSERT INTO questions(event_id,request_id,asker,answerer,step,state) VALUES(?,?,?,?,?,'open')", params![id, mine, me.id, to, step])?;
+    db.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE id=?", params![now, mine])?;
+    Ok(id)
+}
+
+fn delegate(db: &Connection, claim: &Claim, key: &str, request: Option<&str>, sub: &NewSub, now: i64) -> Result<String> {
+    let me = &claim.agent;
+    if me.role != Role::Parent {
+        return Err(Error::forbidden("Only a parent can delegate to a sub"));
+    }
+    check_text(key, &sub.text)?;
+    if sub.runner.is_empty() || sub.runner == NATIVE {
+        return Err(Error::invalid("A sub needs a runner other than native"));
+    }
+    if let Some(extra) = sub.permissions.iter().find(|p| !me.permissions.contains(p)) {
+        return Err(Error::forbidden(format!("This agent does not have the {extra} permission, so it cannot give it")));
+    }
+    let mine = own_request(db, &me.id, request)?;
+    let from = Principal::Agent { id: me.id.clone() };
+    let digest = digest(json!(["delegate", mine, sub.title, sub.runner, sub.model, sub.cwd, sub.permissions, sub.text, sub.tasks]).to_string().as_bytes());
+    let sent = match accepted(db, &from, key, &digest)? {
+        Some(sent) => sent,
+        None => {
+            let id = new_id();
+            db.execute(
+                "INSERT INTO agents(id,project_id,role,owner_id,title,runner,model,cwd,permissions,state,state_since,created_at)
+                 VALUES(?,?,'sub',?,?,?,?,?,?,'idle',?,?)",
+                params![id, me.project_id, me.id, sub.title, sub.runner, sub.model, sub.cwd, json!(sub.permissions).to_string(), now, now],
+            )?;
+            let draft = Draft { run: Some(&claim.run), key: Some(key), digest: &digest, ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", &sub.text) };
+            deliver_request(db, draft, &id, None, &sub.tasks, Some(&mine), now)?
+        }
+    };
+    Ok(format!("Delegated to sub {} (request {}). The result arrives later as an event.", sent.event.to_agent.unwrap_or_default(), sent.event.request_id.unwrap_or_default()))
+}
+
+/// 依頼を終わらせ、頼んだ相手に結果を返す。claim が無いものは、エージェントではなく meme-flow が書く。
+fn answer(db: &Connection, claim: Option<&Claim>, one: &Work, state: RequestState, text: &str, key: Option<&str>, now: i64) -> Result<String> {
+    let sub = role(db, &one.agent)? == Role::Sub;
+    let kind = match (state, sub) {
+        (RequestState::Done, true) => EventKind::Completed,
+        (RequestState::Done, false) => EventKind::Reply,
+        _ => EventKind::Failed,
+    };
+    let to = match &one.from_agent {
+        Some(agent) => Some(resolve(db, agent)?),
+        None => None,
+    };
+    let from = if claim.is_some() { Principal::Agent { id: one.agent.clone() } } else { Principal::Program };
+    let draft = Draft {
+        run: claim.map(|c| c.run.as_str()),
+        to: to.as_deref(),
+        request: if to.is_some() { one.for_request.as_deref() } else { Some(&one.id) },
+        reply_to: Some(&one.event),
+        key,
+        ..Draft::new(&from, if claim.is_some() { Channel::Runtime } else { Channel::Manager }, kind, to.as_deref().unwrap_or(&one.agent), text)
+    };
+    let id = insert(db, &draft, now)?;
+    db.execute("UPDATE questions SET state='answered',answer_event=? WHERE event_id=? AND state='open'", params![id, one.event])?;
+    close(db, one, state, Some(&id), now)?;
+    if let Some(to) = &to {
+        deliver(db, &id, to, to, true, now)?;
+    }
+    Ok(id)
+}
+
+/// 依頼を取り消し、引き受けたエージェントに知らせる。頼んだエージェントが別にいれば、tell のときはそちらにも知らせる。
+pub(super) fn cancel(db: &Connection, draft: Draft, one: &Work, tell: bool, now: i64) -> Result<Sent> {
+    let id = insert(db, &Draft { to: Some(&one.agent), about: &one.agent, request: Some(&one.id), ..draft }, now)?;
+    db.execute("UPDATE questions SET state='cancelled' WHERE event_id=? AND state='open'", [&one.event])?;
+    close(db, one, RequestState::Cancelled, Some(&id), now)?;
+    worker::stop_cancelled(db, &one.id)?;
+    let applies = deliver(db, &id, &one.agent, &one.agent, true, now)?;
+    if let (true, Some(asker)) = (tell, &one.from_agent) {
+        let asker = resolve(db, asker)?;
+        let text = format!("The request you sent (event {}) was cancelled: {}", one.event, draft.body);
+        let notice = Draft {
+            to: Some(&asker),
+            request: one.for_request.as_deref(),
+            reply_to: Some(&one.event),
+            ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Failed, &asker, &text)
+        };
+        let notice = insert(db, &notice, now)?;
+        deliver(db, &notice, &asker, &asker, true, now)?;
+    }
+    Ok(Sent { event: event(db, &id)?, duplicate: false, applies: Some(applies) })
+}
+
+/// 依頼を終わった状態にする。この依頼のための質問・承認・下請けも閉じ、これを待っていた依頼を動けるようにする。
+pub(super) fn close(db: &Connection, one: &Work, state: RequestState, result: Option<&str>, now: i64) -> Result<()> {
+    db.execute("UPDATE requests SET state=?,result_event=?,updated_at=? WHERE id=?", params![state, result, now, one.id])?;
+    db.execute("UPDATE approvals SET state='revoked' WHERE request_id=? AND state IN ('requested','active')", [&one.id])?;
+    let children = ids(db, &format!("SELECT id FROM requests WHERE for_request=? AND state IN {OPEN}"), &one.id)?;
+    for child in children {
+        let text = "The request this was for has ended.";
+        let child = work(db, &child)?;
+        // 外部の CLI の担当は、取り消されたとき以外は止めない。結果は、後から親に届く
+        if state != RequestState::Cancelled && worker::external(db, &child.agent)? {
+            continue;
+        }
+        cancel(db, Draft::new(&Principal::Program, Channel::Manager, EventKind::Cancel, "", text), &child, false, now)?;
+    }
+    db.execute("UPDATE questions SET state='cancelled' WHERE request_id=? AND state='open'", [&one.id])?;
+    for waiter in ids(db, &format!("SELECT id FROM requests WHERE waits_on=? AND state IN {OPEN}"), &one.id)? {
+        release(db, &waiter, now)?;
+        let waiter = work(db, &waiter)?;
+        if waiter.agent != one.agent {
+            let text = format!("Request {}, which your request waited for, has ended ({state}).", one.id);
+            let draft = Draft { to: Some(&waiter.agent), request: Some(&waiter.id), ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, &waiter.agent, &text) };
+            let id = insert(db, &draft, now)?;
+            deliver(db, &id, &waiter.agent, &waiter.agent, true, now)?;
+        }
+    }
+    if let Some(mine) = &one.for_request {
+        release(db, mine, now)?;
+    }
+    Ok(())
+}
+
+/// 途中の様子。本人に見える。担当のものは、任せた親に届ける。
+fn note(db: &Connection, claim: &Claim, text: &str, now: i64) -> Result<String> {
+    let me = &claim.agent;
+    let from = Principal::Agent { id: me.id.clone() };
+    let owner = match &me.owner_id {
+        Some(owner) => Some(resolve(db, owner)?),
+        None => None,
+    };
+    let draft = Draft { run: Some(&claim.run), to: owner.as_deref(), ..Draft::new(&from, Channel::Runtime, EventKind::Progress, &me.id, text) };
+    let id = insert(db, &draft, now)?;
+    if let Some(owner) = &owner {
+        deliver(db, &id, owner, owner, false, now)?;
+    }
+    Ok(id)
+}
+
+// ---------- 依頼の照会 ----------
+
+fn work_row(r: &Row) -> rusqlite::Result<Work> {
+    Ok(Work { id: r.get(0)?, event: r.get(1)?, agent: r.get(2)?, state: r.get(3)?, returned: r.get(4)?, for_request: r.get(5)?, from_agent: r.get(6)? })
+}
+
+const WORK: &str = "SELECT r.id,r.event_id,r.agent_id,r.state,r.returned,r.for_request,e.from_agent FROM requests r JOIN events e ON r.event_id=e.id";
+
+/// 開いている依頼。
+pub(super) fn work(db: &Connection, id: &str) -> Result<Work> {
+    let found = db.query_row(&format!("{WORK} WHERE r.id=?"), [id], work_row).optional()?.ok_or_else(|| Error::not_found("Unknown request"))?;
+    if found.state.finished() {
+        return Err(Error::conflict(format!("This request is already {}", found.state)));
+    }
+    Ok(found)
+}
+
+/// エージェントが読んだことのある、開いている依頼。
+fn started(db: &Connection, agent: &str) -> Result<Vec<Work>> {
+    let mut query = db.prepare(&format!("{WORK} WHERE r.agent_id=? AND r.state IN ('working','waiting_reply') ORDER BY e.seq"))?;
+    Ok(query.query_map([agent], work_row)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// 操作が属する、自分の開いている依頼。2つ以上あるのに省かれていれば、どれかを決めない。
+pub(super) fn own_request(db: &Connection, agent: &str, asked: Option<&str>) -> Result<String> {
+    let open = started(db, agent)?;
+    match (asked, open.as_slice()) {
+        (Some(id), _) => open.iter().find(|w| w.id == id).map(|w| w.id.clone()).ok_or_else(|| Error::not_found("You have no open request with this ID")),
+        (None, [one]) => Ok(one.id.clone()),
+        (None, []) => Err(Error::not_found("You have no open request")),
+        (None, _) => {
+            let ids = open.iter().map(|w| w.id.as_str()).collect::<Vec<_>>().join(", ");
+            Err(Error::invalid(format!("You have more than one open request. Give request_id: {ids}")))
+        }
+    }
+}
+
+/// ほかの人の返事か、下請けか、承認を待っているか。
+fn waiting_for_others(db: &Connection, request: &str) -> Result<bool> {
+    Ok(db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM questions WHERE request_id=?1 AND state='open')
+                 OR EXISTS(SELECT 1 FROM requests WHERE for_request=?1 AND state IN {OPEN})
+                 OR EXISTS(SELECT 1 FROM approvals WHERE request_id=?1 AND state='requested')"
+        ),
+        [request],
+        |r| r.get(0),
+    )?)
+}
+
+/// 待っているものがあり、いまは進められないか。
+fn blocked(db: &Connection, request: &str) -> Result<bool> {
+    let held: bool = db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM requests r JOIN requests w ON r.waits_on=w.id WHERE r.id=? AND w.state IN {OPEN})"),
+        [request],
+        |r| r.get(0),
+    )?;
+    Ok(held || waiting_for_others(db, request)?)
+}
+
+/// 待つものが無くなっていれば、処理中に戻す。
+pub(super) fn release(db: &Connection, request: &str, now: i64) -> Result<()> {
+    if !blocked(db, request)? {
+        db.execute("UPDATE requests SET state='working',returned=0,waits_on=NULL,updated_at=? WHERE id=? AND state='waiting_reply'", params![now, request])?;
+    }
+    Ok(())
+}
+
+/// 話してよい相手か。担当は、任せた親とだけ話す。
+fn reachable(db: &Connection, me: &Agent, to: &str) -> Result<()> {
+    if to == me.id {
+        return Err(Error::invalid("An agent cannot send to itself"));
+    }
+    let (role, owner): (Role, Option<String>) = db.query_row("SELECT role,owner_id FROM agents WHERE id=?", [to], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if (role == Role::Sub && owner.as_deref() != Some(&me.id)) || (me.role == Role::Sub && me.owner_id.as_deref() != Some(to)) {
+        return Err(Error::forbidden("A sub only talks to the parent that owns it"));
+    }
+    Ok(())
+}
+
+fn role(db: &Connection, agent: &str) -> Result<Role> {
+    Ok(db.query_row("SELECT role FROM agents WHERE id=?", [agent], |r| r.get(0))?)
+}
+
+pub(super) fn ids(db: &Connection, sql: &str, param: &str) -> Result<Vec<String>> {
+    let mut query = db.prepare(sql)?;
+    Ok(query.query_map([param], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+// ---------- イベントと配送 ----------
+
+/// 交代していれば、いまの担い手。
+pub(super) fn resolve(db: &Connection, agent: &str) -> Result<String> {
+    let mut id = agent.to_string();
+    while let Some(next) = db
+        .query_row("SELECT transferred_to FROM agents WHERE id=?", [&id], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .ok_or_else(|| Error::not_found("Unknown agent"))?
+    {
+        id = next;
+    }
+    Ok(id)
+}
+
+/// まだ入力に入れていない、条件に合うものがあるか。
+pub(super) fn new_input(db: &Connection, agent: &str, condition: &str) -> Result<bool> {
+    Ok(db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
+             WHERE d.agent_id=? AND d.presented_run IS NULL AND d.moved_at IS NULL AND ({condition}))"
+        ),
+        [agent],
+        |r| r.get(0),
+    )?)
+}
+
+/// 実行していない操作の前提を変えうるものが届いているか。
+pub(super) fn premise_changed(db: &Connection, agent: &str) -> Result<bool> {
+    new_input(db, agent, "e.kind IN ('correction','reply','completed','failed','cancel','approval') OR (e.kind='request' AND e.origin='human')")
+}
+
+/// 同じ送り手・同じキーで受け付けたもの。内容が違えば競合。
+pub(super) fn accepted(db: &Connection, by: &Principal, key: &str, digest: &str) -> Result<Option<Sent>> {
+    let found: Option<(String, String)> = db
+        .query_row("SELECT id,digest FROM events WHERE sender=? AND request_key=?", params![by.key(), key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    match found {
+        None => Ok(None),
+        Some((id, before)) if before == digest => {
+            let event = event(db, &id)?;
+            // もう入力に入れたものは、これから届くとは言わない
+            let applies = match event.delivery.as_ref().filter(|d| d.presented_at.is_none()) {
+                Some(d) => Some(applies(db, &d.agent_id, exists(db, &d.agent_id)?)?),
+                None => None,
+            };
+            Ok(Some(Sent { event, duplicate: true, applies }))
+        }
+        Some(_) => Err(Error::conflict("This request ID was already used with different content")),
+    }
+}
+
+pub(super) fn insert(db: &Connection, d: &Draft, now: i64) -> Result<String> {
+    let id = new_id();
+    db.execute(
+        "INSERT INTO events(id,sender,origin,channel,from_agent,from_run,to_agent,about_agent,kind,request_id,reply_to,corrects,body,request_key,digest,created_at)
+         VALUES(:id,:sender,:origin,:channel,:from,:run,:to,:about,:kind,:request,:reply,:corrects,:body,:key,:digest,:now)",
+        named_params! {
+            ":id": id, ":sender": d.from.key(), ":origin": d.from.origin(), ":channel": d.channel, ":from": agent_id(d.from), ":run": d.run,
+            ":to": d.to, ":about": d.about, ":kind": d.kind, ":request": d.request, ":reply": d.reply_to, ":corrects": d.corrects,
+            ":body": d.body, ":key": d.key, ":digest": d.digest, ":now": now,
+        },
+    )?;
+    Ok(id)
+}
+
+fn applies(db: &Connection, agent: &str, state: AgentState) -> Result<Applies> {
+    Ok(match state {
+        // 外部の CLI の担当には、動いている途中で渡す方法が無い
+        AgentState::Running if worker::external(db, agent)? => Applies::NextInput,
+        AgentState::Running => Applies::CurrentRun,
+        AgentState::Idle | AgentState::Runnable => Applies::NextInput,
+        AgentState::Stopped | AgentState::Failed | AgentState::Unknown => Applies::WaitingResume,
+    })
+}
+
+/// 宛先に届け、wake なら、動けるエージェントの実行を予約する。止めてあるものは、保存だけする。
+pub(super) fn deliver(db: &Connection, event: &str, agent: &str, original: &str, wake: bool, now: i64) -> Result<Applies> {
+    let state = exists(db, agent)?;
+    let applies = applies(db, agent, state)?;
+    let scheduled = (wake && applies != Applies::WaitingResume).then_some(now);
+    db.execute("INSERT INTO deliveries(event_id,agent_id,original_agent,stored_at,scheduled_at) VALUES(?,?,?,?,?)", params![event, agent, original, now, scheduled])?;
+    if wake && state == AgentState::Idle {
+        set_state(db, agent, AgentState::Runnable, "", now)?;
+    }
+    Ok(applies)
+}
+
+/// 依頼の最初の意味のある行。一覧の題にする。
+fn headline(text: &str) -> String {
+    let line = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or_default();
+    line.chars().take(80).collect()
+}
+
+/// 担当が失敗した。引き受けていた依頼を、任せた親に失敗として返す。
+pub(super) fn fail_sub(db: &Connection, claim: &Claim, message: &str, now: i64) -> Result<()> {
+    for id in ids(db, &format!("SELECT id FROM requests WHERE agent_id=? AND state IN {OPEN}"), &claim.agent.id)? {
+        // 前の依頼を閉じたときに、一緒に終わっていることがある
+        if let Ok(one) = work(db, &id) {
+            answer(db, Some(claim), &one, RequestState::Failed, message, None, now)?;
+        }
+    }
+    Ok(())
+}

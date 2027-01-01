@@ -16,6 +16,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -24,8 +25,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Paths, Project, expand, normalize};
-use crate::store::Store;
-use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Reservation};
+use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Reservation, STOPPED, call_key};
+use crate::store::{Call, Sent, Store};
 use crate::types::*;
 use process::Seen;
 use providers::{Probe, Provider};
@@ -40,6 +41,7 @@ const PARENT_ONLY_MODELS: [&str; 2] = ["fable", "astra"];
 /// 1つの親が同時に動かせる担当の数。config.json の一番上の階層の worker.max_parallel で変えられる。
 const MAX_PARALLEL: i64 = 5;
 /// 待つ秒数。試験では短くする。
+#[derive(Clone)]
 struct Patience {
     /// 見届けるプロセスが試行を引き受けるまで。過ぎたら、始まらなかったとみなす
     starting: i64,
@@ -49,9 +51,10 @@ struct Patience {
 
 const PATIENCE: Patience = Patience { starting: 30, unknown: 15 };
 /// 呼んだ側の会話のもの。担当に渡すと、担当が親の会話の一部として動く。
-const NOT_INHERITED: [&str; 12] = [
+const NOT_INHERITED: [&str; 13] = [
     DISPATCH_ENV,
     TOKEN_ENV,
+    "MEME_FLOW_AGENT",
     "MEME_WORKFLOW_DISPATCH",
     "MEME_WORKFLOW_TOKEN",
     "MEME_WORKFLOW_PARENT_ID",
@@ -123,6 +126,11 @@ impl Caller {
         Ok(Caller { principal, owner, nested })
     }
 
+    /// 管理プロセスの中で動いている meme-flow の親。
+    pub fn agent(id: &str) -> Caller {
+        Caller { principal: Principal::Agent { id: id.into() }, owner: Some(Owner::Agent(id.into())), nested: false }
+    }
+
     /// 依頼キーを分ける単位。外の会話は、会話ごとに分ける。
     fn sender(&self) -> String {
         match &self.owner {
@@ -156,6 +164,8 @@ pub struct Order {
     /// edit の前に next を確かめた Task と、その読み直した結果(task::SHAPE)
     pub task_next: Vec<i64>,
     pub task_report: Vec<String>,
+    /// 担当に届いているもので続けるとき、その依頼。Workers::resume_pending だけが使う
+    pub(crate) pending: Option<String>,
 }
 
 impl Order {
@@ -180,6 +190,7 @@ impl Order {
 }
 
 /// 担当の操作。CLI も、meme-flow の親のツールも、ここを使う。
+#[derive(Clone)]
 pub struct Workers {
     paths: Paths,
     probe: fn(&Provider) -> Probe,
@@ -194,17 +205,119 @@ impl Workers {
     }
 
     /// 新しい担当か、同じ担当への続きを始める。同じキー・同じ内容なら、前に始めた試行を返す。
+    /// 手動で止められている担当への続きは、保存だけして、そのことを返す。
     pub fn start(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
-        let (d, new) = self.reserve(store, caller, order)?;
-        if new && self.launch(&d).is_err() {
-            let failed = Ending { error: Some("launch_failed".into()), ..ending(&d, &Default::default(), None) };
-            store.end_dispatch(&d.id, None, &failed)?;
+        let saved = digest(json!([order.worker_id, order.prompt, order.for_id, order.tasks, order.task_next, order.task_report]).to_string().as_bytes());
+        if order.worker_id.is_some()
+            && let Some(sent) = store.saved_for_worker(&caller.principal, &order.request_id, &saved)?
+        {
+            return Ok(kept(&sent));
+        }
+        let (d, new) = match (self.reserve(store, caller, order), &order.worker_id) {
+            (Err(e), Some(worker)) if e.code == STOPPED => {
+                let tasks = order.checked_tasks(&store.worker(worker)?.mode)?.0;
+                let sent = store.save_for_worker(&caller.principal, worker, &order.request_id, &saved, &order.prompt, &tasks, order.for_id.as_deref())?;
+                return Ok(kept(&sent));
+            }
+            (reserved, _) => reserved?,
+        };
+        if new {
+            self.launch_or_end(store, &d)?;
         }
         self.receive(store, caller, &d.id)?; // 起動の失敗などは、この応答で伝わる
-        let mut out = public(&store.dispatch(&d.id)?);
-        // 途中の推論には割り込めない。依頼は、担当の次の入力になる
-        out.insert("applies".into(), json!(Applies::NextInput));
-        Ok(Value::Object(out))
+        Ok(started(&store.dispatch(&d.id)?))
+    }
+
+    fn launch_or_end(&self, store: &mut Store, d: &Dispatch) -> Result<()> {
+        if self.launch(d).is_err() {
+            let failed = Ending { error: Some("launch_failed".into()), ..ending(d, &Default::default(), None) };
+            store.end_dispatch(&d.id, None, &failed)?;
+        }
+        Ok(())
+    }
+
+    /// 質問への返事・訂正・新しい依頼が届いている担当を、それを入力にして続ける。管理プロセスが定期的に呼ぶ。
+    /// 条件は worker send と同じ。続けられないものは、依頼を失敗として親に返す。いまは空いていないだけなら、次の回に任せる。
+    pub fn resume_pending(&self, store: &mut Store) -> Result<()> {
+        let mut failed = Ok(());
+        for p in store.pending_workers()? {
+            let one = || -> Result<()> {
+                let caller = Caller { principal: Principal::Program, owner: store.worker(&p.worker)?.owner, nested: false };
+                let order = Order {
+                    worker_id: Some(p.worker.clone()),
+                    request_id: format!("pending:{}", p.event),
+                    prompt: text::GO_ON.into(),
+                    title: text::headline(None, &p.text),
+                    pending: Some(p.request.clone()),
+                    ..Order::default()
+                };
+                match self.reserve(store, &caller, &order) {
+                    Ok((d, true)) => self.launch_or_end(store, &d),
+                    Ok((_, false)) => Ok(()),
+                    Err(e) if e.retryable || e.code == STOPPED => Ok(()),
+                    Err(e) => store.refuse_pending(&p, &e.message),
+                }
+            };
+            failed = failed.and(attempt(one));
+        }
+        failed
+    }
+
+    /// 親のツールを1つ行う。始める操作は、同じ呼び出しでは1回だけ。
+    pub fn call(&self, store: &mut Store, parent: &str, call: &Call) -> Result<Value> {
+        let caller = Caller::agent(parent);
+        let text = |key: &str| call.input[key].as_str().filter(|s| !s.is_empty()).map(String::from);
+        let needed = |key: &str| text(key).ok_or_else(|| Error::new("invalid", format!("Missing \"{key}\"")));
+        let numbers = |key: &str| call.input[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>();
+        match call.name.as_str() {
+            "worker_start" | "worker_send" => {
+                let worker_id = if call.name == "worker_send" { Some(needed("worker_id")?) } else { None };
+                let base = store.agent(parent)?.cwd;
+                let cwd = text("cwd").map_or(base.clone(), |cwd| Path::new(&base).join(expand(&cwd)).to_string_lossy().into_owned());
+                let order = Order {
+                    cwd,
+                    provider: text("provider"),
+                    model: text("model"),
+                    mode: text("mode").unwrap_or("read-only".into()),
+                    request_id: call_key(call.seq),
+                    prompt: needed("prompt")?,
+                    title: text("title"),
+                    for_id: store.request_for_worker(parent, text("request_id").as_deref(), worker_id.as_deref())?,
+                    tasks: numbers("tasks"),
+                    task_next: numbers("task_next"),
+                    task_report: call.input["task_report"].as_array().into_iter().flatten().map(Value::to_string).collect(),
+                    worker_id,
+                    pending: None,
+                };
+                self.start(store, &caller, &order)
+            }
+            "worker_stop" => self.stop(store, &caller, &needed("dispatch_id")?),
+            "worker_result" => self.result(store, &caller, &needed("dispatch_id")?),
+            other => Err(Error::new("invalid", format!("Unknown tool: {other}"))),
+        }
+    }
+
+    /// 結果を残す前に途切れたツールが、どうなったかを記録から確かめる。やり直しはしない。確かめられなければ None。
+    /// 始める操作は、予約が1つのトランザクションなので、予約が無ければ何も始まっていない。
+    pub fn settle(&self, store: &Store, call: &Call) -> Option<std::result::Result<String, String>> {
+        match call.name.as_str() {
+            "worker_start" | "worker_send" => Some(match store.begun_by_call(call.seq).ok()? {
+                (Some(d), _) => Ok(started(&d).to_string()),
+                (None, Some(event)) => Ok(json!({"event_id": event.id, "state": "saved"}).to_string()),
+                (None, None) => Err("Not started: the run stopped before the worker was reserved".into()),
+            }),
+            "worker_stop" => {
+                let d = match store.dispatch(call.input["dispatch_id"].as_str().unwrap_or_default()) {
+                    Ok(d) => d,
+                    Err(e) if e.code == "not_found" => return Some(Err(e.message)),
+                    Err(_) => return None,
+                };
+                let asked = d.stop_requested_at.is_some() || !d.state.active();
+                Some(if asked { Ok(Value::Object(public(&d)).to_string()) } else { Err("Not stopped: the run stopped before asking".into()) })
+            }
+            "worker_result" => Some(Err("Not finished: the run stopped. Reading changes nothing, so it can be done again".into())),
+            _ => None,
+        }
     }
 
     fn reserve(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
@@ -303,6 +416,7 @@ impl Workers {
             prompt: &order.prompt,
             title: text::headline(order.title.as_deref(), &order.prompt).as_deref(),
             for_id: order.for_id.as_deref(),
+            pending: order.pending.as_deref(),
             tasks: &tasks,
             readings: &readings,
             // 会話の分からないプログラムは、誰が読み直したかも分からない
@@ -444,39 +558,62 @@ impl Workers {
         if d.state == DispatchState::Unknown || (matches!(d.state, DispatchState::Starting | DispatchState::Running) && !watched) {
             return Err(Error::new("unknown", "Cannot verify the process that watches this attempt"));
         }
-        Ok(Value::Object(public(&store.stop_dispatch(dispatch)?)))
+        Ok(Value::Object(public(&store.stop_dispatch(dispatch, human)?)))
     }
 
     /// 終わっていない試行を、実際のプロセスと突き合わせる。見届けるプロセスが落ちていれば、残された出力から終わりを記録する。
-    /// 起動し直すことは無い。管理プロセスが定期的に呼んでよい。
+    /// 起動し直すことは無い。管理プロセスが定期的に呼んでよい。確かめられないものがあっても、残りは確かめる。
     pub fn reconcile(&self, store: &mut Store) -> Result<()> {
+        let mut failed = Ok(());
         for (d, age) in store.active_dispatches()? {
-            let folder = self.folder(&d.id);
-            let lost = |error: &str| Ending { error: Some(error.into()), ..ending(&d, &Default::default(), None) };
-            if d.pid.is_none() {
-                if age >= self.patience.starting {
-                    store.end_dispatch(&d.id, None, &lost("runner_lost"))?;
-                }
-                continue;
-            }
-            match process::holder(&folder.join("lock")) {
-                Seen::Alive => store.observe_dispatch(&d, true, self.patience.unknown)?,
-                Seen::Unclear => store.observe_dispatch(&d, false, self.patience.unknown)?,
-                Seen::Gone => match run::recover(&folder, &d) {
-                    Some((response, code)) => {
-                        // 読んでいる間に届いた報告も入れる
-                        let now = store.dispatch(&d.id)?;
-                        if store.end_dispatch(&d.id, d.pid, &ending(&now, &response, code))? {
-                            run::clean(&folder);
-                        }
-                    }
-                    // 製品はまだ動いている。終わるまで、場所の予約を残す
-                    None => store.observe_dispatch(&d, false, self.patience.unknown)?,
-                },
-            }
+            failed = failed.and(attempt(|| self.reconcile_one(store, &d, age)));
         }
-        Ok(())
+        failed
     }
+
+    fn reconcile_one(&self, store: &mut Store, d: &Dispatch, age: i64) -> Result<()> {
+        let folder = self.folder(&d.id);
+        if d.pid.is_none() {
+            if age >= self.patience.starting {
+                let lost = Ending { error: Some("runner_lost".into()), ..ending(d, &Default::default(), None) };
+                store.end_dispatch(&d.id, None, &lost)?;
+            }
+            return Ok(());
+        }
+        match process::holder(&folder.join("lock")) {
+            Seen::Alive => store.observe_dispatch(d, true, self.patience.unknown),
+            Seen::Unclear => store.observe_dispatch(d, false, self.patience.unknown),
+            Seen::Gone => match run::recover(&folder, d) {
+                Some((response, code)) => {
+                    // 読んでいる間に届いた報告も入れる
+                    let now = store.dispatch(&d.id)?;
+                    if store.end_dispatch(&d.id, d.pid, &ending(&now, &response, code))? {
+                        run::clean(&folder);
+                    }
+                    Ok(())
+                }
+                // 製品はまだ動いている。終わるまで、場所の予約を残す
+                None => store.observe_dispatch(d, false, self.patience.unknown),
+            },
+        }
+    }
+}
+
+/// 1件の失敗で、ほかの担当を止めないように、panic もエラーにする。
+fn attempt(one: impl FnOnce() -> Result<()>) -> Result<()> {
+    catch_unwind(AssertUnwindSafe(one)).unwrap_or_else(|_| Err(Error::unavailable("Panicked while checking a worker")))
+}
+
+/// 始めた試行の応答。途中の推論には割り込めないので、依頼は担当の次の入力になる。
+fn started(d: &Dispatch) -> Value {
+    let mut out = public(d);
+    out.insert("applies".into(), json!(Applies::NextInput));
+    Value::Object(out)
+}
+
+/// 保存だけした依頼の応答。
+fn kept(sent: &Sent) -> Value {
+    json!({"dispatch_id": null, "worker_id": sent.event.to_agent, "event_id": sent.event.id, "state": "saved", "applies": sent.applies})
 }
 
 /// 担当からの報告か質問。dispatch と token は、担当の環境変数の値。

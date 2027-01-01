@@ -107,6 +107,9 @@ pub fn quote(text: &str) -> String {
     if !text.is_empty() && text.chars().all(plain) { text.into() } else { format!("'{}'", text.replace('\'', "'\"'\"'")) }
 }
 
+/// 届いたものだけで続けるときの依頼。届いたものの原文は、この前に入る。
+pub const GO_ON: &str = "上に届いたもの(返事・訂正・新しい依頼)に従って、作業を続ける。";
+
 /// 担当に渡す全文。説明、前の試行の後に届いていたもの、依頼の順。依頼の本文は変えない。
 /// reports は、meme-flow report / ask を実行できるか。
 pub fn prompt(d: &Dispatch, reports: bool, inputs: &[String]) -> String {

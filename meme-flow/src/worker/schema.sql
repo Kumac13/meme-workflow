@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS dispatches(
     digest TEXT NOT NULL, prompt TEXT NOT NULL, title TEXT, checkout TEXT NOT NULL,
     for_event TEXT REFERENCES events(id),            -- 親の、どのイベントのための依頼か。分からなければ NULL
     for_request TEXT REFERENCES requests,            -- そのイベントが属する、親の依頼
+    request TEXT REFERENCES requests,                -- この試行で進める、担当の側の依頼。親が meme-flow の外なら NULL
     state TEXT NOT NULL CHECK(state IN ('starting','running','stopping','unknown',
                                         'succeeded','waiting_input','failed','cancelled','interrupted')),
     pid INTEGER, token_hash TEXT,                    -- 見届けるプロセスと、担当が report / ask に使う資格
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS dispatches(
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(sender,request_id));
 CREATE INDEX IF NOT EXISTS dispatches_state ON dispatches(state);
+CREATE INDEX IF NOT EXISTS dispatches_request ON dispatches(request);
 -- 同じ担当の試行は、同時に1つだけ
 CREATE UNIQUE INDEX IF NOT EXISTS dispatches_active ON dispatches(worker_id)
     WHERE state IN ('starting','running','stopping','unknown');

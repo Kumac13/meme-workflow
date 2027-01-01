@@ -1,4 +1,4 @@
-//! 親が使うツール。権限・作業場所・対象の版は、実行の直前にここで確かめる。
+//! エージェントが使うツール。権限・作業場所・対象の版は、実行の直前にここで確かめる。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,50 +6,183 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::model::ToolSpec;
-use crate::store::{Agent, write_whole};
-use crate::types::digest;
+use crate::store::{Agent, Op, write_whole};
+use crate::types::{Role, digest};
+use crate::worker::MODES;
+use crate::worker::task::SHAPE;
 
-pub const ASK: &str = "ask_user";
 /// まだ無いファイルの版。
 const NEW: &str = "new";
 const MAX_BYTES: u64 = 256 * 1024;
 
 pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
-    let path = json!({"type": "string", "description": "Absolute, or relative to the working directory"});
-    let mut out = vec![ToolSpec {
-        name: ASK,
-        description: "Ask the user a question and keep working on everything that does not depend on the answer. Use it only when a step cannot go on without the answer. The answer arrives later as an event.",
-        schema: json!({"type": "object", "required": ["question", "step"], "properties": {
-            "question": {"type": "string"},
-            "step": {"type": "string", "description": "The step that waits for the answer"},
-            "request_id": {"type": "string", "description": "The request the step belongs to. Default: the latest open request"}}}),
-    }];
-    if allowed(agent, "read") {
-        out.push(ToolSpec {
-            name: "read_file",
-            description: "Read a text file. Returns its version on the first line, then the content.",
-            schema: json!({"type": "object", "required": ["path"], "properties": {"path": path}}),
-        });
-        out.push(ToolSpec {
-            name: "list_files",
-            description: "List the entries of one folder. Folders end with /.",
-            schema: json!({"type": "object", "required": ["path"], "properties": {"path": path}}),
-        });
+    let text = |description: &str| json!({"type": "string", "description": description});
+    let request = text("Your open request this belongs to. May be omitted only when you have exactly one");
+    let tool = |name, description, required: &[&str], properties: Value| ToolSpec {
+        name,
+        description,
+        schema: json!({"type": "object", "required": required, "properties": properties}),
+    };
+    let mut out = vec![
+        tool(
+            "complete_request",
+            "Answer one open request and close it. The text goes to whoever sent the request. Set outcome to failed if it cannot be done, and say why.",
+            &["request_id", "outcome", "text"],
+            json!({"request_id": text("The request to close"), "outcome": {"type": "string", "enum": ["done", "failed"]}, "text": text("The answer")}),
+        ),
+        tool(
+            "ask_user",
+            "Ask the user a question. Only the given step waits; keep working on everything else. Use it only when the step cannot go on without the answer, which arrives later as an event.",
+            &["question", "step"],
+            json!({"question": text("The question"), "step": text("The step that waits for the answer"), "request_id": request}),
+        ),
+        tool(
+            "ask_agent",
+            "Ask another agent a question. Only the given step waits. The answer arrives later as an event and is never an approval by the user.",
+            &["to", "question", "step"],
+            json!({"to": text("Agent ID"), "question": text("The question"), "step": text("The step that waits for the answer"), "request_id": request}),
+        ),
+        tool(
+            "send_request",
+            "Ask another agent to do something, or correct what you asked before. Your request stays open until theirs ends. The result arrives later as an event.",
+            &["to", "text"],
+            json!({"to": text("Agent ID"), "text": text("What to do"), "request_id": request,
+                "corrects": text("The event of yours that this corrects"), "tasks": {"type": "array", "items": {"type": "integer"}}}),
+        ),
+        tool(
+            "hold_request",
+            "Stop working on one of your requests until another request ends.",
+            &["request_id", "until"],
+            json!({"request_id": text("Your request that cannot go on"), "until": text("The request that has to end first")}),
+        ),
+        tool("withdraw_question", "Withdraw a question you no longer need an answer to.", &["event_id"], json!({"event_id": text("The event of the question")})),
+        tool(
+            "cancel_request",
+            "Cancel a request you sent to another agent. What was already done stays done.",
+            &["request_id", "reason"],
+            json!({"request_id": text("The request you sent"), "reason": text("Why")}),
+        ),
+        tool("list_agents", "List the other agents, with what each is working on.", &[], json!({})),
+    ];
+    if grant(agent, "read") != Grant::Denied {
+        let path = text("Absolute, or relative to the working directory");
+        out.push(tool("read_file", "Read a text file. Returns its version on the first line, then the content.", &["path"], json!({"path": path})));
+        out.push(tool("list_files", "List the entries of one folder. Folders end with /.", &["path"], json!({"path": path})));
     }
-    if allowed(agent, "write") {
-        out.push(ToolSpec {
-            name: "write_file",
-            description: "Replace a whole file, or create it. It is refused if the file changed since the given version.",
-            schema: json!({"type": "object", "required": ["path", "content", "version"], "properties": {
-                "path": path, "content": {"type": "string"},
-                "version": {"type": "string", "description": "The version read_file returned, or new for a file that does not exist yet"}}}),
+    if grant(agent, "write") != Grant::Denied {
+        out.push(tool(
+            "write_file",
+            "Replace a whole file, or create it. It is refused if the file changed since the given version. It may need the approval of the user.",
+            &["path", "content", "version"],
+            json!({"path": text("Absolute, or relative to the working directory"), "content": text("The whole new content"),
+                "version": text("The version read_file returned, or new for a file that does not exist yet"), "request_id": request}),
+        ));
+    }
+    if agent.role == Role::Parent && grant(agent, "read") != Grant::Denied {
+        let numbers = |description: &str| json!({"type": "array", "items": {"type": "integer"}, "description": description});
+        let mut work = json!({
+            "prompt": text("Everything the worker needs to know. It sees nothing of this conversation"),
+            "title": text("Short name of this piece of work"), "request_id": request,
+            "tasks": numbers("Related Task numbers"),
+            "task_next": numbers("Tasks that mode edit works on, each read again as next just before this call"),
+            "task_report": {"type": "array", "items": {"type": "object"}, "description": format!("What reading each task_next again showed, one for each: {SHAPE}")},
         });
+        let sent = work.clone();
+        let modes: &[&str] = if grant(agent, "write") == Grant::Allowed { &MODES } else { &MODES[..1] };
+        work["cwd"] = text("Folder of the project to work in. Default: your working directory. Mode edit needs a git worktree, not the main checkout");
+        work["mode"] = json!({"type": "string", "enum": modes, "description": "read-only (default); inspect also runs commands; edit changes files; task works on meme-gtd Tasks"});
+        work["provider"] = json!({"type": "string", "enum": ["claude", "codex"]});
+        work["model"] = text("Model of the provider");
+        out.push(tool(
+            "worker_start",
+            "Start a worker: a separate agent that does one piece of work in the background. Your request stays open until it ends. Its result, question or failure arrives later as an event, so end your turn instead of waiting.",
+            &["prompt"],
+            work,
+        ));
+        let mut sent = sent;
+        sent["worker_id"] = text("The worker");
+        out.push(tool(
+            "worker_send",
+            "Give a worker that is not running its next piece of work, or the answer to its question. It keeps its conversation, folder and mode.",
+            &["worker_id", "prompt"],
+            sent,
+        ));
+        let dispatch = json!({"dispatch_id": text("The dispatch_id returned when the work started")});
+        out.push(tool("worker_stop", "Ask a worker to stop. What it already did stays done. The end arrives later as an event.", &["dispatch_id"], dispatch.clone()));
+        out.push(tool("worker_result", "Read the state and result of one piece of work.", &["dispatch_id"], dispatch));
+    }
+    if agent.role == Role::Sub {
+        // 担当は、任せた親とだけ話す
+        out.retain(|t| !matches!(t.name, "ask_agent" | "send_request" | "hold_request" | "cancel_request" | "list_agents"));
     }
     out
 }
 
-fn allowed(agent: &Agent, permission: &str) -> bool {
-    agent.permissions.iter().any(|p| p == permission)
+/// 記録の上だけで済むツールなら、その操作。ファイルを触るツールでは None。
+pub fn op(name: &str, input: &Value) -> Option<Result<Op, String>> {
+    let text = |key: &str| input[key].as_str().map(String::from).ok_or_else(|| format!("Missing \"{key}\""));
+    let optional = |key: &str| input[key].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let parsed = || -> Result<Option<Op>, String> {
+        Ok(Some(match name {
+            "complete_request" => {
+                let done = match text("outcome")?.as_str() {
+                    "done" => true,
+                    "failed" => false,
+                    other => return Err(format!("Unknown outcome: {other}")),
+                };
+                Op::Complete { request: text("request_id")?, done, text: text("text")? }
+            }
+            "ask_user" => Op::Ask { to: None, request: optional("request_id"), step: text("step")?, text: text("question")? },
+            "ask_agent" => Op::Ask { to: Some(text("to")?), request: optional("request_id"), step: text("step")?, text: text("question")? },
+            "send_request" => Op::Request {
+                to: text("to")?,
+                request: optional("request_id"),
+                text: text("text")?,
+                corrects: optional("corrects"),
+                tasks: input["tasks"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect(),
+            },
+            "hold_request" => Op::Hold { request: text("request_id")?, on: text("until")? },
+            "withdraw_question" => Op::Withdraw { question: text("event_id")? },
+            "cancel_request" => Op::Cancel { request: text("request_id")?, text: text("reason")? },
+            "list_agents" => Op::Agents,
+            _ => return Ok(None),
+        }))
+    };
+    parsed().transpose()
+}
+
+/// 担当のツールなら、この親が使ってよいか。中身は worker::Workers が確かめる。担当のツールでなければ None。
+/// 担当が書く操作には、1回ごとの承認を求められないので、書く権限に承認が要る親は read-only だけを使える。
+pub fn worker(agent: &Agent, name: &str, input: &Value) -> Option<Result<(), String>> {
+    if !matches!(name, "worker_start" | "worker_send" | "worker_stop" | "worker_result") {
+        return None;
+    }
+    if agent.role != Role::Parent || grant(agent, "read") == Grant::Denied {
+        return Some(Err("This agent cannot use workers".into()));
+    }
+    let mode = input["mode"].as_str().filter(|m| !m.is_empty()).unwrap_or(MODES[0]);
+    if name == "worker_start" && mode != MODES[0] && grant(agent, "write") != Grant::Allowed {
+        return Some(Err(format!("Mode {mode} needs the write permission")));
+    }
+    Some(Ok(()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Grant {
+    Denied,
+    /// 1回ごとに、本人の承認が要る
+    Approval,
+    Allowed,
+}
+
+/// 権限は "write" か、1回ごとに承認の要る "write:approval" の形で書く。
+fn grant(agent: &Agent, permission: &str) -> Grant {
+    let has = |name: &str| agent.permissions.iter().any(|p| p == name);
+    match (has(permission), has(&format!("{permission}:approval"))) {
+        (true, _) => Grant::Allowed,
+        (false, true) => Grant::Approval,
+        _ => Grant::Denied,
+    }
 }
 
 /// 実行してよいと確かめた操作。
@@ -58,6 +191,8 @@ pub struct Checked {
     pub target: PathBuf,
     /// 実行の前提にした対象の版
     pub version: String,
+    /// 承認が要るときの (承認を結ぶ中身, 本人に見せる文)
+    pub approval: Option<(String, String)>,
     action: Action,
 }
 
@@ -77,11 +212,15 @@ pub fn check(agent: &Agent, scope: &[PathBuf], name: &str, input: &Value) -> Res
         "write_file" => ("write", Action::Write(text("content")?.to_string()), text("version")?.to_string()),
         other => return Err(format!("Unknown tool: {other}")),
     };
-    if !allowed(agent, permission) {
+    let grant = grant(agent, permission);
+    if grant == Grant::Denied {
         return Err(format!("This agent does not have the {permission} permission"));
     }
     let target = inside(scope, &Path::new(&agent.cwd).join(text("path")?))?;
-    Ok(Checked { target, version, action })
+    let content = if let Action::Write(content) = &action { content.as_str() } else { "" };
+    let shown = format!("{name} {}\nversion: {version}\n\n{content}", target.display());
+    let approval = (grant == Grant::Approval).then(|| (content.to_string(), shown));
+    Ok(Checked { target, version, approval, action })
 }
 
 /// リンクを解決した後の場所が、範囲の中にあるか。
@@ -139,15 +278,15 @@ pub fn run(checked: &Checked) -> Result<String, String> {
     }
 }
 
-/// 途中で落ちた操作の結果を、対象を見て確かめる。分からなければ None(結果不明のまま残す)。
-pub fn settle(name: &str, input: &Value, target: &str, version: &str) -> Option<Result<String, String>> {
-    if name != "write_file" {
-        return Some(Err("Not finished: the run stopped. Reading changes nothing, so it can be done again".into()));
+/// 途中で落ちた操作の結果を、対象を見て確かめる。確かめられなければ None で、結果不明のまま残す。
+pub fn settle(name: &str, input: &Value, target: &str) -> Option<Result<String, String>> {
+    match name {
+        "read_file" | "list_files" => Some(Err("Not finished: the run stopped. Reading changes nothing, so it can be done again".into())),
+        "write_file" => {
+            let wanted = digest(input["content"].as_str()?.as_bytes());
+            // 前の版のままでも、書いた後に誰かが戻したのかもしれないので、書いていないとは決めない
+            (version_of(Path::new(target)).ok()? == wanted).then(|| Ok(format!("Written. version: {wanted}")))
+        }
+        _ => None,
     }
-    let now = version_of(Path::new(target)).ok()?;
-    let wanted = digest(input["content"].as_str()?.as_bytes());
-    if now == wanted {
-        return Some(Ok(format!("Written. version: {now}")));
-    }
-    (now == version).then(|| Err("Not written: the run stopped before the file changed".into()))
 }

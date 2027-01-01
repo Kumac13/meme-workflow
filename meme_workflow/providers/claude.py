@@ -67,7 +67,7 @@ def connect(mode, cwd, folder):
     return ["--mcp-config", str(path)], {}
 
 
-def command(mode, model, resume, connection=()):
+def command(mode, model, connection=(), monitor=False, folder=None):
     from .. import data
     args = ["claude", "--print", "--verbose", "--output-format", "stream-json", "--strict-mcp-config", *connection]
     if mode == "task":
@@ -82,12 +82,12 @@ def command(mode, model, resume, connection=()):
         args.extend(["--restricted", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"])
     elif mode != "task":
         # acceptEdits は --print ではテストの実行も report も拒否する。auto は1つずつ判定して通す
-        args.extend(["--tools", _TOOLS[mode], "--permission-mode", "auto", "--allowedTools", *_REPORTING,
-                     "--settings", str(data.worker_settings())])         # シミュレータの直接の作成を断る hook
+        args.extend(["--tools", _TOOLS[mode], "--permission-mode", "auto", "--allowedTools", *_REPORTING])
+    bash_guard = mode in _TOOLS       # シミュレータの直接の作成を断る hook
+    if monitor or bash_guard:
+        args.extend(["--settings", str(data.worker_settings(monitor, bash_guard, folder))])
     if model:
         args.extend(["--model", model])
-    if resume:
-        args.extend(["--resume", resume])
     return args
 
 

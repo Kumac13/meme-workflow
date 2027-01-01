@@ -23,7 +23,7 @@ Task 付き edit の `worker start` と `worker send` では、着手のとき�
 ## 起動
 
 `worker start --context ID --cwd PATH --mode MODE --title 題 --prompt-file - --request-id KEY` の標準入力に依頼を渡す(Codex の親は `--prompt-file -` の代わりに `--prompt '依頼'`)。PATH は Project 内の実パス。
-題は、この回の作業を表す短い文(例: `再開に使う ID を調べる`)。一覧の行と知らせに出る。`worker send` でも、続きの作業に合わせて `--title` を付ける。無ければ依頼の最初の意味のある行から作る。
+題は、この回の作業を表す短い文(例: `追加依頼の引き継ぎを調べる`)。一覧の行と知らせに出る。`worker send` でも、続きの作業に合わせて `--title` を付ける。無ければ依頼の最初の意味のある行から作る。同じ担当 ID と作業場所を使い、Claude と Codex の会話は試行ごとに新しく始まる。前回の詳細は `worker result DISPATCH_ID --include-prompt` で確かめる。
 
 | mode | できること | 使うとき |
 |---|---|---|

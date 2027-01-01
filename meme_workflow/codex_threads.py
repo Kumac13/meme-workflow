@@ -40,8 +40,8 @@ def read_title(title: str):
     return found.group(), next((state for pattern, state in TITLE_STATES if any(map(pattern.fullmatch, parts))), "")
 
 
-def query(name: str, sql: str, values) -> list:
-    path = (home() / name).absolute()
+def query(name: str, sql: str, values, root=None) -> list:
+    path = ((root if root is not None else home()) / name).absolute()
 
     def read(mode):
         with closing(sqlite3.connect(path.as_uri() + mode, uri=True, timeout=0.3)) as db:
@@ -403,10 +403,10 @@ def is_ours(sid: str, ids=()) -> bool:
     return sid[14:15] == "7" or sid in ids
 
 
-def transcript_path(sid: str) -> str:
+def transcript_path(sid: str, root=None) -> str:
     """会話記録のパス。分からなければ空。"""
     try:
-        found = query(STATE_DB, "SELECT rollout_path FROM threads WHERE id=?", (sid,))
+        found = query(STATE_DB, "SELECT rollout_path FROM threads WHERE id=?", (sid,), root=root)
     except (OSError, sqlite3.Error, ValueError):
         return ""
     return found[0][0] if found and os.path.isfile(found[0][0]) else ""

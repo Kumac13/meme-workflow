@@ -1,4 +1,4 @@
-"""Codex exec. Parent exec options (notably --sandbox) precede resume."""
+"""Codex exec for workers and interactive Codex for parents."""
 import json
 import re
 
@@ -94,8 +94,10 @@ def connect(mode, cwd, folder):
     return args, env
 
 
-def command(mode, model, resume, connection=()):
+def command(mode, model, connection=(), monitor=False, folder=None):
     args = ["codex", "exec", "--json", "--config", 'approval_policy="never"']
+    if monitor:
+        args.extend(["--config", "tool_output_token_limit=3500"])
     if mode == "task":
         args.extend([*_NO_PLUGINS, *connection, "--ignore-user-config", "--ignore-rules", *_TASK_ACCESS])
     elif mode == "read-only":
@@ -104,8 +106,6 @@ def command(mode, model, resume, connection=()):
         args.extend(["--sandbox", "workspace-write"])
     if model:
         args.extend(["--model", model])
-    if resume:
-        args.extend(["resume", resume])
     return args + ["-"]
 
 

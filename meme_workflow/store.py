@@ -67,6 +67,7 @@ def connect():
                          "\nPRAGMA user_version=1; COMMIT;")
     db.execute(handoffs.SCHEMA)      # 前の版が作った DB にも、この表だけを足す
     workers.migrate(db)
+    db.execute(workers.ROTATIONS)
     db.execute(servers.SCHEMA)
     for schema in (worktrees.SCHEMA, *conflicts.SCHEMAS):
         db.execute(schema)

@@ -905,7 +905,7 @@ def arrange(rows, panes, projects, keep=None, all_ended=False, plain=False, sett
     try:
         if (store.state_dir() / "workflow.db").is_file():
             with closing(store.connect()) as db:
-                talks = {r[0] for r in db.execute("SELECT provider_id FROM workers WHERE provider_id IS NOT NULL")}
+                talks = workers.conversation_ids(db)
                 managed, parents, unread, delegating = sessions.dashboard(db, projects, rows)
                 past, titles = sessions.launchers(db, projects), handoffs.titles(db)
     except (OSError, sqlite3.Error, store.Error) as exc:

@@ -28,13 +28,18 @@ CREATE TABLE IF NOT EXISTS dispatches(
     checkout TEXT, state TEXT NOT NULL, pane TEXT, pid INTEGER, child_pid INTEGER, token_hash TEXT,
     report TEXT, question TEXT, result TEXT, error TEXT, exit_code INTEGER,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    parent_session TEXT, notified TEXT, title TEXT,
+    parent_session TEXT, notified TEXT, title TEXT, conversation_id TEXT,
     UNIQUE(context_id,request_id));
 CREATE INDEX IF NOT EXISTS attempts ON dispatches(worker_id);
 CREATE INDEX IF NOT EXISTS pending ON dispatches(state);
 CREATE TABLE IF NOT EXISTS artifacts(
     dispatch_id TEXT NOT NULL REFERENCES dispatches, ref TEXT NOT NULL, version TEXT);
 """
+ROTATIONS = """CREATE TABLE IF NOT EXISTS worker_rotations(
+    dispatch_id TEXT NOT NULL REFERENCES dispatches, number INTEGER NOT NULL,
+    previous_id TEXT NOT NULL, provider_id TEXT, reason TEXT NOT NULL,
+    observed INTEGER NOT NULL, threshold INTEGER NOT NULL,
+    PRIMARY KEY(dispatch_id,number))"""
 ACTIVE = ("starting", "running", "stopping", "unknown")
 # 作業は fable や astra にさせない(親のためのモデル)。名前にこれを含むモデルの Worker は起動しない
 PARENT_ONLY_MODELS = ("fable", "astra")
@@ -47,14 +52,16 @@ HINTS = {
     "authentication": "担当の CLI が認証できなかった。ふだん認証用のコマンドを前に付けて起動しているなら、projects.json の "
                       "worker.command_prefix に同じものを書く作業を、製品のサブエージェントに渡す"
                       "(例: {\"claude\": [\"wrapper\", \"--\"]})。付けていないなら、"
-                      "その CLI のログインが切れている。直した後、新しい request-id で worker start する。",
+                      "その CLI のログインが切れている。直した後、新しい request-id で worker send する。",
     "limit": "利用上限に達している。回復を待つか、許された別の model / provider で新しく worker start する。",
-    "resume_failed": "前の会話を再開できない。worker result で前の結果を読み、要点を添えて新しく worker start する。",
+    "resume_failed": "前の版で会話の再開に失敗した。新しい request-id で worker send する。",
     "launch_failed": "担当の CLI を起動できなかった。meme-workflow doctor を見て、projects.json の worker.command_prefix は"
                      "製品のサブエージェントに確かめさせる。Task の担当なら、meme-gtd の MCP の登録も確かめる。",
     "runner_lost": "担当を動かすプロセスが途中で消えた。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
 }
-JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model,c.task
+# NULL は従来の試行(担当に会話 ID を保存)、空文字は新しい試行の会話 ID が未判明。
+JOIN = """SELECT d.*, w.project_id,w.cwd,w.provider,w.mode,w.model,c.task,
+                 NULLIF(COALESCE(d.conversation_id,w.provider_id),'') AS provider_id
           FROM dispatches d JOIN workers w ON w.id=d.worker_id JOIN contexts c ON c.id=d.context_id """
 
 
@@ -90,6 +97,8 @@ def register(subparsers):
             p.add_argument("--timeout", type=float, required=True)
         if action != "stop":
             p.add_argument("--parent-session")
+        if action == "result":
+            p.add_argument("--include-prompt", action="store_true", help="include the original instructions for this dispatch")
 
 
 def add_text(parser, file_option, option, what):
@@ -106,7 +115,7 @@ def migrate(db):
     """列を足すだけにして user_version は変えない(動いている古い版の一覧と runner も、同じ DB を使い続けられる)。"""
     def missing():
         # parents.provider が NULL の行は、前の版が書いた Claude Code の親。handoffs.thread が NULL の行は Claude Code
-        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree")),
+        return [(table, c) for table, columns in (("dispatches", ("parent_session", "notified", "title", "worktree", "conversation_id")),
                                                   ("parents", ("provider",)), ("handoffs", ("thread",)))
                 for have in [{r["name"] for r in db.execute("PRAGMA table_info(%s)" % table)}]
                 for c in columns if c not in have]
@@ -149,6 +158,40 @@ def attempt(db, dispatch):
     if not row:
         raise Error("not_found", "Unknown dispatch")
     return row
+
+
+def identify(db, row, conversation, rotation=0):
+    """新しい会話だけを受け付け、交代前の ID も記録に残す。"""
+    expected = ""
+    if rotation:
+        previous = db.execute("""SELECT previous_id FROM worker_rotations
+                                 WHERE dispatch_id=? AND number=? AND provider_id IS NULL""",
+                              (row["id"], rotation)).fetchone()
+        if previous is None:
+            return False
+        expected = previous[0]
+    changed = db.execute("""UPDATE dispatches SET conversation_id=? WHERE id=? AND conversation_id=?
+                          AND NOT EXISTS(SELECT 1 FROM dispatches WHERE conversation_id=?)
+                          AND NOT EXISTS(SELECT 1 FROM workers WHERE provider_id=?)
+                          AND NOT EXISTS(SELECT 1 FROM worker_rotations WHERE previous_id=?)
+                          AND NOT EXISTS(SELECT 1 FROM parents WHERE provider_id=?)""",
+                         (conversation, row["id"], expected, *([conversation] * 4))).rowcount
+    if changed and rotation:
+        db.execute("UPDATE worker_rotations SET provider_id=? WHERE dispatch_id=? AND number=?",
+                   (conversation, row["id"], rotation))
+    return bool(changed)
+
+
+def conversation_ids(db):
+    return {r[0] for r in db.execute("""SELECT provider_id FROM workers WHERE provider_id IS NOT NULL
+                                       UNION SELECT conversation_id FROM dispatches WHERE conversation_id<>''
+                                       UNION SELECT previous_id FROM worker_rotations""")}
+
+
+def rotation_summary(db, dispatch):
+    rotations = [dict(r) for r in db.execute("""SELECT number,previous_id,provider_id,reason,observed,threshold
+                                             FROM worker_rotations WHERE dispatch_id=? ORDER BY number""", (dispatch,))]
+    return dict(rotation_count=sum(r["provider_id"] is not None for r in rotations), rotations=rotations)
 
 
 def public(row):
@@ -434,7 +477,7 @@ def reserve(db, args, prompt, parent_session=None):
             name, mode, ", ".join(providers.ADAPTERS[name].REQUIRED)))
     if mode == "task" and not providers.ADAPTERS[name].task_server(cwd):
         raise Error("unavailable", "Task workers need the meme-gtd MCP server registered in " + name)
-    if mode not in info["modes"] or (worker_id and not info["resume"]):
+    if mode not in info["modes"]:
         raise Error("unsupported", "CLI does not advertise required execution or permission flags")
     reconcile(db)
     # 片付け(worktrees.remove)と互いに守る。予約を書くまで、この worktree のロックを持つ。DB はロックの後に使う
@@ -449,11 +492,8 @@ def reserve(db, args, prompt, parent_session=None):
         if args.task_report:
             check_task_report(db, context, task, args.task_report, parent_session)
         active = db.execute(JOIN + "WHERE d.state IN (?,?,?,?)", ACTIVE).fetchall()
-        if worker_id:
-            if any(r["worker_id"] == worker_id for r in active):
-                raise Error("busy", "Worker is running", True)
-            if not db.execute("SELECT provider_id FROM workers WHERE id=?", (worker_id,)).fetchone()[0]:
-                raise Error("resume_failed", "Missing conversation ID. See worker list and worker result for handoff")
+        if worker_id and any(r["worker_id"] == worker_id for r in active):
+            raise Error("busy", "Worker is running", True)
         if mode == "edit" and any(r["mode"] == "edit" and r["checkout"] == checkout for r in active):
             raise Error("conflict", "Checkout already has an editor", True)
         # 親が分からない起動は、どの親の数にも入れられないので止めない
@@ -467,7 +507,7 @@ def reserve(db, args, prompt, parent_session=None):
             db.execute("UPDATE workers SET model=? WHERE id=? AND model IS NULL", (model, worker_id))
         dispatch = str(uuid.uuid4())
         db.execute("""INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,
-                      checkout,parent_session,title,worktree,state,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting',
+                      checkout,parent_session,title,worktree,state,conversation_id,history_seq) VALUES(?,?,?,?,?,?,?,?,?,?,'starting','',
                       (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=?))""",
                    (dispatch, worker_id, context, args.request_id, digest, prompt, checkout, parent_session,
                     headline(args.title, prompt), worktree, context))
@@ -543,9 +583,10 @@ def handle(args):
             others = {"waiting": [row["id"] for row in rows if row is not done]} if len(rows) > 1 else {}
             if done:
                 received(db, done, parent)
-                return dict(public(done), timed_out=False, **others, **conflicts_for(db, parent))
+                return dict(public(done), timed_out=False, **others, **rotation_summary(db, done["id"]),
+                            **conflicts_for(db, parent))
             if time.monotonic() >= until:
-                return dict(public(rows[0]), timed_out=True, **others)
+                return dict(public(rows[0]), timed_out=True, **others, **rotation_summary(db, rows[0]["id"]))
             if time.monotonic() >= check:
                 for project in {row["project_id"] for row in rows}:
                     reconcile(db, project)
@@ -555,5 +596,12 @@ def handle(args):
     row = attempt(db, dispatch)
     received(db, row, parent)
     artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
-    return dict(public(row), result=row["result"], question=row["question"],
-                exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], **conflicts_for(db, parent))
+    result = dict(public(row), result=row["result"], question=row["question"],
+                  exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], **rotation_summary(db, dispatch),
+                  **conflicts_for(db, parent))
+    from . import note
+    if note.worker_path(dispatch).is_file():
+        result["note_path"] = str(note.worker_path(dispatch))
+    if args.include_prompt:
+        result["prompt"] = row["prompt"]
+    return result

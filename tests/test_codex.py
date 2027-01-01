@@ -228,7 +228,7 @@ class Codex(Case):
             json.dumps(dict(type="thread.started", thread_id=CLI)).encode()))
         with closing(store.connect()) as db:
             db.execute("UPDATE workers SET provider='codex'")
-            db.execute("UPDATE dispatches SET pid=?,checkout=?", (os.getpid(), str(self.main)))
+            db.execute("UPDATE dispatches SET pid=?,checkout=?,conversation_id=''", (os.getpid(), str(self.main)))
             with patch.object(providers, "probe", return_value=dict(modes=["edit"])), \
                     patch.object(runner.subprocess, "Popen", return_value=process):
                 runner.execute(db, workers.attempt(db, "d7"), "topic", providers.Response(), "token", threading.Event(), Mock())

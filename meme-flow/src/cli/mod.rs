@@ -2,6 +2,7 @@
 
 mod args;
 mod caller;
+mod control;
 mod screen;
 mod skills;
 mod view;
@@ -18,7 +19,7 @@ use clap::error::ErrorKind;
 use serde_json::{Value, json};
 
 pub use args::command;
-use args::{Agent, Cli, Command, Events, EventsAction, Handoff, Manager, Master, Parent, Project, Session, Skills, USAGE};
+use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Session, Skills, USAGE};
 pub(crate) use caller::MARKS;
 use view::Look;
 
@@ -110,7 +111,7 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::List => list(paths),
         Command::Project(action) => project(paths, action),
         Command::Manager(action) => manage(paths, action),
-        Command::Master(Master::Open) => Err(not_yet("master open")),
+        Command::Master(Master::Open) => control::open_master(paths, &caller::identify(paths).principal),
         Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider, new, model.as_deref()),
         Command::Agent(action) => agent(paths, action),
         Command::Events(action) => events(paths, &action),
@@ -440,6 +441,8 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
             let look = settled(paths, &mut store)?;
             Ok(Out::Data(view::sent(&store, &sent, &look)?))
         }
+        Agent::Cancel { request, request_id, body } => control::cancel(paths, &by(), &request, &request_id, body),
+        Agent::Approve { in_reply_to, request_id, refuse } => control::approve(paths, &by(), &in_reply_to, &request_id, !refuse),
     }
 }
 
@@ -483,7 +486,11 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
         }
         let look = look(paths, &store)?;
         let events = found.iter().map(|e| view::event(&store, e, &look)).collect::<Result<Vec<_>>>()?;
-        let mut value = json!({"ack": ack, "events": events, "manager": look.manager.state});
+        let agent = store.agent(id)?;
+        let mut value = json!({
+            "ack": ack, "events": events, "manager": look.manager.state, "transferred_to": agent.transferred_to,
+            "requests": view::open_requests(&store, &agent, &look)?, "approvals": store.open_approvals(id)?,
+        });
         if wait.is_some() {
             value["timed_out"] = events.is_empty().into();
         }
@@ -507,30 +514,8 @@ fn session(paths: &Paths, action: Session) -> Result<Out> {
             let agent = store.agent(&id).map_err(|e| if e.code == "not_found" { Error::not_found("Unknown session") } else { e })?;
             Ok(Out::Data(view::agent_detail(&store, &agent, &look)?))
         }
-        Session::Handoff(args) => handoff(paths, args),
+        Session::Handoff(args) => control::handoff(paths, caller::identify(paths).principal, args),
     }
-}
-
-/// 引数だけを確かめる。引き継ぐ操作が記録の側に入るまでは、何も始めない。
-fn handoff(paths: &Paths, args: Handoff) -> Result<Out> {
-    if args.request_id.trim().is_empty() || args.title.trim().is_empty() {
-        return Err(Error::invalid("Provide a title and a request ID"));
-    }
-    read_body(args.prompt.prompt_file.as_deref(), args.prompt.prompt)?;
-    let config = Config::load(paths);
-    let project = match &args.project {
-        Some(name) => config.project(name)?,
-        None => here(&config)?,
-    };
-    if let Some(cwd) = args.cwd.as_deref().map(config::normalize)
-        && !cwd.is_dir()
-    {
-        return Err(Error::invalid(format!("Directory not found: {}", cwd.display())));
-    }
-    if let Some(model) = &args.model {
-        config.choose_model(project, Some(model))?;
-    }
-    Err(not_yet("session handoff"))
 }
 
 // ---------- 確認 ----------

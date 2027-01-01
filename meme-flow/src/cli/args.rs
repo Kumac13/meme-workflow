@@ -27,6 +27,9 @@ pub const USAGE: &str = "Usage:
   meme-flow agent list | show ID | stop ID | resume ID
   meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
   meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT
+  meme-flow agent cancel --request REQUEST_ID --request-id KEY --text REASON
+  meme-flow agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]
+                              agent show lists what waits for an approval
   meme-flow events --agent ID [--after N]
   meme-flow events ack --agent ID --through N
   meme-flow events wait --agent ID --after N --timeout SECONDS
@@ -198,6 +201,29 @@ pub enum Agent {
         #[command(flatten)]
         body: Body,
     },
+    /// Cancel a request and everything asked for it. What was already done stays done
+    Cancel {
+        /// The request to cancel (requests in agent show)
+        #[arg(long, value_name = "REQUEST_ID")]
+        request: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
+        #[command(flatten)]
+        body: Body,
+    },
+    /// Approve one operation an agent asked for. Only the user can, from a terminal
+    Approve {
+        /// The event that asks (approvals in agent show, with the action, target, version and content)
+        #[arg(long, value_name = "EVENT_ID")]
+        in_reply_to: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
+        /// Refuse it instead
+        #[arg(long)]
+        refuse: bool,
+    },
 }
 
 #[derive(Args)]
@@ -263,7 +289,7 @@ pub struct Handoff {
     /// Default: the project of the current directory
     #[arg(long)]
     pub project: Option<String>,
-    /// Default: the main folder of the project
+    /// A folder of the project. Default: the current directory if it is one, else the main folder
     #[arg(long)]
     pub cwd: Option<String>,
     /// Name in models of config.json

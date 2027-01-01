@@ -42,11 +42,13 @@
   "agent resume": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent send": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
   "agent reply": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "agent cancel": "meme-flow で増えたコマンド。依頼の取消",
+  "agent approve": "meme-flow で増えたコマンド。本人だけができる、操作1つの承認",
   "manager start": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager status": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager stop": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager run": "meme-flow で増えたコマンド。manager start が内部で使う。ヘルプには出さない",
-  "master open": "meme-flow で増えたコマンド。開く操作が記録の側にまだ無いので、unsupported を返す",
+  "master open": "meme-flow で増えたコマンド。親どうしの調整をする Master を開く",
   "events --agent": "話題(context)ではなく、エージェントごとに読む",
   "events --context": "meme-flow に持たせるかを、本人がまだ決めていない",
   "events --timeout": "events wait の待つ秒数",
@@ -110,10 +112,10 @@
    }
   },
   "cli-project 29: session handoff --title t --prompt p --request-id r --json": {
-   "reason": "引き継ぐ操作が記録の側にまだ無い。引数だけを確かめて unsupported を返す",
+   "reason": "製品の CLI も tmux も起動しないので、要るのは config.json のモデルの設定になる",
    "now": {
     "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unsupported\", \"message\": \"session handoff is not supported in this build yet. Nothing was changed\", \"retryable\": false}}\n",
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
     "stderr": ""
    }
   },
@@ -209,6 +211,7 @@
   "管理プロセスが動かす親は、止めてある(stopped)ものを parent open で開き直さず、新しい親を作る。続けるときは agent resume を使う。製品で動く親は、現行と同じく、終わっていても同じ会話を続ける",
   "parent open --provider は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
   "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。導入の仕方を、本人がまだ決めていない",
-  "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く。担当と引き継ぎの操作は、使えるようになるまで「まだ使えない」と書く"
+  "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く。担当と引き継ぎの操作は、使えるようになるまで「まだ使えない」と書く",
+  "session handoff は、窓を開かずに記録の上で親を作る。そのため、起動を待たず、返る state はエージェントの状態(管理プロセスが止まっていれば runnable)で、pane と prompt_file は無い。指示は依頼のイベント(event_id)に残る。model は、省いても選ばれたモデルの名前になる。--cwd は Project のフォルダの中だけを受け付ける"
  ]
 }

@@ -129,9 +129,6 @@ fn projects_and_parents() {
     let opened = data(&home, &["parent", "open", "--project", "demo"], "");
     assert_eq!((&opened["id"], &opened["created"]), (&json!(id), &json!(false)));
     assert_eq!(refused(&home, &["parent", "open", "--project", "demo", "--new"]), (1, "unavailable".into()));
-    for args in [&["master", "open"][..], &["session", "handoff", "--title", "t", "--prompt", "p", "--request-id", "r", "--project", "demo"]] {
-        assert_eq!(refused(&home, args), (1, "unsupported".into()));
-    }
 }
 
 /// 失敗しても、管理プロセスを残さない。

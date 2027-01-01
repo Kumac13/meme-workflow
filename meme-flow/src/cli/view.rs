@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::external::{Seen, Status as Session};
 use crate::manager::Status;
 use crate::store::external::External;
-use crate::store::{Agent, Event, Sent, Store};
+use crate::store::{Agent, Event, Request, Sent, Store};
 use crate::types::*;
 
 /// 終わった依頼と、実行と、ツールの履歴を出す数。残りの数も出す。
@@ -39,7 +39,7 @@ impl Look {
 
     /// 進むために要ること。manager は管理プロセスの起動、resume は agent resume、run は順番(待てば進む)、reply は返事、
     /// next_input は製品の画面での次の入力、observe は製品の状態の確認。
-    fn waiting_for(&self, agent: &Agent) -> Vec<&'static str> {
+    pub fn waiting_for(&self, agent: &Agent) -> Vec<&'static str> {
         let state = self.state(agent);
         if let Some((_, seen)) = self.session(agent) {
             return match seen.status {
@@ -62,7 +62,7 @@ impl Look {
     }
 
     /// waiting_for を、次にすることの文にする。
-    fn note(&self, agent: &Agent, waiting: &[&str]) -> String {
+    pub fn note(&self, agent: &Agent, waiting: &[&str]) -> String {
         let (id, state) = (&agent.id, self.state(agent));
         let steps: Vec<String> = waiting
             .iter()
@@ -102,31 +102,52 @@ pub fn agent(agent: &Agent, look: &Look) -> Result<Value> {
     Ok(value)
 }
 
-pub fn agent_detail(store: &Store, found: &Agent, look: &Look) -> Result<Value> {
-    let questions = store.open_questions(&found.id)?;
-    let all = store.requests(&found.id)?;
-    let finished = all.iter().filter(|r| r.state.finished()).count();
-    let mut old = finished.saturating_sub(RECENT);
-    let mut requests = vec![];
-    for request in &all {
-        if request.state.finished() && old > 0 {
-            old -= 1;
-            continue;
+/// 依頼と、その状態。返事待ちなら、誰の何を待っているか(waiting_on)と、待ちの種類(wait)を付ける。
+fn requests(store: &Store, found: &Agent, look: &Look, list: &[Request]) -> Result<Vec<Value>> {
+    let (questions, approvals, waits) = (store.open_questions(&found.id)?, store.open_approvals(&found.id)?, store.waits()?);
+    let mut out = vec![];
+    for request in list {
+        let asked: Vec<&str> = questions.iter().filter(|q| q.request_id == request.id).map(|q| q.event_id.as_str()).collect();
+        let user = |what: &str, event: &str| json!({"who": "user", "for": what, "event_id": event});
+        let mut on: Vec<Value> = asked.iter().map(|e| user("reply", e)).collect();
+        on.extend(approvals.iter().filter(|a| a.request_id.as_ref() == Some(&request.id)).map(|a| user("approval", &a.event_id)));
+        let wait = waits.iter().find(|w| w.request_id == request.id);
+        for other in wait.map(|w| w.on.as_slice()).unwrap_or_default() {
+            let other = store.request(other)?;
+            on.push(json!({"who": "agent", "for": "agent", "agent_id": other.agent_id, "request_id": other.id, "request_state": other.state}));
         }
-        let waiting = match request.state {
-            RequestState::WaitingReply => vec!["reply"],
+        let waiting: Vec<&str> = match request.state {
+            RequestState::WaitingReply => ["reply", "approval", "agent"].into_iter().filter(|what| on.iter().any(|o| o["for"] == *what)).collect(),
             state if state.finished() => vec![],
             _ => look.waiting_for(found),
         };
-        let asked: Vec<&str> = questions.iter().filter(|q| q.request_id == request.id).map(|q| q.event_id.as_str()).collect();
-        requests.push(with(request, json!({"waiting_for": waiting, "questions": asked}))?);
+        out.push(with(request, json!({"waiting_for": waiting, "questions": asked, "waiting_on": on, "wait": wait.map(|w| w.state)}))?);
     }
+    Ok(out)
+}
+
+/// 終わっていない依頼。
+pub fn open_requests(store: &Store, found: &Agent, look: &Look) -> Result<Vec<Value>> {
+    let open: Vec<Request> = store.requests(&found.id)?.into_iter().filter(|r| !r.state.finished()).collect();
+    requests(store, found, look, &open)
+}
+
+pub fn agent_detail(store: &Store, found: &Agent, look: &Look) -> Result<Value> {
+    let mut all = store.requests(&found.id)?;
+    let finished = all.iter().filter(|r| r.state.finished()).count();
+    let mut old = finished.saturating_sub(RECENT);
+    all.retain(|r| {
+        let skip = r.state.finished() && old > 0;
+        old -= usize::from(skip);
+        !skip
+    });
     let more = json!({
         "manager": look.manager.state,
         "note": if look.state(found) == AgentState::Idle { String::new() } else { look.note(found, &look.waiting_for(found)) },
-        "requests": requests,
+        "requests": requests(store, found, look, &all)?,
         "omitted_requests": finished.saturating_sub(RECENT),
-        "questions": questions,
+        "questions": store.open_questions(&found.id)?,
+        "approvals": store.open_approvals(&found.id)?,
         "runs": store.runs(&found.id, RECENT as i64)?,
         "calls": store.calls(&found.id, RECENT as i64)?,
     });
@@ -156,16 +177,23 @@ fn progress(event: &Event, status: &str, waiting: &[&str]) -> Value {
     }
 }
 
+/// いま受け取るエージェント。引き継いだ後は、送った時点の宛先(to_agent)と違う。
+fn receiver(store: &Store, event: &Event) -> Result<Option<Agent>> {
+    event.delivery.as_ref().map(|d| store.agent(&d.agent_id)).transpose()
+}
+
 pub fn event(store: &Store, event: &Event, look: &Look) -> Result<Value> {
-    let to = event.to_agent.as_deref().map(|id| store.agent(id)).transpose()?;
-    let (status, waiting) = delivery(event, to.as_ref(), look);
-    with(event, progress(event, status, &waiting))
+    let (status, waiting) = delivery(event, receiver(store, event)?.as_ref(), look);
+    let request = event.request_id.as_deref().map(|id| store.request(id)).transpose()?;
+    let moved = event.delivery.as_ref().filter(|d| d.agent_id != d.original_agent).map(|d| &d.agent_id);
+    let more = json!({"request_state": request.map(|r| r.state), "transferred_to": moved, "approval": store.approval(&event.id)?});
+    with(with(event, progress(event, status, &waiting))?, more)
 }
 
 /// 受け付けた結果。同じキーで送り直したときも、いまの状態を返す。
 pub fn sent(store: &Store, sent: &Sent, look: &Look) -> Result<Value> {
     let event = &sent.event;
-    let to = event.to_agent.as_deref().map(|id| store.agent(id)).transpose()?;
+    let to = receiver(store, event)?;
     let (status, waiting) = delivery(event, to.as_ref(), look);
     // 製品の画面では、途中の実行に割り込ませない
     let applies = match to.as_ref().and_then(|a| look.session(a)) {

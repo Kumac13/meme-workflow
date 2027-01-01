@@ -21,6 +21,7 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 
 - 同じ KEY と同じ内容は、1回だけ受け付ける。結果が分からないときは、同じ KEY でもう一度送って確かめる。同じ KEY で内容が違えば `conflict` になる。
 - 内容を直すときは、`--corrects EVENT_ID` と新しい KEY で送る。元のイベントは書き換わらない。直せるのは、元を送った人だけ。
+- 自分が送った依頼をやめるときは `meme-flow agent cancel --request REQUEST_ID --request-id KEY --text 理由`。済んだ操作は残る。
 - 届いたものに答えるときは `meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT`。答えられるのは宛先だけ。本人宛ての質問には答えられない(`forbidden`)。
 
 送った人(`origin`)は、接続元から決まる。
@@ -40,7 +41,9 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 - `next_input`: 製品の画面で、次に入力があったときに読まれる。meme-flow は画面に何も打ち込まない
 - `observe`: 製品が開いているかを確かめられない。終わったとは限らない。`meme-flow doctor --json` と tmux を確かめる
 - `run`: 順番か、次の区切りを待っている。することは無い
-- `reply`: 質問への返事を待っている。`questions` にイベントの ID がある
+- `reply`: 本人の返事を待っている質問がある。`questions` にイベントの ID がある
+- `approval`: 本人の承認を待っている操作がある。対象と版は `approvals` にある。答えられるのは本人だけなので、代わりに承認しない
+- `agent`: ほかのエージェントに頼んだか聞いたものを待っている。相手は `waiting_on` にある
 
 ```sh
 meme-flow events --agent AGENT_ID --after SEQ --json
@@ -52,8 +55,6 @@ meme-flow events wait --agent AGENT_ID --after SEQ --timeout 60 --json
 ## まだ使えないもの
 
 - `meme-flow worker`、`meme-flow report`、`meme-flow ask`(担当の操作待ち)
-- `meme-flow session handoff`(引き継ぎの操作待ち)
-- `meme-flow master open`
 
 呼ぶと `unsupported` になり、何も変わらない。
 

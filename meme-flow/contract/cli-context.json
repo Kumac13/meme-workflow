@@ -1,0 +1,397 @@
+{
+ "base": "24bcfbc",
+ "data": [
+  {
+   "args": [
+    "context",
+    "create",
+    "--project",
+    "demo",
+    "--title",
+    "架空の話題",
+    "--task",
+    "7",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"id\": \"<ID1>\", \"project_id\": \"<ID2>\", \"title\": \"架空の話題\", \"task\": 7, \"ack\": 0, \"created_at\": \"<TIME>\", \"updated_at\": \"<TIME>\", \"context_id\": \"<ID1>\"}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "create",
+    "--project",
+    "demo",
+    "--title",
+    " ",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"Provide a title and, optionally, a positive task number\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "list",
+    "--project",
+    "demo",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"contexts\": [{\"id\": \"<ID1>\", \"project_id\": \"<ID2>\", \"title\": \"架空の話題\", \"task\": 7, \"ack\": 0, \"created_at\": \"<TIME>\", \"updated_at\": \"<TIME>\"}]}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "append",
+    "{context}",
+    "--kind",
+    "feedback",
+    "--text",
+    "架空の訂正",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"id\": \"<ID3>\", \"entry_id\": \"<ID3>\", \"seq\": 1, \"context_id\": \"<ID1>\"}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "append",
+    "{context}",
+    "--kind",
+    "feedback",
+    "--stdin",
+    "--supersedes",
+    "{entry}",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "直した文",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"id\": \"<ID4>\", \"entry_id\": \"<ID4>\", \"seq\": 2, \"context_id\": \"<ID1>\"}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "append",
+    "{context}",
+    "--kind",
+    "feedback",
+    "--text",
+    " ",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"Empty body\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "append",
+    "{context}",
+    "--kind",
+    "other",
+    "--text",
+    "x",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument --kind: invalid choice: 'other' (choose from 'question', 'feedback', 'decision', 'summary', 'verification', 'observation', 'hypothesis')\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "show",
+    "{context}",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"id\": \"<ID1>\", \"project_id\": \"<ID2>\", \"title\": \"架空の話題\", \"task\": 7, \"ack\": 0, \"created_at\": \"<TIME>\", \"updated_at\": \"<TIME>\", \"context_id\": \"<ID1>\", \"entries\": [{\"seq\": 2, \"id\": \"<ID4>\", \"context_id\": \"<ID1>\", \"author\": \"ai\", \"speaker\": \"ai\", \"kind\": \"feedback\", \"body\": \"直した文\", \"source\": null, \"version\": null, \"supersedes\": \"<ID3>\", \"created_at\": \"<TIME>\", \"truncated_chars\": 0}], \"summary_seq\": 0, \"latest_seq\": 2, \"after_summary\": [\"<ID4>\"], \"omitted_range\": [], \"omitted_count\": 0, \"artifacts\": []}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "history",
+    "{context}",
+    "--after",
+    "1",
+    "--limit",
+    "1",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"entries\": [{\"seq\": 2, \"id\": \"<ID4>\", \"context_id\": \"<ID1>\", \"author\": \"ai\", \"speaker\": \"ai\", \"kind\": \"feedback\", \"body\": \"直した文\", \"source\": null, \"version\": null, \"supersedes\": \"<ID3>\", \"created_at\": \"<TIME>\"}]}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "history",
+    "{context}",
+    "--limit",
+    "0",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"Expected after >= 0 and limit > 0\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "context",
+    "show",
+    "00000000-0000-4000-8000-00000000dead",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown context\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "events",
+    "--context",
+    "{context}",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"ack\": 0, \"events\": []}}\n"
+  },
+  {
+   "args": [
+    "events",
+    "--context",
+    "00000000-0000-4000-8000-00000000dead",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown context\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "events",
+    "--context",
+    "{context}",
+    "--after",
+    "-1",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"Use --after N to read or events ack --through N to acknowledge\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "events",
+    "ack",
+    "--context",
+    "{context}",
+    "--through",
+    "9",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"ack\": 0}}\n"
+  },
+  {
+   "args": [
+    "events",
+    "ack",
+    "--context",
+    "{context}",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"events ack requires --through N only\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "note",
+    "show",
+    "--session",
+    "00000000-0000-4000-8000-000000000001",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"No note at <HOME>/config/session-notes/00000000-0000-4000-8000-000000000001.md\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "note",
+    "show",
+    "--session",
+    "00000000-0000-4000-8000-000000000001"
+   ],
+   "exit": 1,
+   "stderr": "meme-workflow: No note at <HOME>/config/session-notes/00000000-0000-4000-8000-000000000001.md\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "note",
+    "write",
+    "--text",
+    "本文",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Run this from the session that owns the note\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "note",
+    "set",
+    "--status",
+    "x",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument --status: invalid choice: 'x' (choose from '検討', '計画', '実装', '修正', '')\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "start",
+    "--context",
+    "00000000-0000-4000-8000-00000000dead",
+    "--cwd",
+    "<HOME>/demo",
+    "--prompt",
+    "p",
+    "--request-id",
+    "r",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown context\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "start",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"the following arguments are required: --request-id, --context, --cwd\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "list",
+    "--context",
+    "{context}",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"workers\": []}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "result",
+    "00000000-0000-4000-8000-00000000dead",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown dispatch\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "stop",
+    "00000000-0000-4000-8000-00000000dead",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown dispatch\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "wait",
+    "00000000-0000-4000-8000-00000000dead",
+    "--timeout",
+    "0",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown dispatch\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "wait",
+    "00000000-0000-4000-8000-00000000dead",
+    "--timeout",
+    "-1",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid\", \"message\": \"Expected finite non-negative timeout\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "worker",
+    "send",
+    "00000000-0000-4000-8000-00000000dead",
+    "--prompt",
+    "p",
+    "--request-id",
+    "r",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown worker\", \"retryable\": false}}\n"
+  }
+ ]
+}

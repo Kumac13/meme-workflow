@@ -1,0 +1,896 @@
+{
+ "base": "24bcfbc",
+ "data": {
+  "ask": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--file",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "context append": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": [
+     "question",
+     "feedback",
+     "decision",
+     "summary",
+     "verification",
+     "observation",
+     "hypothesis"
+    ],
+    "default": null,
+    "name": "--kind",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": false,
+    "name": "--stdin",
+    "nargs": 0,
+    "required": false,
+    "takes_value": false
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--text",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--source",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--supersedes",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--version",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--speaker",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "context create": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--project",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--title",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--task",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "context history": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": 100,
+    "name": "--limit",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": 0,
+    "name": "--after",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "context list": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--project",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "context show": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "doctor": [],
+  "events": [
+   {
+    "choices": [
+     "ack"
+    ],
+    "default": null,
+    "name": "action",
+    "nargs": "?",
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--context",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--through",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--after",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "note set": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--task",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": [
+     "検討",
+     "計画",
+     "実装",
+     "修正",
+     ""
+    ],
+    "default": null,
+    "name": "--status",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--worktree",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "note show": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--session",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "note write": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--file",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--text",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--task",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": [
+     "検討",
+     "計画",
+     "実装",
+     "修正",
+     ""
+    ],
+    "default": null,
+    "name": "--status",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--worktree",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "parent open": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--project",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--context",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": false,
+    "name": "--new",
+    "nargs": 0,
+    "required": false,
+    "takes_value": false
+   },
+   {
+    "choices": [
+     "claude",
+     "codex"
+    ],
+    "default": null,
+    "name": "--provider",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--model",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "project current": [],
+  "project list": [],
+  "project show": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "name",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "reload": [],
+  "report": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--file",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "server add": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "name",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--project",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--cwd",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--port",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "server autostart": [
+   {
+    "choices": [
+     "install",
+     "remove"
+    ],
+    "default": null,
+    "name": "change",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "server list": [],
+  "server logs": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "server",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "server remove": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "server",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "server restart": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "server",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "server start": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "server",
+    "nargs": "?",
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": false,
+    "name": "--all",
+    "nargs": 0,
+    "required": false,
+    "takes_value": false
+   }
+  ],
+  "server stop": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "server",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "session handoff": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--title",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--prompt-file",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--prompt",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--project",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--cwd",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--model",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--request-id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "session list": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--project",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "session show": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "simulator clone": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "source",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "name",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "simulator create": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "name",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "device_type",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "runtime",
+    "nargs": "?",
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "skills get": [
+   {
+    "choices": [
+     "operations",
+     "orchestration"
+    ],
+    "default": null,
+    "name": "name",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": false,
+    "name": "--full",
+    "nargs": 0,
+    "required": false,
+    "takes_value": false
+   },
+   {
+    "choices": [
+     "operations",
+     "delegation",
+     "exploration",
+     "verification",
+     "feedback",
+     "context",
+     "task"
+    ],
+    "default": null,
+    "name": "--reference",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": false,
+    "name": "--current-project",
+    "nargs": 0,
+    "required": false,
+    "takes_value": false
+   }
+  ],
+  "skills install": [
+   {
+    "choices": null,
+    "default": false,
+    "name": "--codex-parent",
+    "nargs": 0,
+    "required": false,
+    "takes_value": false
+   },
+   {
+    "choices": [
+     "claude",
+     "codex",
+     "both"
+    ],
+    "default": null,
+    "name": "--agent",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": false,
+    "name": "--dry-run",
+    "nargs": 0,
+    "required": false,
+    "takes_value": false
+   }
+  ],
+  "skills list": [],
+  "worker list": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--context",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "worker result": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "dispatch_id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--parent-session",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "worker send": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--request-id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--task-next",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--task-report",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--prompt-file",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--prompt",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--title",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "worker_id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--parent-session",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "worker start": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "--request-id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--task-next",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--task-report",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--prompt-file",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--prompt",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--title",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--context",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--cwd",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--model",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": [
+     "claude",
+     "codex"
+    ],
+    "default": null,
+    "name": "--provider",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": [
+     "read-only",
+     "inspect",
+     "edit",
+     "task"
+    ],
+    "default": "read-only",
+    "name": "--mode",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--parent-session",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ],
+  "worker stop": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "dispatch_id",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   }
+  ],
+  "worker wait": [
+   {
+    "choices": null,
+    "default": null,
+    "name": "dispatch_id",
+    "nargs": "+",
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--timeout",
+    "nargs": null,
+    "required": true,
+    "takes_value": true
+   },
+   {
+    "choices": null,
+    "default": null,
+    "name": "--parent-session",
+    "nargs": null,
+    "required": false,
+    "takes_value": true
+   }
+  ]
+ }
+}

@@ -1,0 +1,289 @@
+{
+ "base": "24bcfbc",
+ "data": [
+  {
+   "args": [
+    "server",
+    "add",
+    "api",
+    "--project",
+    "demo",
+    "--port",
+    "3000",
+    "--json",
+    "--",
+    "node",
+    "x.js",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "add",
+    "api",
+    "--project",
+    "demo",
+    "--json",
+    "--",
+    "node"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"a server named \\\"demo/api\\\" already exists\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "add",
+    "bad",
+    "--project",
+    "demo",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"put the command after --\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "list",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "start",
+    "demo/api",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "stop",
+    "demo/api",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Not stopped: Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "restart",
+    "demo/api",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Not restarted: Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "logs",
+    "demo/api",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "start",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"Give PROJECT/NAME or --all\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "start",
+    "--all",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "remove",
+    "demo/none",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "remove",
+    "demo/api",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Could not read tmux panes\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "server",
+    "autostart",
+    "x",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument change: invalid choice: 'x' (choose from 'install', 'remove')\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "simulator",
+    "create",
+    "架空",
+    "iPhone",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid\", \"message\": \"No owner: none of MEME_WORKFLOW_DISPATCH, CLAUDE_CODE_SESSION_ID, CODEX_SESSION_ID is set. Run this from a session or a worker; a simulator without an owner would never be cleaned up\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "simulator",
+    "clone",
+    "a",
+    "b",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid\", \"message\": \"No owner: none of MEME_WORKFLOW_DISPATCH, CLAUDE_CODE_SESSION_ID, CODEX_SESSION_ID is set. Run this from a session or a worker; a simulator without an owner would never be cleaned up\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "report",
+    "--file",
+    "-",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "結果",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"forbidden\", \"message\": \"This report requires the active runner's credentials\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "ask",
+    "--file",
+    "-",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "問い",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"forbidden\", \"message\": \"This report requires the active runner's credentials\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "skills",
+    "list",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"skills\": {\"operations\": \"meme-workflow\", \"orchestration\": \"meme-workflow-orchestration\"}, \"references\": [\"operations\", \"delegation\", \"exploration\", \"verification\", \"feedback\", \"context\", \"task\"]}}\n"
+  },
+  {
+   "args": [
+    "skills",
+    "get",
+    "missing",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument name: invalid choice: 'missing' (choose from 'operations', 'orchestration')\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "skills",
+    "install",
+    "--agent",
+    "both",
+    "--dry-run",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"dry_run\": true, \"skills\": [{\"agent\": \"claude\", \"skill\": \"meme-workflow\", \"path\": \"<HOME>/config/.claude/skills/meme-workflow\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"meme-workflow-orchestration\", \"path\": \"<HOME>/config/.claude/skills/meme-workflow-orchestration\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-workflow\", \"path\": \"<HOME>/config/.agents/skills/meme-workflow\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-workflow-orchestration\", \"path\": \"<HOME>/config/.agents/skills/meme-workflow-orchestration\", \"action\": \"create\"}]}}\n"
+  },
+  {
+   "args": [
+    "doctor",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"skills\": [{\"agent\": \"claude\", \"skill\": \"meme-workflow\", \"path\": \"<HOME>/config/.claude/skills/meme-workflow\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"meme-workflow-orchestration\", \"path\": \"<HOME>/config/.claude/skills/meme-workflow-orchestration\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-workflow\", \"path\": \"<HOME>/config/.agents/skills/meme-workflow\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-workflow-orchestration\", \"path\": \"<HOME>/config/.agents/skills/meme-workflow-orchestration\", \"action\": \"create\"}], \"tmux\": {\"path\": null, \"version\": \"\"}, \"providers\": {\"claude\": {\"path\": null, \"version\": \"\", \"modes\": [], \"resume\": false}, \"codex\": {\"path\": null, \"version\": \"\", \"modes\": [], \"resume\": false}}, \"unknown\": []}}\n"
+  },
+  {
+   "args": [
+    "reload",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"No manager. Run meme-workflow inside tmux to open it.\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "reload"
+   ],
+   "exit": 1,
+   "stderr": "meme-workflow: No manager. Run meme-workflow inside tmux to open it.\n",
+   "stdin": "",
+   "stdout": ""
+  }
+ ]
+}

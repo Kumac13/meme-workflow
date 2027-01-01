@@ -1,0 +1,354 @@
+{
+ "base": "24bcfbc",
+ "data": [
+  {
+   "args": [],
+   "exit": 1,
+   "stderr": "meme-workflow: run this inside tmux\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "--help"
+   ],
+   "exit": 2,
+   "stderr": "Usage:\n  meme-workflow               open the manager (a tmux session named meme-workflow)\n  meme-workflow list          print projects and their Claude Code sessions as text\n  meme-workflow project add MAIN_FOLDER [--name NAME]\n                              register one main folder for the project in projects.json\n                              press e in PROJECTS to add optional subfolders\n  meme-workflow project assign SESSION_ID PROJECT\n                              show a session under a project (writes project: to its note)\n  meme-workflow project clear SESSION_ID\n                              remove that override (the session's directory decides again)\n  meme-workflow adopt         rename number-only tmux sessions after their directory\n  meme-workflow adopt --dry   show the new names without renaming\n  meme-workflow path ID       print the note path for a Claude Code session ID\n\nAdditional commands (use --json for machine-readable output):\n  meme-workflow project list | show NAME | current\n  meme-workflow parent open --project NAME [--context ID] [--new]\n  meme-workflow context create | list | show | history | append\n  meme-workflow note show [--session ID]\n  meme-workflow note write --file FILE | --text TEXT, or set  [--task N] [--status STATUS] [--worktree NAME]\n                              write this session's note; refused if it changed after you read it\n  meme-workflow session list | show\n  meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID\n                              start a new session on the instructions in FILE\n  meme-workflow worker start | list | result | wait | send | stop\n  meme-workflow server add NAME --project PROJECT [--cwd DIR] [--port N] -- COMMAND...\n                              register a server; it is not started\n  meme-workflow server list\n  meme-workflow server start | stop | restart | logs | remove PROJECT/NAME\n  meme-workflow server start --all\n                              start the stopped servers you did not stop yourself\n  meme-workflow server autostart install | remove\n                              do that when you log in to macOS\n  meme-workflow simulator create NAME DEVICE_TYPE [RUNTIME]\n  meme-workflow simulator clone SOURCE NEW_NAME\n                              make an iOS simulator owned by this session and print its UDID;\n                              it is deleted after the session ends\n  meme-workflow report --file FILE\n  meme-workflow ask --file FILE\n  meme-workflow events [ack] --context ID\n  meme-workflow skills list | get | install\n  meme-workflow doctor\n  meme-workflow reload        restart the manager list in place\nUse --help after an additional command for its options.\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "unknown"
+   ],
+   "exit": 2,
+   "stderr": "Usage:\n  meme-workflow               open the manager (a tmux session named meme-workflow)\n  meme-workflow list          print projects and their Claude Code sessions as text\n  meme-workflow project add MAIN_FOLDER [--name NAME]\n                              register one main folder for the project in projects.json\n                              press e in PROJECTS to add optional subfolders\n  meme-workflow project assign SESSION_ID PROJECT\n                              show a session under a project (writes project: to its note)\n  meme-workflow project clear SESSION_ID\n                              remove that override (the session's directory decides again)\n  meme-workflow adopt         rename number-only tmux sessions after their directory\n  meme-workflow adopt --dry   show the new names without renaming\n  meme-workflow path ID       print the note path for a Claude Code session ID\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "list"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": " (other)\n"
+  },
+  {
+   "args": [
+    "adopt",
+    "--dry"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "adopt"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "path",
+    "00000000-0000-4000-8000-000000000001"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "<HOME>/config/session-notes/00000000-0000-4000-8000-000000000001.md\n"
+  },
+  {
+   "args": [
+    "path",
+    "x"
+   ],
+   "exit": 2,
+   "stderr": "Usage:\n  meme-workflow               open the manager (a tmux session named meme-workflow)\n  meme-workflow list          print projects and their Claude Code sessions as text\n  meme-workflow project add MAIN_FOLDER [--name NAME]\n                              register one main folder for the project in projects.json\n                              press e in PROJECTS to add optional subfolders\n  meme-workflow project assign SESSION_ID PROJECT\n                              show a session under a project (writes project: to its note)\n  meme-workflow project clear SESSION_ID\n                              remove that override (the session's directory decides again)\n  meme-workflow adopt         rename number-only tmux sessions after their directory\n  meme-workflow adopt --dry   show the new names without renaming\n  meme-workflow path ID       print the note path for a Claude Code session ID\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"the following arguments are required: command\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "project",
+    "--help"
+   ],
+   "exit": 2,
+   "stderr": "Usage:\n  meme-workflow               open the manager (a tmux session named meme-workflow)\n  meme-workflow list          print projects and their Claude Code sessions as text\n  meme-workflow project add MAIN_FOLDER [--name NAME]\n                              register one main folder for the project in projects.json\n                              press e in PROJECTS to add optional subfolders\n  meme-workflow project assign SESSION_ID PROJECT\n                              show a session under a project (writes project: to its note)\n  meme-workflow project clear SESSION_ID\n                              remove that override (the session's directory decides again)\n  meme-workflow adopt         rename number-only tmux sessions after their directory\n  meme-workflow adopt --dry   show the new names without renaming\n  meme-workflow path ID       print the note path for a Claude Code session ID\n\nAdditional commands (use --json for machine-readable output):\n  meme-workflow project list | show NAME | current\n  meme-workflow parent open --project NAME [--context ID] [--new]\n  meme-workflow context create | list | show | history | append\n  meme-workflow note show [--session ID]\n  meme-workflow note write --file FILE | --text TEXT, or set  [--task N] [--status STATUS] [--worktree NAME]\n                              write this session's note; refused if it changed after you read it\n  meme-workflow session list | show\n  meme-workflow session handoff --title TITLE --prompt-file FILE --request-id ID\n                              start a new session on the instructions in FILE\n  meme-workflow worker start | list | result | wait | send | stop\n  meme-workflow server add NAME --project PROJECT [--cwd DIR] [--port N] -- COMMAND...\n                              register a server; it is not started\n  meme-workflow server list\n  meme-workflow server start | stop | restart | logs | remove PROJECT/NAME\n  meme-workflow server start --all\n                              start the stopped servers you did not stop yourself\n  meme-workflow server autostart install | remove\n                              do that when you log in to macOS\n  meme-workflow simulator create NAME DEVICE_TYPE [RUNTIME]\n  meme-workflow simulator clone SOURCE NEW_NAME\n                              make an iOS simulator owned by this session and print its UDID;\n                              it is deleted after the session ends\n  meme-workflow report --file FILE\n  meme-workflow ask --file FILE\n  meme-workflow events [ack] --context ID\n  meme-workflow skills list | get | install\n  meme-workflow doctor\n  meme-workflow reload        restart the manager list in place\nUse --help after an additional command for its options.\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "project",
+    "add"
+   ],
+   "exit": 2,
+   "stderr": "Usage:\n  meme-workflow               open the manager (a tmux session named meme-workflow)\n  meme-workflow list          print projects and their Claude Code sessions as text\n  meme-workflow project add MAIN_FOLDER [--name NAME]\n                              register one main folder for the project in projects.json\n                              press e in PROJECTS to add optional subfolders\n  meme-workflow project assign SESSION_ID PROJECT\n                              show a session under a project (writes project: to its note)\n  meme-workflow project clear SESSION_ID\n                              remove that override (the session's directory decides again)\n  meme-workflow adopt         rename number-only tmux sessions after their directory\n  meme-workflow adopt --dry   show the new names without renaming\n  meme-workflow path ID       print the note path for a Claude Code session ID\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "project",
+    "add",
+    "<HOME>/missing"
+   ],
+   "exit": 1,
+   "stderr": "meme-workflow: not a directory: <HOME>/missing\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "project",
+    "add",
+    "<HOME>/demo",
+    "--name",
+    "demo"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "Added project \"demo\" (~/demo) to <HOME>/config/projects.json\n"
+  },
+  {
+   "args": [
+    "project",
+    "add",
+    "<HOME>/demo",
+    "--name",
+    "again"
+   ],
+   "exit": 1,
+   "stderr": "meme-workflow: ~/demo is already registered as \"demo\"\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "project",
+    "add",
+    "<HOME>/other"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "Added project \"other\" (~/other) to <HOME>/config/projects.json\n"
+  },
+  {
+   "args": [
+    "project",
+    "list",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"projects\": [{\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"orchestrator\": {}, \"worker\": {}, \"id\": \"<ID1>\"}, {\"name\": \"other\", \"root\": \"<HOME>/other\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"orchestrator\": {}, \"worker\": {}, \"id\": \"<ID2>\"}], \"warnings\": []}}\n"
+  },
+  {
+   "args": [
+    "project",
+    "list"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\n  \"projects\": [\n    {\n      \"name\": \"demo\",\n      \"root\": \"<HOME>/demo\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"orchestrator\": {},\n      \"worker\": {},\n      \"id\": \"<ID1>\"\n    },\n    {\n      \"name\": \"other\",\n      \"root\": \"<HOME>/other\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"orchestrator\": {},\n      \"worker\": {},\n      \"id\": \"<ID2>\"\n    }\n  ],\n  \"warnings\": []\n}\n"
+  },
+  {
+   "args": [
+    "project",
+    "show",
+    "demo",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"orchestrator\": {}, \"worker\": {}, \"id\": \"<ID1>\", \"reason\": \"name\"}}\n"
+  },
+  {
+   "args": [
+    "project",
+    "show",
+    "missing",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown project. Choose one with project list\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "project",
+    "show",
+    "missing"
+   ],
+   "exit": 1,
+   "stderr": "meme-workflow: Unknown project. Choose one with project list\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "project",
+    "show",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"the following arguments are required: name\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "project",
+    "current",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"orchestrator\": {}, \"worker\": {}, \"id\": \"<ID1>\", \"reason\": \"cwd\"}}\n"
+  },
+  {
+   "args": [
+    "project",
+    "assign",
+    "00000000-0000-4000-8000-000000000001",
+    "other"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "Session 00000000-0000-4000-8000-000000000001 is now shown under \"other\"\n"
+  },
+  {
+   "args": [
+    "project",
+    "assign",
+    "00000000-0000-4000-8000-000000000001",
+    "missing"
+   ],
+   "exit": 1,
+   "stderr": "meme-workflow: unknown project \"missing\" (not in <HOME>/config/projects.json)\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "project",
+    "assign",
+    "x"
+   ],
+   "exit": 2,
+   "stderr": "Usage:\n  meme-workflow               open the manager (a tmux session named meme-workflow)\n  meme-workflow list          print projects and their Claude Code sessions as text\n  meme-workflow project add MAIN_FOLDER [--name NAME]\n                              register one main folder for the project in projects.json\n                              press e in PROJECTS to add optional subfolders\n  meme-workflow project assign SESSION_ID PROJECT\n                              show a session under a project (writes project: to its note)\n  meme-workflow project clear SESSION_ID\n                              remove that override (the session's directory decides again)\n  meme-workflow adopt         rename number-only tmux sessions after their directory\n  meme-workflow adopt --dry   show the new names without renaming\n  meme-workflow path ID       print the note path for a Claude Code session ID\n",
+   "stdin": "",
+   "stdout": ""
+  },
+  {
+   "args": [
+    "project",
+    "clear",
+    "00000000-0000-4000-8000-000000000001"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "Removed the project override of session 00000000-0000-4000-8000-000000000001\n"
+  },
+  {
+   "args": [
+    "list"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": " demo\n other\n (other)\n   00000000  ended  [00000000-0000-4000-8000-000000000001]\n"
+  },
+  {
+   "args": [
+    "session",
+    "list",
+    "--project",
+    "demo",
+    "--json"
+   ],
+   "exit": 0,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"sessions\": []}}\n"
+  },
+  {
+   "args": [
+    "session",
+    "show",
+    "00000000-0000-4000-8000-00000000dead",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"not_found\", \"message\": \"Unknown session\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "session",
+    "handoff",
+    "--title",
+    "t",
+    "--prompt",
+    "p",
+    "--request-id",
+    "r",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Executable not found: tmux\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "parent",
+    "open",
+    "--project",
+    "demo",
+    "--json"
+   ],
+   "exit": 1,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"Claude Code executable not found\", \"retryable\": false}}\n"
+  },
+  {
+   "args": [
+    "parent",
+    "open",
+    "--json"
+   ],
+   "exit": 2,
+   "stderr": "",
+   "stdin": "",
+   "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"the following arguments are required: --project\", \"retryable\": false}}\n"
+  }
+ ]
+}

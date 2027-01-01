@@ -1,0 +1,4203 @@
+{
+ "base": "24bcfbc",
+ "data": {
+  "confirm": [
+   {
+    "keys": [
+     "j",
+     "x",
+     "y"
+    ],
+    "level": "SESSIONS",
+    "lines": [
+     " main                                                     +1  idle   1h",
+     "   架空の画面を直す                                  #7 実装  busy   1h",
+     "   └ helper detail                                              running",
+     "   [client] Review                                            idle   1h",
+     "   Old 0                                                      ended",
+     "   Old 1                                                      ended",
+     "   Old 2                                                      ended",
+     " other",
+     " (servers)                                                    1 stopped",
+     "   main/api                                 :3000  stopped (exit 1)  1h",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+     " # 目的",
+     " 架空の画面を直す",
+     " # いまの状況",
+     " 1 行目",
+     " 2 行目",
+     " 3 行目",
+     " 4 行目",
+     " 5 行目",
+     " 6 行目",
+     " 7 行目",
+     " 8 行目",
+     " 9 行目",
+     " 10 行目",
+     " 11 行目",
+     " 12 行目",
+     " 13 行目",
+     " 14 行目",
+     " 15 行目",
+     " 16 行目",
+     " Could not close \"架空の画面を直す\"",
+     " SESSIONS  main",
+     " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+     " r: resume   f: fork   R: rotate   o: go there   m: move project",
+     " N: new project   prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended   a: other panes",
+     " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+    ],
+    "message": "Could not close \"架空の画面を直す\"",
+    "project": "main",
+    "size": [
+     42,
+     72
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "j",
+     "x",
+     "n"
+    ],
+    "level": "SESSIONS",
+    "lines": [
+     " main                                                     +1  idle   1h",
+     "   架空の画面を直す                                  #7 実装  busy   1h",
+     "   └ helper detail                                              running",
+     "   [client] Review                                            idle   1h",
+     "   Old 0                                                      ended",
+     "   Old 1                                                      ended",
+     "   Old 2                                                      ended",
+     " other",
+     " (servers)                                                    1 stopped",
+     "   main/api                                 :3000  stopped (exit 1)  1h",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+     " # 目的",
+     " 架空の画面を直す",
+     " # いまの状況",
+     " 1 行目",
+     " 2 行目",
+     " 3 行目",
+     " 4 行目",
+     " 5 行目",
+     " 6 行目",
+     " 7 行目",
+     " 8 行目",
+     " 9 行目",
+     " 10 行目",
+     " 11 行目",
+     " 12 行目",
+     " 13 行目",
+     " 14 行目",
+     " 15 行目",
+     " 16 行目",
+     " Cancelled",
+     " SESSIONS  main",
+     " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+     " r: resume   f: fork   R: rotate   o: go there   m: move project",
+     " N: new project   prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended   a: other panes",
+     " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+    ],
+    "message": "Cancelled",
+    "project": "main",
+    "size": [
+     42,
+     72
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "j",
+     "x",
+     "j"
+    ],
+    "level": "SESSIONS",
+    "lines": [
+     " main                                                     +1  idle   1h",
+     "   架空の画面を直す                                  #7 実装  busy   1h",
+     "   └ helper detail                                              running",
+     "   [client] Review                                            idle   1h",
+     "   Old 0                                                      ended",
+     "   Old 1                                                      ended",
+     "   Old 2                                                      ended",
+     " other",
+     " (servers)                                                    1 stopped",
+     "   main/api                                 :3000  stopped (exit 1)  1h",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+     " # 目的",
+     " 架空の画面を直す",
+     " # いまの状況",
+     " 1 行目",
+     " 2 行目",
+     " 3 行目",
+     " 4 行目",
+     " 5 行目",
+     " 6 行目",
+     " 7 行目",
+     " 8 行目",
+     " 9 行目",
+     " 10 行目",
+     " 11 行目",
+     " 12 行目",
+     " 13 行目",
+     " 14 行目",
+     " 15 行目",
+     " 16 行目",
+     " Cancelled",
+     " SESSIONS  main",
+     " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+     " r: resume   f: fork   R: rotate   o: go there   m: move project",
+     " N: new project   prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended   a: other panes",
+     " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+    ],
+    "message": "Cancelled",
+    "project": "main",
+    "size": [
+     42,
+     72
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   }
+  ],
+  "constants": {
+   "back_key": "C-q",
+   "help": {
+    "inside": [
+     "keys go to the session on the right",
+     "C-q: back to list",
+     "prefix then t: tig, e: vim, s/v: shell",
+     "prefix then q: close tig/vim/shell",
+     "prefix then h/j/k/l: move, [: copy",
+     "C-j/C-k: next/prev project"
+    ],
+    "projects": [
+     "j/k: move",
+     "Enter: sessions",
+     "i: input",
+     "n: new session",
+     "e: edit project",
+     "N: new project",
+     "prefix then t: tig, e: vim, s/v: shell",
+     "prefix then h/j/k/l: move",
+     "h: all ended",
+     "a: other panes",
+     "q: leave",
+     "J/K: scroll note",
+     "C-j/C-k: next/prev project"
+    ],
+    "server": [
+     "j/k: move",
+     "Enter/i: output",
+     "x: stop",
+     "r: start",
+     "R: restart",
+     "N: new project",
+     "prefix then t: tig, e: vim, s/v: shell",
+     "prefix then h/j/k/l: move",
+     "h: all ended",
+     "a: other panes",
+     "q: back to projects",
+     "C-j/C-k: next/prev project"
+    ],
+    "sessions": [
+     "j/k: move",
+     "Enter/i: input",
+     "n: new session",
+     "x: close",
+     "e: edit note",
+     "r: resume",
+     "f: fork",
+     "R: rotate",
+     "o: go there",
+     "m: move project",
+     "N: new project",
+     "prefix then t: tig, e: vim, s/v: shell",
+     "prefix then h/j/k/l: move",
+     "h: all ended",
+     "a: other panes",
+     "q: back to projects",
+     "J/K: scroll note",
+     "C-j/C-k: next/prev project"
+    ]
+   },
+   "kept": [
+    "ws",
+    "level",
+    "back_level",
+    "inner",
+    "homes",
+    "pending",
+    "all_ended",
+    "plain"
+   ],
+   "list_width": {
+    "176": 44,
+    "200": 50,
+    "240": 60,
+    "288": 72,
+    "400": 72,
+    "80": 44
+   },
+   "mode": {
+    "0": "PROJECTS",
+    "1": "SESSIONS",
+    "2": "INPUT",
+    "inside": "INPUT"
+   },
+   "moved_ms": 40,
+   "reload_ticks": 3,
+   "split_heights": {
+    "10": [
+     4,
+     5
+    ],
+    "100": [
+     44,
+     55
+    ],
+    "20": [
+     8,
+     11
+    ],
+    "37": [
+     16,
+     20
+    ],
+    "5": [
+     3,
+     1
+    ]
+   },
+   "tick_ms": 300
+  },
+  "frames": [
+   {
+    "keys": [],
+    "level": "PROJECTS",
+    "lines": [
+     " main                                                     +1  idle   1h",
+     "   架空の画面を直す                                  #7 実装  busy   1h",
+     "   └ helper detail                                              running",
+     "   [client] Review                                            idle   1h",
+     "   Old 0                                                      ended",
+     "   Old 1                                                      ended",
+     "   Old 2                                                      ended",
+     " other",
+     " (servers)                                                    1 stopped",
+     "   main/api                                 :3000  stopped (exit 1)  1h",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "─ PROJECT ─────────────────────────────────────────────────────────────",
+     " # main",
+     " # Primary folder (one required)",
+     "   ~/demo",
+     " # Additional folders (optional)",
+     "   1  client",
+     "",
+     " Description  架空の仕事",
+     " Model        demo",
+     " sessions: 2 active, 3 ended shown",
+     "",
+     " e: edit settings   N: new project",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     " PROJECTS",
+     " j/k: move   Enter: sessions   i: input   n: new session",
+     " e: edit project   N: new project",
+     " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+     " h: all ended   a: other panes   q: leave   J/K: scroll note",
+     " C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "main",
+    "size": [
+     42,
+     72
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "j"
+    ],
+    "level": "SESSIONS",
+    "lines": [
+     " main                                                     +1  idle   1h",
+     "   架空の画面を直す                                  #7 実装  busy   1h",
+     "   └ helper detail                                              running",
+     "   [client] Review                                            idle   1h",
+     "   Old 0                                                      ended",
+     "   Old 1                                                      ended",
+     "   Old 2                                                      ended",
+     " other",
+     " (servers)                                                    1 stopped",
+     "   main/api                                 :3000  stopped (exit 1)  1h",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+     " # 目的",
+     " 架空の画面を直す",
+     " # いまの状況",
+     " 1 行目",
+     " 2 行目",
+     " 3 行目",
+     " 4 行目",
+     " 5 行目",
+     " 6 行目",
+     " 7 行目",
+     " 8 行目",
+     " 9 行目",
+     " 10 行目",
+     " 11 行目",
+     " 12 行目",
+     " 13 行目",
+     " 14 行目",
+     " 15 行目",
+     " 16 行目",
+     "",
+     " SESSIONS  main",
+     " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+     " r: resume   f: fork   R: rotate   o: go there   m: move project",
+     " N: new project   prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended   a: other panes",
+     " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "main",
+    "size": [
+     42,
+     72
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "G"
+    ],
+    "level": "SESSIONS",
+    "lines": [
+     " main                                                     +1  idle   1h",
+     "   架空の画面を直す                                  #7 実装  busy   1h",
+     "   └ helper detail                                              running",
+     "   [client] Review                                            idle   1h",
+     "   Old 0                                                      ended",
+     "   Old 1                                                      ended",
+     "   Old 2                                                      ended",
+     " other",
+     " (servers)                                                    1 stopped",
+     "   main/api                                 :3000  stopped (exit 1)  1h",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "─ NOTE ────────────────────────────────────────────────────────────────",
+     " No Claude Code session",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     " SESSIONS  (servers)",
+     " j/k: move   Enter/i: output   x: stop   r: start   R: restart",
+     " N: new project   prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended   a: other panes",
+     " q: back to projects   C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "(servers)",
+    "size": [
+     42,
+     72
+    ],
+    "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "j",
+     "Enter"
+    ],
+    "level": "INPUT",
+    "lines": [
+     " main                                                     +1  idle   1h",
+     "   架空の画面を直す                                  #7 実装  busy   1h",
+     "   └ helper detail                                              running",
+     "   [client] Review                                            idle   1h",
+     "   Old 0                                                      ended",
+     "   Old 1                                                      ended",
+     "   Old 2                                                      ended",
+     " other",
+     " (servers)                                                    1 stopped",
+     "   main/api                                 :3000  stopped (exit 1)  1h",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-20/42 ─",
+     " # 目的",
+     " 架空の画面を直す",
+     " # いまの状況",
+     " 1 行目",
+     " 2 行目",
+     " 3 行目",
+     " 4 行目",
+     " 5 行目",
+     " 6 行目",
+     " 7 行目",
+     " 8 行目",
+     " 9 行目",
+     " 10 行目",
+     " 11 行目",
+     " 12 行目",
+     " 13 行目",
+     " 14 行目",
+     " 15 行目",
+     " 16 行目",
+     " 17 行目",
+     "",
+     " INPUT  main  >  架空の画面を直す",
+     " keys go to the session on the right   C-q: back to list",
+     " prefix then t: tig, e: vim, s/v: shell",
+     " prefix then q: close tig/vim/shell",
+     " prefix then h/j/k/l: move, [: copy   C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "main",
+    "size": [
+     42,
+     72
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 2, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [],
+    "level": "PROJECTS",
+    "lines": [
+     " main                                  +1  idle   1h",
+     "   架空の画面を直す               #7 実装  busy   1h",
+     "   └ helper detail                           running",
+     "   [client] Review                         idle   1h",
+     "   Old 0                                   ended",
+     "   Old 1                                   ended",
+     "─ PROJECT ───────────────────────────────── 1-9/11 ─",
+     " # main",
+     " # Primary folder (one required)",
+     "   ~/demo",
+     " # Additional folders (optional)",
+     "   1  client",
+     "",
+     " Description  架空の仕事",
+     " Model        demo",
+     " sessions: 2 active, 3 ended shown",
+     "",
+     " PROJECTS",
+     " j/k: move   Enter: sessions   i: input",
+     " n: new session   e: edit project   N: new project",
+     " prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended",
+     " a: other panes   q: leave   J/K: scroll note",
+     " C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "main",
+    "size": [
+     24,
+     53
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "j"
+    ],
+    "level": "SESSIONS",
+    "lines": [
+     " main                                  +1  idle   1h",
+     "   架空の画面を直す               #7 実装  busy   1h",
+     "   └ helper detail                           running",
+     "   [client] Review                         idle   1h",
+     "   Old 0                                   ended",
+     "─ NOTE  #7  実装 ────────────────────────── 1-8/42 ─",
+     " # 目的",
+     " 架空の画面を直す",
+     " # いまの状況",
+     " 1 行目",
+     " 2 行目",
+     " 3 行目",
+     " 4 行目",
+     " 5 行目",
+     "",
+     " SESSIONS  main",
+     " j/k: move   Enter/i: input   n: new session",
+     " x: close   e: edit note   r: resume   f: fork",
+     " R: rotate   o: go there   m: move project",
+     " N: new project",
+     " prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended",
+     " a: other panes   q: back to projects",
+     " J/K: scroll note   C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "main",
+    "size": [
+     24,
+     53
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "G"
+    ],
+    "level": "SESSIONS",
+    "lines": [
+     "   Old 0                                   ended",
+     "   Old 1                                   ended",
+     "   Old 2                                   ended",
+     " other",
+     " (servers)                                 1 stopped",
+     "   main/api              :3000  stopped (exit 1)  1h",
+     "─ NOTE ─────────────────────────────────────────────",
+     " No Claude Code session",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     " SESSIONS  (servers)",
+     " j/k: move   Enter/i: output   x: stop   r: start",
+     " R: restart   N: new project",
+     " prefix then t: tig, e: vim, s/v: shell",
+     " prefix then h/j/k/l: move   h: all ended",
+     " a: other panes   q: back to projects",
+     " C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "(servers)",
+    "size": [
+     24,
+     53
+    ],
+    "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [
+     "j",
+     "Enter"
+    ],
+    "level": "INPUT",
+    "lines": [
+     " main                                  +1  idle   1h",
+     "   架空の画面を直す               #7 実装  busy   1h",
+     "   └ helper detail                           running",
+     "   [client] Review                         idle   1h",
+     "   Old 0                                   ended",
+     "   Old 1                                   ended",
+     "─ NOTE  #7  実装 ────────────────────────── 1-9/42 ─",
+     " # 目的",
+     " 架空の画面を直す",
+     " # いまの状況",
+     " 1 行目",
+     " 2 行目",
+     " 3 行目",
+     " 4 行目",
+     " 5 行目",
+     " 6 行目",
+     "",
+     " INPUT  main  >  架空の画面を直す",
+     " keys go to the session on the right",
+     " C-q: back to list",
+     " prefix then t: tig, e: vim, s/v: shell",
+     " prefix then q: close tig/vim/shell",
+     " prefix then h/j/k/l: move, [: copy",
+     " C-j/C-k: next/prev project"
+    ],
+    "message": "",
+    "project": "main",
+    "size": [
+     24,
+     53
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 2, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   },
+   {
+    "keys": [],
+    "level": "PROJECTS",
+    "lines": [
+     "Window too small",
+     "",
+     "",
+     "",
+     "",
+     "",
+     "",
+     ""
+    ],
+    "message": "",
+    "project": "main",
+    "size": [
+     8,
+     20
+    ],
+    "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+   }
+  ],
+  "keys": {
+   "empty project": [
+    {
+     "changed": {
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "18": "",
+      "19": " servers: 0 running, 1 stopped",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": ""
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "j"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No note yet. Press e to create and edit it.",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "36": " SESSIONS  main",
+      "37": " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+      "38": " r: resume   f: fork   R: rotate   o: go there   m: move project",
+      "39": " N: new project   prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: other panes",
+      "41": " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "k"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"], \"main\": [\"session\", \"00000000-0000-4000-8000-000000000012\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " # main",
+      "18": "   ~/demo",
+      "20": "   1  client",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "g"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No Claude Code session",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "36": "",
+      "37": " SESSIONS  (servers)",
+      "38": " j/k: move   Enter/i: output   x: stop   r: start   R: restart",
+      "39": " N: new project   prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: other panes",
+      "41": " q: back to projects   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "G"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "J"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "K"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "C-d"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "C-u"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "10": " (servers)                                                    1 stopped",
+      "11": "   main/api                                 :3000  stopped (exit 1)  1h",
+      "35": " Showing all ended sessions",
+      "40": " h: recent ended   a: other panes   q: leave   J/K: scroll note",
+      "7": "   Old 3                                                      ended",
+      "8": "   Old 4                                                      ended",
+      "9": " other"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "h"
+     ],
+     "level": "PROJECTS",
+     "message": "Showing all ended sessions",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": true, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Showing panes without Claude Code",
+      "40": " h: all ended   a: hide other panes   q: leave   J/K: scroll note"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "a"
+     ],
+     "level": "PROJECTS",
+     "message": "Showing panes without Claude Code",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": true}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "",
+      "17": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "18": " # other",
+      "19": " # Primary folder (one required)",
+      "20": "   ~/other",
+      "21": " # Additional folders (optional)",
+      "22": "   None",
+      "23": "",
+      "24": " Description  None",
+      "25": " Model        Default",
+      "26": " sessions: 0 active, 0 ended shown",
+      "28": " e: edit settings   N: new project",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": "",
+      "40": " PROJECTS  other",
+      "41": " Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "n"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "0": " Create project",
+      "1": "",
+      "11": " Description  Optional",
+      "12": " Model        Optional, used by n",
+      "15": "",
+      "16": "",
+      "17": "",
+      "18": "",
+      "19": "",
+      "2": " Name         home",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "3": "",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": " Enter on the blank folder row: save",
+      "4": " Primary folder (one required)",
+      "40": " Up/Down: move  Tab: complete  C-u: clear",
+      "41": " Enter: next  Esc: cancel",
+      "5": "   ~/_",
+      "6": "",
+      "7": " Additional folders (optional)",
+      "8": " One per row, absolute or from Primary",
+      "9": "   + Add folder"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "N"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " (opens a parent)"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "p"
+     ],
+     "level": "PROJECTS",
+     "message": "(opens a parent)",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Nothing to open"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "i"
+     ],
+     "level": "PROJECTS",
+     "message": "Nothing to open",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " No sessions in other. Press n to start Claude Code or Codex"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "Enter"
+     ],
+     "level": "PROJECTS",
+     "message": "No sessions in other. Press n to start Claude Code or Codex",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "0": " Edit project",
+      "1": "",
+      "11": " Description  Optional",
+      "12": " Model        Optional, used by n",
+      "15": "",
+      "16": "",
+      "17": "",
+      "18": "",
+      "19": "",
+      "2": " Name         other_",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "3": "",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": " Enter on the blank folder row: save",
+      "4": " Primary folder (one required)",
+      "40": " Up/Down: move  Tab: complete  C-u: clear",
+      "41": " Enter: next  Esc: cancel",
+      "5": "   ~/other",
+      "6": "",
+      "7": " Additional folders (optional)",
+      "8": " One per row, absolute or from Primary",
+      "9": "   + Add folder"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "e"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then x on a session"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "x"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then x on a session",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then r on a session"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "r"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then r on a session",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then f on a session"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "f"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then f on a session",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then R on a session"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "R"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then R on a session",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then o on a session"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "o"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then o on a session",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then m on a session"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "m"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then m on a session",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "q"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "Esc"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "18": "",
+      "19": " servers: 0 running, 1 stopped",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": ""
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "Down"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No note yet. Press e to create and edit it.",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "36": " SESSIONS  main",
+      "37": " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+      "38": " r: resume   f: fork   R: rotate   o: go there   m: move project",
+      "39": " N: new project   prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: other panes",
+      "41": " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "Up"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"], \"main\": [\"session\", \"00000000-0000-4000-8000-000000000012\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "18": "",
+      "19": " servers: 0 running, 1 stopped",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": ""
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "C-j"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " # main",
+      "18": "   ~/demo",
+      "20": "   1  client",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown"
+     },
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "C-k"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"], \"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "k",
+      "k",
+      "z"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    }
+   ],
+   "ended": [
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "j"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000011\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "k"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%2\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "26": " e: edit settings   N: new project",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "g"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " No Claude Code session",
+      "36": "",
+      "37": " SESSIONS  (servers)",
+      "38": " j/k: move   Enter/i: output   x: stop   r: start   R: restart",
+      "41": " q: back to projects   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "G"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"], \"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "J"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "K"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "C-d"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "C-u"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "10": " (servers)                                                    1 stopped",
+      "11": "   main/api                                 :3000  stopped (exit 1)  1h",
+      "35": " Showing all ended sessions",
+      "40": " prefix then h/j/k/l: move   h: recent ended   a: other panes",
+      "7": "   Old 3                                                      ended",
+      "8": "   Old 4                                                      ended",
+      "9": " other"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "h"
+     ],
+     "level": "SESSIONS",
+     "message": "Showing all ended sessions",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": true, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Showing panes without Claude Code",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: hide other panes"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "a"
+     ],
+     "level": "SESSIONS",
+     "message": "Showing panes without Claude Code",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": true}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "",
+      "17": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "18": " No note yet. Press e to create and edit it.",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": "",
+      "40": " SESSIONS  main",
+      "41": " Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "n"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "0": " Create project",
+      "1": "",
+      "11": " Description  Optional",
+      "12": " Model        Optional, used by n",
+      "15": "",
+      "16": "",
+      "2": " Name         home",
+      "3": "",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": " Enter on the blank folder row: save",
+      "4": " Primary folder (one required)",
+      "40": " Up/Down: move  Tab: complete  C-u: clear",
+      "41": " Enter: next  Esc: cancel",
+      "5": "   ~/_",
+      "6": "",
+      "7": " Additional folders (optional)",
+      "8": " One per row, absolute or from Primary",
+      "9": "   + Add folder"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "N"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " (opens a parent)"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "p"
+     ],
+     "level": "SESSIONS",
+     "message": "(opens a parent)",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Session has ended. Press r to resume"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "i"
+     ],
+     "level": "SESSIONS",
+     "message": "Session has ended. Press r to resume",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Session has ended. Press r to resume"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "Enter"
+     ],
+     "level": "SESSIONS",
+     "message": "Session has ended. Press r to resume",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "e"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Session has already ended"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "x"
+     ],
+     "level": "SESSIONS",
+     "message": "Session has already ended",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "r"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "17": " No note yet. Press e to create and edit it.",
+      "36": "",
+      "37": "",
+      "38": " Fork = new session from its note: \"Old 0\"",
+      "39": " SESSIONS  main  >  fork",
+      "40": " Model:   [1] default (demo)   [2] fable   [3] opus   [4] sonnet",
+      "41": " Esc: cancel"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "f"
+     ],
+     "level": "SESSIONS",
+     "message": "Fork = new session from its note: \"Old 0\"",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Session has ended. Press r to resume it, or f to fork from its note"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "R"
+     ],
+     "level": "SESSIONS",
+     "message": "Session has ended. Press r to resume it, or f to fork from its note",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " This session is not in a tmux pane"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "o"
+     ],
+     "level": "SESSIONS",
+     "message": "This session is not in a tmux pane",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "",
+      "17": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "18": " No note yet. Press e to create and edit it.",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": "",
+      "40": " SESSIONS  main",
+      "41": " Move to:   [1] main   [2] other   [0] clear (use cwd)   Esc: cancel"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "m"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "26": " e: edit settings   N: new project",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "q"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "26": " e: edit settings   N: new project",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "Esc"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "Down"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000011\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "Up"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%2\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " No sessions here. Press n to start Claude Code or Codex.",
+      "35": " Nothing in other",
+      "36": " SESSIONS  other"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "C-j"
+     ],
+     "level": "SESSIONS",
+     "message": "Nothing in other",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " No Claude Code session",
+      "36": "",
+      "37": " SESSIONS  (servers)",
+      "38": " j/k: move   Enter/i: output   x: stop   r: start   R: restart",
+      "41": " q: back to projects   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "C-k"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"], \"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "j",
+      "j",
+      "z"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"session\", \"00000000-0000-4000-8000-000000000010\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    }
+   ],
+   "project": [
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+      "16": " # 目的",
+      "17": " 架空の画面を直す",
+      "18": " # いまの状況",
+      "19": " 1 行目",
+      "20": " 2 行目",
+      "21": " 3 行目",
+      "22": " 4 行目",
+      "23": " 5 行目",
+      "24": " 6 行目",
+      "25": " 7 行目",
+      "26": " 8 行目",
+      "27": " 9 行目",
+      "28": " 10 行目",
+      "29": " 11 行目",
+      "30": " 12 行目",
+      "31": " 13 行目",
+      "32": " 14 行目",
+      "33": " 15 行目",
+      "34": " 16 行目",
+      "36": " SESSIONS  main",
+      "37": " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+      "38": " r: resume   f: fork   R: rotate   o: go there   m: move project",
+      "39": " N: new project   prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: other panes",
+      "41": " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " No more rows"
+     },
+     "keys": [
+      "k"
+     ],
+     "level": "PROJECTS",
+     "message": "No more rows",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " No more rows"
+     },
+     "keys": [
+      "g"
+     ],
+     "level": "PROJECTS",
+     "message": "No more rows",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No Claude Code session",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "36": "",
+      "37": " SESSIONS  (servers)",
+      "38": " j/k: move   Enter/i: output   x: stop   r: start   R: restart",
+      "39": " N: new project   prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: other panes",
+      "41": " q: back to projects   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "J"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "K"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "C-d"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "C-u"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "10": " (servers)                                                    1 stopped",
+      "11": "   main/api                                 :3000  stopped (exit 1)  1h",
+      "24": " sessions: 2 active, 5 ended shown",
+      "35": " Showing all ended sessions",
+      "40": " h: recent ended   a: other panes   q: leave   J/K: scroll note",
+      "7": "   Old 3                                                      ended",
+      "8": "   Old 4                                                      ended",
+      "9": " other"
+     },
+     "keys": [
+      "h"
+     ],
+     "level": "PROJECTS",
+     "message": "Showing all ended sessions",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": true, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Showing panes without Claude Code",
+      "40": " h: all ended   a: hide other panes   q: leave   J/K: scroll note"
+     },
+     "keys": [
+      "a"
+     ],
+     "level": "PROJECTS",
+     "message": "Showing panes without Claude Code",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": true}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "",
+      "17": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "18": " # main",
+      "19": " # Primary folder (one required)",
+      "20": "   ~/demo",
+      "21": " # Additional folders (optional)",
+      "22": "   1  client",
+      "23": "",
+      "24": " Description  架空の仕事",
+      "25": " Model        demo",
+      "26": " sessions: 2 active, 3 ended shown",
+      "28": " e: edit settings   N: new project",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": "",
+      "40": " PROJECTS  main",
+      "41": " Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel"
+     },
+     "keys": [
+      "n"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "0": " Create project",
+      "1": "",
+      "11": " Description  Optional",
+      "12": " Model        Optional, used by n",
+      "15": "",
+      "16": "",
+      "17": "",
+      "18": "",
+      "19": "",
+      "2": " Name         home",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "3": "",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": " Enter on the blank folder row: save",
+      "4": " Primary folder (one required)",
+      "40": " Up/Down: move  Tab: complete  C-u: clear",
+      "41": " Enter: next  Esc: cancel",
+      "5": "   ~/_",
+      "6": "",
+      "7": " Additional folders (optional)",
+      "8": " One per row, absolute or from Primary",
+      "9": "   + Add folder"
+     },
+     "keys": [
+      "N"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " (opens a parent)"
+     },
+     "keys": [
+      "p"
+     ],
+     "level": "PROJECTS",
+     "message": "(opens a parent)",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-20/42 ─",
+      "16": " # 目的",
+      "17": " 架空の画面を直す",
+      "18": " # いまの状況",
+      "19": " 1 行目",
+      "20": " 2 行目",
+      "21": " 3 行目",
+      "22": " 4 行目",
+      "23": " 5 行目",
+      "24": " 6 行目",
+      "25": " 7 行目",
+      "26": " 8 行目",
+      "27": " 9 行目",
+      "28": " 10 行目",
+      "29": " 11 行目",
+      "30": " 12 行目",
+      "31": " 13 行目",
+      "32": " 14 行目",
+      "33": " 15 行目",
+      "34": " 16 行目",
+      "35": " 17 行目",
+      "36": "",
+      "37": " INPUT  main  >  架空の画面を直す",
+      "38": " keys go to the session on the right   C-q: back to list",
+      "39": " prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then q: close tig/vim/shell",
+      "41": " prefix then h/j/k/l: move, [: copy   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "i"
+     ],
+     "level": "INPUT",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 2, \"back_level\": 0, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+      "16": " # 目的",
+      "17": " 架空の画面を直す",
+      "18": " # いまの状況",
+      "19": " 1 行目",
+      "20": " 2 行目",
+      "21": " 3 行目",
+      "22": " 4 行目",
+      "23": " 5 行目",
+      "24": " 6 行目",
+      "25": " 7 行目",
+      "26": " 8 行目",
+      "27": " 9 行目",
+      "28": " 10 行目",
+      "29": " 11 行目",
+      "30": " 12 行目",
+      "31": " 13 行目",
+      "32": " 14 行目",
+      "33": " 15 行目",
+      "34": " 16 行目",
+      "36": " SESSIONS  main",
+      "37": " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+      "38": " r: resume   f: fork   R: rotate   o: go there   m: move project",
+      "39": " N: new project   prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: other panes",
+      "41": " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "Enter"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "0": " Edit project",
+      "1": "",
+      "10": "   + Add folder",
+      "12": " Description  架空の仕事",
+      "13": " Model        demo",
+      "15": "",
+      "16": "",
+      "17": "",
+      "18": "",
+      "19": "",
+      "2": " Name         main_",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": "",
+      "3": "",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": " Enter on the blank folder row: save",
+      "4": " Primary folder (one required)",
+      "40": " Up/Down: move  Tab: complete  C-u: clear",
+      "41": " Enter: next  Esc: cancel",
+      "5": "   ~/demo",
+      "6": "",
+      "7": " Additional folders (optional)",
+      "8": " One per row, absolute or from Primary",
+      "9": "   1  client"
+     },
+     "keys": [
+      "e"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then x on a session"
+     },
+     "keys": [
+      "x"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then x on a session",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then r on a session"
+     },
+     "keys": [
+      "r"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then r on a session",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then f on a session"
+     },
+     "keys": [
+      "f"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then f on a session",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then R on a session"
+     },
+     "keys": [
+      "R"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then R on a session",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then o on a session"
+     },
+     "keys": [
+      "o"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then o on a session",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Press Enter to open the project, then m on a session"
+     },
+     "keys": [
+      "m"
+     ],
+     "level": "PROJECTS",
+     "message": "Press Enter to open the project, then m on a session",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "q"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "Esc"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+      "16": " # 目的",
+      "17": " 架空の画面を直す",
+      "18": " # いまの状況",
+      "19": " 1 行目",
+      "20": " 2 行目",
+      "21": " 3 行目",
+      "22": " 4 行目",
+      "23": " 5 行目",
+      "24": " 6 行目",
+      "25": " 7 行目",
+      "26": " 8 行目",
+      "27": " 9 行目",
+      "28": " 10 行目",
+      "29": " 11 行目",
+      "30": " 12 行目",
+      "31": " 13 行目",
+      "32": " 14 行目",
+      "33": " 15 行目",
+      "34": " 16 行目",
+      "36": " SESSIONS  main",
+      "37": " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+      "38": " r: resume   f: fork   R: rotate   o: go there   m: move project",
+      "39": " N: new project   prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: other panes",
+      "41": " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "Down"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " No more rows"
+     },
+     "keys": [
+      "Up"
+     ],
+     "level": "PROJECTS",
+     "message": "No more rows",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " # other",
+      "18": "   ~/other",
+      "20": "   None",
+      "22": " Description  None",
+      "23": " Model        Default",
+      "24": " sessions: 0 active, 0 ended shown"
+     },
+     "keys": [
+      "C-j"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "18": "",
+      "19": " servers: 0 running, 1 stopped",
+      "20": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "26": ""
+     },
+     "keys": [
+      "C-k"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "z"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    }
+   ],
+   "server": [
+    {
+     "changed": {
+      "36": " No more rows"
+     },
+     "keys": [
+      "G",
+      "j"
+     ],
+     "level": "SESSIONS",
+     "message": "No more rows",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "19": " servers: 0 running, 1 stopped",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "k"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "26": " e: edit settings   N: new project",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "g"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " No more rows"
+     },
+     "keys": [
+      "G",
+      "G"
+     ],
+     "level": "SESSIONS",
+     "message": "No more rows",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "J"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "K"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "C-d"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "C-u"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "10": " (servers)                                                    1 stopped",
+      "11": "   main/api                                 :3000  stopped (exit 1)  1h",
+      "36": " Showing all ended sessions",
+      "40": " prefix then h/j/k/l: move   h: recent ended   a: other panes",
+      "7": "   Old 3                                                      ended",
+      "8": "   Old 4                                                      ended",
+      "9": " other"
+     },
+     "keys": [
+      "G",
+      "h"
+     ],
+     "level": "SESSIONS",
+     "message": "Showing all ended sessions",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": true, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Showing panes without Claude Code",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: hide other panes"
+     },
+     "keys": [
+      "G",
+      "a"
+     ],
+     "level": "SESSIONS",
+     "message": "Showing panes without Claude Code",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": true}"
+    },
+    {
+     "changed": {
+      "36": " Select a project to start Claude Code or Codex"
+     },
+     "keys": [
+      "G",
+      "n"
+     ],
+     "level": "SESSIONS",
+     "message": "Select a project to start Claude Code or Codex",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "0": " Create project",
+      "1": "",
+      "11": " Description  Optional",
+      "12": " Model        Optional, used by n",
+      "15": "",
+      "16": "",
+      "2": " Name         home",
+      "3": "",
+      "37": "",
+      "38": "",
+      "39": " Enter on the blank folder row: save",
+      "4": " Primary folder (one required)",
+      "40": " Up/Down: move  Tab: complete  C-u: clear",
+      "41": " Enter: next  Esc: cancel",
+      "5": "   ~/_",
+      "6": "",
+      "7": " Additional folders (optional)",
+      "8": " One per row, absolute or from Primary",
+      "9": "   + Add folder"
+     },
+     "keys": [
+      "G",
+      "N"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Press N to register a project"
+     },
+     "keys": [
+      "G",
+      "p"
+     ],
+     "level": "SESSIONS",
+     "message": "Press N to register a project",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Server is stopped. Press r to start"
+     },
+     "keys": [
+      "G",
+      "i"
+     ],
+     "level": "SESSIONS",
+     "message": "Server is stopped. Press r to start",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Server is stopped. Press r to start"
+     },
+     "keys": [
+      "G",
+      "Enter"
+     ],
+     "level": "SESSIONS",
+     "message": "Server is stopped. Press r to start",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Not available on a server"
+     },
+     "keys": [
+      "G",
+      "e"
+     ],
+     "level": "SESSIONS",
+     "message": "Not available on a server",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Server has already stopped"
+     },
+     "keys": [
+      "G",
+      "x"
+     ],
+     "level": "SESSIONS",
+     "message": "Server has already stopped",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " must not start anything"
+     },
+     "keys": [
+      "G",
+      "r"
+     ],
+     "level": "SESSIONS",
+     "message": "must not start anything",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Not available on a server"
+     },
+     "keys": [
+      "G",
+      "f"
+     ],
+     "level": "SESSIONS",
+     "message": "Not available on a server",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Restart server \"main/api\"? (y/n)"
+     },
+     "keys": [
+      "G",
+      "R"
+     ],
+     "level": "SESSIONS",
+     "message": "Restart server \"main/api\"? (y/n)",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Not available on a server"
+     },
+     "keys": [
+      "G",
+      "o"
+     ],
+     "level": "SESSIONS",
+     "message": "Not available on a server",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " Not available on a server"
+     },
+     "keys": [
+      "G",
+      "m"
+     ],
+     "level": "SESSIONS",
+     "message": "Not available on a server",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "19": " servers: 0 running, 1 stopped",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "q"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "19": " servers: 0 running, 1 stopped",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "Esc"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "36": " No more rows"
+     },
+     "keys": [
+      "G",
+      "Down"
+     ],
+     "level": "SESSIONS",
+     "message": "No more rows",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # (servers)",
+      "17": " Servers registered in projects.",
+      "19": " servers: 0 running, 1 stopped",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "Up"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 0, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-19/42 ─",
+      "16": " # 目的",
+      "17": " 架空の画面を直す",
+      "18": " # いまの状況",
+      "19": " 1 行目",
+      "20": " 2 行目",
+      "21": " 3 行目",
+      "22": " 4 行目",
+      "23": " 5 行目",
+      "24": " 6 行目",
+      "25": " 7 行目",
+      "26": " 8 行目",
+      "27": " 9 行目",
+      "28": " 10 行目",
+      "29": " 11 行目",
+      "30": " 12 行目",
+      "31": " 13 行目",
+      "32": " 14 行目",
+      "33": " 15 行目",
+      "34": " 16 行目",
+      "36": " SESSIONS  main",
+      "37": " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+      "38": " r: resume   f: fork   R: rotate   o: go there   m: move project",
+      "41": " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "C-j"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"], \"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "16": " No sessions here. Press n to start Claude Code or Codex.",
+      "35": " Nothing in other",
+      "36": " SESSIONS  other",
+      "37": " j/k: move   Enter/i: input   n: new session   x: close   e: edit note",
+      "38": " r: resume   f: fork   R: rotate   o: go there   m: move project",
+      "41": " q: back to projects   J/K: scroll note   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "G",
+      "C-k"
+     ],
+     "level": "SESSIONS",
+     "message": "Nothing in other",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "G",
+      "z"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    }
+   ],
+   "session": [
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No note yet. Press e to create and edit it.",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "21": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "25": "",
+      "26": "",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": ""
+     },
+     "keys": [
+      "j",
+      "j"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%2\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "21": "",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "25": "",
+      "26": " e: edit settings   N: new project",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "k"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "21": "",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "25": "",
+      "26": " e: edit settings   N: new project",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "g"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No Claude Code session",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "21": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "25": "",
+      "26": "",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": "",
+      "37": " SESSIONS  (servers)",
+      "38": " j/k: move   Enter/i: output   x: stop   r: start   R: restart",
+      "41": " q: back to projects   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "G"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"], \"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 2-20/42 ─",
+      "16": " 架空の画面を直す",
+      "17": " # いまの状況",
+      "18": " 1 行目",
+      "19": " 2 行目",
+      "20": " 3 行目",
+      "21": " 4 行目",
+      "22": " 5 行目",
+      "23": " 6 行目",
+      "24": " 7 行目",
+      "25": " 8 行目",
+      "26": " 9 行目",
+      "27": " 10 行目",
+      "28": " 11 行目",
+      "29": " 12 行目",
+      "30": " 13 行目",
+      "31": " 14 行目",
+      "32": " 15 行目",
+      "33": " 16 行目",
+      "34": " 17 行目"
+     },
+     "keys": [
+      "j",
+      "J"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "K"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ─────────────────────────────────────────── 10-28/42 ─",
+      "16": " 7 行目",
+      "17": " 8 行目",
+      "18": " 9 行目",
+      "19": " 10 行目",
+      "20": " 11 行目",
+      "21": " 12 行目",
+      "22": " 13 行目",
+      "23": " 14 行目",
+      "24": " 15 行目",
+      "25": " 16 行目",
+      "26": " 17 行目",
+      "27": " 18 行目",
+      "28": " 19 行目",
+      "29": " 20 行目",
+      "30": " 21 行目",
+      "31": " 22 行目",
+      "32": " 23 行目",
+      "33": " 24 行目",
+      "34": " 25 行目"
+     },
+     "keys": [
+      "j",
+      "C-d"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "C-u"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "10": " (servers)                                                    1 stopped",
+      "11": "   main/api                                 :3000  stopped (exit 1)  1h",
+      "35": " Showing all ended sessions",
+      "40": " prefix then h/j/k/l: move   h: recent ended   a: other panes",
+      "7": "   Old 3                                                      ended",
+      "8": "   Old 4                                                      ended",
+      "9": " other"
+     },
+     "keys": [
+      "j",
+      "h"
+     ],
+     "level": "SESSIONS",
+     "message": "Showing all ended sessions",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": true, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Showing panes without Claude Code",
+      "40": " prefix then h/j/k/l: move   h: all ended   a: hide other panes"
+     },
+     "keys": [
+      "j",
+      "a"
+     ],
+     "level": "SESSIONS",
+     "message": "Showing panes without Claude Code",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": true}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "",
+      "17": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-21/42 ─",
+      "18": " # 目的",
+      "19": " 架空の画面を直す",
+      "20": " # いまの状況",
+      "21": " 1 行目",
+      "22": " 2 行目",
+      "23": " 3 行目",
+      "24": " 4 行目",
+      "25": " 5 行目",
+      "26": " 6 行目",
+      "27": " 7 行目",
+      "28": " 8 行目",
+      "29": " 9 行目",
+      "30": " 10 行目",
+      "31": " 11 行目",
+      "32": " 12 行目",
+      "33": " 13 行目",
+      "34": " 14 行目",
+      "35": " 15 行目",
+      "36": " 16 行目",
+      "37": " 17 行目",
+      "38": " 18 行目",
+      "39": "",
+      "40": " SESSIONS  main",
+      "41": " Start:   [1] Claude Code (default)   [2] Codex   Esc: cancel"
+     },
+     "keys": [
+      "j",
+      "n"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "0": " Create project",
+      "1": "",
+      "11": " Description  Optional",
+      "12": " Model        Optional, used by n",
+      "15": "",
+      "16": "",
+      "17": "",
+      "18": "",
+      "19": "",
+      "2": " Name         home",
+      "20": "",
+      "21": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "25": "",
+      "26": "",
+      "27": "",
+      "28": "",
+      "29": "",
+      "3": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": "",
+      "37": "",
+      "38": "",
+      "39": " Enter on the blank folder row: save",
+      "4": " Primary folder (one required)",
+      "40": " Up/Down: move  Tab: complete  C-u: clear",
+      "41": " Enter: next  Esc: cancel",
+      "5": "   ~/_",
+      "6": "",
+      "7": " Additional folders (optional)",
+      "8": " One per row, absolute or from Primary",
+      "9": "   + Add folder"
+     },
+     "keys": [
+      "j",
+      "N"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " (opens a parent)"
+     },
+     "keys": [
+      "j",
+      "p"
+     ],
+     "level": "SESSIONS",
+     "message": "(opens a parent)",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-20/42 ─",
+      "35": " 17 行目",
+      "36": "",
+      "37": " INPUT  main  >  架空の画面を直す",
+      "38": " keys go to the session on the right   C-q: back to list",
+      "39": " prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then q: close tig/vim/shell",
+      "41": " prefix then h/j/k/l: move, [: copy   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "i"
+     ],
+     "level": "INPUT",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 2, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-20/42 ─",
+      "35": " 17 行目",
+      "36": "",
+      "37": " INPUT  main  >  架空の画面を直す",
+      "38": " keys go to the session on the right   C-q: back to list",
+      "39": " prefix then t: tig, e: vim, s/v: shell",
+      "40": " prefix then q: close tig/vim/shell",
+      "41": " prefix then h/j/k/l: move, [: copy   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "Enter"
+     ],
+     "level": "INPUT",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 2, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "e"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Close Claude Code session \"架空の画面を直す\" (busy)? (y/n)"
+     },
+     "keys": [
+      "j",
+      "x"
+     ],
+     "level": "SESSIONS",
+     "message": "Close Claude Code session \"架空の画面を直す\" (busy)? (y/n)",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "35": " Only ended sessions can be resumed"
+     },
+     "keys": [
+      "j",
+      "r"
+     ],
+     "level": "SESSIONS",
+     "message": "Only ended sessions can be resumed",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-21/42 ─",
+      "17": " # 目的",
+      "18": " 架空の画面を直す",
+      "19": " # いまの状況",
+      "20": " 1 行目",
+      "21": " 2 行目",
+      "22": " 3 行目",
+      "23": " 4 行目",
+      "24": " 5 行目",
+      "25": " 6 行目",
+      "26": " 7 行目",
+      "27": " 8 行目",
+      "28": " 9 行目",
+      "29": " 10 行目",
+      "30": " 11 行目",
+      "31": " 12 行目",
+      "32": " 13 行目",
+      "33": " 14 行目",
+      "34": " 15 行目",
+      "35": " 16 行目",
+      "36": " 17 行目",
+      "37": " 18 行目",
+      "38": " Fork = new session from its note: \"架空の画面を直す\"",
+      "39": " SESSIONS  main  >  fork",
+      "40": " Model:   [1] default (demo)   [2] fable   [3] opus   [4] sonnet",
+      "41": " Esc: cancel"
+     },
+     "keys": [
+      "j",
+      "f"
+     ],
+     "level": "SESSIONS",
+     "message": "Fork = new session from its note: \"架空の画面を直す\"",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-21/42 ─",
+      "17": " # 目的",
+      "18": " 架空の画面を直す",
+      "19": " # いまの状況",
+      "20": " 1 行目",
+      "21": " 2 行目",
+      "22": " 3 行目",
+      "23": " 4 行目",
+      "24": " 5 行目",
+      "25": " 6 行目",
+      "26": " 7 行目",
+      "27": " 8 行目",
+      "28": " 9 行目",
+      "29": " 10 行目",
+      "30": " 11 行目",
+      "31": " 12 行目",
+      "32": " 13 行目",
+      "33": " 14 行目",
+      "34": " 15 行目",
+      "35": " 16 行目",
+      "36": " 17 行目",
+      "37": " 18 行目",
+      "38": " Rotate (busy) = close it, start fresh from its note: \"架空の画面を直…",
+      "39": " SESSIONS  main  >  rotate",
+      "40": " Model:   [1] default (demo)   [2] fable   [3] opus   [4] sonnet",
+      "41": " Esc: cancel"
+     },
+     "keys": [
+      "j",
+      "R"
+     ],
+     "level": "SESSIONS",
+     "message": "Rotate (busy) = close it, start fresh from its note: \"架空の画面を直す\"",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "o"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "",
+      "16": "",
+      "17": "─ NOTE  #7  実装 ──────────────────────────────────────────── 1-21/42 ─",
+      "18": " # 目的",
+      "19": " 架空の画面を直す",
+      "20": " # いまの状況",
+      "21": " 1 行目",
+      "22": " 2 行目",
+      "23": " 3 行目",
+      "24": " 4 行目",
+      "25": " 5 行目",
+      "26": " 6 行目",
+      "27": " 7 行目",
+      "28": " 8 行目",
+      "29": " 9 行目",
+      "30": " 10 行目",
+      "31": " 11 行目",
+      "32": " 12 行目",
+      "33": " 13 行目",
+      "34": " 14 行目",
+      "35": " 15 行目",
+      "36": " 16 行目",
+      "37": " 17 行目",
+      "38": " 18 行目",
+      "39": "",
+      "40": " SESSIONS  main",
+      "41": " Move to:   [1] main   [2] other   [0] clear (use cwd)   Esc: cancel"
+     },
+     "keys": [
+      "j",
+      "m"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "21": "",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "25": "",
+      "26": " e: edit settings   N: new project",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "q"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "21": "",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "25": "",
+      "26": " e: edit settings   N: new project",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "Esc"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No note yet. Press e to create and edit it.",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "21": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "25": "",
+      "26": "",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": ""
+     },
+     "keys": [
+      "j",
+      "Down"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%2\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ PROJECT ─────────────────────────────────────────────────────────────",
+      "16": " # main",
+      "17": " # Primary folder (one required)",
+      "18": "   ~/demo",
+      "19": " # Additional folders (optional)",
+      "20": "   1  client",
+      "21": "",
+      "22": " Description  架空の仕事",
+      "23": " Model        demo",
+      "24": " sessions: 2 active, 3 ended shown",
+      "25": "",
+      "26": " e: edit settings   N: new project",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": " PROJECTS",
+      "37": " j/k: move   Enter: sessions   i: input   n: new session",
+      "38": " e: edit project   N: new project",
+      "39": " prefix then t: tig, e: vim, s/v: shell   prefix then h/j/k/l: move",
+      "40": " h: all ended   a: other panes   q: leave   J/K: scroll note",
+      "41": " C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "Up"
+     ],
+     "level": "PROJECTS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 0, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No sessions here. Press n to start Claude Code or Codex.",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "21": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "25": "",
+      "26": "",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "35": " Nothing in other",
+      "36": " SESSIONS  other"
+     },
+     "keys": [
+      "j",
+      "C-j"
+     ],
+     "level": "SESSIONS",
+     "message": "Nothing in other",
+     "project": "other",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"other\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {
+      "15": "─ NOTE ────────────────────────────────────────────────────────────────",
+      "16": " No Claude Code session",
+      "17": "",
+      "18": "",
+      "19": "",
+      "20": "",
+      "21": "",
+      "22": "",
+      "23": "",
+      "24": "",
+      "25": "",
+      "26": "",
+      "27": "",
+      "28": "",
+      "29": "",
+      "30": "",
+      "31": "",
+      "32": "",
+      "33": "",
+      "34": "",
+      "36": "",
+      "37": " SESSIONS  (servers)",
+      "38": " j/k: move   Enter/i: output   x: stop   r: start   R: restart",
+      "41": " q: back to projects   C-j/C-k: next/prev project"
+     },
+     "keys": [
+      "j",
+      "C-k"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "(servers)",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"(servers)\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"], \"(servers)\": [\"server\", \"main/api\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    },
+    {
+     "changed": {},
+     "keys": [
+      "j",
+      "z"
+     ],
+     "level": "SESSIONS",
+     "message": "",
+     "project": "main",
+     "size": [
+      42,
+      72
+     ],
+     "view": "{\"ws\": \"main\", \"level\": 1, \"back_level\": 1, \"inner\": {\"main\": [\"pane\", \"%1\"]}, \"homes\": {}, \"pending\": {}, \"all_ended\": false, \"plain\": false}"
+    }
+   ]
+  }
+ }
+}

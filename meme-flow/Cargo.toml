@@ -1,0 +1,31 @@
+[package]
+name = "meme-flow"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Agent runtime, manager and event system with a CLI and a TUI"
+license = "MIT"
+publish = false
+
+[lib]
+name = "meme_flow"
+
+[[bin]]
+name = "meme-flow"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "=4.6.7", features = ["derive"] }
+libc = "0.2"
+# crossterm は ratatui が使う 0.29 を、ratatui 経由で使う
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29"] }
+rusqlite = { version = "=0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+unicode-width = "0.2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

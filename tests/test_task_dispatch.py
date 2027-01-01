@@ -54,19 +54,15 @@ class TaskDispatch(unittest.TestCase):
     def test_task_gate_and_resumed_prompt(self):
         with self.assertRaisesRegex(store.Error, "match"):
             self.reserve("wrong", "--task-next", "7", context=self.topic(None))
-        worker = previous = None
-        for key in ("start", "again"):
+        worker, entry = None, self.report()
+        for key in ("start", "again"):          # 同じ記録を続きの依頼にも使う
             with self.assertRaisesRegex(store.Error, "verify next"):
                 self.reserve(key, worker=worker)
             with self.assertRaisesRegex(store.Error, "match"):
                 self.reserve(key, "--task-next", "8", worker=worker)
-            if previous:
-                with self.assertRaisesRegex(store.Error, "again"):
-                    self.reserve(key, "--task-next", "7", "--task-report", previous, worker=worker)
-            previous = self.report()
             with self.assertRaisesRegex(store.Error, "verify next"):
                 self.reserve(key, "--task-next", "7", worker=worker)
-            args = (key, "--task-next", "7", "--task-report", previous)
+            args = (key, "--task-next", "7", "--task-report", entry)
             row = self.reserve(*args, worker=worker)
             self.assertEqual(self.reserve(*args, worker=worker)["id"], row["id"])
             self.assertEqual(row["task"], 7)
@@ -86,6 +82,41 @@ class TaskDispatch(unittest.TestCase):
             journal.contexts(self.db, argparse.Namespace(action="append", text=None, id=self.task, kind="verification", speaker="parent",
                                                          source=None, version=None, supersedes=None))
         self.assertEqual(workers.reserve(self.db, parsed("own", entry), "work", "abcdef12")[0]["task"], 7)
+
+    def test_report_is_reused_until_the_task_ends(self):
+        mine = lambda context=None, **fields: self.report(context, source="abcdef12", speaker="parent", **fields)
+
+        def check(entry, context=None, session="abcdef12"):
+            workers.check_task_report(self.db, context or self.task, 7, entry, session)
+
+        other = self.topic(7)
+        entry = mine()
+        check(entry)
+        check(entry, other)                     # 同じ Task の別の話題
+        for wrong in (mine(self.topic(8), id=8), mine(self.topic(None))):
+            with self.assertRaisesRegex(store.Error, "of this Task"):
+                check(wrong)
+        with self.assertRaisesRegex(store.Error, "verification of next"):
+            check(mine(other, after="open", confirmed=False))
+        with self.assertRaisesRegex(store.Error, "not next"):           # 後の記録で next でなくなった
+            check(entry)
+        entry = mine()
+        # Task の担当の記録は、その担当を頼んだ親だけが使える
+        unknown = self.report()
+        asked = self.reserve("edit", "--task-next", "7", "--task-report", unknown)["id"]
+        self.db.execute("UPDATE dispatches SET parent_session='abcdef12' WHERE id=?", (asked,))
+        check(unknown)
+        for where in (dict(session="12345678"), dict(context=other)):
+            with self.assertRaisesRegex(store.Error, "Cannot tell"):
+                check(unknown, **where)
+        check(self.report(source=asked), other)
+        with self.assertRaisesRegex(store.Error, "source"):
+            check(self.report(source=asked), session="12345678")
+        check(entry)
+        mine(other, phase="finish", before="next", after="done")
+        for context in (self.task, other):
+            with self.assertRaisesRegex(store.Error, "already ended"):
+                check(entry, context)
 
     def test_instructions_by_mode(self):
         # 権限の確認を無効にする引数は使わない

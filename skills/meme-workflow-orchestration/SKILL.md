@@ -56,12 +56,12 @@ Task の有無を問わず、新規・既存 PR とも次の順で進める。
 Task の閲覧と更新は親が自分で行う。操作の細部と確認結果の形は `meme-workflow skills get orchestration --reference task` にある。
 
 1. 実作業の前に、今回の依頼と訂正、該当する Note の task、`meme-workflow project current --json` の context_id や選んだ話題の `meme-workflow context show ID --json` の task を照合する。PR・Issue 番号や古い話題だけから推測しない。対象がなければ Task なしの話題で従来どおり進める。番号だけ、候補が複数、番号の食い違いなら、Task を読むだけにして、本人の依頼と対象が決まるまで更新・実装しない。番号ごとに話題と完了条件を分ける。新しい話題は `context create --project NAME --title 題 --task N --json`。番号が違う・未設定の話題を流用しない。話題の作成で Task は作らない。新しい Task を作るのは本人が明示的に依頼したときだけ。
-2. 着手・再開前(start)に、`get_task({id})` → 必要時だけ `update_task({id,status:"next"})` → 同じ番号を再読。next の確認まで worktree 作成や実装に進まない。読み取りだけ・リンクだけの依頼では状態を変えない。
-3. 確認結果の JSON を `meme-workflow context append ID --kind verification --speaker parent --stdin --json <<'EOF'` の標準入力で記録する(source には、このセッションの ID が入る)。形は `{"contextId":"話題ID","id":N,"phase":"start","before":"更新前の状態","after":"next","confirmed":true}` で、値は実際に読んだもの。Task 付き edit の worker start / send に `--task-next N --task-report ENTRY_ID` を付ける。ENTRY_ID は応答の data.entry_id。新しい依頼や差し戻しでは毎回 2 からやり直し、前の記録を使い回さない。CLI は記録の照合だけを行う。
+2. このセッションでその Task に着手するとき(start)に1回だけ、`get_task({id})` → next でなければ `update_task({id,status:"next"})` を行い、応答の status で確かめる。応答が失敗・途絶・読めないときだけ `get_task` で読み直す。next の確認まで worktree 作成や実装に進まない。次に読むのは 5。続きの依頼、差し戻し、質問への回答、衝突の修正、リンクでは読まない。ユーザが Task を変えたと言ったときは読み直してよい。読み取りだけ・リンクだけの依頼では状態を変えない。
+3. 確認結果の JSON を `meme-workflow context append ID --kind verification --speaker parent --stdin --json <<'EOF'` の標準入力で記録する(source には、このセッションの ID が入る)。形は `{"contextId":"話題ID","id":N,"phase":"start","before":"更新前の状態","after":"next","confirmed":true}` で、値は実際に読んだもの。Task 付き edit の worker start / send に `--task-next N --task-report ENTRY_ID` を付ける。ENTRY_ID は応答の data.entry_id。同じセッション・同じ Task の間は、新しい依頼や差し戻し、別の話題の担当にも同じ ENTRY_ID を使う。分からなくなったら `meme-workflow context history 話題ID --json` で探す。CLI は記録の照合だけを行う。
 4. PR ごとに(link)、`list_url_links({issueId})` の urlLinks に同じ PR（`/files` などが付いた URL も含む）がないときだけ `create_url_link({issueId,url,title})`、もう一度読んで確かめる。
-5. 全 PR の merge、必要な反映・同期・配布と検証、指摘対応が済んだら(finish)、対象 PR 全件の URL・版・head/base・MERGED・日時・外部リンクを確かめ、全件揃った場合だけ `close_task({id})` → 再読で done。3 と同じ方法で記録し、done 後に `--task-next` で続行しない。部分 merge、失敗、残件あり、担当の終了だけでは閉じない。
+5. 全 PR の merge、必要な反映・同期・配布と検証、指摘対応が済んだら(finish)、対象 PR 全件の URL・版・head/base・MERGED・日時・外部リンクを確かめる。`get_task({id})` を1回読み、新しい指摘や未達が無く、全件揃った場合だけ `close_task({id})` を行い、2 と同じく応答の status で done を確かめる。3 と同じ方法で記録し、done 後に `--task-next` で続行しない。部分 merge、失敗、残件あり、担当の終了だけでは閉じない。
 
-失敗や残件も話題に残す。再開時は履歴と結果を読み、未確認の段階から照合し直す。拒否・MCP 不足・再読失敗なら依存する作業を保留し、登録はユーザの設定なのでユーザに確かめる。
+失敗や残件も話題に残す。再開時は履歴と結果を読み、未確認の段階から続ける。拒否・MCP 不足・確認の失敗なら依存する作業を保留し、登録はユーザの設定なのでユーザに確かめる。
 
 ## 担当に渡す
 
@@ -129,7 +129,7 @@ Task の閲覧と更新は親が自分で行う。操作の細部と確認結果
 `[meme-workflow] 既定のブランチに入った変更と、作業のブランチ … がぶつかりました` で始まる知らせは、ほかの作業の取り込みとぶつかったという meme-workflow からの連絡。ユーザに聞いたり知らせたりせず、すぐ担当に直させる。Codex の親には、次の発言のときか、`worker wait` / `worker result` の応答の `conflicts` で渡る。
 
 1. 知らせにある `worker result` で、相手の変更の依頼と報告を読む。
-2. 直す側のブランチの edit の担当に、知らせの全文(衝突 ID を含む)と相手の目的を `worker send` で渡す。衝突 ID が無いと、直す作業だと見分けられない。衝突の修正は単独の依頼で渡し、ユーザに頼まれた作業と1つにまとめない。担当が動いていれば、終わってから渡す。別のセッションの担当でも同じ。worktree が消えていても、`worker send` すれば変更ごと自動で戻る。`git worktree add` で作り直さない。Task 付きの edit は上の Task の 2・3 に従う。
+2. 直す側のブランチの edit の担当に、知らせの全文(衝突 ID を含む)と相手の目的を `worker send` で渡す。衝突 ID が無いと、直す作業だと見分けられない。衝突の修正は単独の依頼で渡し、ユーザに頼まれた作業と1つにまとめない。担当が動いていれば、終わってから渡す。別のセッションの担当でも同じ。worktree が消えていても、`worker send` すれば変更ごと自動で戻る。`git worktree add` で作り直さない。Task 付きの edit には上の Task の 3 の記録を使う(このセッションの記録が無いときだけ 2 から行う)。
 3. 担当に、最新の既定のブランチを自分のブランチに取り込み、相手の依頼と報告を読んで、両方の目的を満たすように直させる。両立しなければ、既定のブランチに入った変更に自分の側を合わせ、合わせた内容を報告に書かせる。テストを通して commit し、同じブランチに強制せずに push させる。PR はマージさせない。
 4. 担当の完了・質問・失敗が届いても、ユーザに知らせず聞かず、結果を確かめる。質問には、両方の依頼と報告から答える。足りなければ同じ担当に差し戻す。差し戻しと質問への回答にも、衝突 ID を入れる。ほかの依頼も入れてしまったときは、その分はユーザに報告する。
 5. ほかのセッションの PR を代わりに直したときは、そこで終える。その PR の動作確認もマージの可否も、ユーザに聞かない。

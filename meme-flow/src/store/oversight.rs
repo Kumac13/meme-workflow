@@ -693,7 +693,7 @@ fn graph(db: &Connection) -> Result<HashMap<String, Node>> {
             EXISTS(SELECT 1 FROM questions q WHERE q.request_id=r.id AND q.answerer IS NULL AND q.state='open')
                 OR EXISTS(SELECT 1 FROM approvals p WHERE p.request_id=r.id AND p.state='requested'),
             EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
-                WHERE d.agent_id=r.agent_id AND d.presented_at IS NULL AND d.handled_at IS NULL AND d.moved_at IS NULL AND e.kind<>'progress'),
+                WHERE d.agent_id=r.agent_id AND d.presented_run IS NULL AND d.presented_at IS NULL AND d.handled_at IS NULL AND d.moved_at IS NULL AND e.kind<>'progress'),
             a.role<>'sub' AND a.runner<>'{NATIVE}'
          FROM requests r JOIN agents a ON r.agent_id=a.id WHERE r.state IN {OPEN}"
     ))?;

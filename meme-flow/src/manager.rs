@@ -13,9 +13,9 @@ use serde_json::Value;
 
 use crate::config::{Config, Paths, normalize};
 use crate::external::command::KEYS;
-use crate::model::Connect;
+use crate::model::{Connect, Pool};
 use crate::store::{Claim, Cycle, Limits, NewMaster, Store};
-use crate::types::{Error, Result, new_id};
+use crate::types::{AgentState, Error, Result, new_id};
 use crate::worker::Workers;
 use crate::{cli, external, runtime, tools};
 
@@ -167,6 +167,7 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
             None => store.lose_call(&call)?,
         }
     }
+    let pool = Arc::new(Pool::new(connect));
     let stopping = Arc::new(AtomicBool::new(false));
     external::keep(paths.clone(), stopping.clone());
     let (mut jobs, mut ended): (Vec<Job>, Vec<Job>) = (vec![], vec![]);
@@ -180,7 +181,7 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
         if watch {
             watched = Some(Instant::now());
         }
-        match tick(paths, &mut store, &id, &connect, &workers, &stopping, &mut jobs, &mut ended, watch) {
+        match tick(paths, &mut store, &id, &pool, &workers, &stopping, &mut jobs, &mut ended, watch) {
             Ok(true) => {}
             Ok(false) => break,
             // 混雑で書けなかっただけなら、次の回でやり直す
@@ -191,6 +192,7 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
     }
     stopping.store(true, Ordering::Relaxed);
     let until = Instant::now() + GRACE;
+    pool.close();
     while (!tending.is_finished() || jobs.iter().any(|j| !j.thread.is_finished())) && Instant::now() < until {
         thread::sleep(Duration::from_millis(20));
     }
@@ -231,7 +233,7 @@ fn tick(
     paths: &Paths,
     store: &mut Store,
     id: &str,
-    connect: &Arc<Connect>,
+    pool: &Arc<Pool>,
     workers: &Arc<Workers>,
     stopping: &Arc<AtomicBool>,
     jobs: &mut Vec<Job>,
@@ -247,6 +249,14 @@ fn tick(
         store.recover_run(&job.claim, UNRECORDED)?;
         ended.pop();
     }
+    // 止めた・失敗した・交代したエージェントの接続を残さない。次の実行が始まっていれば、その実行が引き取る
+    pool.sweep(|agent, generation| {
+        store.agent(agent).is_ok_and(|a| match a.state {
+            AgentState::Idle | AgentState::Runnable => a.generation == generation,
+            AgentState::Running => a.generation == generation || a.generation == generation + 1,
+            _ => false,
+        })
+    });
     if watch {
         store.settle_cycles()?;
         for cycle in store.cycles()? {
@@ -257,10 +267,10 @@ fn tick(
     // 止めた実行のスレッドも、終わるまでは枠に数える
     while jobs.len() < limits.running {
         let Some(claim) = store.claim_within(id, &limits)? else { break };
-        let (paths, connect, workers, stopping, mine) = (paths.clone(), connect.clone(), workers.clone(), stopping.clone(), claim.clone());
+        let (paths, pool, workers, stopping, mine) = (paths.clone(), pool.clone(), workers.clone(), stopping.clone(), claim.clone());
         let thread = thread::spawn(move || {
             // 設定は実行のたびに読む。書き換えは、次の実行から効く
-            let ended = Store::open(&paths).and_then(|mut s| runtime::run(&mut s, &Config::load(&paths), &*connect, &workers, &mine, &stopping));
+            let ended = Store::open(&paths).and_then(|mut s| runtime::run(&mut s, &Config::load(&paths), &pool, &workers, &mine, &stopping));
             if let Err(e) = ended {
                 eprintln!("meme-flow: run {}: {e}", mine.run);
             }

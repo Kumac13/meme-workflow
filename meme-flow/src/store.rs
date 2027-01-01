@@ -593,7 +593,8 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// まだ入力に入れていないものを、受け付けた順に取り込む。会話への追加と、提示の記録を同時に行う。
+    /// まだ入力に入れていないものを、受け付けた順に取り込む。会話への追加と、どの実行に入れたかの記録を同時に行う。
+    /// モデルに渡ったかは、まだ分からない。渡った証拠が届いたら presented で残す。届く前に落ちても、会話にあるので次の実行でもう一度渡る。
     pub fn take_in(&mut self, claim: &Claim) -> Result<Vec<Event>> {
         let now = now_ms();
         let tx = self.tx()?;
@@ -609,8 +610,8 @@ impl Store {
         for e in &events {
             blocks.push(Block::Text { text: render(e, &claim.agent.id) });
             tx.execute(
-                "UPDATE deliveries SET presented_run=?,presented_at=?,scheduled_at=coalesce(scheduled_at,?) WHERE event_id=? AND agent_id=?",
-                params![claim.run, now, now, e.id, claim.agent.id],
+                "UPDATE deliveries SET presented_run=?,scheduled_at=coalesce(scheduled_at,?) WHERE event_id=? AND agent_id=?",
+                params![claim.run, now, e.id, claim.agent.id],
             )?;
             if let Some(request) = &e.request_id {
                 tx.execute("UPDATE requests SET state='working',updated_at=? WHERE id=? AND agent_id=? AND state='accepted'", params![now, request, claim.agent.id])?;
@@ -620,6 +621,28 @@ impl Store {
         append(&tx, claim, "user", &blocks, &ids, now)?;
         tx.commit()?;
         Ok(events)
+    }
+
+    /// 入力に入れたものを、モデルが取り込んだと記録する。
+    pub fn presented(&mut self, claim: &Claim) -> Result<()> {
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        tx.execute(
+            "UPDATE deliveries SET presented_at=? WHERE agent_id=? AND presented_run IS NOT NULL AND presented_at IS NULL AND moved_at IS NULL",
+            params![now_ms(), claim.agent.id],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    /// 開いている依頼について、もう入力に入れたものの原文。会話が要約されても、本人の言葉と訂正を失わないために渡し直す。
+    pub fn originals(&self, agent: &str) -> Result<Vec<String>> {
+        let mut query = self.db.prepare_cached(&format!(
+            "{EVENT} WHERE d.agent_id=? AND d.moved_at IS NULL AND d.presented_run IS NOT NULL AND e.kind NOT IN ('progress','monitor')
+             AND e.request_id IN (SELECT id FROM requests WHERE state IN {}) ORDER BY e.seq",
+            flow::OPEN
+        ))?;
+        let events: Vec<Event> = query.query_map([agent], event_row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(events.iter().map(|e| render(e, agent)).collect())
     }
 
     /// 会話を、モデルに渡す形で返す。
@@ -1127,7 +1150,7 @@ fn guard(db: &Connection, claim: &Claim) -> Result<()> {
 /// 提示済みで、まだ受領していないものを受領にする。前の実行が提示したものも、会話に入っているので含む。
 fn received(db: &Connection, claim: &Claim, now: i64) -> Result<()> {
     db.execute(
-        "UPDATE deliveries SET received_at=? WHERE agent_id=? AND presented_run IS NOT NULL AND received_at IS NULL AND moved_at IS NULL",
+        "UPDATE deliveries SET presented_at=coalesce(presented_at,?1),received_at=?1 WHERE agent_id=?2 AND presented_run IS NOT NULL AND received_at IS NULL AND moved_at IS NULL",
         params![now, claim.agent.id],
     )?;
     Ok(())

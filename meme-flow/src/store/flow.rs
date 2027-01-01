@@ -1034,7 +1034,7 @@ pub(super) fn accepted(db: &Connection, by: &Principal, key: &str, digest: &str)
         Some((id, before)) if before == digest => {
             let event = event(db, &id)?;
             // もう入力に入れたものは、これから届くとは言わない
-            let applies = match event.delivery.as_ref().filter(|d| d.presented_at.is_none()) {
+            let applies = match event.delivery.as_ref().filter(|d| d.presented_run.is_none() && d.presented_at.is_none()) {
                 Some(d) => Some(applies(db, &d.agent_id, exists(db, &d.agent_id)?)?),
                 None => None,
             };

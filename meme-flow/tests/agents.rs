@@ -5,14 +5,14 @@ mod world;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use meme_flow::config::{Config, Paths};
 use meme_flow::manager;
-use meme_flow::model::{Connect, Failure, Input, Model, OnSignal, Output, Stop};
+use meme_flow::model::{Connect, Failure, Input, Model, OnSignal, Output, Pool, Signal, Stop};
 use meme_flow::runtime::{self, End};
 use meme_flow::store::{NewSub, Op, Send, Store};
 use meme_flow::types::*;
@@ -29,7 +29,7 @@ struct Scripted<F> {
     reply: Arc<F>,
 }
 
-impl<F: Fn(&str, usize, &str) -> Answer> Model for Scripted<F> {
+impl<F: Fn(&str, usize, &str) -> Answer + std::marker::Send + Sync> Model for Scripted<F> {
     fn infer(&mut self, input: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
         let agent = input.system.split_once("\nagent: ").unwrap().1.lines().next().unwrap().to_string();
         let mut text = String::new();
@@ -119,9 +119,13 @@ fn manage(w: &World, connect: &Arc<Connect>, ready: impl Fn(&Store) -> bool) {
 }
 
 fn run(w: &mut World, connect: &Arc<Connect>) -> End {
+    run_with(w, &Pool::new(connect.clone()))
+}
+
+fn run_with(w: &mut World, pool: &Pool) -> End {
     let claim = w.store.claim("m0").unwrap().expect("nothing to run");
     let workers = Workers::new(&w.paths).unwrap();
-    runtime::run(&mut w.store, &Config::load(&w.paths), &**connect, &workers, &claim, &AtomicBool::new(false)).unwrap()
+    runtime::run(&mut w.store, &Config::load(&w.paths), pool, &workers, &claim, &AtomicBool::new(false)).unwrap()
 }
 
 /// A と B が長い推論をしている間に、互いの質問と本人の訂正が届き、待機コマンドなしで次の操作に反映される。
@@ -404,6 +408,71 @@ fn what_was_sent_stays_the_same() {
     let replaced = next(&mut w, &f);
     assert_eq!((&replaced.tools, thoughts(&replaced)), (&first.tools, 0));
     assert_eq!(thoughts(&next(&mut w, &f)), 1);
+}
+
+/// 1回の推論について: 何本目の接続か、提示済みだったか(取り込んだ知らせの前と後)、渡された原文。
+type Inferred = (usize, Vec<bool>, Vec<String>);
+
+/// 何本目の接続かを覚えるモデル。
+struct Numbered {
+    n: usize,
+    paths: Paths,
+    seen: Arc<Mutex<Vec<Inferred>>>,
+}
+
+impl Model for Numbered {
+    fn infer(&mut self, input: &Input, on: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        let store = Store::open(&self.paths).unwrap();
+        let presented = || store.events(&input.agent, 0).unwrap().iter().rfind(|e| e.origin == Origin::Human).unwrap().delivery.as_ref().unwrap().presented_at.is_some();
+        let before = presented();
+        if input.messages.last().is_some_and(|m| format!("{m:?}").contains("落ちる")) && self.n == 3 {
+            self.seen.lock().unwrap().push((self.n, vec![before], input.originals.clone()));
+            return Err(Failure::Temporary("ended".into()));
+        }
+        assert!(on(Signal::Taken));
+        self.seen.lock().unwrap().push((self.n, vec![before, presented()], input.originals.clone()));
+        Ok(Output { blocks: vec![say("答え")], stop: Stop::End, input_tokens: 1, output_tokens: 1 })
+    }
+}
+
+/// 続きの実行は同じ接続を使い、止めた後・指示を変えた後・落ちた後は使わない。
+/// 取り込んだ知らせまでは提示したことにせず、その前に落ちたら、同じイベントをもう一度渡す。
+#[test]
+fn a_connection_is_kept_only_while_nothing_changed() {
+    let mut w = native();
+    let a = w.parent();
+    let (seen, made) = (Arc::new(Mutex::new(vec![])), AtomicUsize::new(0));
+    let (log, paths) = (seen.clone(), w.paths.clone());
+    let pool = Pool::new(Arc::new(move |_: &_| {
+        Ok(Box::new(Numbered { n: made.fetch_add(1, Ordering::Relaxed) + 1, paths: paths.clone(), seen: log.clone() }) as Box<dyn Model>)
+    }));
+    let used = || seen.lock().unwrap().iter().map(|s| s.0).collect::<Vec<_>>();
+    w.say(&a, "一");
+    assert_eq!(run_with(&mut w, &pool), End::Idle);
+    w.say(&a, "二");
+    assert_eq!(run_with(&mut w, &pool), End::Idle);
+    assert_eq!(used(), [1, 1]);
+
+    // 管理プロセスは、止めたエージェントの接続を見つけて捨てる
+    pool.sweep(|agent, _| agent != a);
+    w.say(&a, "三");
+    assert_eq!(run_with(&mut w, &pool), End::Idle);
+    fs::write(w.demo().join("skill.md"), "色は青").unwrap();
+    w.configure(|config| config["projects"][0]["skills"] = json!(["skill.md"]));
+    // 3本目は、取り込んだ知らせの前に落ちる
+    let sent = w.say(&a, "落ちる").event.id;
+    assert!(matches!(run_with(&mut w, &pool), End::Deferred(_)));
+    w.skip_wait();
+    assert_eq!(run_with(&mut w, &pool), End::Idle);
+    assert_eq!(used(), [1, 1, 2, 3, 4]);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].1, [false, true]);
+    assert_eq!((&seen[3].1, &seen[4].1), (&vec![false], &vec![false, true]));
+    // 終わった依頼の原文は含めず、開いている依頼のものだけを、同じイベント ID で渡す
+    for (_, _, originals) in &seen[3..] {
+        assert!(matches!(&originals[..], [one] if one.contains(&sent) && one.contains("落ちる")), "{originals:?}");
+    }
 }
 
 /// 推論の接続が無ければ、何が無いかを示して失敗にする。依頼は開いたまま残る。

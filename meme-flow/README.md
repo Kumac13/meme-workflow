@@ -7,7 +7,8 @@
 まだ作っている途中で、次のことはできない。
 
 - 新しい依頼や担当の結果が届いても、製品の画面で動く親には自動で渡らない。その親が `events` を読んだときに読まれる
-- 管理プロセスが動かす親(native)の推論。入力を決め、ツールを行い、答えを確定する所はあるが、モデルへの接続がまだ無い。依頼を送ると、接続が無いと出て `failed` になる
+
+管理プロセスが動かす親(native)の推論は、Claude Code か Codex の CLI をログインのまま使う。**実験扱いで、本物の CLI ではまだ確かめていない**(下の「native の推論」)。
 
 ## 導入
 
@@ -39,7 +40,7 @@ meme-flow project add ~/work/demo
 
 `~/.config/meme-flow/config.json` に入る。製品の画面で動く親のモデルは、製品の中のものを製品の認証で使うので、ここでは設定しない。
 
-- `models` と `default_model` は、native の親と Master が使うモデル。`{"models": {"名前": {"kind": "接続の種類", "model": "モデル名"}}, "default_model": "名前"}`。使える `kind` はまだ無いので、いまは書かない。書くと、Master も native で開く
+- `models` と `default_model` は、native の親と Master が使うモデル。`{"models": {"名前": {"kind": "claude", "model": "モデル名"}}, "default_model": "名前"}`。`kind` は `claude`(Claude Code)か `codex`(Codex)。`model` は製品のモデル名で、空なら製品の既定。書くと、Master も native で開く
 - Project の `skills` は、native の親の入力に入れる指示のファイル(Project からの場所)
 - `limits` は省ける。`{"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}` が既定で、`running` は同時に動かす native の親の数、`per_project` は Project ごとの数(Project の `max_running` で替える)、`depth` は依頼や質問のためにさらに頼んだり聞いたりできる深さ。深さを超えた依頼は送られず、本人に知らせる。`exchanges` は1つの依頼のために同じ相手へ頼んだり聞いたり訂正したりする回数で、超えると本人に1回知らせるだけで、止めはしない
 - `project add` は `projects` に足すだけで、ほかの項目は変えない
@@ -255,7 +256,7 @@ Claude Code の親には、開くときに案内を起動の引数で渡す。Co
 | `status` | 意味 |
 | --- | --- |
 | `stored` | 保存済み。まだ読まれていない |
-| `presented` | 実行 `run_id` の入力に入れた |
+| `presented` | 実行 `run_id` のモデルが、入力として取り込んだ証拠が届いた。入力に組み込んだだけで、まだ証拠が無い間は `stored` のまま |
 | `received` | それを読んだモデルの答えが返った。製品で動く親では、その親が答えたか、見せたものを `events ack` した |
 | `handled` | 処理を終えた |
 
@@ -300,7 +301,21 @@ CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べ�
 
 meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note`、`path`)、`server`、`simulator`、`adopt`。まだ決めていないもの: meme-workflow の設定の読み取り。
 
-モデルの API は呼ばない。native の親と Master は、meme-flow が次の入力とツールの実行を決める(`src/runtime.rs`)。推論だけを `src/model.rs` の `Model` に任せ、接続は `connect` が `kind` で選ぶ。接続はまだ1つも無い。
+モデルの API は呼ばない。native の親と Master は、meme-flow が次の入力とツールの実行を決める(`src/runtime.rs`)。推論だけを `src/model.rs` の `Model` に任せ、接続は `connect` が `kind` で選ぶ。
+
+### native の推論
+
+`src/model/` の接続が、Claude Code(`claude -p` の双方向の JSON)か Codex(`codex app-server`)を裏で開いたままにし、推論だけに使う。製品の付属ツールは使わせず、ツールを動かすのは meme-flow だけ。
+
+- 使うのは CLI のログインだけ。API の鍵・接続先・クラウドの資格の環境変数は渡さない。契約のログインでないと分かれば、会話を渡さずに失敗にする
+- 本人と Project の設定・指示・hook・skill・plugin・MCP を混ぜない引数で、`/` から起動する。付属ツールが残っているか、分離を確かめられなければ使わない
+- 正しい会話は、いつも `flow.db` の記録。CLI の会話が記録のすぐ手前まで同じときだけ、新しい分だけを送る。違うか、CLI が終わっていれば、新しい会話を始めて記録から渡し直す。製品の会話の再開(`--resume` など)は使わない
+- CLI は、実行が終わっても次の連絡まで待たせておく(最大4つ、1時間。`src/model/pool.rs`)。止めた・失敗した・交代した親のものと、モデル・指示・ツールを変える前のものは使わずに閉じる。管理プロセスが終わるか落ちると、CLI も終わる
+- 途中で送った入力を取り込んだ知らせが無いまま答えが来たら、その答えは使わずに渡し直す
+- 製品が会話を自動で要約したら、開いている依頼と訂正の原文を、次の入力に足す。要約した推論がそのまま続けて呼んだツールは、原文を渡し直す前に動く
+- 渡し直す記録が長すぎるとき(約10万トークン)は、開いている依頼の原文と直近だけにし、落としたことを書く。落とした分も記録には残り、`meme-flow events --agent ID --after 0` で依頼や返事を読める
+
+使っている形は、Claude Code は公式の SDK(2.1.358 の版)の型と実装、Codex は 0.180.0 のソースから読んだもの。Codex の `isolatedDynamicTools` と `experimentalRawEvents`、Claude Code の制御メッセージは、CLI を直接使う人への約束が無く、版が変わると動かなくなりうる。
 
 ## 試験
 

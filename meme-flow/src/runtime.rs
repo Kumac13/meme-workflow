@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, Project, expand};
-use crate::model::{Connect, Failure, Input, Model, Output, Signal, Stop};
+use crate::model::{Failure, Input, Lease, Model, Output, Pool, Signal, Stop};
 use crate::store::{Begin, Call, Claim, Finish, Prefix, Store};
 use crate::tools;
 use crate::types::{Block, Error, Result, Role};
@@ -31,9 +31,16 @@ pub enum End {
 }
 
 /// claim の実行を、終わりまで進める。結果は記録に残す。
-pub fn run(store: &mut Store, config: &Config, connect: &Connect, workers: &Workers, claim: &Claim, stopping: &AtomicBool) -> Result<End> {
-    let end = match steps(store, config, connect, workers, claim, stopping) {
-        Ok(end) => end,
+pub fn run(store: &mut Store, config: &Config, pool: &Pool, workers: &Workers, claim: &Claim, stopping: &AtomicBool) -> Result<End> {
+    let mut lease = None;
+    let end = match steps(store, config, pool, &mut lease, workers, claim, stopping) {
+        Ok(end) => {
+            // ほかの終わり方では、会話が記録とそろっていると言えないので、捨てる
+            if let Some(lease) = lease.take_if(|_| end == End::Idle) {
+                pool.keep(lease);
+            }
+            end
+        }
         Err(e) if e.code == "stale" => End::Replaced,
         Err(e) if e.retryable => End::Deferred(e.message),
         Err(e) => End::Failed(e.message),
@@ -51,12 +58,19 @@ pub fn run(store: &mut Store, config: &Config, connect: &Connect, workers: &Work
     }
 }
 
-fn steps(store: &mut Store, config: &Config, connect: &Connect, workers: &Workers, claim: &Claim, stopping: &AtomicBool) -> Result<End> {
+fn steps(
+    store: &mut Store,
+    config: &Config,
+    pool: &Pool,
+    lease: &mut Option<Lease>,
+    workers: &Workers,
+    claim: &Claim,
+    stopping: &AtomicBool,
+) -> Result<End> {
     let project = config.project(&claim.agent.project)?;
     let scope = project.scope();
     let system = system(project, claim)?;
     let specs = tools::specs(&claim.agent);
-    let mut model: Option<Box<dyn Model>> = None;
     let mut prefix: Option<Prefix> = None;
 
     for _ in 0..MAX_TURNS {
@@ -69,13 +83,13 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, workers: &Worker
                 Finish::MoreInput => continue,
             }
         }
-        let model = match &mut model {
-            Some(model) => model,
+        let lease = match &mut *lease {
+            Some(lease) => lease,
             empty => {
                 let chosen = config.models.get(&claim.agent.model);
                 let chosen = chosen.ok_or_else(|| Error::unavailable(format!("Model \"{}\" is not in models of config.json", claim.agent.model)))?;
-                match connect(chosen) {
-                    Ok(made) => empty.insert(made),
+                match pool.take(claim, chosen, &system, &specs) {
+                    Ok(taken) => empty.insert(taken),
                     Err(failure) => return Ok(End::Failed(failure.to_string())),
                 }
             }
@@ -89,8 +103,8 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, workers: &Worker
                 sent
             }
         };
-        let input = Input { system, messages, tools };
-        let output = match infer(store, model.as_mut(), &input, claim, stopping) {
+        let input = Input { agent: claim.agent.id.clone(), system, messages, tools, originals: store.originals(&claim.agent.id)? };
+        let output = match infer(store, lease.model.as_mut(), &input, claim, stopping) {
             Ok(output) => output,
             Err(Failure::Cancelled) if stopping.load(Ordering::Relaxed) => return Ok(End::Interrupted),
             Err(Failure::Cancelled) => return Ok(End::Replaced),
@@ -130,8 +144,11 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, workers: &Worker
 fn infer(store: &mut Store, model: &mut dyn Model, input: &Input, claim: &Claim, stopping: &AtomicBool) -> std::result::Result<Output, Failure> {
     let (mut text, mut saved) = (String::new(), Instant::now());
     model.infer(input, &mut |signal| {
-        if let Signal::Text(more) = signal {
-            text.push_str(more);
+        match signal {
+            Signal::Text(more) => text.push_str(more),
+            // 混雑で書けなくても、答えを残すときに埋まる
+            Signal::Taken if matches!(store.presented(claim), Err(e) if e.code == "stale") => return false,
+            Signal::Taken | Signal::Alive => {}
         }
         if stopping.load(Ordering::Relaxed) {
             return false;

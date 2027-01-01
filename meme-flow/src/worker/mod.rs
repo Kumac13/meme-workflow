@@ -4,7 +4,7 @@
 //! 製品の出力はファイルに直接書かせるので、見届けるプロセスが落ちても製品は動き続け、後から reconcile が結果を拾う。
 
 mod environment;
-mod process;
+pub(crate) mod process;
 pub mod providers;
 pub mod run;
 #[cfg(test)]

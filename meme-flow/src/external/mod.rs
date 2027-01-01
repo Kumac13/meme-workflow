@@ -106,6 +106,7 @@ pub struct Seen {
 struct Observer {
     homes: Homes,
     processes: Option<Processes>,
+    /// tmux サーバーのソケットごとの、印の付いたペイン。空は、新しく開くときのサーバー
     panes: HashMap<String, Result<HashMap<String, Pane>>>,
 }
 
@@ -114,22 +115,58 @@ impl Observer {
         Observer { homes: Homes::from_env(), processes: Processes::read(), panes: HashMap::new() }
     }
 
+    /// この親の印が付いたペイン。見られなければ Err。
+    /// 起動を引き受けたまま落ちたものは、ペインの記録が無いか古いので、新しく開くときのサーバーでも探す。
+    fn pane(&mut self, e: &External) -> Result<Option<Pane>> {
+        let (mut found, mut failed): (Option<Pane>, _) = (None, None);
+        let recorded = Some(e.socket.as_str()).filter(|s| !s.is_empty());
+        for socket in recorded.into_iter().chain(e.launching.then_some("")) {
+            let panes = self.panes.entry(socket.into()).or_insert_with(|| if socket.is_empty() { Tmux::here() } else { Tmux::at(socket) }.panes());
+            match panes {
+                Ok(panes) => match panes.get(&e.agent) {
+                    Some(pane) if found.as_ref().is_none_or(|f| f.dead) => found = Some(pane.clone()),
+                    _ => {}
+                },
+                Err(why) => failed = Some(why.clone()),
+            }
+        }
+        match (found, failed) {
+            (Some(pane), None) => Ok(Some(pane)),
+            (Some(pane), Some(_)) if !pane.dead => Ok(Some(pane)),
+            (_, Some(why)) => Err(why),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// 記録したプロセスが、まだ動いているか。調べられなければ、動いているとみなす。
+    fn alive(&self, e: &External) -> bool {
+        match (e.pid, &self.processes) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(pid), Some(all)) => all.get(pid).is_some_and(|p| e.pid_started.is_empty() || p.started == e.pid_started),
+        }
+    }
+
     fn look(&mut self, e: &External) -> Seen {
         let none = |status| Seen { status, conversation: None, exit: e.exit, place: None };
         let starting = now_ms() - e.launched_at < GRACE_MS;
-        let gone = if e.status == Status::Ended { Status::Ended } else { Status::Gone };
         if e.launching && starting {
             return none(Status::Starting);
         }
-        if e.pane.is_none() {
-            return none(gone);
-        }
-        let panes = self.panes.entry(e.socket.clone()).or_insert_with(|| Tmux::at(&e.socket).panes());
-        let Ok(panes) = panes else { return none(Status::Unknown) };
-        let Some(pane) = panes.get(&e.agent) else { return none(gone) };
+        let Ok(pane) = self.pane(e) else { return none(Status::Unknown) };
+        let Some(pane) = pane else {
+            return none(match e.status {
+                Status::Ended => Status::Ended,
+                // ソケットのファイルが消えると、tmux からは見えないまま、製品は動き続ける
+                _ if !e.launching && self.alive(e) => Status::Unknown,
+                _ => Status::Gone,
+            });
+        };
         let seen = |status, conversation| Seen { status, conversation, exit: pane.exit, place: Some(pane.place.clone()) };
         if pane.dead {
-            return seen(Status::Ended, None);
+            // 開いている間に記録できなかった会話の ID が、題に残っていることがある
+            let last = if e.provider == Provider::Codex { self.homes.codex_in(&pane.title).and_then(|(id, _)| id) } else { None };
+            return seen(Status::Ended, last);
         }
         let found = match e.provider {
             Provider::Claude => {
@@ -152,8 +189,34 @@ pub fn observe(store: &Store) -> Result<HashMap<String, (External, Seen)>> {
     if all.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut observer = Observer::new();
-    Ok(all.into_iter().map(|e| (e.agent.clone(), (e.clone(), observer.look(&e)))).collect())
+    Ok(look_at(&mut Observer::new(), all))
+}
+
+fn look_at(observer: &mut Observer, all: Vec<External>) -> HashMap<String, (External, Seen)> {
+    let look = |e: External| {
+        let seen = observer.look(&e);
+        (e.agent.clone(), (e, seen))
+    };
+    all.into_iter().map(look).collect()
+}
+
+/// 記録に足りないものを、見えたペインから埋める。起動を引き受けたまま落ちたものは、動いていれば引き取り、もう1つ起動しない。
+/// 起動したときにプロセスを読めなかったものは、始まった時刻を入れる。無いと、中からの操作を、その親のものと確かめられない。
+fn catch_up(store: &mut Store, observer: &mut Observer, e: External) -> Result<External> {
+    let lost = e.launching && now_ms() - e.launched_at >= GRACE_MS;
+    let undated = !e.launching && e.pid.is_some() && e.pid_started.is_empty();
+    if !(lost || undated) {
+        return Ok(e);
+    }
+    let Ok(Some(pane)) = observer.pane(&e) else { return Ok(e) };
+    let started = pane.pid.and_then(|pid| observer.processes.as_ref()?.get(pid)).map(|p| p.started.clone()).unwrap_or_default();
+    match pane.pid {
+        _ if pane.dead => return Ok(e),
+        pid if lost => store.adopt(&e, &pane.place, pid, &started)?,
+        Some(pid) if pane.pid == e.pid && !started.is_empty() => store.external_started(&e.agent, pid, &started)?,
+        _ => return Ok(e),
+    }
+    Ok(store.external(&e.agent)?.unwrap_or(e))
 }
 
 /// 管理プロセスが動いている間、別のスレッドで、製品の親の状態を記録に写し続ける。tmux の返事が遅くても、ほかの処理は待たない。
@@ -200,7 +263,13 @@ fn watched(all: &[External]) -> bool {
 
 /// いまの状態を記録に写す。Codex の会話の ID は、開いている間にしか分からない。
 pub fn sync(store: &mut Store) -> Result<HashMap<String, (External, Seen)>> {
-    let mut seen = observe(store)?;
+    let all = store.externals()?;
+    if all.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut observer = Observer::new();
+    let all = all.into_iter().map(|e| catch_up(store, &mut observer, e)).collect::<Result<Vec<_>>>()?;
+    let mut seen = look_at(&mut observer, all);
     for (agent, (external, seen)) in &mut seen {
         store.observed(agent, external, seen)?;
         *external = store.external(agent)?.unwrap_or_else(|| external.clone());
@@ -247,6 +316,10 @@ pub type Launch<'a> = dyn Fn(&Start) -> Result<Vec<String>> + 'a;
 
 /// 親を開く。開いていればそのまま選び、終わっていれば同じ会話を続ける。同じ親を二重に起動しない。
 pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> Result<Opened> {
+    // もう開いている親を選ぶだけでも、本人が最後に選んだ親が変わる
+    if matches!(by, Principal::Agent { .. }) {
+        return Err(Error::forbidden("Agents cannot open, stop or resume agents"));
+    }
     if ask.model.is_some_and(|m| m.trim().is_empty() || m.starts_with('-')) {
         return Err(Error::invalid("Invalid model"));
     }
@@ -259,11 +332,19 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
         return Err(Error::conflict(format!("This agent was transferred to {next}")));
     }
     let mut observer = Observer::new();
-    let known = match &before {
-        Some(agent) => store.external(&agent.id)?.map(|e| (e.clone(), observer.look(&e))),
+    let recorded = match &before {
+        Some(agent) => store.external(&agent.id)?,
         None => None,
     };
-    if let (Some(agent), Some((external, seen))) = (&before, &known) {
+    let mut known = match recorded {
+        Some(external) => {
+            let external = catch_up(store, &mut observer, external)?;
+            let seen = observer.look(&external);
+            Some((external, seen))
+        }
+        None => None,
+    };
+    if let (Some(agent), Some((external, seen))) = (&before, &mut known) {
         let unreadable = seen.status == Status::Unknown && seen.place.is_none();
         if unreadable {
             return Err(Error { retryable: true, ..Error::unavailable("The running state cannot be observed, so nothing was started. Check tmux, or use --new") });
@@ -276,8 +357,11 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
             store.select(&agent.id)?;
             return opened(store, &agent.id, seen.clone(), false, false);
         }
-        // 前の起動の終わり方を、開き直す前に残す
+        // 前の起動の終わり方を、開き直す前に残す。ここで会話の ID が分かることもある
         store.observed(&agent.id, external, seen)?;
+        if let Some(now) = store.external(&agent.id)? {
+            *external = now;
+        }
     }
     let moved = match &before {
         Some(agent) => store.known_project(&ask.project.root)?.as_ref() != Some(&agent.project_id),
@@ -287,13 +371,15 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
         Some(agent) => store.handed_over(&agent.id)?,
         None => false,
     };
-    let start = plan(ask, &observer.homes, before.as_ref(), known.as_ref().and_then(|(e, _)| e.conversation.clone()), handed);
+    let start = plan(ask, &observer.homes, before.as_ref(), known.as_ref().and_then(|(e, _)| e.conversation.clone()), handed)?;
     if moved || !start.cwd.is_dir() {
         return Err(Error::unavailable("Project root changed or missing. Check settings or use --new"));
     }
     // 終わった会話の続きは、meme-workflow の一覧や手でも開ける。2か所で同じ会話を動かさない
-    let claude = start.conversation.as_ref().filter(|_| start.provider == Provider::Claude);
-    if let Some(pid) = claude.zip(observer.processes.as_ref()).and_then(|(c, all)| observer.homes.claude_open(all, c)) {
+    let continued = start.conversation.as_ref().filter(|_| known.is_some());
+    if let Some(conversation) = continued
+        && let Some(pid) = observer.homes.opened_by(start.provider, observer.processes.as_ref(), conversation)?
+    {
         return Err(Error::conflict(format!("This conversation is open outside meme-flow (process {pid}). Close it there first, or use --new")));
     }
     let id = start.agent.clone();
@@ -312,11 +398,17 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
         }
     };
     let started = pane.pid.and_then(|pid| Processes::read()?.get(pid).map(|p| p.started.clone())).unwrap_or_default();
-    store.launched(&id, &start.run,&pane.place, pane.pid, &started)?;
+    if let Err(e) = store.launched(&id, &start.run, &pane.place, pane.pid, &started) {
+        // 記録に無い製品を、動いたままにしない
+        let _ = Tmux::at(&pane.place.socket).close(&pane.place.pane, &id);
+        return Err(e);
+    }
     let until = Instant::now() + SETTLE;
     let seen = loop {
         let external = store.external(&id)?.ok_or_else(|| Error::not_found("Unknown agent"))?;
-        let seen = Observer::new().look(&external);
+        let mut observer = Observer::new();
+        let external = catch_up(store, &mut observer, external)?;
+        let seen = observer.look(&external);
         if seen.status != Status::Starting || Instant::now() > until {
             store.observed(&id, &external, &seen)?;
             break seen;
@@ -326,11 +418,14 @@ pub fn open(store: &mut Store, by: &Principal, ask: &Open, launch: &Launch) -> R
     opened(store, &id, seen, before.is_none(), true)
 }
 
-/// 何を起動するか。製品の記録にある会話なら続ける。handed は、引き継ぎで渡した依頼が終わっていないか。
-fn plan(ask: &Open, homes: &Homes, before: Option<&Agent>, conversation: Option<String>, handed: bool) -> Start {
+/// 何を起動するか。製品の記録にある会話なら続ける。記録を読めなければ、何も起動しない。handed は、引き継ぎで渡した依頼が終わっていないか。
+fn plan(ask: &Open, homes: &Homes, before: Option<&Agent>, conversation: Option<String>, handed: bool) -> Result<Start> {
     let id = before.map_or_else(new_id, |a| a.id.clone());
-    let resume = conversation.as_ref().is_some_and(|c| homes.has(ask.provider, c));
-    Start {
+    let resume = match &conversation {
+        Some(conversation) => homes.has(ask.provider, conversation)?,
+        None => false,
+    };
+    Ok(Start {
         run: new_id(),
         // 引き継ぎで作った親は、メインのフォルダ以外で始めることがある
         cwd: before.map_or_else(|| ask.cwd.unwrap_or(&ask.project.root).to_path_buf(), |a| PathBuf::from(&a.cwd)),
@@ -344,7 +439,7 @@ fn plan(ask: &Open, homes: &Homes, before: Option<&Agent>, conversation: Option<
         resume,
         model: ask.model.map(String::from).or_else(|| before.map(|a| a.model.clone())).unwrap_or_default(),
         agent: id,
-    }
+    })
 }
 
 fn opened(store: &Store, id: &str, seen: Seen, created: bool, launched: bool) -> Result<Opened> {
@@ -358,7 +453,9 @@ pub fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
     if matches!(by, Principal::Agent { .. }) {
         return Err(Error::forbidden("Agents cannot open, stop or resume agents"));
     }
-    let mut seen = Observer::new().look(&external);
+    let mut observer = Observer::new();
+    let external = catch_up(store, &mut observer, external)?;
+    let mut seen = observer.look(&external);
     if seen.status == Status::Unknown && seen.place.is_none() {
         return Err(Error { retryable: true, ..Error::unavailable("The running state cannot be observed, so nothing was stopped") });
     }
@@ -373,11 +470,11 @@ pub fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
     store.observed(id, &external, &Seen { status: Status::Ended, ..seen })
 }
 
-/// このプロセスが、製品で動く親の中から動かされたものか。渡した ID と、プロセスのつながりの両方で確かめる。
-pub fn calling(store: &Store, id: &str, processes: &Processes) -> bool {
+/// pid のプロセスが、製品で動く親の中から動かされたものか。渡した ID と、プロセスのつながりの両方で確かめる。
+pub fn calling(store: &Store, id: &str, processes: &Processes, pid: u32) -> bool {
     let Ok(Some(e)) = store.external(id) else { return false };
     let Some(root) = e.pid.filter(|_| !e.pid_started.is_empty()) else { return false };
-    processes.get(root).is_some_and(|p| p.started == e.pid_started) && processes.inside(std::process::id(), root)
+    processes.get(root).is_some_and(|p| p.started == e.pid_started) && processes.inside(pid, root)
 }
 
 /// 起動はせず、決めた値と、見えたものからの判定だけを確かめる。tmux も、利用者の製品の記録も見ない。
@@ -401,20 +498,26 @@ mod tests {
         let ask = |provider, model| Open { project: &project, provider, which: Which::Last, model, cwd: None };
 
         // 新しい親。Claude Code の会話の ID はこちらが決め、Codex のものは始まってから分かる
-        let new = plan(&ask(Provider::Claude, None), &homes, None, None, false);
+        let plan = |ask: &Open, before, conversation, handed| super::plan(ask, &homes, before, conversation, handed);
+        let new = plan(&ask(Provider::Claude, None), None, None, false).unwrap();
         assert!(new.conversation.is_some_and(|c| c != new.agent));
         assert_eq!((new.cwd, new.resume, new.model.as_str(), new.prompt), (root.clone(), false, "", None));
-        assert_eq!(plan(&ask(Provider::Codex, None), &homes, None, None, false).conversation, None);
+        assert_eq!(plan(&ask(Provider::Codex, None), None, None, false).unwrap().conversation, None);
         // 場所を選べるのは、新しい親だけ
         let inside = root.join("sub");
         let chosen = Open { cwd: Some(&inside), ..ask(Provider::Claude, None) };
-        assert_eq!((plan(&chosen, &homes, None, None, false).cwd, plan(&chosen, &homes, Some(&before), None, false).cwd), (inside.clone(), root.join("in")));
+        assert_eq!((plan(&chosen, None, None, false).unwrap().cwd, plan(&chosen, Some(&before), None, false).unwrap().cwd), (inside.clone(), root.join("in")));
+
+        // 製品の記録を読めなければ、新しい会話にせず、何も起動しない
+        let said = Some("c".to_string());
+        assert_eq!(plan(&ask(Provider::Codex, None), Some(&before), said.clone(), false).unwrap_err().code, "unavailable");
 
         // 製品の記録に無い会話は、続けられない。Claude Code では、同じ ID で始め直す
-        let said = Some("c".to_string());
+        fs::create_dir_all(root.join("claude/projects/x")).unwrap();
+        fs::create_dir_all(&homes.codex).unwrap();
+        rusqlite::Connection::open(homes.codex.join("state_5.sqlite")).unwrap().execute_batch("CREATE TABLE threads(id TEXT)").unwrap();
         for (provider, conversation) in [(Provider::Claude, said.clone()), (Provider::Codex, None)] {
-            fs::create_dir_all(root.join("claude/projects/x")).unwrap();
-            let again = plan(&ask(provider, None), &homes, Some(&before), said.clone(), true);
+            let again = plan(&ask(provider, None), Some(&before), said.clone(), true).unwrap();
             assert_eq!((&again.agent, again.cwd, again.resume, again.conversation), (&before.id, root.join("in"), false, conversation));
             assert!(again.prompt.unwrap().contains(&before.id));
         }
@@ -422,7 +525,7 @@ mod tests {
         // 記録にあれば続ける。引き継ぎの最初の発言は、もう渡してある
         fs::write(root.join("claude/projects/x/c.jsonl"), "").unwrap();
         for (asked, model) in [(None, "m"), (Some("n"), "n")] {
-            let resumed = plan(&ask(Provider::Claude, asked), &homes, Some(&before), said.clone(), true);
+            let resumed = plan(&ask(Provider::Claude, asked), Some(&before), said.clone(), true).unwrap();
             assert_eq!((resumed.resume, &resumed.conversation, resumed.model.as_str(), resumed.prompt), (true, &said, model, None));
         }
     }
@@ -432,15 +535,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let me = std::process::id();
         let external = |provider, launched_at| External {
-            agent: "a".into(), provider, conversation: None, socket: "s".into(), pane: Some("%1".into()), pid: Some(me), pid_started: String::new(),
+            agent: "a".into(), provider, conversation: None, socket: "s".into(), pane: Some("%1".into()), pid: Some(u32::MAX), pid_started: String::new(),
             launching: false, run: None, launched_at, status: Status::Idle, exit: None,
         };
         let pane = |title: &str, exit: Option<i64>| Pane {
             place: Place { socket: "s".into(), pane: "%1".into() }, agent: "a".into(), dead: exit.is_some(), exit, pid: Some(me), title: title.into(),
         };
         let look = |e: &External, panes: Result<Option<Pane>>| {
-            let panes = panes.map(|p| p.into_iter().map(|p| (p.agent.clone(), p)).collect());
-            let mut observer = Observer { homes: homes(temp.path()), processes: Processes::read(), panes: HashMap::from([("s".to_string(), panes)]) };
+            let panes: Result<HashMap<_, _>> = panes.map(|p| p.into_iter().map(|p| (p.agent.clone(), p)).collect());
+            let panes = ["s", ""].map(|socket| (socket.to_string(), panes.clone()));
+            let mut observer = Observer { homes: homes(temp.path()), processes: Processes::read(), panes: HashMap::from(panes) };
             observer.look(e)
         };
         let (old, new) = (external(Provider::Claude, 0), external(Provider::Claude, now_ms()));
@@ -465,13 +569,81 @@ mod tests {
         assert_eq!(status(&External { status: Status::Ended, ..old.clone() }, Ok(None)), Status::Ended);
         assert_eq!(status(&old, Err(Error::unavailable("x"))), Status::Unknown);
 
-        // 起動を引き受けたまま落ちたものは、いつまでも起動の途中にしない
-        let launching = |e: &External| External { launching: true, pane: None, ..e.clone() };
+        // ペインが見えなくても、記録したプロセスが動いていれば、消えたとは決めない。番号が使い回されたものと、もう終わりを見届けたものは別
+        let started = Processes::read().unwrap().get(me).unwrap().started.clone();
+        let hidden = |pid_started: &str| External { pid: Some(me), pid_started: pid_started.into(), ..old.clone() };
+        assert_eq!([&started, "", "then"].map(|s| status(&hidden(s), Ok(None))), [Status::Unknown, Status::Unknown, Status::Gone]);
+        assert_eq!(status(&External { status: Status::Ended, ..hidden(&started) }, Ok(None)), Status::Ended);
+
+        // 終わった Codex のペインの題に、会話の ID が残っている
+        let ended = look(&external(Provider::Codex, 0), Ok(Some(pane(title, Some(0)))));
+        assert_eq!((ended.status, ended.conversation.as_deref()), (Status::Ended, Some(&title[..36])));
+
+        // 起動を引き受けたまま落ちたものは、いつまでも起動の途中にしない。印の付いたペインが見つかれば、消えたことにしない
+        let launching = |e: &External| External { launching: true, pane: None, socket: String::new(), ..e.clone() };
         assert_eq!((status(&launching(&new), Ok(None)), status(&launching(&old), Ok(None))), (Status::Starting, Status::Gone));
+        assert_eq!(status(&launching(&old), Ok(Some(pane("", None)))), Status::Idle);
+        assert_eq!(status(&launching(&old), Err(Error::unavailable("x"))), Status::Unknown);
 
         // 開いている親が無ければ、管理プロセスは見に行かない
         let over = [Status::Ended, Status::Gone].map(|status| External { status, ..old.clone() });
         assert!(!watched(&[]) && !watched(&over));
         assert!(watched(&[over[0].clone(), External { status: Status::Unknown, ..old.clone() }]));
+    }
+
+    /// 起動を引き受けた記録だけを作る。何も動かさない。
+    fn reserved(root: &Path) -> (Store, Start) {
+        let project = Project { name: "demo".into(), root: root.into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let mut store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
+        let start = plan(&Open { project: &project, provider: Provider::Codex, which: Which::New, model: None, cwd: None }, &homes(root), None, None, false).unwrap();
+        store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
+        (store, start)
+    }
+
+    /// 作った ps の文から読む、プロセスの一覧。20 の中に 21 と 22 がある。
+    fn listed(day: &str) -> Processes {
+        Processes::listed(&["20 1", "21 20", "22 21", "30 1"].map(|p| format!("{p} {day} 10:00:00 2026 x")).join("\n"))
+    }
+
+    /// ペインを開いてから記録するまでの間に落ちた起動を、印の付いたペインから引き取る。始まった時刻を取れなかったものは、後から埋める。
+    #[test]
+    fn lost_launches_are_found_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut store, start) = reserved(&temp.path().canonicalize().unwrap());
+        let id = &start.agent;
+        let observer = |processes, dead| {
+            let pane = Pane { place: Place { socket: "s".into(), pane: "%1".into() }, agent: id.clone(), dead, exit: None, pid: Some(20), title: String::new() };
+            let panes = HashMap::from([(id.clone(), pane)]);
+            Observer { homes: homes(temp.path()), processes, panes: HashMap::from(["s", ""].map(|s| (s.to_string(), Ok(panes.clone())))) }
+        };
+        let recorded = |store: &Store| store.external(id).unwrap().unwrap();
+        // 引き受けたばかりなら、開いている途中。終わったペインだけなら、引き取らない
+        let fresh = recorded(&store);
+        let late = External { launched_at: 0, ..fresh.clone() };
+        assert!(catch_up(&mut store, &mut observer(None, false), fresh.clone()).unwrap().launching);
+        assert!(catch_up(&mut store, &mut observer(None, true), late).unwrap().launching);
+
+        store.adopt(&fresh, &Place { socket: "s".into(), pane: "%1".into() }, Some(20), "").unwrap();
+        let found = recorded(&store);
+        assert_eq!((found.launching, found.pane.as_deref(), found.run.as_ref(), found.pid_started.as_str()), (false, Some("%1"), Some(&start.run), ""));
+        // 遅れて戻った最初のコマンドは、同じ起動の記録なので、失敗にしない
+        store.launched(id, &start.run, &Place { socket: "s".into(), pane: "%1".into() }, Some(20), "").unwrap();
+        assert!(!calling(&store, id, &listed("Thu Dec 31"), 22));
+        let filled = catch_up(&mut store, &mut observer(Some(listed("Thu Dec 31")), false), found).unwrap();
+        assert_eq!(filled.pid_started, "Thu Dec 31 10:00:00 2026");
+        assert!(calling(&store, id, &listed("Thu Dec 31"), 22));
+    }
+
+    /// 渡された ID だけでは、中とは決めない。記録したプロセスの子孫で、番号が使い回されていないときだけ。プロセスの一覧は、作った文から読む。
+    #[test]
+    fn only_descendants_of_the_recorded_process_are_inside() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut store, start) = reserved(&temp.path().canonicalize().unwrap());
+        store.launched(&start.agent, &start.run, &Place { socket: "s".into(), pane: "%1".into() }, Some(20), "Thu Dec 31 10:00:00 2026").unwrap();
+        let inside = |all: &Processes, pid| calling(&store, &start.agent, all, pid);
+        let now = listed("Thu Dec 31");
+        assert_eq!([20, 22, 30, 99].map(|pid| inside(&now, pid)), [true, true, false, false]);
+        assert!(!inside(&listed("Fri Jan 1"), 22), "the number was used again");
+        assert!(!calling(&store, "other", &now, 22));
     }
 }

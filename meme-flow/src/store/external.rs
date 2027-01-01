@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::flow::{self, OPEN, Op};
-use super::{AGENT, Agent, Claim, Sent, Store, agent, agent_row, event, exists, not_agent, unfinished};
+use super::{AGENT, Agent, Claim, Event, Sent, Store, agent, agent_row, event, exists, not_agent, unfinished};
 use crate::config::Project;
 use crate::external::command::Start;
 use crate::external::tmux::Place;
@@ -25,8 +25,8 @@ const EXTERNAL: &str = "external";
 pub enum Act<'a> {
     /// for_request は、どの自分の依頼のために頼むか。開いている依頼が1つなら省ける。1つも無ければ、結ばずに送る
     Send { to: &'a str, for_request: Option<&'a str>, corrects: Option<&'a str>, text: &'a str },
-    /// 自分に届いた依頼・質問に答えて、終わらせる
-    Reply { to_event: &'a str, text: &'a str },
+    /// 自分に届いた依頼・質問に答えて、終わらせる。done が偽なら、できなかったと答える
+    Reply { to_event: &'a str, done: bool, text: &'a str },
     /// 自分が頼んだ依頼を取り消す
     Cancel { request: &'a str, text: &'a str },
     /// 自分の質問を取り下げる
@@ -121,8 +121,9 @@ impl Store {
         let tx = self.tx()?;
         match r.before {
             Some(before) => {
+                // 前の会話の ID は、新しい会話の ID が分かるまで残す。起動できなければ、それを続けられる
                 let taken = tx.execute(
-                    "UPDATE external_sessions SET launch=?1,launched_at=?2,status='starting',exit_status=NULL,conversation_id=?3
+                    "UPDATE external_sessions SET launch=?1,launched_at=?2,status='starting',exit_status=NULL,conversation_id=coalesce(?3,conversation_id)
                      WHERE agent_id=?4 AND pane IS ?5 AND pid IS ?6 AND (launch IS NULL OR launched_at<?2-?7)",
                     params![token, now, start.conversation, start.agent, before.pane, before.pid, ABANDONED_MS],
                 )?;
@@ -170,6 +171,7 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    /// 起動が済んだ。遅れている間にほかが引き受け直していれば、失敗を返す。呼んだ側は、自分が開いたペインを閉じる。
     pub fn launched(&mut self, agent: &str, token: &str, place: &Place, pid: Option<u32>, started: &str) -> Result<()> {
         let now = now_ms();
         let tx = self.tx()?;
@@ -178,7 +180,9 @@ impl Store {
             params![place.socket, place.pane, pid, started, agent, token],
         )?;
         if mine == 0 {
-            return Ok(());
+            // 遅れている間に、印の付いたペインから見つかって、もう記録されていることがある
+            let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM external_sessions WHERE agent_id=? AND run_id=?)", [agent, token], |r| r.get(0))?;
+            return if known { Ok(()) } else { Err(Error::conflict("Another command opened this parent in the meantime, so this launch was closed")) };
         }
         tx.execute("INSERT OR IGNORE INTO managers(id,pid,started_at,stopped_at) VALUES(?1,0,?2,?2)", params![EXTERNAL, now])?;
         tx.execute("UPDATE runs SET state='interrupted',ended_at=? WHERE agent_id=? AND state='running'", params![now, agent])?;
@@ -189,6 +193,22 @@ impl Store {
         )?;
         tx.execute("UPDATE external_sessions SET run_id=? WHERE agent_id=?", params![token, agent])?;
         Ok(tx.commit()?)
+    }
+
+    /// ペインを開いてから記録するまでの間に落ちた起動。見つけたペインを、その起動のものとして残す。
+    pub fn adopt(&mut self, before: &External, place: &Place, pid: Option<u32>, started: &str) -> Result<()> {
+        let token: Option<String> = self
+            .db
+            .query_row("SELECT launch FROM external_sessions WHERE agent_id=? AND launched_at=?", params![before.agent, before.launched_at], |r| r.get(0))
+            .optional()?
+            .flatten();
+        token.map_or(Ok(()), |token| self.launched(&before.agent, &token, place, pid, started))
+    }
+
+    /// 起動したときに分からなかった、プロセスの始まった時刻。
+    pub fn external_started(&mut self, agent: &str, pid: u32, started: &str) -> Result<()> {
+        self.db.execute("UPDATE external_sessions SET pid_started=? WHERE agent_id=? AND pid=? AND pid_started=''", params![started, agent, pid])?;
+        Ok(())
     }
 
     /// 起動 run の中からの操作として書く権利。古い起動と、交代した後の親には渡さない。
@@ -280,20 +300,43 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// 製品の中の親が、自分に届いたものを seq まで読んだ。入力に入れて、受け取ったことになる。
+    /// 製品の中の親に見せるもの。after より後のイベントと、番号に関わらず、まだ受け取っていない配送。
+    /// 引き継いだものは、読んだ位置より前にある。見せたことは、ここで残す。
+    pub fn external_show(&mut self, claim: &Claim, after: i64) -> Result<Vec<Event>> {
+        const UNREAD: &str = "agent_id=? AND moved_at IS NULL AND received_at IS NULL";
+        let (now, me) = (now_ms(), &claim.agent.id);
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let unread = flow::ids(&tx, &format!("SELECT event_id FROM deliveries WHERE {UNREAD}"), me)?;
+        tx.execute(
+            &format!("UPDATE deliveries SET presented_run=?,presented_at=?,scheduled_at=coalesce(scheduled_at,?) WHERE {UNREAD}"),
+            params![claim.run, now, now, me],
+        )?;
+        tx.commit()?;
+        let mut found = self.events(me, after)?;
+        for id in unread {
+            if !found.iter().any(|e| e.id == id) {
+                found.push(self.event(&id)?);
+            }
+        }
+        found.sort_by_key(|e| e.seq);
+        Ok(found)
+    }
+
+    /// 製品の中の親が、見せたものを seq まで読んだ。まだ見せていないものは、番号が前でも、受け取ったことにしない。
     /// 読んだだけでは、依頼は終わらない。終わっていない依頼に結んでいないものだけが、読めば終わる。
     pub fn external_read(&mut self, claim: &Claim, through: i64) -> Result<()> {
         let (now, me) = (now_ms(), &claim.agent.id);
         let tx = self.tx()?;
         guard(&tx, claim)?;
         tx.execute(
-            "UPDATE deliveries SET presented_run=?1,presented_at=?2,received_at=?2,scheduled_at=coalesce(scheduled_at,?2)
-             WHERE agent_id=?3 AND moved_at IS NULL AND presented_run IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?4)",
-            params![claim.run, now, me, through],
+            "UPDATE deliveries SET received_at=?1
+             WHERE agent_id=?2 AND moved_at IS NULL AND presented_run IS NOT NULL AND received_at IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?3)",
+            params![now, me, through],
         )?;
         tx.execute(
             "UPDATE requests SET state='working',updated_at=?1 WHERE agent_id=?2 AND state='accepted' AND id IN (
-                SELECT e.request_id FROM events e JOIN deliveries d ON d.event_id=e.id WHERE d.agent_id=?2 AND d.moved_at IS NULL AND d.presented_run IS NOT NULL)",
+                SELECT e.request_id FROM events e JOIN deliveries d ON d.event_id=e.id WHERE d.agent_id=?2 AND d.moved_at IS NULL AND d.received_at IS NOT NULL)",
             params![now, me],
         )?;
         settle(&tx, me, now)?;
@@ -311,7 +354,13 @@ impl Store {
                 Act::Send { to, for_request, corrects, text } => {
                     Op::Request { to: to.to_string(), request: for_request.map(String::from), text: text.to_string(), corrects: corrects.map(String::from), tasks: vec![] }
                 }
-                Act::Reply { to_event, text } => Op::Complete { request: answerable(db, me, to_event)?, done: true, text: text.to_string() },
+                Act::Reply { to_event, done, text } => {
+                    let request = answerable(db, me, to_event)?;
+                    if shown_only(db, me, &request)? {
+                        return Err(Error::conflict("Not answered: input about this request was shown but not acknowledged. Read it, run events ack, and decide again"));
+                    }
+                    Op::Complete { request, done: *done, text: text.to_string() }
+                }
                 Act::Cancel { request, text } => Op::Cancel { request: request.to_string(), text: text.to_string() },
                 Act::Withdraw { question } => Op::Withdraw { question: question.to_string() },
             })
@@ -367,6 +416,17 @@ fn answerable(db: &Connection, me: &str, to_event: &str) -> Result<String> {
     Ok(request)
 }
 
+/// 依頼 request に答える前に読むべきものが、見せただけで、読んだとはまだ言われていないか。見せてもいないものは、flow が断る。
+fn shown_only(db: &Connection, me: &str, request: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
+         WHERE d.agent_id=? AND d.moved_at IS NULL AND d.presented_run IS NOT NULL AND d.received_at IS NULL AND d.handled_at IS NULL
+         AND e.kind NOT IN ('progress','request','question') AND (e.request_id IS NULL OR e.request_id=?))",
+        [me, request],
+        |r| r.get(0),
+    )?)
+}
+
 fn sent(db: &Connection, id: &str, duplicate: bool) -> Result<Sent> {
     let event = event(db, id)?;
     let applies = match event.delivery.as_ref().filter(|d| d.presented_run.is_none() && d.handled_at.is_none()) {
@@ -379,8 +439,8 @@ fn sent(db: &Connection, id: &str, duplicate: bool) -> Result<Sent> {
 /// 終わっていない依頼に結んでいないものは、読んであれば処理済みにする。答えた依頼は、読んだ記録が無くても読んである。
 fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
     db.execute(
-        "UPDATE deliveries SET presented_run=(SELECT run_id FROM external_sessions WHERE agent_id=?1),presented_at=?2,received_at=?2
-         WHERE agent_id=?1 AND moved_at IS NULL AND presented_run IS NULL AND event_id IN (
+        "UPDATE deliveries SET presented_run=coalesce(presented_run,(SELECT run_id FROM external_sessions WHERE agent_id=?1)),presented_at=coalesce(presented_at,?2),received_at=?2
+         WHERE agent_id=?1 AND moved_at IS NULL AND received_at IS NULL AND event_id IN (
             SELECT e.id FROM events e JOIN requests r ON r.id=e.request_id WHERE r.agent_id=?1 AND r.state IN ('done','failed') AND e.kind IN ('request','question','correction'))",
         params![me, now],
     )?;
@@ -388,7 +448,7 @@ fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
         &format!(
             // requests にも event_id がある
             "UPDATE deliveries SET handled_at=?2,outcome=coalesce((SELECT r.state FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=deliveries.event_id),'read')
-             WHERE agent_id=?1 AND moved_at IS NULL AND handled_at IS NULL AND presented_run IS NOT NULL
+             WHERE agent_id=?1 AND moved_at IS NULL AND handled_at IS NULL AND received_at IS NOT NULL
              AND NOT EXISTS(SELECT 1 FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=deliveries.event_id AND r.state IN {OPEN})"
         ),
         params![me, now],

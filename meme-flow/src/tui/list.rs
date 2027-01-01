@@ -99,7 +99,7 @@ impl Records {
     }
     /// いちばん先に伝える待ち。並びは、異常から順。
     fn wait(&self, agent: &str) -> Option<&Wait> {
-        let order = [WaitState::Cycle, WaitState::Unobservable, WaitState::Stopped, WaitState::User, WaitState::Agent];
+        let order = [WaitState::Cycle, WaitState::Unobservable, WaitState::Stopped, WaitState::User, WaitState::NextInput, WaitState::Agent];
         self.waits.iter().filter(|w| w.agent_id == agent).min_by_key(|w| order.iter().position(|o| *o == w.state))
     }
 }
@@ -111,6 +111,7 @@ pub fn wait_name(state: WaitState) -> &'static str {
         WaitState::Unobservable => "unobservable",
         WaitState::Stopped => "stopped",
         WaitState::User => "user",
+        WaitState::NextInput => "next input",
         WaitState::Agent => "agent",
     }
 }

@@ -21,7 +21,7 @@ pub struct Caller {
     pub reason: String,
     /// 製品の中の親なら、いまの起動として書く権利
     pub claim: Option<Claim>,
-    /// 古い起動か、交代した後の親。読めるが、書けない
+    /// 古い起動か、交代した後の親か、親だと確かめられないもの。読めるが、書けない
     refused: Option<Error>,
 }
 
@@ -69,10 +69,15 @@ pub fn identify(paths: &Paths) -> Caller {
 /// 渡された起動の ID が古ければ、プロセスを確かめられなくても、古いと分かる。プログラムとして書かせることもしない。
 fn agent(paths: &Paths, id: String) -> Caller {
     let program = |reason: String, refused| Caller { refused, ..Caller::new(Principal::Program, reason) };
-    let unknown = || program(format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent"), None);
+    // プログラムとして書かせると、読んだことにならず、同じキーの送り直しが2件になる
+    let unknown = || {
+        let reason = format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent");
+        let refused = Error { retryable: true, ..Error::unavailable(format!("{reason}. Nothing was changed. Try again, without running it in the background")) };
+        program(reason, Some(refused))
+    };
     let Ok(store) = Store::open_to_read(paths) else { return unknown() };
     let Ok(Some(session)) = store.external(&id) else { return unknown() };
-    let inside = Processes::read().is_some_and(|all| external::calling(&store, &id, &all));
+    let inside = Processes::read().is_some_and(|all| external::calling(&store, &id, &all, std::process::id()));
     let given = set(RUN_ENV);
     let Some(run) = given.or(session.run.filter(|_| inside)) else { return unknown() };
     match store.external_claim(&id, &run) {
@@ -95,9 +100,24 @@ fn decide(terminal: bool, mark: Option<&str>, ancestors: impl FnOnce() -> Option
         None => program("the calling processes could not be read".into()),
         Some(commands) => match commands.iter().find_map(|c| tool(c)) {
             Some(tool) => program(format!("called from {tool}")),
+            None if straight_from_tmux(&commands) => program("tmux started this command directly. Type it in a shell instead".into()),
             None => Caller::new(Principal::Human, "terminal"),
         },
     }
+}
+
+/// tmux の窓のコマンドとして動いているか(tmux new-window 'meme-flow …')。製品の中の AI も、この形なら本人の端末に見える。
+/// 本人が窓のシェルで打ったものなら、間に -c の無いシェルが居る。シェルに打ち込む形(send-keys)は、本人と見分けられない。
+fn straight_from_tmux(commands: &[String]) -> bool {
+    let words = |c: &str| c.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let base = |word: &str| word.rsplit('/').next().unwrap_or_default().trim_start_matches('-').to_string();
+    let Some(at) = commands.iter().position(|c| words(c).first().is_some_and(|w| base(w).trim_end_matches(':') == "tmux")) else { return false };
+    let runs_one = |command: &String| {
+        let words = words(command);
+        let shell = words.first().is_some_and(|w| ["sh", "bash", "zsh", "fish", "dash"].contains(&base(w).as_str()));
+        shell && words.iter().skip(1).any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+    };
+    commands[..at].iter().all(runs_one)
 }
 
 /// コマンド行が AI の道具なら、その名前。スクリプトとして動くものは、2つ目の語で見分ける。
@@ -126,6 +146,14 @@ mod tests {
     #[test]
     fn only_a_terminal_without_ai_tools_is_the_user() {
         assert_eq!(origin(true, None, Some(&["-zsh", "tmux new -s work", "vim claude"])), Principal::Human);
+        // tmux の窓のシェルで打ったもの。エディタの中からや、スクリプトを通したものも同じ
+        for commands in [&["-zsh", "tmux"][..], &["fish", "/opt/homebrew/bin/tmux -u"], &["/bin/sh -c x", "vim", "tmux"], &["sh run.sh", "-fish", "tmux"], &["zsh", "zsh -c zsh", "tmux"]] {
+            assert_eq!(origin(true, None, Some(commands)), Principal::Human, "{commands:?}");
+        }
+        // 窓のコマンドとして、じかに動かしたもの
+        for commands in [&["tmux new -s work"][..], &["zsh -c x", "tmux"], &["/opt/homebrew/bin/fish -lc x", "tmux: server"]] {
+            assert_eq!(origin(true, None, Some(commands)), Principal::Program, "{commands:?}");
+        }
         assert_eq!(origin(false, None, Some(&["-zsh"])), Principal::Program);
         assert_eq!(origin(true, Some("CLAUDECODE"), Some(&["-zsh"])), Principal::Program);
         assert_eq!(origin(true, None, None), Principal::Program);

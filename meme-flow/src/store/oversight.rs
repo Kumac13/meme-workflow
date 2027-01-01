@@ -20,6 +20,8 @@ pub enum WaitState {
     Stopped,
     /// 本人の返事か承認を待っている
     User,
+    /// 待っている先に、製品の画面で発言を待っている親がある。誰かが入力するまで、読まれない
+    NextInput,
     /// ほかのエージェントが処理している
     Agent,
 }
@@ -77,6 +79,8 @@ struct Node {
     since: i64,
     /// 本人の返事か承認を待っている
     user: bool,
+    /// 製品の CLI で動く親
+    product: bool,
     /// まだ読んでいない入力があるので、これから変わりうる
     pending: bool,
     on: Vec<String>,
@@ -103,6 +107,8 @@ impl Store {
                     WaitState::Stopped
                 } else if n.user || any(&|n| n.user) {
                     WaitState::User
+                } else if any(&|n| n.product && matches!(n.state, AgentState::Idle | AgentState::Runnable)) {
+                    WaitState::NextInput
                 } else {
                     WaitState::Agent
                 };
@@ -638,11 +644,12 @@ fn graph(db: &Connection) -> Result<HashMap<String, Node>> {
             EXISTS(SELECT 1 FROM questions q WHERE q.request_id=r.id AND q.answerer IS NULL AND q.state='open')
                 OR EXISTS(SELECT 1 FROM approvals p WHERE p.request_id=r.id AND p.state='requested'),
             EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
-                WHERE d.agent_id=r.agent_id AND d.presented_at IS NULL AND d.handled_at IS NULL AND d.moved_at IS NULL AND e.kind<>'progress')
+                WHERE d.agent_id=r.agent_id AND d.presented_at IS NULL AND d.handled_at IS NULL AND d.moved_at IS NULL AND e.kind<>'progress'),
+            a.role='parent' AND a.runner<>'{NATIVE}'
          FROM requests r JOIN agents a ON r.agent_id=a.id WHERE r.state IN {OPEN}"
     ))?;
     for row in query.query_map([], |r| {
-        let node = Node { agent: r.get(1)?, state: r.get(2)?, waiting: r.get(3)?, since: r.get(4)?, user: r.get(5)?, pending: r.get(6)?, on: vec![] };
+        let node = Node { agent: r.get(1)?, state: r.get(2)?, waiting: r.get(3)?, since: r.get(4)?, user: r.get(5)?, pending: r.get(6)?, product: r.get(7)?, on: vec![] };
         Ok((r.get::<_, String>(0)?, node))
     })? {
         let (id, node) = row?;

@@ -36,7 +36,6 @@
   "agent cancel": "meme-flow で増えたコマンド。依頼の取消",
   "agent withdraw": "meme-flow で増えたコマンド。製品の中の親が、自分の質問を取り下げる",
   "session handoff --provider": "後継を開く製品を選べるようにした。省けば現行と同じく、呼んだ会話と同じ製品(端末からは Claude Code)",
-  "parent open --provider": "既定は現行と同じ claude。使い方に出さない native(管理プロセスが動かす親)も、書けば受け付ける",
   "agent approve": "meme-flow で増えたコマンド。本人だけができる、操作1つの承認",
   "manager start": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
   "manager status": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
@@ -201,12 +200,12 @@
   "本人が止めた担当への worker send は、保存だけして {\"dispatch_id\": null, \"state\": \"saved\", …} を返す。本人が再開した後に、担当の入力になる",
   "担当の続きを頼めるのと止められるのは、所有する親と本人だけ。ほかからは forbidden になる",
   "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。製品で動く親のペインと会話の ID は、session の place と conversation_id に出す。meme-flow が開いていない製品の会話は出ない",
-  "管理プロセスが動かす親は、止めてある(stopped)ものを parent open で開き直さず、新しい親を作る。続けるときは agent resume を使う。製品で動く親は、現行と同じく、終わっていても同じ会話を続ける",
-  "parent open --provider は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
-  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。導入の仕方を、本人がまだ決めていない",
+  "parent open は、製品の記録を読めないか、同じ会話がほかで開いているか確かめられなければ、起動せずに失敗にする。現行は、新しい会話で始めるか、もう1つ開く",
+  "events は、製品の中の親が自分の分を読むと、まだ受け取っていないものを --after より前でも出し、出したことを記録に残す",
+  "parent open は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
+  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。Codex の許可の規則も作らず(本人が決めた)、meme-flow のコマンドごとに人の承認が要る",
   "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く",
   "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
-  "session handoff --provider native で作る、管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",
-  "session handoff --provider は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"
+  "session handoff は、起動を数秒見届けて返す(starting のままのこともある)。現行は、製品の会話が登録されるまで最大60秒待つ。開けなければ launch_failed で、依頼と親は残り、同じ --request-id か agent resume でやり直す。現行は、新しい --request-id が要る"
  ]
 }

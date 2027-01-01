@@ -9,7 +9,9 @@
   - Claude Code を専用の tmux のセッションで開く。Codex なら `--provider codex`。`--model` は製品のモデル名
 - `meme-flow session list --project NAME --json` と `meme-flow agent show AGENT_ID --json` で、親と状態を見る。表示上の所属変更で Project のアクセス範囲は広がらない。
 
-親を開く・止める・続ける操作は、製品の中の親からはできない(`forbidden`)。ユーザの依頼で要るときは、ユーザに伝える。
+親を開く・止める・続ける操作は、製品の中の親からはできない(`forbidden`)。ユーザの依頼で要るときは、ユーザに伝える。もう開いている親への `parent open` も同じ。
+
+Codex では、`meme-flow` のコマンドごとに、画面で人の承認が要る。サンドボックスの中では動かさず、外で動かす承認を求める。中では、記録を開けないか、自分が親だと確かめられずに失敗する。
 
 ## 送る
 
@@ -27,15 +29,18 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 
 - 依頼は、先に `events ack` で読んだことにしてから進める。読む前の依頼のためには送れない。
 - 依頼を進めるためにほかの親に頼むと、自分の依頼に結び付く。自分の開いている依頼が2つ以上なら `--for REQUEST_ID` で選ぶ。結んだものが終わるまで、元の依頼には答えられない(`conflict`)。互いに待って進めなくなれば、循環待ちとして見つかる。
-- 返事は、依頼を始めたイベントに送る。それで依頼が終わる。読んでいない訂正・取消・返事・知らせがあれば `conflict` になるので、読んで `events ack` してから決め直す。頼んだものの答えには返信しない。
-- 自分の質問が要らなくなったら `meme-flow agent withdraw --question EVENT_ID --request-id KEY`。
+- 返事は、依頼を始めたイベントに送る。それで依頼が終わる。できなかったときは `--failed` を付け、理由を書く。依頼は `failed` で終わる。読んでいない訂正・取消・返事・知らせがあれば `conflict` になるので、読んで `events ack` してから決め直す。頼んだものの答えには返信しない。
+- 自分から本人に質問を出すコマンドは無い。画面で聞く。引き継いだ質問(`questions`)が要らなくなったら `meme-flow agent withdraw --question EVENT_ID --request-id KEY`。
+- `unavailable` で「could not be confirmed」と出たら、親の中からだと確かめられず、何も変わっていない。裏に回さずに、同じ KEY でもう一度動かす。続くならユーザに伝える。
 - `stale` は、開き直した後の前の画面か、交代した前の親から動かしたとき。何も変わっていない。やり直さずに、ユーザに伝える。
 
 送った人(`origin`)は、接続元から決まる。
 
 - `human`: 本人の端末
 - `agent`: meme-flow が開いた製品の画面の中。渡した ID と、プロセスのつながりで確かめる
-- `program`: それ以外。確かめられなかったものも入る
+- `program`: それ以外
+
+本人だけができる操作(承認、本人宛ての質問への返事、本人の依頼の取消)を、tmux の別の窓やペイン、`tmux send-keys`、別の端末、環境変数を消した呼び出しなどを通して行わない。本人と記録されても、本人の許可にはならない。
 
 ## 進み方を見る
 
@@ -44,13 +49,13 @@ meme-flow agent send --to AGENT_ID --request-id KEY --file - --json < request.md
 `waiting_for` は、進むために要ること。
 
 - `manager`: 管理プロセスが止まっている。`meme-flow manager start` で始まる
-- `resume`: 止めてあるか、失敗しているか、製品が終わっている。理由を `agent show` で確かめてから、`meme-flow agent resume AGENT_ID`
+- `resume`: 止めてあるか、失敗しているか、製品が終わっている。理由を `agent show` で確かめ、`meme-flow agent resume AGENT_ID` をユーザに頼む。製品の中の親からはできない
 - `next_input`: 製品の画面で、次に入力があったときに読まれる。meme-flow は画面に何も打ち込まない
 - `observe`: 製品が開いているかを確かめられない。終わったとは限らない。`meme-flow doctor --json` と tmux を確かめる
 - `run`: 順番か、次の区切りを待っている。することは無い
 - `reply`: 本人の返事を待っている質問がある。`questions` にイベントの ID がある
 - `approval`: 本人の承認を待っている操作がある。対象と版は `approvals` にある。答えられるのは本人だけなので、代わりに承認しない
-- `agent`: ほかのエージェントに頼んだか聞いたものを待っている。相手は `waiting_on` にある
+- `agent`: ほかのエージェントに頼んだか聞いたものを待っている。相手は `waiting_on`、待ちの種類は `wait` にある。`wait` が `next_input` なら、相手は処理しておらず、その画面に誰かが入力するまで進まない。急ぐならユーザに伝える
 
 ```sh
 meme-flow events --agent AGENT_ID --after SEQ --json

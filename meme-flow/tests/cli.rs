@@ -9,9 +9,9 @@ use std::process::Stdio;
 use std::time::SystemTime;
 
 use common::Home;
-use meme_flow::config::{Config, Project};
-use meme_flow::store::Send;
+use meme_flow::config::{Config, Paths, Project};
 use meme_flow::store::worker::{Owner, Reservation};
+use meme_flow::store::{Send, Store};
 use meme_flow::types::{Channel, Principal, digest};
 use serde_json::{Value, json};
 
@@ -96,6 +96,26 @@ fn sending_is_traceable() {
     assert_eq!((bad.exit, bad.json()["error"]["message"].clone()), (2, json!("Could not read UTF-8 input")));
 }
 
+/// 親の中だと言われて確かめられなければ、プログラムとして書かずに失敗にする。読むことはできる。
+#[test]
+fn an_unconfirmed_parent_cannot_write() {
+    let (home, id) = with_parent();
+    let sent = data(&home, &["agent", "send", "--to", &id, "--request-id", "k", "--text", "t"], "")["event_id"].as_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let out = home.command(&[args, &["--json"]].concat()).env("MEME_FLOW_AGENT", &id).stdin(Stdio::null()).output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for args in [
+        &["agent", "send", "--to", &id, "--request-id", "k2", "--text", "t"][..], &["agent", "stop", &id], &["events", "ack", "--agent", &id, "--through", "1"],
+        &["agent", "reply", "--in-reply-to", &sent, "--request-id", "k3", "--failed", "--text", "t"],
+    ] {
+        let error = run(args)["error"].clone();
+        assert_eq!((&error["code"], &error["retryable"]), (&json!("unavailable"), &json!(true)), "{args:?}");
+    }
+    assert_eq!(run(&["events", "--agent", &id])["data"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(home.store().agent(&id).unwrap().state.as_str(), "runnable");
+}
+
 #[test]
 fn reading_and_waiting() {
     let (home, id) = with_parent();
@@ -131,11 +151,6 @@ fn projects_and_parents() {
     assert_eq!(data(&home, &["agent", "show", &id], "")["project"], "demo");
     data(&home, &["project", "clear", &id], "");
     assert_eq!(data(&home, &["session", "list", "--project", "other"], "")["sessions"], json!([]));
-
-    let native = ["parent", "open", "--project", "demo", "--provider", "native"];
-    let opened = data(&home, &native, "");
-    assert_eq!((&opened["id"], &opened["created"]), (&json!(id), &json!(false)));
-    assert_eq!(refused(&home, &[&native[..], &["--new"]].concat()), (1, "unavailable".into()));
 }
 
 /// 中のファイルとフォルダすべての、場所・中身・更新時刻。
@@ -187,14 +202,11 @@ fn meme_workflow_is_left_alone() {
     };
     assert_eq!(run(&["project", "list"])["projects"], json!([]), "登録も共有しない");
     run(&["project", "add", root]);
-    let config = home.path().join(".config/meme-flow/config.json");
-    let mut raw: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    raw["default_model"] = json!("main");
-    raw["models"] = json!({"main": {"kind": "anthropic", "model": "none", "auth": {"env": "NOT_SET"}}});
-    fs::write(&config, raw.to_string()).unwrap();
-
-    let parent = run(&["parent", "open", "--project", "demo", "--provider", "native"]);
-    let id = parent["id"].as_str().unwrap();
+    assert!(home.path().join(".config/meme-flow/config.json").is_file());
+    let paths = Paths { state: home.path().join(".local/state/meme-flow"), config: home.path().join(".config/meme-flow") };
+    let project = Project { name: "demo".into(), root: demo.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+    // モデルの設定は無いので、動かせば、つなぐ前に失敗する
+    let id = &Store::open(&paths).unwrap().create_parent(&Principal::Human, &project, "absent", &demo, &[]).unwrap().id;
     let sent = run(&["agent", "send", "--to", id, "--request-id", "k", "--text", "t"]);
     assert_eq!(sent["origin"], "program");
     let after = sent["seq"].to_string();

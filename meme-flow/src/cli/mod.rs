@@ -33,7 +33,9 @@ use crate::store::external::Act;
 use crate::store::{Agent as Found, Claim, Send, Sent, Store};
 use crate::types::*;
 
-/// 新しい親ができること。作業場所は Project のフォルダに限られる(tools::check)。
+/// 製品を指定しないときに、親を開く製品。現行と同じ。
+const DEFAULT: Provider = Provider::Claude;
+/// 管理プロセスが動かす親ができること。
 pub const PARENT_PERMISSIONS: [&str; 2] = ["read", "write"];
 const POLL: Duration = Duration::from_millis(100);
 
@@ -114,7 +116,7 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Project(action) => project(paths, action),
         Command::Manager(action) => manage(paths, action),
         Command::Master(Master::Open) => control::open_master(paths, &caller::writer(paths)?.principal),
-        Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider.0, new, model.as_deref()),
+        Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider, new, model.as_deref()),
         Command::Agent(action) => agent(paths, action),
         Command::Events(action) => events(paths, &action),
         Command::Session(action) => session(paths, action),
@@ -273,7 +275,11 @@ fn project(paths: &Paths, action: Project) -> Result<Out> {
 
 fn here(config: &Config) -> Result<&config::Project> {
     let cwd = std::env::current_dir()?;
-    config.project_at(&cwd.canonicalize().unwrap_or(cwd)).ok_or_else(|| Error::not_found("No matching project. Choose one with project list"))
+    config.project_at(&cwd.canonicalize().unwrap_or(cwd)).ok_or_else(no_project)
+}
+
+fn no_project() -> Error {
+    Error::not_found("No matching project. Choose one with project list")
 }
 
 fn assign(paths: &Paths, id: &str, name: Option<&str>) -> Result<Out> {
@@ -354,36 +360,12 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     let project = config.project(name)?;
     let by = caller::writer(paths)?.principal;
     let mut store = Store::open(paths)?;
-    if let Some(provider) = provider {
-        let ask = Open { project, provider, which: if new { Which::New } else { Which::Last }, model: asked, cwd: None };
-        let opened = open_session(paths, &mut store, &by, &ask)?;
-        let look = look(paths, &store)?;
-        let mut value = view::agent(&opened.agent, &look)?;
-        value["created"] = opened.created.into();
-        value["launched"] = opened.launched.into();
-        value["manager"] = look.manager.state.into();
-        return Ok(Out::Data(value));
-    }
-    let last = if new { None } else { store.last_parent_on(&project.root, "native")? };
-    let (agent, created) = match last {
-        Some(last) => {
-            if let Some(asked) = asked.filter(|m| *m != last.model) {
-                return Err(Error::conflict(format!("The last parent uses the model \"{}\", not \"{asked}\". Use --new to open another", last.model)));
-            }
-            store.select(&last.id)?;
-            (store.agent(&last.id)?, false)
-        }
-        None => {
-            if !project.root.is_dir() {
-                return Err(Error::unavailable(format!("Project root is missing: {}", project.root.display())));
-            }
-            let model = config.choose_model(project, asked)?;
-            (store.create_parent(&by, project, &model, &project.root, &PARENT_PERMISSIONS)?, true)
-        }
-    };
+    let ask = Open { project, provider: provider.unwrap_or(DEFAULT), which: if new { Which::New } else { Which::Last }, model: asked, cwd: None };
+    let opened = open_session(paths, &mut store, &by, &ask)?;
     let look = look(paths, &store)?;
-    let mut value = view::agent(&agent, &look)?;
-    value["created"] = created.into();
+    let mut value = view::agent(&opened.agent, &look)?;
+    value["created"] = opened.created.into();
+    value["launched"] = opened.launched.into();
     value["manager"] = look.manager.state.into();
     Ok(Out::Data(value))
 }
@@ -477,13 +459,16 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
             let look = settled(paths, &mut store)?;
             Ok(Out::Data(view::sent(&store, &sent, &look)?))
         }
-        Agent::Reply { in_reply_to, request_id, body } => {
+        Agent::Reply { in_reply_to, request_id, failed, body } => {
             let text = read_body(body.file.as_deref(), body.text)?;
             Store::open_to_read(paths)?.event(&in_reply_to)?;
             let mut store = Store::open(paths)?;
             let caller = caller::writer(paths)?;
             if let Some(claim) = &caller.claim {
-                return act(&mut store, claim, &request_id, &Act::Reply { to_event: &in_reply_to, text: &text });
+                return act(&mut store, claim, &request_id, &Act::Reply { to_event: &in_reply_to, done: !failed, text: &text });
+            }
+            if failed {
+                return Err(Error::forbidden("Only a parent can answer that it could not do its own request"));
             }
             let sent = store.reply(&caller.principal, Channel::Cli, &in_reply_to, &request_id, &text)?;
             let look = settled(paths, &mut store)?;
@@ -523,7 +508,9 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
         }
         return Ok(Out::Data(json!({"ack": ack})));
     }
-    let reader = caller::identify(paths).principal;
+    let caller = caller::identify(paths);
+    // 製品の中の親が、自分に届いたものを読む。見せたことを残し、ack で受け取ったことにする
+    let own = caller.claim.as_ref().filter(|c| c.agent.id == id);
     if args.through.is_some() || args.after.is_some_and(|n| n < 0) {
         return Err(Error::invalid("Use --after N to read or events ack --through N to acknowledge"));
     }
@@ -538,9 +525,13 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
     let began = Instant::now();
     loop {
         // 毎回開き直す。待っている間に、記録が初めて作られることがある
-        let store = Store::open_to_read(paths)?;
-        let ack = store.cursor(&reader, id)?;
-        let found = store.events(id, args.after.unwrap_or(ack))?;
+        let mut store = if own.is_some() { Store::open(paths)? } else { Store::open_to_read(paths)? };
+        let ack = store.cursor(&caller.principal, id)?;
+        let after = args.after.unwrap_or(ack);
+        let found = match own {
+            Some(claim) => store.external_show(claim, after)?,
+            None => store.events(id, after)?,
+        };
         let left = wait.map(|w| w.saturating_sub(began.elapsed()));
         if let Some(left) = left.filter(|l| found.is_empty() && !l.is_zero()) {
             std::thread::sleep(left.min(POLL));

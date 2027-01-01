@@ -165,7 +165,7 @@ fn arguments() {
     assert!(unlisted.is_empty() && stale.is_empty(), "not in differences.json: {unlisted:#?}\nno longer differs: {stale:#?}");
 }
 
-/// 比較の表に、現行のコマンドが全部あり、対応の書き方が引数の定義と合う。作っている途中のものは、入ると起動に進みうるので、動かさない。
+/// 比較の表に、現行のコマンドが全部あり、対応の書き方が引数の定義と合う。表のコマンドは動かさない。
 #[test]
 fn coverage_lists_every_command() {
     let text = include_str!("../contract/coverage.md");

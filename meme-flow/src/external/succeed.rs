@@ -181,7 +181,7 @@ mod tests {
     fn a_failed_rotation_never_leaves_two_running() {
         let (mut desk, me) = (Desk::new(), Principal::Human);
         let project = desk.project.clone();
-        // 閉じても、中のプロセスがまだ残っている。後継は作らない
+        // ペインは見えないのに、中のプロセスがまだ残っている。後継は作らない
         let mut left = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         let old = desk.parent("00000000-left", Some(left.id()));
         let agents = desk.store.agents().unwrap().len();
@@ -189,7 +189,7 @@ mod tests {
         left.kill().unwrap();
         left.wait().unwrap();
         let why = done.unwrap_err().message;
-        assert!(why.contains("still closing") && why.ends_with("Not rotated"), "{why}");
+        assert!(why.contains("cannot be observed") && why.ends_with("Not rotated"), "{why}");
         assert_eq!((desk.store.agents().unwrap().len(), desk.store.agent(&old).unwrap().transferred_to), (agents, None));
 
         // 後継を開けなかった。受け持ちは後継に移っていて、元は開けない。後継は、後から開ける

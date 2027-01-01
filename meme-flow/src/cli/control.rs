@@ -6,12 +6,12 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::args::{Body, Handoff, Runs};
-use super::{Out, PARENT_PERMISSIONS, here, look, open_session, product, read_body, view};
+use super::args::{Body, Handoff};
+use super::{DEFAULT, Out, here, look, no_project, open_session, product, read_body, view};
 use crate::config::{self, Config, Paths};
 use crate::external::command::available;
 use crate::external::{Open, Provider, Which};
-use crate::store::{Agent, NATIVE, NewMaster, Store, Successor};
+use crate::store::{Agent, NewMaster, Store, Successor};
 use crate::types::*;
 
 /// 記録の上で開くだけで、モデルは動かさない。動くのは、依頼か循環待ちの知らせが届いたとき。
@@ -37,7 +37,7 @@ pub fn open_master(paths: &Paths, by: &Principal) -> Result<Out> {
 }
 
 /// 新しい親を作って、指示を依頼として渡す。引き継ぎ元の依頼・質問・担当は、元が受け持ったままにする。
-/// 製品の CLI で開くなら、そこまで行う。開けなければ、依頼を渡したまま失敗にし、同じ KEY でやり直せるようにする。
+/// 製品の CLI で開くところまで行う。開けなければ、依頼を渡したまま失敗にし、同じ KEY でやり直せるようにする。
 pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
     // エージェントの中から呼ばれたものは、引き継ぎ元として残す。本人の依頼にはしない
     let (by, source) = match by {
@@ -51,50 +51,19 @@ pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
     if args.model.as_deref().is_some_and(|m| m.trim().is_empty() || m.starts_with('-')) {
         return Err(Error::invalid("Invalid model"));
     }
-    let text = read_body(args.prompt.prompt_file.as_deref(), args.prompt.prompt)?;
+    let text = read_body(args.prompt.prompt_file.as_deref(), args.prompt.prompt.clone())?;
     let asked = args.cwd.as_deref().map(config::normalize);
-    let digest = digest(json!([text, args.project, asked, args.model, args.provider.map(Runs::as_str)]).to_string().as_bytes());
+    let digest = digest(json!([text, args.project, asked, args.model, args.provider]).to_string().as_bytes());
 
     let before = Store::open_to_read(paths)?;
     let done = match before.handoff_of(&args.request_id, &digest)? {
         Some(done) => done,
         None => {
-            let config = Config::load(paths);
             let source_agent = source.as_deref().map(|id| before.agent(id)).transpose()?;
-            let same = || source_agent.as_ref().and_then(product).unwrap_or(Provider::Claude);
-            let provider = args.provider.map_or_else(|| Some(same()), |runs| runs.0);
-            if let Some(provider) = provider {
-                available(provider)?;
-            }
-            let from = match &source_agent {
-                Some(agent) => PathBuf::from(&agent.cwd),
-                None => std::env::current_dir()?,
-            };
-            let from = from.canonicalize().unwrap_or(from);
-            let project = match (&args.project, &source_agent) {
-                (Some(name), _) => config.project(name)?,
-                (None, Some(agent)) => config.project(&agent.project)?,
-                (None, None) => here(&config)?,
-            };
-            let inside = |dir: &PathBuf| project.scope().iter().any(|s| dir.starts_with(s));
-            let cwd = match asked {
-                Some(cwd) if !cwd.is_dir() => return Err(Error::invalid(format!("Directory not found: {}", cwd.display()))),
-                // 製品には Project のフォルダも渡すので、現行と同じく、worktree など外のフォルダでも始められる
-                Some(cwd) if !inside(&cwd) && provider.is_none() => {
-                    return Err(Error::invalid(format!("{} is outside the project \"{}\", where a parent cannot work", cwd.display(), project.name)));
-                }
-                Some(cwd) => cwd,
-                None if from.is_dir() && inside(&from) => from,
-                None => project.root.clone(),
-            };
-            // 製品の権限は、製品の側で決まる
-            let (model, permissions) = match provider {
-                Some(_) => (args.model.unwrap_or_default(), vec![]),
-                None => (config.choose_model(project, args.model.as_deref())?, PARENT_PERMISSIONS.map(String::from).to_vec()),
-            };
-            let runner = provider.map_or(NATIVE, Provider::as_str);
-            let next = Successor { title: title.into(), project: project.clone(), model, cwd, permissions };
-            Store::open(paths)?.handoff_on(runner, &by, source.as_deref(), &next, &args.request_id, &digest, &text)?
+            let here = std::env::current_dir()?;
+            let (provider, next) = successor(&Config::load(paths), source_agent.as_ref(), here, title, asked, &args)?;
+            available(provider)?;
+            Store::open(paths)?.handoff_on(provider.as_str(), &by, source.as_deref(), &next, &args.request_id, &digest, &text)?
         }
     };
     let agent = Store::open_to_read(paths)?.agent(&done.agent_id)?;
@@ -113,6 +82,29 @@ pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
         "status": progress["status"], "waiting_for": progress["waiting_for"], "duplicate": done.duplicate, "manager": look.manager.state,
         "note": look.note(&agent, &look.waiting_for(&agent)),
     })))
+}
+
+/// 後継をどの製品で、どこで始めるか。決めるだけで、何も作らず、製品も探さない。here は、呼んだ場所。
+fn successor(config: &Config, source: Option<&Agent>, here: PathBuf, title: &str, asked: Option<PathBuf>, args: &Handoff) -> Result<(Provider, Successor)> {
+    let provider = args.provider.or(source.and_then(product)).unwrap_or(DEFAULT);
+    let from = source.map_or(here, |agent| PathBuf::from(&agent.cwd));
+    let from = from.canonicalize().unwrap_or(from);
+    let project = match (&args.project, source) {
+        (Some(name), _) => config.project(name)?,
+        (None, Some(agent)) => config.project(&agent.project)?,
+        (None, None) => config.project_at(&from).ok_or_else(no_project)?,
+    };
+    let inside = |dir: &PathBuf| project.scope().iter().any(|s| dir.starts_with(s));
+    let cwd = match asked {
+        Some(cwd) if !cwd.is_dir() => return Err(Error::invalid(format!("Directory not found: {}", cwd.display()))),
+        // 製品には Project のフォルダも渡すので、現行と同じく、worktree など外のフォルダでも始められる
+        Some(cwd) => cwd,
+        None if from.is_dir() && inside(&from) => from,
+        None => project.root.clone(),
+    };
+    // 製品の権限は、製品の側で決まる
+    let model = args.model.clone().unwrap_or_default();
+    Ok((provider, Successor { title: title.into(), project: project.clone(), model, cwd, permissions: vec![] }))
 }
 
 /// 引き継いだ親を、製品の CLI で開く。もう始まっているものと、本人が止めたものには、何もしない。
@@ -169,29 +161,44 @@ mod tests {
         out.err().unwrap().code
     }
 
-    /// エージェントの中から呼んだ引き継ぎは、元が記録に残り、本人の依頼にはならない。
+    /// どこで、どの製品で始めるか。決めるだけの関数を見る。作る記録は tests/records.rs と tests/external.rs で見る。
     #[test]
-    fn handoff_remembers_its_source() {
+    fn plans_the_successor() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths { state: dir.path().join("state"), config: dir.path().join("config") };
         let root = dir.path().canonicalize().unwrap();
-        let config = json!({"version": 1, "default_model": "m", "projects": [{"name": "demo", "root": root}],
-            "models": {"m": {"kind": "anthropic", "model": "none", "auth": {"env": "NONE"}}}});
-        std::fs::create_dir_all(&paths.config).unwrap();
-        std::fs::write(paths.config_file(), config.to_string()).unwrap();
-        let project = Config::load(&paths).project("demo").unwrap().clone();
-        let mut store = Store::open(&paths).unwrap();
-        let id = store.create_parent(&Principal::Human, &project, "m", &root, &[]).unwrap().id;
-        store.send(&Principal::Human, Channel::Cli, &Send { to: id.clone(), key: "k".into(), text: "残り".into(), ..Send::default() }).unwrap();
-        for duplicate in [false, true] {
-            let prompt = crate::cli::args::Prompt { prompt_file: None, prompt: Some("続き".into()) };
-            let args = Handoff { title: "t".into(), prompt, project: None, cwd: None, provider: Some(Runs(None)), model: None, request_id: "r".into() };
-            let out = data(handoff(&paths, Principal::Agent { id: id.clone() }, args));
-            assert_eq!((&out["source_session"], &out["duplicate"], &out["provider"]), (&json!(id), &json!(duplicate), &Value::Null));
-            assert_eq!(out["unfinished"]["requests"][0]["body"], "残り");
-            assert_eq!(store.event(out["event_id"].as_str().unwrap()).unwrap().origin, Origin::Program);
+        for folder in ["demo/part", "other"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
         }
-        assert_eq!(store.agents().unwrap().len(), 2);
+        let paths = Paths { state: root.join("state"), config: root.join("config") };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let projects = json!([{"name": "demo", "root": root.join("demo")}, {"name": "other", "root": root.join("other")}]);
+        let models = json!({"m": {"kind": "anthropic", "model": "none", "auth": {"env": "NONE"}}});
+        std::fs::write(paths.config_file(), json!({"version": 1, "default_model": "m", "models": models, "projects": projects}).to_string()).unwrap();
+        let config = Config::load(&paths);
+        let plan = |source: Option<&Agent>, here: &str, project: Option<&str>, cwd: Option<&str>, provider| {
+            let prompt = crate::cli::args::Prompt { prompt_file: None, prompt: Some("続き".into()) };
+            let args = Handoff { title: "t".into(), prompt, project: project.map(String::from), cwd: None, provider, model: None, request_id: "r".into() };
+            successor(&config, source, root.join(here), "t", cwd.map(|c| root.join(c)), &args)
+        };
+        let place = |(provider, next): (Provider, Successor)| (Some(provider), next.project.name, next.cwd.strip_prefix(&root).unwrap().to_string_lossy().into_owned());
+        let expect = |provider, project: &str, cwd: &str| (provider, project.to_string(), cwd.to_string());
+        let codex = Some(Provider::Codex);
+
+        assert_eq!(place(plan(None, "demo/part", None, None, codex).unwrap()), expect(codex, "demo", "demo/part"));
+        // いまの場所が別の Project なら、渡す先のメインのフォルダで始める
+        assert_eq!(place(plan(None, "demo", Some("other"), None, codex).unwrap()), expect(codex, "other", "other"));
+        assert_eq!(place(plan(None, "demo", Some("demo"), Some("other"), codex).unwrap()), expect(codex, "demo", "other"));
+        // 端末から製品を省けば、現行と同じく Claude Code
+        assert_eq!(place(plan(None, "demo", None, None, None).unwrap()), expect(Some(Provider::Claude), "demo", "demo"));
+        assert_eq!(plan(None, "", None, None, codex).err().unwrap().code, "not_found");
+        assert_eq!(plan(None, "demo", None, Some("missing"), codex).err().unwrap().code, "invalid_input");
+
+        // 引き継ぎ元の Project と場所を継ぐ
+        let project = config.project("demo").unwrap();
+        let source = Store::open(&paths).unwrap().create_parent(&Principal::Human, project, "m", &root.join("demo/part"), &[]).unwrap();
+        assert_eq!(place(plan(Some(&source), "other", None, None, codex).unwrap()), expect(codex, "demo", "demo/part"));
+        let source = Agent { runner: "codex".into(), ..source };
+        assert_eq!(place(plan(Some(&source), "other", None, None, None).unwrap()), expect(codex, "demo", "demo/part"));
     }
 
     #[test]

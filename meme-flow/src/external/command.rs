@@ -20,6 +20,9 @@ pub const OTHERS: [&str; 7] = [
     DISPATCH_ENV, TOKEN_ENV,
 ];
 
+/// API の鍵。あると、製品が利用者の契約ではなく従量課金で動きうるので、製品の親にも担当にも渡さない。
+pub const KEYS: [&str; 4] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"];
+
 /// 何を起動するか。
 #[derive(Debug, Clone)]
 pub struct Start {
@@ -66,7 +69,8 @@ pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<Str
 fn environment(paths: &Paths, start: &Start) -> Result<Vec<(&'static str, String)>> {
     let own = [(AGENT_ENV, start.agent.clone()), (RUN_ENV, start.run.clone())];
     let places = paths.env()?.map(|(name, dir)| (name, dir.to_string_lossy().into_owned()));
-    Ok(OTHERS.map(|name| (name, String::new())).into_iter().chain(own).chain(places).collect())
+    // 鍵は、ログインシェルの設定や、前からある tmux サーバーの環境からも入りうる
+    Ok(OTHERS.into_iter().chain(KEYS).map(|name| (name, String::new())).chain(own).chain(places).collect())
 }
 
 fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {
@@ -181,7 +185,7 @@ mod tests {
         };
         // ほかの親や担当の印は、引き継がせない
         let env = environment(&Paths { state: root.join("s"), config: root.join("c") }, &start).unwrap();
-        assert!(OTHERS.iter().all(|name| env.contains(&(name, String::new()))) && env.contains(&(AGENT_ENV, "a".into())));
+        assert!(OTHERS.iter().chain(&KEYS).all(|name| env.contains(&(name, String::new()))) && env.contains(&(AGENT_ENV, "a".into())));
         argv(&project(&root), &start, Some(Path::new("/g"))).join(" ").replace(&*root.parent().unwrap().to_string_lossy(), "")
     }
 

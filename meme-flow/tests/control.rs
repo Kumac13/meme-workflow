@@ -1,4 +1,4 @@
-//! Master・引き継ぎ・取消・承認・待ちの表示と、管理プロセスの強制終了からの再開を、本物のコマンドで確かめる。
+//! Master・取消・承認・待ちの表示と、管理プロセスの強制終了からの再開を、本物のコマンドで確かめる。
 //! モデルにはつながない。管理プロセスは一時の置き場で動かし、失敗しても残さない。
 
 mod common;
@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::Home;
+use meme_flow::config::Project;
 use meme_flow::store::{Claim, Op, Store};
 use meme_flow::types::*;
 use serde_json::{Value, json};
@@ -44,8 +45,11 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_else(|| panic!("{value}"))
 }
 
+/// 管理プロセスが動かす親を、記録に作る。
 fn open(home: &Home) -> String {
-    text(&data(home, &["parent", "open", "--project", "demo", "--provider", "native", "--new"])["id"]).to_string()
+    let root = home.path().join("demo");
+    let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+    home.store().create_parent(&Principal::Human, &project, "blocked", &root, &["read", "write"]).unwrap().id
 }
 
 fn wait(what: &str, ready: impl Fn() -> bool) {
@@ -67,32 +71,6 @@ fn master_opens_without_running() {
     assert_eq!((&again["id"], &again["created"]), (&first["id"], &json!(false)));
     let shown = data(&home, &["agent", "show", text(&first["id"])]);
     assert_eq!((&shown["requests"], &shown["runs"]), (&json!([]), &json!([])));
-}
-
-/// 引数と、重複の防止は現行と同じ。場所は、Project の中だけ。
-#[test]
-fn handoff_from_a_terminal() {
-    let home = home();
-    fs::create_dir(home.path().join("demo/part")).unwrap();
-    let base = ["session", "handoff", "--provider", "native", "--title", "集計の直し", "--request-id", "r", "--prompt"];
-    let first = data(&home, &[&base[..], &["直す"]].concat());
-    assert_eq!((&first["project"], &first["title"], &first["state"]), (&json!("demo"), &json!("集計の直し"), &json!("runnable")));
-    assert_eq!((&first["status"], &first["waiting_for"], &first["source_session"]), (&json!("stored"), &json!(["manager"]), &json!(null)));
-    let again = data(&home, &[&base[..], &["直す"]].concat());
-    assert_eq!((&again["session_id"], &again["duplicate"]), (&first["session_id"], &json!(true)));
-    assert_eq!(refused(&home, &[&base[..], &["別"]].concat()), "conflict");
-    assert_eq!(data(&home, &["agent", "list"])["agents"].as_array().unwrap().len(), 1);
-    assert_eq!(data(&home, &["agent", "show", text(&first["session_id"])])["requests"][0]["body"], "直す");
-
-    let more = ["session", "handoff", "--provider", "native", "--title", "t", "--prompt", "p", "--request-id", "r2", "--project"];
-    let outside = home.path().join("other");
-    assert_eq!(refused(&home, &[&more[..], &["demo", "--cwd", outside.to_str().unwrap()]].concat()), "invalid_input");
-    assert_eq!(refused(&home, &[&more[..], &["demo", "--model", "absent"]].concat()), "unavailable");
-    let inside = home.path().join("demo/part");
-    assert_eq!(data(&home, &[&more[..], &["demo", "--cwd", inside.to_str().unwrap()]].concat())["cwd"], json!(inside));
-    // いまの場所が別の Project なら、渡す先のメインのフォルダで始める
-    let other = data(&home, &["session", "handoff", "--provider", "native", "--title", "t", "--prompt", "p", "--request-id", "r3", "--project", "other"]);
-    assert_eq!(other["cwd"], json!(outside));
 }
 
 /// 依頼ごとに、誰の何を待っているかと、移管先が見える。本人と確かめられない接続からは、承認も本人の依頼の取消もできない。

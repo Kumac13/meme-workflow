@@ -7,7 +7,6 @@ use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use super::skills::GUIDES;
 use super::worker;
 use crate::external::Provider;
-use crate::store::NATIVE;
 
 /// 現行に合わせて、--help と、知らないコマンドのときに標準エラーへ出す。
 pub const USAGE: &str = "Usage:
@@ -25,10 +24,10 @@ pub const USAGE: &str = "Usage:
                               the process that runs agents; without it, messages are only stored
   meme-flow master open
   meme-flow parent open --project NAME [--provider claude|codex] [--new] [--model MODEL]
-                              open it in Claude Code (the default) or Codex, in tmux
+                              opens Claude Code or Codex in tmux (claude by default)
   meme-flow agent list | show ID | stop ID | resume ID
   meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
-  meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT
+  meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT [--failed]
   meme-flow agent cancel --request REQUEST_ID --request-id KEY --text REASON
   meme-flow agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]
                               agent show lists what waits for an approval
@@ -148,32 +147,22 @@ pub enum Parent {
         /// Always make a new parent
         #[arg(long)]
         new: bool,
-        /// The product to open it in, in tmux
-        #[arg(long, default_value = "claude")]
-        provider: Runs,
-        /// A model name of that product (default: the one it used last, or its own default)
+        /// The product whose CLI runs it, in tmux. Default: claude
+        #[arg(long)]
+        provider: Option<Provider>,
+        /// A model name of that product. Default: the one used before, else the setting of the product
         #[arg(long)]
         model: Option<String>,
     },
 }
 
-/// 新しい親を動かすもの。None は、管理プロセスが動かす親(native)。モデルの API を使うので、書いたときだけ作り、使い方には出さない。
-#[derive(Clone, Copy)]
-pub struct Runs(pub Option<Provider>);
-
-impl Runs {
-    pub fn as_str(self) -> &'static str {
-        self.0.map_or(NATIVE, Provider::as_str)
-    }
-}
-
-impl ValueEnum for Runs {
+impl ValueEnum for Provider {
     fn value_variants<'a>() -> &'a [Self] {
-        &[Self(Some(Provider::Claude)), Self(Some(Provider::Codex)), Self(None)]
+        &[Self::Claude, Self::Codex]
     }
 
     fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(self.as_str()).hide(self.0.is_none()))
+        Some(PossibleValue::new(self.as_str()))
     }
 }
 
@@ -209,6 +198,9 @@ pub enum Agent {
         /// The same key with the same content is accepted only once
         #[arg(long, value_name = "KEY")]
         request_id: String,
+        /// For a parent in a product: answer that it could not be done. The request ends as failed
+        #[arg(long)]
+        failed: bool,
         #[command(flatten)]
         body: Body,
     },
@@ -312,9 +304,9 @@ pub struct Handoff {
     /// Default: the current directory if it is in the project, else the main folder
     #[arg(long)]
     pub cwd: Option<String>,
-    /// The product to open the new parent in. Default: the product this runs in, else claude
+    /// The product whose CLI runs the new parent. Default: the product this runs in, else claude
     #[arg(long)]
-    pub provider: Option<Runs>,
+    pub provider: Option<Provider>,
     /// A model name of that product
     #[arg(long)]
     pub model: Option<String>,

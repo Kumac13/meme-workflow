@@ -32,7 +32,7 @@ use crate::store::{Call, Sent, Store};
 use crate::types::*;
 use process::Seen;
 use providers::Provider;
-use task::Reading;
+use task::{Completion, Reading};
 
 pub const MODES: [&str; 4] = ["read-only", "inspect", "edit", "task"];
 /// 担当に渡す資格。report と ask は、この2つで試行を確かめる。
@@ -135,6 +135,21 @@ impl Caller {
     fn is_parent_of(&self, d: &Dispatch) -> bool {
         !self.nested && self.principal != Principal::Human && self.owner.is_some() && self.owner == d.worker.owner
     }
+}
+
+/// 親または本人が、外部の Task で done を確かめた結果を受け取る。
+pub fn task_finished(store: &mut Store, caller: &Caller, report: &str) -> Result<Value> {
+    if caller.nested || (caller.owner.is_none() && caller.principal != Principal::Human) {
+        return Err(Error::forbidden("Only an identified parent session or the user can report Task completion"));
+    }
+    if let Some(Owner::Agent(id)) = &caller.owner
+        && !store.is_parent(id)?
+    {
+        return Err(Error::forbidden("Only a parent can report Task completion"));
+    }
+    let completion = Completion::parse(report)?;
+    store.record_task_completion(&completion)?;
+    Ok(json!({"task": completion.task, "recorded": true}))
 }
 
 /// worker start か worker send の入力。worker_id があれば send で、担当の場所・製品・モデル・mode を引き継ぐ。
@@ -281,6 +296,7 @@ impl Workers {
                 let order = order_of(store, parent, call)?;
                 self.start(store, &caller, &order)
             }
+            "worker_task_finished" => task_finished(store, &caller, &call.input["task_report"].to_string()),
             "worktree_add" => self.call_tree(store, parent, call),
             "worker_stop" => self.stop(store, &caller, &needed(call, "dispatch_id")?),
             "worker_result" => self.result(store, &caller, &needed(call, "dispatch_id")?),
@@ -309,6 +325,7 @@ impl Workers {
                 Some(if asked { Ok(Value::Object(public(&d)).to_string()) } else { Err("Not stopped: the run stopped before asking".into()) })
             }
             "worker_result" => Some(Err("Not finished: the run stopped. Reading changes nothing, so it can be done again".into())),
+            "worker_task_finished" => Some(Err("Task completion was not confirmed as recorded. Submit the same task_report again".into())),
             _ => None,
         }
     }
@@ -452,8 +469,6 @@ impl Workers {
             pending: order.pending.as_deref(),
             tasks: &plan.tasks,
             readings: &plan.readings,
-            // 会話の分からないプログラムは、誰が確かめたかも分からない
-            issuer: (caller.principal == Principal::Human || caller.owner.is_some()).then_some(plan.sender.as_str()),
             limit: plan.limit,
         };
         store.reserve(&reservation, keep)

@@ -103,7 +103,7 @@ Task の閲覧と更新は親が自分で行う。操作の細部と確認結果
 2. このセッションでその Task に着手するとき(start)に1回だけ、`get_task({id})` → next でなければ `update_task({id,status:"next"})` を行い、応答の status で確かめる。応答が失敗・途絶・読めないときだけ `get_task` で読み直す。next の確認まで worktree 作成や実装に進まない。次に読むのは 5。続きの依頼、差し戻し、質問への回答、衝突の修正、リンクでは読まない。ユーザが Task を変えたと言ったときは読み直してよい。読み取りだけ・リンクだけの依頼では状態を変えない。
 3. 確かめた結果の JSON を控え、Task 付きの edit の `meme-flow worker start` に `--task-next N --task-report JSON` で渡す。形は `--reference task`。同じセッション・同じ Task の間は、別の依頼や別の担当にも同じ JSON を使う。同じ担当への続き(`meme-flow worker send`)では、付けなくてよい。
 4. PR ごとに(link)、同じ PR のリンクが無いときだけ作り、もう一度読んで確かめる。
-5. 全 PR の merge、必要な反映・配布と検証、指摘対応が済んだら(finish)、対象 PR 全件の URL・版・head/base・MERGED・日時・外部リンクを確かめる。`get_task({id})` を1回読み、新しい指摘や未達が無く、全件揃った場合だけ `close_task({id})` を行い、2 と同じく応答の status で done を確かめる。done の後は、控えた JSON で edit を続けない。部分 merge、失敗、残件あり、担当の終了だけでは閉じない。
+5. 全 PR の merge、必要な反映・配布と検証、指摘対応が済んだら(finish)、対象 PR 全件の URL・版・head/base・MERGED・日時・外部リンクを確かめる。`get_task({id})` を1回読み、新しい指摘や未達が無く、全件揃った場合だけ `close_task({id})` を行い、2 と同じく応答の status で done を確かめる。done を観測したら、`meme-flow worker task-finished --task-report JSON` (native の親は `worker_task_finished`) で記録する。JSON の形は `--reference task`。部分 merge、失敗、残件あり、担当の終了だけでは閉じない。
 
 meme-flow の依頼の完了と、Task の完了は別。依頼に答えても Task は閉じない。拒否・MCP 不足・確認の失敗なら依存する作業を保留し、ユーザに確かめる。
 

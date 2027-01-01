@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::config::Paths;
 use crate::store::Store;
 use crate::types::{Error, Principal, Result};
-use crate::worker::task::SHAPE;
-use crate::worker::{Caller, DISPATCH_ENV, MODES, Order, TOKEN_ENV, Workers, say};
+use crate::worker::task::{FINISH_SHAPE, SHAPE};
+use crate::worker::{Caller, DISPATCH_ENV, MODES, Order, TOKEN_ENV, Workers, say, task_finished};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -72,6 +72,12 @@ pub enum Command {
     Stop {
         dispatch_id: String,
     },
+    /// Record a confirmed Task completion and invalidate earlier Task readings
+    TaskFinished {
+        /// A confirmed done observation from the Task service
+        #[arg(long, value_name = "JSON", long_help = format!("A confirmed done observation from the Task service: {FINISH_SHAPE}"))]
+        task_report: String,
+    },
     /// Watch one attempt to its end. Started by worker start and worker send
     #[command(hide = true)]
     Supervise {
@@ -80,9 +86,9 @@ pub enum Command {
 }
 
 impl Command {
-    /// 担当を動かすか止める。
+    /// 担当や Task の照合の記録を変えるか。
     pub fn writes(&self) -> bool {
-        matches!(self, Command::Start { .. } | Command::Send { .. } | Command::Stop { .. })
+        matches!(self, Command::Start { .. } | Command::Send { .. } | Command::Stop { .. } | Command::TaskFinished { .. })
     }
 }
 
@@ -153,7 +159,7 @@ fn existing(paths: &Paths) -> Result<Store> {
 
 /// worker の1つのコマンドを行う。principal は、入口が接続元から決めたもの。supervise は、入口が直接動かす。
 pub fn handle(paths: &Paths, principal: Principal, command: Command) -> Result<Value> {
-    let store = if matches!(command, Command::Start { .. }) { Store::open(paths) } else { existing(paths) };
+    let store = if matches!(command, Command::Start { .. } | Command::TaskFinished { .. }) { Store::open(paths) } else { existing(paths) };
     let (workers, mut store) = (Workers::new(paths)?, store?);
     let store = &mut store;
     let caller = |store: &Store, session: Option<String>| Caller::from_env(store, principal, session.as_deref());
@@ -182,6 +188,10 @@ pub fn handle(paths: &Paths, principal: Principal, command: Command) -> Result<V
         Command::Stop { dispatch_id } => {
             let caller = caller(store, None)?;
             workers.stop(store, &caller, &dispatch_id)
+        }
+        Command::TaskFinished { task_report } => {
+            let caller = caller(store, None)?;
+            task_finished(store, &caller, &task_report)
         }
         Command::Supervise { .. } => Ok(Value::Null),
     }
@@ -225,5 +235,15 @@ mod tests {
         let Ok(Command::Wait { dispatch_id, timeout, include_events: false, .. }) = parse(&["wait", "a", "b", "--timeout", "-1"]) else { panic!() };
         assert_eq!((dispatch_id.len(), timeout), (2, -1.0));
         assert_eq!(parse(&["wait", "a"]).unwrap_err(), MissingRequiredArgument);
+    }
+
+    #[test]
+    fn task_finished_requires_a_report() {
+        use clap::error::ErrorKind::MissingRequiredArgument;
+        assert_eq!(parse(&["task-finished"]).unwrap_err(), MissingRequiredArgument);
+        let report = r#"{"id":7,"phase":"finish","before":"next","after":"done","confirmed":true,"read_at":"2027-01-01T00:00:00Z"}"#;
+        let command = parse(&["task-finished", "--task-report", report]).unwrap();
+        assert!(command.writes());
+        assert!(matches!(command, Command::TaskFinished { task_report } if task_report == report));
     }
 }

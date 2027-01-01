@@ -211,7 +211,7 @@ Claude Code の親には、開くときに案内を起動の引数で渡す。Co
 
 - 続きの頼み・停止・受領ができるのは、始めた親だけ。一覧と結果は誰でも読める
 - `--mode edit` は、git の本体の checkout では断る
-- Task のある `edit` には、始める前に確かめた結果(`--task-report`)が要る。同じ親・同じ Task の間は使い回せ、続きでは省ける。別の親が使ったものと、終わった Task のものは断る。記録を照合するだけで、確かめた後に Task が終わったかは見ない
+- Task のある `edit` には、始める前に確かめた結果(`--task-report`)が要る。同じ親のセッション・同じ Task の間は使い回せ、続きでは省ける。親が done を確認して `worker task-finished --task-report JSON` で記録すると、確認時刻以前の照合は失効する。記録の形は `meme-flow skills get orchestration --reference task`
 - config.json の `worker` に、既定の `provider` と `model`、親ごとの同時に動かす数 `max_parallel`、CLI の前に付けるコマンド `command_prefix` を書ける。`max_parallel` のほかは Project ごとにも書ける
 
 ### 担当の worktree

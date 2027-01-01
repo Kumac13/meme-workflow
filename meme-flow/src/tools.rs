@@ -9,7 +9,7 @@ use crate::model::ToolSpec;
 use crate::store::{Agent, Op, write_whole};
 use crate::types::{Role, digest};
 use crate::worker::MODES;
-use crate::worker::task::SHAPE;
+use crate::worker::task::{FINISH_SHAPE, SHAPE};
 
 /// まだ無いファイルの版。
 const NEW: &str = "new";
@@ -97,8 +97,8 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
             "prompt": text("Everything the worker needs to know. It sees nothing of this conversation"),
             "title": text("Short name of this piece of work"), "request_id": request,
             "tasks": numbers("Related Task numbers"),
-            "task_next": numbers("Tasks that mode edit works on, each read again as next just before this call"),
-            "task_report": {"type": "array", "items": {"type": "object"}, "description": format!("What reading each task_next again showed, one for each: {SHAPE}")},
+            "task_next": numbers("Tasks that mode edit works on, with a start reading in this parent session"),
+            "task_report": {"type": "array", "items": {"type": "object"}, "description": format!("Start reading for each task_next: {SHAPE}")},
         });
         let sent = work.clone();
         let modes: &[&str] = if grant(agent, "write") == Grant::Allowed { &MODES } else { &MODES[..1] };
@@ -123,6 +123,12 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
         let dispatch = json!({"dispatch_id": text("The dispatch_id returned when the work started")});
         out.push(tool("worker_stop", "Ask a worker to stop. What it already did stays done. The end arrives later as an event.", &["dispatch_id"], dispatch.clone()));
         out.push(tool("worker_result", "Read the state and result of one piece of work.", &["dispatch_id"], dispatch));
+        out.push(tool(
+            "worker_task_finished",
+            "Record that the Task service confirmed done and invalidate earlier start readings for the Task.",
+            &["task_report"],
+            json!({"task_report": {"type": "object", "description": format!("Confirmed done observation: {FINISH_SHAPE}")}}),
+        ));
         if grant(agent, "write") == Grant::Allowed {
             out.push(tool(
                 "worktree_add",
@@ -183,7 +189,7 @@ pub fn op(name: &str, input: &Value) -> Option<Result<Op, String>> {
 /// 担当のツールなら、この親が使ってよいか。中身は worker::Workers が確かめる。担当のツールでなければ None。
 /// 担当が書く操作には、1回ごとの承認を求められないので、書く権限に承認が要る親は read-only だけを使える。
 pub fn worker(agent: &Agent, name: &str, input: &Value) -> Option<Result<(), String>> {
-    if !matches!(name, "worker_start" | "worker_send" | "worker_stop" | "worker_result" | "worktree_add") {
+    if !matches!(name, "worker_start" | "worker_send" | "worker_stop" | "worker_result" | "worker_task_finished" | "worktree_add") {
         return None;
     }
     if agent.role != Role::Parent || grant(agent, "read") == Grant::Denied {

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
 use super::{Draft, Event, NATIVE, Sent, Store, agent_id, deliver, event, event_row, exists, insert, render, set_state};
 use crate::types::*;
-use crate::worker::task::Reading;
+use crate::worker::task::{Completion, Reading};
 
 /// 終わっていない試行の状態。
 const ACTIVE: &str = "('starting','running','stopping','unknown')";
@@ -215,9 +215,8 @@ pub struct Reservation<'a> {
     /// 担当に届いているものだけで続けるとき、その依頼。新しい依頼は作らない
     pub pending: Option<&'a str>,
     pub tasks: &'a [i64],
-    /// Task を確かめた結果と、それを出した送り手(接続元が分からなければ None)
+    /// Task を確かめた結果。所有する親のセッション内で使う
     pub readings: &'a [Reading],
-    pub issuer: Option<&'a str>,
     /// 1つの親が同時に動かせる数
     pub limit: i64,
 }
@@ -732,6 +731,17 @@ impl Store {
     pub fn is_parent(&self, id: &str) -> Result<bool> {
         is_parent(&self.db, id)
     }
+
+    /// 予約と同じ DB に、確認された最新の完了時刻を残す。
+    pub fn record_task_completion(&mut self, completion: &Completion) -> Result<()> {
+        let observed_at = read_time(&self.db, &completion.observed_at, now_ms())?;
+        self.db.execute(
+            "INSERT INTO task_completions(task,observed_at) VALUES(?,?)
+             ON CONFLICT(task) DO UPDATE SET observed_at=max(observed_at,excluded.observed_at)",
+            params![completion.task, observed_at],
+        )?;
+        Ok(())
+    }
 }
 
 fn is_parent(db: &Connection, id: &str) -> Result<bool> {
@@ -795,8 +805,7 @@ struct Check {
 }
 
 /// 関連する Task と、その照合。続きの試行は、前の試行の Task を引き継ぐ。edit では、すべての Task に照合が要る。
-/// 照合は、同じ親・同じ Task の間は何度でも使える。一度使ったものは、続きでは渡さなくてよい。別の親が使ったものと、それより前に読んだものは使えない。
-/// いまの Task の状態は見ない。親が確かめたという記録だけを見る。
+/// 同じ親のセッションでは照合を共有できる。完了の観測時刻以前の照合は、保存済みでも渡し直しても使えない。
 fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, Option<Check>)>> {
     let mut tasks: Vec<i64> = r.tasks.to_vec();
     if let Some(worker) = r.worker {
@@ -805,23 +814,26 @@ fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, O
     }
     tasks.sort_unstable();
     tasks.dedup();
-    if r.mode != "edit" {
+    if r.mode != "edit" || tasks.is_empty() {
         return Ok(tasks.into_iter().map(|task| (task, None)).collect());
     }
-    // 担当に届いたもので続けるときと、本人が頼むときは、担当を所有する親の照合を使う
-    let owner = r.owner.map(|owner| match owner {
+    // 本人が頼んだ続きも、担当を所有する親のセッションに属する。
+    let owner = r.owner.ok_or_else(|| Error::forbidden("Cannot tell which parent session read the Task"))?;
+    let issuer = match owner {
         Owner::Agent(id) => Principal::Agent { id: id.clone() }.key(),
         Owner::Session(id) => format!("{}:{id}", Principal::Program.key()),
-    });
+    };
     let mut checks = vec![];
     for task in tasks {
         let reading = r.readings.iter().find(|reading| reading.task == task);
         let read_at = reading.map(|reading| read_time(db, &reading.read_at, now)).transpose()?;
+        let completed: Option<i64> = db.query_row("SELECT observed_at FROM task_completions WHERE task=?", [task], |r| r.get(0)).optional()?;
         let used = db
             .query_row(
                 "SELECT issuer,state_before,read_at,used_at,version FROM dispatch_tasks
-                 WHERE task=?1 AND issuer IN (?2,?3) AND read_at=coalesce(?4,read_at) ORDER BY rowid DESC LIMIT 1",
-                params![task, r.issuer, owner, read_at],
+                 WHERE task=?1 AND issuer=?2 AND read_at=coalesce(?3,read_at) AND (?4 IS NULL OR read_at>?4)
+                 ORDER BY read_at DESC,rowid DESC LIMIT 1",
+                params![task, issuer, read_at, completed],
                 |r| Ok(Check { issuer: r.get(0)?, before: r.get(1)?, read_at: r.get(2)?, used_at: r.get(3)?, version: r.get(4)? }),
             )
             .optional()?;
@@ -829,23 +841,26 @@ fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, O
             checks.push((task, Some(used)));
             continue;
         }
+        if completed.is_some_and(|end| read_at.is_none_or(|read| read <= end)) {
+            return Err(Error::conflict(format!("Task {task} was confirmed done. A reading from before or at completion cannot be used for edit")));
+        }
         let (Some(reading), Some(read_at)) = (reading, read_at) else {
             return Err(Error::new("invalid", format!("Read Task {task} once in this session, then pass --task-next {task} --task-report JSON")));
         };
-        let Some(issuer) = r.issuer else {
-            return Err(Error::forbidden("Cannot tell who read the Task. Run this from a parent that can be identified"));
-        };
         // 自分が始まるか、受け持ちを引き継ぐ前に読んだものは、自分の照合ではない
-        let since: Option<i64> = db.query_row(
-            "SELECT max(max(a.created_at,coalesce((SELECT max(o.state_since) FROM agents o WHERE o.transferred_to=a.id),0))) FROM agents a WHERE a.id=?",
-            [agent_id(r.by)],
-            |r| r.get(0),
-        )?;
+        let since: Option<i64> = match owner {
+            Owner::Agent(id) => db.query_row(
+                "SELECT max(max(a.created_at,coalesce((SELECT max(o.state_since) FROM agents o WHERE o.transferred_to=a.id),0))) FROM agents a WHERE a.id=?",
+                [id],
+                |r| r.get(0),
+            )?,
+            Owner::Session(_) => None,
+        };
         let others: Option<i64> = db.query_row("SELECT max(used_at) FROM dispatch_tasks WHERE task=? AND issuer<>?", params![task, issuer], |r| r.get(0))?;
         if since.max(others).is_some_and(|last| read_at <= last) {
             return Err(Error::conflict(format!("This reading of Task {task} is not from this session. Read it in this session and record it")));
         }
-        checks.push((task, Some(Check { issuer: issuer.into(), before: reading.before.clone(), read_at, used_at: now, version: reading.version.clone() })));
+        checks.push((task, Some(Check { issuer: issuer.clone(), before: reading.before.clone(), read_at, used_at: now, version: reading.version.clone() })));
     }
     Ok(checks)
 }

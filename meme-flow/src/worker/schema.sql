@@ -34,11 +34,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS dispatches_active ON dispatches(worker_id)
 -- 試行に関連する Task。edit では、始める前に Task を確かめた照合も、予約と同時に残す
 CREATE TABLE IF NOT EXISTS dispatch_tasks(
     dispatch_id TEXT NOT NULL REFERENCES dispatches, task INTEGER NOT NULL,
-    issuer TEXT,                                     -- 照合を出した送り手。接続元から取る。照合が無ければ NULL
+    issuer TEXT,                                     -- 照合が属する親のセッション。照合が無ければ NULL
     state_before TEXT, read_at INTEGER, version TEXT,-- 始める前の状態、読んだ時刻(ミリ秒)、そのときの Task の版
     used_at INTEGER,                                 -- 照合を初めて使った時刻。続きで使い回しても変えない。これより前に読んだものを、別の送り手は使えない
     PRIMARY KEY(dispatch_id,task));
 CREATE INDEX IF NOT EXISTS task_checks ON dispatch_tasks(task,used_at);
+
+-- 親が Task の done を最後に確認した時刻(ミリ秒)。以前の照合は、別の親も使えない。
+CREATE TABLE IF NOT EXISTS task_completions(task INTEGER PRIMARY KEY, observed_at INTEGER NOT NULL);
 
 CREATE TABLE IF NOT EXISTS artifacts(
     dispatch_id TEXT NOT NULL REFERENCES dispatches, ref TEXT NOT NULL, version TEXT);

@@ -611,6 +611,67 @@ fn linked_edit_needs_one_check_by_its_parent() {
 }
 
 #[test]
+fn linked_edit_rejects_readings_at_or_before_task_completion() {
+    let mut p = Place::new();
+    let owner = program(Some("abcdef12"));
+    let peer = program(Some("abcdef34"));
+    let base = Order { mode: "edit".into(), ..p.order("base") };
+    let start = |key: &str, report: String| Order {
+        request_id: key.into(), task_next: vec![7], task_report: vec![report], ..base.clone()
+    };
+    let old = reading(&p, "-4 seconds", json!({"version": 1}));
+    let unused = reading(&p, "-3 seconds", json!({}));
+    let observed = reading(&p, "-2 seconds", json!({"phase": "finish", "before": "next", "after": "done"}));
+    let observed: Value = serde_json::from_str(&observed).unwrap();
+    let same_time = reading(&p, "+0 seconds", json!({"read_at": observed["read_at"]}));
+    let first = start("first", old.clone());
+    let (d, _) = p.reserve_as(&owner, &first).unwrap();
+    p.end(&d);
+    let follow = |key: &str| Order { worker_id: Some(d.worker.id.clone()), request_id: key.into(), ..base.clone() };
+    assert_eq!(code(p.reserve_as(&peer, &start("peer", old.clone()))), "conflict");
+    let shared = Order { tasks: vec![7], request_id: "shared".into(), ..base.clone() };
+    assert_eq!(code(p.reserve_as(&peer, &shared)), "invalid");
+    let (second, _) = p.reserve_as(&owner, &shared).unwrap();
+    p.end(&second);
+
+    let report = observed.to_string();
+    let mut nested = owner.clone();
+    nested.nested = true;
+    for rejected in [&nested, &program(None)] {
+        assert_eq!(code(task_finished(&mut p.store, rejected, &report)), "forbidden");
+    }
+    for (field, value) in [("confirmed", json!(false)), ("phase", json!("start")), ("after", json!("next")), ("id", json!(0))] {
+        let mut wrong = observed.clone();
+        wrong[field] = value;
+        assert_eq!(code(task_finished(&mut p.store, &owner, &wrong.to_string())), "invalid");
+    }
+    let (continued, _) = p.reserve_as(&owner, &follow("before-done")).unwrap();
+    p.end(&continued);
+
+    // 完了を見た別の親から記録し、DB を開き直して、以前の照合が失効したことを確かめる。
+    let parent = p.parent.clone();
+    p.ask(&parent, "完了の確認");
+    let claim = p.begin(&parent);
+    let call = p.plan(&claim, "worker_task_finished", json!({"task_report": observed}));
+    assert_eq!(p.workers.call(&mut p.store, &parent, &call).unwrap(), json!({"task": 7, "recorded": true}));
+    p.store = Store::open(&p.workers.paths).unwrap();
+    for order in [follow("send"), start("replay", old), start("unused", unused), start("same-time", same_time)] {
+        let error = p.reserve_as(&owner, &order).unwrap_err();
+        assert_eq!(error.code, "conflict", "{}", order.request_id);
+        assert!(error.message.contains("confirmed done"));
+    }
+    // 同じ依頼キーの再送は、過去の試行を返すだけ。
+    let (previous, new) = p.reserve_as(&owner, &first).unwrap();
+    assert_eq!((previous.id, new), (d.id.clone(), false));
+    // 既に開き直された Task なら、新しい照合から再開できる。完了記録の再送は同じ観測を残す。
+    let fresh = reading(&p, "+0 seconds", json!({"version": 2}));
+    assert_eq!(code(task_finished(&mut p.store, &owner, &report)), "ok");
+    let (reopened, _) = p.reserve_as(&owner, &start("fresh", fresh)).unwrap();
+    p.end(&reopened);
+    assert!(p.reserve_as(&owner, &follow("after-reopen")).unwrap().1);
+}
+
+#[test]
 fn caller_is_only_who_the_connection_shows() {
     let p = Place::new();
     let env = |pairs: &[(&str, &str)]| {

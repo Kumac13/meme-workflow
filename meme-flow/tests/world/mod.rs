@@ -5,6 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use meme_flow::config::{Config, Paths};
+use meme_flow::external::command::Start;
+use meme_flow::external::tmux::Place;
+use meme_flow::external::{Provider, Seen, Status};
+use meme_flow::store::external::{Act, Reserve};
 use meme_flow::store::{Call, Claim, Finish, Op, Send, Sent, Store};
 use meme_flow::types::*;
 use serde_json::{Value, json};
@@ -24,8 +28,7 @@ impl World {
         for folder in ["config", "demo", "other"] {
             fs::create_dir(dir.path().join(folder)).unwrap();
         }
-        let model = json!({"kind": "scripted", "model": "scripted", "auth": {"env": "MEME_FLOW_TEST_UNUSED"}});
-        let config = json!({"default_model": "scripted", "models": {"scripted": model}, "projects": [
+        let config = json!({"projects": [
             {"name": "demo", "root": dir.path().join("demo")}, {"name": "other", "root": dir.path().join("other")}]});
         fs::write(paths.config_file(), config.to_string()).unwrap();
         let mut store = Store::open(&paths).unwrap();
@@ -78,6 +81,30 @@ impl World {
         assert_eq!(claim.agent.id, agent);
         self.store.take_in(&claim).unwrap();
         claim
+    }
+
+    /// 製品で動く親か Master を、開いたという記録だけを作る。製品は動かさない。
+    pub fn open(&mut self, agent: &str) -> Claim {
+        let found = self.store.agent(agent).unwrap();
+        let project = Config::load(&self.paths).project(&found.project).unwrap().clone();
+        let start = Start {
+            agent: agent.into(), run: new_id(), cwd: project.root.clone(), provider: Provider::parse(&found.runner).unwrap(),
+            conversation: None, resume: false, model: String::new(), prompt: None,
+        };
+        let before = self.store.external(agent).unwrap();
+        self.store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: before.as_ref(), last: false }).unwrap();
+        self.store.launched(agent, &start.run, &Place { socket: "/nowhere".into(), pane: "%1".into() }, Some(1), "then").unwrap();
+        let external = self.store.external(agent).unwrap().unwrap();
+        self.store.observed(agent, &external, &Seen { status: Status::Idle, conversation: None, exit: None, place: None }).unwrap();
+        self.store.external_claim(agent, &start.run).unwrap()
+    }
+
+    /// 届いたものを読み、最後の依頼に答える。
+    pub fn answer(&mut self, claim: &Claim, text: &str) {
+        self.store.external_show(claim, 0).unwrap();
+        self.store.external_read(claim, i64::MAX).unwrap();
+        let (key, asked) = (self.key(), self.store.requests(&claim.agent.id).unwrap().pop().unwrap().event_id);
+        self.store.act_external(claim, &key, &Act::Reply { to_event: &asked, done: true, text }).unwrap();
     }
 
     /// モデルがツールを呼んだことにする。まだ実行しない。

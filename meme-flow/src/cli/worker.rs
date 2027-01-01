@@ -21,6 +21,10 @@ pub enum Command {
         /// Working directory. It also decides the project
         #[arg(long)]
         cwd: String,
+        /// For --mode edit: work in a git worktree with this name, made from the repository of --cwd.
+        /// The same --for request, or the same name without --for, uses the same one again
+        #[arg(long, value_name = "NAME")]
+        worktree: Option<String>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long, value_parser = ["claude", "codex"])]
@@ -154,9 +158,9 @@ pub fn handle(paths: &Paths, principal: Principal, command: Command) -> Result<V
     let store = &mut store;
     let caller = |store: &Store, session: Option<String>| Caller::from_env(store, principal, session.as_deref());
     match command {
-        Command::Start { work, cwd, model, provider, mode, parent_session } => {
+        Command::Start { work, cwd, worktree, model, provider, mode, parent_session } => {
             let caller = caller(store, parent_session)?;
-            workers.start(store, &caller, &Order { cwd, model, provider, mode, ..work.order()? })
+            workers.start(store, &caller, &Order { cwd, worktree, model, provider, mode, ..work.order()? })
         }
         Command::Send { work, worker_id, parent_session } => {
             let caller = caller(store, parent_session)?;

@@ -79,6 +79,7 @@ impl Look {
             .iter()
             .filter_map(|what| match *what {
                 "manager" => Some("the manager is stopped. Start it with: meme-flow manager start".to_string()),
+                "resume" if agent.role == Role::Parent && super::product(agent).is_none() => Some(super::retired().message),
                 "resume" if self.session(agent).is_some() => Some(format!("the {} session is not open. Resume it with: meme-flow agent resume {id}", agent.runner)),
                 "resume" => Some(format!("the agent is {state}. Resume it with: meme-flow agent resume {id}")),
                 "next_input" => Some(format!("{} reads it at its next input, when it runs meme-flow events. Nothing is typed into its screen", agent.runner)),
@@ -258,7 +259,7 @@ mod tests {
     fn tells_when_a_product_reads_what_was_sent() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&Paths { state: dir.path().join("state"), config: dir.path().join("config") }).unwrap();
-        let project = Project { name: "demo".into(), root: dir.path().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let project = Project { name: "demo".into(), root: dir.path().into(), subdirs: vec![], default_model: String::new(), description: String::new() };
         let id = store.create_parent(&Principal::Human, &project, "m", dir.path(), &[]).unwrap().id;
         let stored = store.send(&Principal::Human, Channel::Cli, &Send { to: id.clone(), key: "k".into(), text: "t".into(), ..Send::default() }).unwrap();
         for (status, state, applies, waiting) in [

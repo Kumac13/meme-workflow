@@ -1,4 +1,4 @@
-//! 管理プロセス。実行できるエージェントを選んで動かし、落ちた後の続きを引き受ける。状態の置き場ごとに1つだけ。
+//! 管理プロセス。製品の親の状態を記録に写し、担当を見届け、循環待ちを見つける。モデルは動かさない。状態の置き場ごとに1つだけ。
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::process::CommandExt;
@@ -11,20 +11,19 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::config::{Config, Paths, normalize};
-use crate::model::Connect;
-use crate::store::{Claim, Cycle, Limits, NewMaster, Store};
+use crate::cli::DEFAULT;
+use crate::config::{Config, Paths};
+use crate::external;
+use crate::store::{Cycle, Limits, NewMaster, Store};
 use crate::types::{Error, Result, new_id};
 use crate::worker::Workers;
-use crate::{external, runtime, tools};
 
-/// 記録を見に行く間隔。見るのは DB だけで、モデルは動かさない。
+/// 止める要求を見に行く間隔。見るのは DB だけで、モデルは動かさない。
 const TICK: Duration = Duration::from_millis(100);
 /// 止めるとき、実行中の処理が区切りまで進むのを待つ時間。過ぎたら終わり、次の起動で続きを行う。
 const GRACE: Duration = Duration::from_secs(10);
 /// 循環待ちを確かめる間隔。記録だけで決めるので、モデルは動かさない。
 const WATCH: Duration = Duration::from_secs(1);
-const UNRECORDED: &str = "The run ended without recording how";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
@@ -118,53 +117,29 @@ pub fn stop(paths: &Paths, store: &mut Store) -> Result<(Status, bool)> {
     Err(Error { code: "busy", message: "The manager did not stop yet".into(), retryable: true })
 }
 
-/// 同時実行数と、エージェントどうしの頼みごとの上限の設定。config.json の limits と、Project ごとの max_running を読む。
+/// エージェントどうしの頼みごとの上限の設定。config.json の limits を読む。
 ///
-/// {"limits": {"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}, "projects": [{"name": "demo", "max_running": 1}]}
+/// {"limits": {"depth": 8, "exchanges": 10}}
 pub fn limits(paths: &Paths) -> Limits {
     let raw: Value = fs::read_to_string(paths.config_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let count = |v: &Value| v.as_u64().filter(|n| *n > 0).map(|n| n as usize);
-    let mut out = Limits::default();
-    out.running = count(&raw["limits"]["running"]).unwrap_or(out.running);
-    out.per_project = count(&raw["limits"]["per_project"]).unwrap_or(out.per_project);
-    out.depth = count(&raw["limits"]["depth"]).unwrap_or(out.depth);
-    out.exchanges = count(&raw["limits"]["exchanges"]).unwrap_or(out.exchanges);
-    let own: Vec<(&str, usize)> =
-        raw["projects"].as_array().into_iter().flatten().filter_map(|e| Some((e["root"].as_str()?, count(&e["max_running"])?))).collect();
-    if !own.is_empty() {
-        // 名前を省いた Project もあるので、名前の決め方は設定の側に合わせる
-        let projects = Config::load(paths).projects;
-        for (root, n) in own {
-            if let Some(project) = projects.iter().find(|p| p.root == normalize(root)) {
-                out.projects.insert(project.name.clone(), n);
-            }
-        }
-    }
-    out
-}
-
-struct Job {
-    claim: Claim,
-    thread: JoinHandle<()>,
+    let count = |key: &str| raw["limits"][key].as_u64().filter(|n| *n > 0).map(|n| n as usize);
+    let usual = Limits::default();
+    Limits { depth: count("depth").unwrap_or(usual.depth), exchanges: count("exchanges").unwrap_or(usual.exchanges) }
 }
 
 /// 管理プロセスの本体。止めるよう頼まれるか、quit が立つまで動く。
-pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()> {
+pub fn run(paths: &Paths, quit: &AtomicBool) -> Result<()> {
     let workers = Arc::new(Workers::new(paths)?);
     let Some(_lock) = acquire(paths)? else {
         return Err(Error::conflict("Another manager is running for this state directory"));
     };
     let mut store = Store::open(paths)?;
     let id = new_id();
-    for (call, target, _) in store.start_manager(&id, std::process::id())? {
-        match workers.settle(&mut store, &call).or_else(|| tools::settle(&call.name, &call.input, &target)) {
-            Some(result) => store.end_call(&call, result.as_deref().map_err(String::as_str))?,
-            None => store.lose_call(&call)?,
-        }
+    for (call, ..) in store.start_manager(&id, std::process::id())? {
+        store.lose_call(&call)?;
     }
     let stopping = Arc::new(AtomicBool::new(false));
     external::keep(paths.clone(), stopping.clone());
-    let (mut jobs, mut ended): (Vec<Job>, Vec<Job>) = (vec![], vec![]);
     let mut watched: Option<Instant> = None;
     let mut tending = tend(paths, &workers, &stopping);
     while !quit.load(Ordering::Relaxed) {
@@ -175,7 +150,7 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
         if watch {
             watched = Some(Instant::now());
         }
-        match tick(paths, &mut store, &id, &connect, &workers, &stopping, &mut jobs, &mut ended, watch) {
+        match tick(paths, &mut store, &id, watch) {
             Ok(true) => {}
             Ok(false) => break,
             // 混雑で書けなかっただけなら、次の回でやり直す
@@ -186,17 +161,14 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
     }
     stopping.store(true, Ordering::Relaxed);
     let until = Instant::now() + GRACE;
-    while (!tending.is_finished() || jobs.iter().any(|j| !j.thread.is_finished())) && Instant::now() < until {
+    while !tending.is_finished() && Instant::now() < until {
         thread::sleep(Duration::from_millis(20));
-    }
-    for job in ended.into_iter().chain(jobs.into_iter().filter(|j| j.thread.is_finished())) {
-        store.recover_run(&job.claim, UNRECORDED)?;
     }
     store.stop_manager(&id)
 }
 
 /// 外部の CLI の担当を見る。終わりを拾い、届いたものがあれば続きを始め、使い終わった worktree を片付ける。モデルは呼ばない。
-/// 製品の CLI を調べる間、親の実行を待たせないように、別のスレッドで動かす。失敗しても次の回でやり直す。
+/// 製品の CLI を調べる間、循環待ちの確認を待たせないように、別のスレッドで動かす。失敗しても次の回でやり直す。
 fn tend(paths: &Paths, workers: &Arc<Workers>, stopping: &Arc<AtomicBool>) -> JoinHandle<()> {
     let (paths, workers, stopping) = (paths.clone(), workers.clone(), stopping.clone());
     thread::spawn(move || {
@@ -220,27 +192,10 @@ fn tend(paths: &Paths, workers: &Arc<Workers>, stopping: &Arc<AtomicBool>) -> Jo
     })
 }
 
-/// 終わった実行を片付け、循環待ちを確かめ、枠の中で次の実行を始める。止めるよう頼まれていれば false。
-#[allow(clippy::too_many_arguments)]
-fn tick(
-    paths: &Paths,
-    store: &mut Store,
-    id: &str,
-    connect: &Arc<Connect>,
-    workers: &Arc<Workers>,
-    stopping: &Arc<AtomicBool>,
-    jobs: &mut Vec<Job>,
-    ended: &mut Vec<Job>,
-    watch: bool,
-) -> Result<bool> {
+/// 循環待ちを確かめ、見つけたら Master 宛てに1回だけ残す。Master は開かない。止めるよう頼まれていれば false。
+fn tick(paths: &Paths, store: &mut Store, id: &str, watch: bool) -> Result<bool> {
     if store.stop_requested(id)? {
         return Ok(false);
-    }
-    ended.extend(jobs.extract_if(.., |j| j.thread.is_finished()));
-    // 終わり方を記録できずに終わった実行を、動いたままにしない。記録できていれば、何も変わらない
-    while let Some(job) = ended.last() {
-        store.recover_run(&job.claim, UNRECORDED)?;
-        ended.pop();
     }
     if watch {
         store.settle_cycles()?;
@@ -248,27 +203,12 @@ fn tick(
             store.raise_cycle(&cycle, new_master(paths, store, &cycle)?.as_ref())?;
         }
     }
-    let limits = limits(paths);
-    // 止めた実行のスレッドも、終わるまでは枠に数える
-    while jobs.len() < limits.running {
-        let Some(claim) = store.claim_within(id, &limits)? else { break };
-        let (paths, connect, workers, stopping, mine) = (paths.clone(), connect.clone(), workers.clone(), stopping.clone(), claim.clone());
-        let thread = thread::spawn(move || {
-            // 設定は実行のたびに読む。書き換えは、次の実行から効く
-            let ended = Store::open(&paths).and_then(|mut s| runtime::run(&mut s, &Config::load(&paths), &*connect, &workers, &mine, &stopping));
-            if let Err(e) = ended {
-                eprintln!("meme-flow: run {}: {e}", mine.run);
-            }
-        });
-        jobs.push(Job { claim, thread });
-    }
     Ok(true)
 }
 
-/// Master をまだ作っていないときの材料。循環の中の最初のエージェントの Project と、その既定のモデルを使う。
+/// Master をまだ作っていないときの材料。循環の中の最初のエージェントの Project と、既定の製品を使う。
 fn new_master(paths: &Paths, store: &Store, cycle: &Cycle) -> Result<Option<NewMaster>> {
-    let config = Config::load(paths);
     let agent = store.agent(&cycle.requests[0].1)?;
-    let Ok(project) = config.project(&agent.project) else { return Ok(None) };
-    Ok(config.choose_model(project, None).ok().map(|model| NewMaster { project: project.clone(), model }))
+    let config = Config::load(paths);
+    Ok(config.project(&agent.project).ok().map(|project| NewMaster { project: project.clone(), provider: DEFAULT, model: String::new() }))
 }

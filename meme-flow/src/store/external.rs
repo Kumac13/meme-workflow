@@ -99,12 +99,9 @@ impl Store {
         Ok(query.query_map([], external_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Project で最後に選んだ、runner(native か製品の名前)の親。native は、止めたものを含めない。製品のものは、終わっていても続けられるので含める。
+    /// Project で最後に選んだ、runner(製品の名前)の親。終わっていても続けられるので含める。
     pub fn last_parent_on(&self, root: &Path, runner: &str) -> Result<Option<Agent>> {
-        let sql = format!(
-            "{AGENT} WHERE p.root=? AND a.role='parent' AND a.runner=? AND a.transferred_to IS NULL AND (a.runner<>'native' OR a.state<>'stopped')
-             ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1"
-        );
+        let sql = format!("{AGENT} WHERE p.root=? AND a.role='parent' AND a.runner=? AND a.transferred_to IS NULL ORDER BY a.selected_at DESC,a.rowid DESC LIMIT 1");
         Ok(self.db.query_row(&sql, params![root.to_string_lossy(), runner], agent_row).optional()?)
     }
 
@@ -223,9 +220,12 @@ impl Store {
         Ok(claim)
     }
 
-    /// 引き継ぎで渡した依頼が、まだ終わっていないか。最初の発言で、それを読むように伝える。
+    /// 引き継ぎで渡した依頼か、Master に届いている依頼が、まだ終わっていないか。最初の発言で、それを読むように伝える。
     pub fn handed_over(&self, agent: &str) -> Result<bool> {
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM handoffs h JOIN events e ON e.id=h.event_id JOIN requests r ON r.id=e.request_id WHERE h.agent_id=? AND r.state IN {OPEN})");
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM handoffs h JOIN events e ON e.id=h.event_id JOIN requests r ON r.id=e.request_id WHERE h.agent_id=?1 AND r.state IN {OPEN})
+                OR EXISTS(SELECT 1 FROM agents a JOIN requests r ON r.agent_id=a.id WHERE a.id=?1 AND a.role='master' AND r.state IN {OPEN})"
+        );
         Ok(self.db.query_row(&sql, [agent], |r| r.get(0))?)
     }
 

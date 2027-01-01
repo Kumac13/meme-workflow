@@ -73,10 +73,12 @@ description: meme-flow の親が、「調べて」「実装して」「直して
    git -C リポジトリ worktree add -b 名前 リポジトリ/.claude/worktrees/名前 本体のブランチ
    ```
 
+   自分で作る代わりに、`meme-flow worker start --mode edit --worktree 名前 --for REQUEST_ID` で、meme-flow に作らせることもできる。始まりは本体の checkout がいま出している commit。これで作ったものは、親が止まると meme-flow が片付ける。
+
 2. 実装の担当も、その変更を調べる担当も、その worktree で動かす。依頼に、作業場所の完全なパスを書く。
 3. 取り込みは1件ずつ。担当が worktree で最新の本体のブランチに合わせてテスト全体を1回通し、結果を報告する。合わせ方は、push 前なら rebase、PR を出した後なら `git fetch origin` の後に `git merge origin/本体のブランチ`(強制 push が要らない)。
 4. commit、push、PR は「PR の手順」に従って親が行う。PR はローカルで先に取り込まない。
-5. meme-flow は、この手順で作った worktree を片付けない。未コミットの変更が残る worktree を消さない。
+5. meme-flow は、`git worktree add` で作った worktree を片付けない。未コミットの変更が残る worktree を消さない。
 
 worktree でサーバーを起動しない(確認用も、コマンドの直接実行も同じ)。サーバーを使う確認は本体の checkout で行う。meme-flow にサーバーを操作するコマンドは無い。
 

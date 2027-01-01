@@ -82,13 +82,13 @@ fn outputs() {
             // --json は、解析の前に取り除かれる
             let words = ["meme-flow"].into_iter().chain(args.iter().copied().filter(|a| *a != "--json"));
             let accepted = meme_flow::cli::command().try_get_matches_from(words).is_ok();
-            // 担当を始めるものと親を開くものは、製品の起動に至るので、引数で断られるときだけ動かす
-            if accepted && matches!(args[..], ["worker", "start" | "send", ..] | ["parent", "open", ..] | ["session", "handoff", ..]) {
+            // 担当を始めるものと、親や Master を開くものは、製品の起動に至るので、引数で断られるときだけ動かす
+            if accepted && matches!(args[..], ["worker", "start" | "send", ..] | ["parent" | "master", "open", ..] | ["session", "handoff", ..]) {
                 continue;
             }
             if session.is_empty() && args.contains(&SID) {
                 // 現行の、登録に無い場所で動いていた会話に当たるもの
-                let gone = Project { name: "gone".into(), root: home.path().join("gone"), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+                let gone = Project { name: "gone".into(), root: home.path().join("gone"), subdirs: vec![], default_model: String::new(), description: String::new() };
                 session = home.store().create_parent(&Principal::Human, &gone, "m", &gone.root, &[]).unwrap().id;
             }
             let given: Vec<String> = args.iter().map(|a| if *a == SID { session.clone() } else { a.replace("<HOME>", &root) }).collect();

@@ -15,7 +15,7 @@ use meme_flow::store::{Send, Store};
 use meme_flow::types::{Channel, Principal, digest};
 use serde_json::{Value, json};
 
-/// demo に親を1つ作る。モデルの設定は無いので、実行すれば、つなぐ前に失敗する。
+/// demo に、どの製品でもない親の記録を1つ作る。続けようとしても、起動には進まない。
 fn with_parent() -> (Home, String) {
     let home = Home::new();
     let demo = home.path().join("demo");
@@ -90,7 +90,10 @@ fn sending_is_traceable() {
 
     let stopped = data(&home, &["agent", "stop", &id], "");
     assert_eq!((&stopped["state"], &stopped["waiting_for"]), (&json!("stopped"), &json!(["resume", "manager"])));
-    assert_eq!(data(&home, &["agent", "resume", &id], "")["state"], "runnable");
+    // API で動いていた親は、続けられない。送ったものも、続け方ではなく、動かないことを伝える
+    assert_eq!(refused(&home, &["agent", "resume", &id]), (1, "conflict".into()));
+    let note = data(&home, &["agent", "send", "--to", &id, "--request-id", "k5", "--text", "t"], "")["note"].clone();
+    assert!(note.as_str().unwrap().contains("no longer runs"), "{note}");
 
     let bad = home.run_bytes(&["agent", "send", "--to", &id, "--request-id", "k4", "--file", "-", "--json"], b"\xff\xfe");
     assert_eq!((bad.exit, bad.json()["error"]["message"].clone()), (2, json!("Could not read UTF-8 input")));
@@ -204,16 +207,13 @@ fn meme_workflow_is_left_alone() {
     run(&["project", "add", root]);
     assert!(home.path().join(".config/meme-flow/config.json").is_file());
     let paths = Paths { state: home.path().join(".local/state/meme-flow"), config: home.path().join(".config/meme-flow") };
-    let project = Project { name: "demo".into(), root: demo.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
-    // モデルの設定は無いので、動かせば、つなぐ前に失敗する
+    let project = Project { name: "demo".into(), root: demo.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
     let id = &Store::open(&paths).unwrap().create_parent(&Principal::Human, &project, "absent", &demo, &[]).unwrap().id;
     let sent = run(&["agent", "send", "--to", id, "--request-id", "k", "--text", "t"]);
     assert_eq!(sent["origin"], "program");
-    let after = sent["seq"].to_string();
     assert_eq!(run(&["manager", "start"])["started"], true);
-    let heard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&["events", "wait", "--agent", id, "--after", &after, "--timeout", "20"])));
+    std::thread::sleep(std::time::Duration::from_millis(1500)); // 見回りを1回は行わせる
     assert_eq!(run(&["manager", "stop"])["stopped"], true);
-    assert_eq!(heard.unwrap()["events"][0]["kind"], "monitor");
     run(&["agent", "stop", id]);
     run(&["doctor"]);
     assert!(home.path().join(".local/state/meme-flow/flow.db").is_file());
@@ -271,19 +271,12 @@ impl Drop for Stopped<'_> {
 }
 
 #[test]
-fn manager_runs_what_was_stored() {
-    let (home, id) = with_parent();
-    let sent = data(&home, &["agent", "send", "--to", &id, "--request-id", "k", "--text", "t"], "");
+fn the_manager_starts_once_and_stops() {
+    let (home, _) = with_parent();
     let started = Stopped(&home);
     assert_eq!(data(&home, &["manager", "start"], "")["started"], true);
     assert_eq!(data(&home, &["manager", "start"], "")["started"], false);
     assert_eq!(data(&home, &["manager", "status"], "")["state"], "running");
-    let after = sent["seq"].to_string();
-    let heard = data(&home, &["events", "wait", "--agent", &id, "--after", &after, "--timeout", "20"], "");
-    assert_eq!(heard["events"][0]["kind"], "monitor", "{heard}");
-    let shown = data(&home, &["agent", "show", &id], "");
-    assert_eq!((&shown["state"], &shown["waiting_for"], &shown["runs"][0]["state"]), (&json!("failed"), &json!(["resume"]), &json!("failed")));
-    assert!(shown["failure"].as_str().unwrap().contains("absent"));
     drop(started);
     assert_eq!(data(&home, &["manager", "status"], ""), json!({"state": "stopped", "pid": null, "started_at": null}));
 }

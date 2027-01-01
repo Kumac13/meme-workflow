@@ -28,13 +28,13 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal;
 
-use crate::cli::{self, Look, PARENT_PERMISSIONS};
-use crate::config::{Config, Paths, Project};
+use crate::cli::{self, Look};
+use crate::config::{Config, Paths};
 use crate::external::product::Homes;
 use crate::external::{self, Open, Opened, Provider, Which, locks, succeed};
 use crate::manager;
 use crate::store::view::Seen;
-use crate::store::{Agent, NewMaster, Send, Sent, Store};
+use crate::store::{Agent, Send, Sent, Store};
 use crate::types::{Applies, Channel, Error, Principal, Result, Role, now_ms};
 use app::{App, Detail, Did, Do};
 use canvas::{Paper, Terminal};
@@ -106,7 +106,7 @@ pub fn ui(paths: &Paths) -> Result<()> {
                 Do::Refresh => want.send(Want::Now).is_ok(),
                 Do::Detail { agent, full } => want.send(Want::Detail(agent, full)).is_ok(),
                 Do::SaveView(_) | Do::Create { .. } | Do::Parent(_) | Do::Stop { .. } | Do::Resume { .. } | Do::Rename(_) | Do::Select(_) => write.send(todo).is_ok(),
-                Do::Master { .. } | Do::Fork { .. } | Do::Rotate { .. } | Do::Move { .. } | Do::Ack { .. } => write.send(todo).is_ok(),
+                Do::Master | Do::Fork { .. } | Do::Rotate { .. } | Do::Move { .. } | Do::Ack { .. } => write.send(todo).is_ok(),
                 todo => right.send(todo).is_ok(),
             };
         }
@@ -358,36 +358,18 @@ fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<
                     if !cwd.is_dir() {
                         return Err(Error::unavailable(format!("Directory not found: {}", crate::config::short_path(cwd))));
                     }
-                    Some(match start {
-                        Some(provider) => {
-                            let ask = Open { project, provider: *provider, which: Which::New, model: None, cwd: Some(cwd) };
-                            opened(tmux, &cli::open_session(paths, store, &me, &ask)?, Some(project), String::new())?
-                        }
-                        None => {
-                            let model = Config::load(paths).choose_model(project, None)?;
-                            native(store.create_parent(&me, project, &model, cwd, &PARENT_PERMISSIONS)?.id, Some(&project.name), String::new())
-                        }
-                    })
+                    let ask = Open { project, provider: *start, which: Which::New, model: None, cwd: Some(cwd) };
+                    Some(opened(tmux, &cli::open_session(paths, store, &me, &ask)?, Some(&project.name), String::new())?)
                 }
-                Do::Parent(project) => match app::STARTS[0] {
-                    Some(provider) => {
-                        let ask = Open { project, provider, which: Which::Last, model: None, cwd: None };
-                        Some(opened(tmux, &cli::open_session(paths, store, &me, &ask)?, Some(project), String::new())?)
-                    }
-                    None => None,
-                },
-                Do::Master { project, model } => {
-                    let agent = store.open_master(&me, &NewMaster { project: project.clone(), model: model.clone() })?;
-                    Some(native(agent.id, Some(list::MASTER), String::new()))
+                Do::Parent(project) => {
+                    let ask = Open { project, provider: app::STARTS[0], which: Which::Last, model: None, cwd: None };
+                    Some(opened(tmux, &cli::open_session(paths, store, &me, &ask)?, Some(&project.name), String::new())?)
                 }
+                Do::Master => Some(opened(tmux, &cli::open_master(paths, store, &me, None)?, Some(list::MASTER), String::new())?),
                 Do::Fork { agent, title, project, model } | Do::Rotate { agent, title, project, model } => {
                     let rotating = matches!(job, Do::Rotate { .. });
                     let said = format!("{} \"{title}\"", if rotating { "Rotated" } else { "Forked" });
-                    let Some(provider) = cli::product(&store.agent(agent)?) else {
-                        let new = if rotating { rotate(store, agent, project, model)? } else { store.fork(&me, agent, model)?.id };
-                        follow(store, agent, &new)?;
-                        return Ok(Some(native(new, None, said)));
-                    };
+                    let provider = cli::product(&store.agent(agent)?).ok_or_else(cli::retired)?;
                     let place = RefCell::new(None);
                     let start = |store: &mut Store, new: &Agent| {
                         follow(store, agent, &new.id)?;
@@ -420,7 +402,8 @@ fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<
                     }
                     Some(match cli::resume(paths, store, &me, agent)? {
                         Some(new) => opened(tmux, &new, None, String::new())?,
-                        None => native(agent.clone(), None, String::new()),
+                        // 担当には製品の画面が無い。右には、届いたものを出す
+                        None => Did::Opened { agent: agent.clone(), pane: String::new(), group: None, said: String::new() },
                     })
                 }
                 Do::Move { agent, project } => {
@@ -430,7 +413,7 @@ fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<
                 _ => None,
             })
         };
-        let opening = matches!(job, Do::Create { .. } | Do::Parent(_) | Do::Master { .. } | Do::Fork { .. } | Do::Rotate { .. } | Do::Resume { .. });
+        let opening = matches!(job, Do::Create { .. } | Do::Parent(_) | Do::Master | Do::Fork { .. } | Do::Rotate { .. } | Do::Resume { .. });
         let did = work().unwrap_or_else(|e| Some(if opening { Did::NotOpened(e.message) } else { Did::Said(e.message) }));
         if let Some(did) = did {
             if let Some(records) = store.as_ref().and_then(|s| read_records(paths, s).ok()) {
@@ -441,34 +424,19 @@ fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<
     }
 }
 
-/// 管理プロセスが動かす会話を開いた。
-fn native(agent: String, group: Option<&str>, said: String) -> Did {
-    Did::Opened { agent, pane: String::new(), group: group.map(String::from), said }
-}
-
 /// 製品の会話を開いた。右に出せるのは、この画面と同じ tmux サーバーにあるペインだけ。
-fn opened(tmux: &Tmux, new: &Opened, project: Option<&Project>, said: String) -> Result<Did> {
+fn opened(tmux: &Tmux, new: &Opened, group: Option<&str>, said: String) -> Result<Did> {
     let Some(place) = &new.seen.place else { return Err(Error::unavailable("The session was opened, but its tmux pane was not found")) };
     if place.socket != tmux.socket() {
         return Err(Error::unavailable(format!("The session was opened in another tmux server ({})", place.socket)));
     }
-    Ok(Did::Opened { agent: new.agent.id.clone(), pane: place.pane.clone(), group: project.map(|p| p.name.clone()), said })
+    Ok(Did::Opened { agent: new.agent.id.clone(), pane: place.pane.clone(), group: group.map(String::from), said })
 }
 
 /// 一覧での所属を変えてあった会話の後継は、同じ Project の下に出す。
 fn follow(store: &mut Store, from: &str, to: &str) -> Result<()> {
     let Some(name) = store.shown_under()?.remove(from) else { return Ok(()) };
     store.show_under(&Principal::Human, to, Some(&name))
-}
-
-/// 新しい会話を作り、元の仕事を引き継がせる。引き継げなければ、元のまま何も残らない。
-fn rotate(store: &mut Store, from: &str, project: &Project, model: &str) -> Result<String> {
-    let me = Principal::Human;
-    let done = match store.agent(from)?.role {
-        Role::Master => store.replace_master(&me, from, &NewMaster { project: project.clone(), model: model.into() }),
-        _ => store.replace_parent(&me, from, model),
-    };
-    done.map(|new| new.id).map_err(|why| Error { message: format!("{}. Not rotated", why.message), ..why })
 }
 
 fn look(tmux: &Tmux, turn: &AtomicU64, out: &Sender<Msg>) {

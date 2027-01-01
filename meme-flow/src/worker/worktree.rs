@@ -1,4 +1,4 @@
-//! 編集する担当のための git の worktree。親の依頼ごとに1つ作り、使った親が全部止まったら片付け、再開したら元に戻す。
+//! 編集する担当のための git の worktree。親の依頼ごとに1つ(依頼が無ければ名前ごとに1つ)作り、使った親が全部止まったら片付け、再開したら元に戻す。
 //!
 //! 触るのは、ここで作ったものだけ。git の側の置き場に書いた印(MARK)で見分けるので、同じ場所に人が作り直したものは別のものになる。
 //! 片付けは、worktree を丸ごと状態の保存先へ移す(git worktree move)。中身は写さないので、変更・未追跡・index・reflog・途中の merge がそのまま残る。
@@ -14,12 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use serde_json::{Value, json};
-
-use super::{Workers, attempt, check_directory, process, project};
-use crate::config::{Config, Project, expand, normalize};
+use super::{Workers, attempt, process};
+use crate::config::{Config, Project, normalize};
+use crate::store::Store;
 use crate::store::worktree::{NewTree, Tree, Use};
-use crate::store::{Call, Store};
 use crate::types::*;
 
 /// git の側の置き場(.git/worktrees/名前)に書く印。中身は記録の ID。
@@ -30,25 +28,12 @@ const REF: &str = "refs/meme-flow/saved/";
 const WAIT: Duration = Duration::from_secs(60);
 
 impl Workers {
-    /// 親の依頼のための worktree。もうあれば、それを返す。
-    pub(super) fn add_tree(&self, store: &mut Store, parent: &str, call: &Call) -> Result<Value> {
-        let text = |key: &str| call.input[key].as_str().filter(|s| !s.is_empty());
-        let name = text("name").ok_or_else(|| Error::new("invalid", "Missing \"name\""))?;
-        let request = store.request_for_worker(parent, text("request_id"), None)?.ok_or_else(|| Error::not_found("You have no open request"))?;
-        let agent = store.agent(parent)?;
-        let (project, _) = project(&self.paths, &store.project_root(&agent.project_id)?)?;
-        let folder = Path::new(&agent.cwd).join(expand(text("cwd").unwrap_or_default()));
-        let (cwd, _) = check_directory(&project, &folder.to_string_lossy())?;
-        let all = listed(&cwd, None).map_err(|e| Error::new("invalid", format!("Not a git repository: {}. {}", cwd.display(), e.message)))?;
+    /// 担当のために、フォルダ cwd のリポジトリから作る worktree。返すロックを持っている間は、片付けが始まらない。
+    /// 親の依頼 request のためなら、もうあれば、名前が違ってもそれを使う。依頼が無ければ、同じ親が同じ名前で作ったものを使う。
+    pub(super) fn add_tree(&self, store: &mut Store, parent: &str, project: &Project, cwd: &Path, request: Option<&str>, name: &str) -> Result<(File, Tree)> {
+        let all = listed(cwd, None).map_err(|e| Error::new("invalid", format!("Not a git repository: {}. {}", cwd.display(), e.message)))?;
         let main = all.first().map(|e| e.path.clone()).ok_or_else(|| Error::unavailable("git listed no worktree"))?;
-        if let Some(t) = store.tree_of_request(&request, &main)? {
-            if t.state != TreeState::Ready || marked(&t) {
-                let (_lock, t) = self.ready(store, &t.id, WAIT)?;
-                return Ok(shown(&t, false));
-            }
-            store.forget_tree(&t.id)?; // 人が消した
-        }
-        if name.contains('/') || !git(&cwd, None, &["check-ref-format", "--branch", name])?.status.success() {
+        if name.is_empty() || name.contains('/') || !git(cwd, None, &["check-ref-format", "--branch", name])?.status.success() {
             return Err(Error::new("invalid", "The name must be a valid branch name without /"));
         }
         let main = Path::new(&main);
@@ -63,35 +48,26 @@ impl Workers {
             return Err(Error::new("invalid", format!("{} is outside the project", place.display())));
         }
         let (path, branch) = (place.join(name), format!("refs/heads/{name}"));
+        let before = match request {
+            Some(request) => store.tree_of_request(request, &main.to_string_lossy())?,
+            None => store.tree_of_parent(parent, &path.to_string_lossy())?,
+        };
+        if let Some(t) = before {
+            if t.state != TreeState::Ready || marked(&t) {
+                return self.ready(store, &t.id, WAIT);
+            }
+            store.forget_tree(&t.id)?; // 人が消した
+        }
         if tip(main, None, &branch)?.is_some() {
             return Err(Error::conflict(format!("A branch named {name} already exists. Choose another name")));
         }
         if fs::symlink_metadata(&path).is_ok() {
             return Err(Error::conflict(format!("{} already exists. Choose another name", path.display())));
         }
-        let new = NewTree {
-            agent: parent,
-            request: &request,
-            call: call.seq,
-            path: &path.to_string_lossy(),
-            main: &main.to_string_lossy(),
-            branch: &branch,
-            head: &head,
-        };
+        let new = NewTree { agent: parent, request, path: &path.to_string_lossy(), main: &main.to_string_lossy(), branch: &branch, head: &head };
+        // 作る途中で落ちても、もう一度頼むか、次の見回りで続きから作る
         let t = store.reserve_tree(&new)?;
-        let (_lock, t) = self.ready(store, &t.id, WAIT)?;
-        Ok(shown(&t, true))
-    }
-
-    /// 結果を残す前に途切れた worktree_add。作りかけなら、続きから作る。確かめられなければ None。
-    pub(super) fn settle_tree(&self, store: &mut Store, call: &Call) -> Option<std::result::Result<String, String>> {
-        let Some(t) = store.tree_of_call(call.seq).ok()? else {
-            return Some(Err("Not made: the run stopped before the worktree was reserved".into()));
-        };
-        match self.ready(store, &t.id, Duration::from_secs(2)) {
-            Ok((_lock, t)) => Some(Ok(shown(&t, true).to_string())),
-            Err(e) => store.tree_of_call(call.seq).ok()?.is_none().then(|| Err(format!("Not made: {}", e.message))),
-        }
+        self.ready(store, &t.id, WAIT)
     }
 
     /// path が、片付けた worktree の中なら戻す。返すロックを持っている間は、片付けが始まらない。
@@ -245,12 +221,6 @@ impl Workers {
         }
         Ok(())
     }
-}
-
-/// branch は、いま出しているもの。片付けている間にブランチが進んでいれば、外したまま戻るので空になる。
-fn shown(t: &Tree, created: bool) -> Value {
-    let branch = branch(Path::new(&t.path), None).unwrap_or_default();
-    json!({"path": t.path, "branch": branch.trim_start_matches("refs/heads/"), "main": t.main, "created": created})
 }
 
 /// git worktree move。書けないフォルダは別の親の下へ移せないので、その間だけ、一番上のフォルダを書けるようにする。中の権限には触らない。

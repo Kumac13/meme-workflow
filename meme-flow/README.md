@@ -69,7 +69,7 @@ cargo install --path meme-flow --locked
 meme-flow manager start
 ```
 
-止めている間に送ったものは保存され、始めると続きから動く。記録と設定はそのまま使う。作っている途中なので、記録の形が変わった版では、エラーになって古い `flow.db` を読めないことがある。そのときは、管理プロセスを止めて `~/.local/state/meme-flow` を別の場所へ移し、新しく始める(前の依頼は引き継がれない)。
+止めている間に送ったものは保存され、始めると続きから動く。記録と設定はそのまま使う。前の形(版1)の記録は、開いたときに版2へ直る。直した後は、前の版の meme-flow では開けない。モデルの API で動いていた親は止まり、記録だけが残る。作っている途中なので、記録の形が変わった版では、エラーになって古い `flow.db` を読めないことがある。そのときは、管理プロセスを止めて `~/.local/state/meme-flow` を別の場所へ移し、新しく始める(前の依頼は引き継がれない)。
 
 ## 止め方と外し方
 
@@ -169,7 +169,7 @@ meme-flow skills get orchestration --reference delegation
 
 `orchestration` は、作業を頼まれた親が担当に任せて進める手順。`--full` で参照文書も全部出す。`--current-project` は、登録した Project の外と担当の中では何も出さない。
 
-- `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。いまの Master はモデルの API を直接使う作りなので、config.json に `models` が無ければ開けない
+- `master open`: 親どうしの調整をする Master を開く。置き場ごとに1つ。`--provider claude` か `--provider codex` で製品を選ぶ(省けば Claude Code か、前に開いた製品)。ふだんは開かない。依頼が互いに待ち合って進めなくなると、Master 宛てに1回だけ知らせを残し、閉じていれば、画面とコマンドにそう出す。自動では開かない
 - `session handoff --title 題 --prompt-file - --request-id KEY`: 新しい親を作り、指示を依頼として渡す。同じ KEY では1つしか作らない。引き継ぎ元が分かれば、そこに残っている依頼・質問・担当を記録し、後継の入力にも入れる。受け持ちは移さない
   - `--provider claude` か `--provider codex` で、後継を開く製品を選ぶ。省けば、製品の中の親からは同じ製品、端末からは Claude Code になる。最初の発言として、届いた依頼を読むように渡す
   - 開けなければ `launch_failed`。依頼と後継の親は残るので、同じコマンドを同じ KEY で動かすか、`agent resume ID` でやり直す
@@ -180,7 +180,7 @@ meme-flow skills get orchestration --reference delegation
 
 ### 担当(Sub)
 
-`worker start` は、Claude Code か Codex の CLI を、1つの仕事の担当として動かす。親は同じことをツール(`worker_start` など)で行う。担当は管理プロセスが止まっていても終わりまで動き、結果は記録に残る。担当が `ask` で聞いたことに親が答えると、同じ担当が続きを始める。
+`worker start` は、Claude Code か Codex の CLI を、1つの仕事の担当として動かす。親も、製品の中から同じコマンドを使う。担当は管理プロセスが止まっていても終わりまで動き、結果は記録に残る。担当が `ask` で聞いたことに親が答えると、同じ担当が続きを始める。
 
 - 続きの頼み・停止・受領ができるのは、始めた親だけ。一覧と結果は誰でも読める
 - `--mode edit` は、git の本体の checkout では断る
@@ -190,13 +190,13 @@ meme-flow skills get orchestration --reference delegation
 
 担当の CLI に渡す環境変数は、`src/worker/environment.rs` に挙げたものだけ。`worker.command_prefix` のコマンドがほかの変数を使うなら、そのコマンドの中で用意する。
 
-書く権限のある親は、ツール `worktree_add` で、編集する担当のための worktree を作る。場所は `.claude/worktrees/名前`、ブランチは `名前`、始まりは本体の checkout がいま出している commit。依頼ごとに1つで、続きの修正も同じものを使う。
+`worker start --mode edit --worktree 名前` で、編集する担当のための worktree を作り、その中で担当を動かす。親が依頼のために使うときは `--for REQUEST_ID` を付ける。場所は `.claude/worktrees/名前`、ブランチは `名前`、始まりは本体の checkout がいま出している commit。依頼ごとに1つで、続きの修正も同じものを使う。
 
 使った親(交代先と引き継ぎ先も含む)が全部止まって1分たつと、管理プロセスが片付ける。worktree ごと `MEME_FLOW_STATE_DIR` の `worktrees/` へ移し、中身は消さない(`target` や `node_modules` も残り、その分の容量を使う)。そのときの commit は `refs/meme-flow/saved/ID` でも残す。ブランチは消さない。親を再開するか、その場所で担当を動かすと、元の場所に戻る。片付けている間にブランチが進んでいれば、片付けたときの commit のまま、ブランチを外した状態で戻る。
 
 次のものは片付けない。理由は管理プロセスのログに出て、間を空けてやり直す。
 
-- `worktree_add` で作ったものではない
+- `--worktree` で作ったものではない
 - 担当が動いているか、meme-flow の外の会話が担当を動かした
 - 中を使っているプロセスがある(`lsof` で調べる)
 - Project のフォルダ、`git worktree lock` したもの、中に別のリポジトリや submodule があるもの
@@ -272,7 +272,7 @@ CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べ�
 
 meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note`、`path`)、`server`、`simulator`、`adopt`。まだ決めていないもの: meme-workflow の設定の読み取り。
 
-管理プロセスがモデルの API を直接呼んで動かす親(native)のコードが残っているが、API は使わないので、画面からもコマンドの既定でも作らない。取り除く範囲は後で決める。`parent open --provider native` は、記録と配送の試験のために残してある。
+モデルは Claude Code と Codex だけを通して使い、モデルの API は呼ばない。API で動く親(native)は取り除いた。実行・承認・道具の呼び出しを記録する層(`src/store/flow.rs` など)は、世代と承認の照合に結び付くので残してあり、いまは試験だけが書く。
 
 ## 試験
 
@@ -280,6 +280,6 @@ meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note
 cargo test --locked -- --test-threads=1
 ```
 
-一時の置き場で動かす。モデルと製品の CLI は呼ばない。製品の CLI の確認(`--help`)・起動と、それを見届けるプロセスに至るコマンド(`parent open`、製品の親の `session handoff` と `agent resume`、`worker start` と `send`)は、代役も立てずに試験から外し、引数の組み立て・記録・状態の判定を別々に確かめる。起動は本物で確かめる。
+一時の置き場で動かす。モデルと製品の CLI は呼ばない。製品の CLI の確認(`--help`)・起動と、それを見届けるプロセスに至るコマンド(`parent open`、`master open`、製品の親の `session handoff` と `agent resume`、`worker start` と `send`)は、代役も立てずに試験から外し、引数の組み立て・記録・状態の判定を別々に確かめる。起動は本物で確かめる。
 
 `src/external/tmux.rs` の試験は tmux が要る。専用のサーバーで `sleep` などを動かし、終わりに止める。`src/worker/tests/worktree.rs` の試験は、一時の置き場に git リポジトリを作る。

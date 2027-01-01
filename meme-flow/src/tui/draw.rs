@@ -3,12 +3,12 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Style};
 
-use super::app::{App, Ask, Detail, Level, MOVE_KEYS, STARTS, start_name};
+use super::app::{App, Ask, Detail, Level, MOVE_KEYS, STARTS};
 use super::canvas::{BOLD, DIM, PLAIN, REVERSE, canvas, put};
-use super::list::{Group, Key, Kind, Records, Row, Tone, join, project_lines, wait_name};
+use super::list::{Group, Key, Kind, Records, Row, Tone, join, label_of, project_lines, wait_name};
 use super::text::{clean, clip, clock, elapsed, line, pack, pad, tail, width, wrap};
 use crate::store::Event;
-use crate::store::view::{Said, Seen};
+use crate::store::view::Seen;
 use crate::types::{AgentState, EventKind, Origin, RequestState, Role};
 
 /// 管理プロセスが止まっていて、届いたものがまだ実行されていない。
@@ -57,7 +57,7 @@ fn help(app: &App) -> Vec<String> {
 /// 問いの選択肢。
 fn choices(ask: &Ask) -> Option<Vec<String>> {
     let (head, names) = match ask {
-        Ask::Start { .. } => ("Start:", STARTS.iter().map(|s| format!("{}{}", start_name(*s), if *s == STARTS[0] { " (default)" } else { "" })).collect::<Vec<_>>()),
+        Ask::Start { .. } => ("Start:", STARTS.iter().map(|s| format!("{}{}", label_of(*s), if *s == STARTS[0] { " (default)" } else { "" })).collect::<Vec<_>>()),
         Ask::Model { models, .. } => ("Model:", models.iter().map(|m| m.0.clone()).take(9).collect()),
         Ask::Folder { dirs, .. } => ("Dir:", dirs.iter().map(|(label, _)| label.clone()).collect()),
         Ask::Move { projects, .. } => ("Move to:", projects.iter().take(MOVE_KEYS.len()).cloned().collect()),
@@ -393,11 +393,9 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
         out.extend([String::new(), "# Details".into()]);
         out.extend([("id", a.id.as_str()), ("role", a.role.as_str()), ("runner", &a.runner), ("model", &a.model), ("cwd", &a.cwd), ("state", a.state.as_str())].map(|(k, v)| format!("  {} {}", pad(k, 7), line(v))));
         out.extend([String::new(), "# Events".into()]);
-        for (at, said) in detail.talk.iter().flat_map(|t| t.said.iter().rev()) {
-            if let Said::Event(event) = said {
-                out.push(format!("  {}  {} from {}{}", clock(*at, now), event.kind, sender(event, name), progress(event, now)));
-                out.push(format!("    {}", clip(&line(&event.body), 120)));
-            }
+        for event in detail.talk.iter().flat_map(|t| t.said.iter().rev()) {
+            out.push(format!("  {}  {} from {}{}", clock(event.created_at, now), event.kind, sender(event, name), progress(event, now)));
+            out.push(format!("    {}", clip(&line(&event.body), 120)));
         }
     }
     Note { title: "NOTE", tags, lines: out, hint: false }

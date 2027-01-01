@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 
-use super::Store;
+use super::{LINE, Store};
 use crate::types::*;
 
 /// やり直す間隔(ミリ秒)。続けて失敗すると、倍にしていく。
@@ -12,7 +12,8 @@ const RETRY_MAX: i64 = 3_600_000;
 #[derive(Debug, Clone)]
 pub struct Tree {
     pub id: String,
-    pub request_id: String,
+    /// 依頼の無い仕事のために作ったものでは None
+    pub request_id: Option<String>,
     pub path: String,
     pub main: String,
     /// refs/heads/…。無ければ空
@@ -23,8 +24,7 @@ pub struct Tree {
 
 pub struct NewTree<'a> {
     pub agent: &'a str,
-    pub request: &'a str,
-    pub call: i64,
+    pub request: Option<&'a str>,
     pub path: &'a str,
     pub main: &'a str,
     pub branch: &'a str,
@@ -84,11 +84,11 @@ impl Store {
     pub fn reserve_tree(&mut self, new: &NewTree) -> Result<Tree> {
         let id = new_id();
         let made = self.db.execute(
-            "INSERT OR IGNORE INTO worktrees(id,agent_id,request_id,call,path,main,branch,head,state) VALUES(?,?,?,?,?,?,?,?,'making')",
-            params![id, new.agent, new.request, new.call, new.path, new.main, new.branch, new.head],
+            "INSERT OR IGNORE INTO worktrees(id,agent_id,request_id,path,main,branch,head,state) VALUES(?,?,?,?,?,?,?,'making')",
+            params![id, new.agent, new.request, new.path, new.main, new.branch, new.head],
         )?;
         if made == 0 {
-            return Err(Error::conflict(format!("{} is the worktree of another request. Choose another name", new.path)));
+            return Err(Error::conflict(format!("{} is the worktree of other work. Choose another name", new.path)));
         }
         self.tree(&id)
     }
@@ -101,8 +101,9 @@ impl Store {
         self.find_tree("request_id=? AND main=?", [request, main])
     }
 
-    pub fn tree_of_call(&self, seq: i64) -> Result<Option<Tree>> {
-        self.find_tree("call=?", [seq])
+    /// 親が、依頼の無い仕事のために path に作ったもの。交代する前の担い手のものも含む。
+    pub fn tree_of_parent(&self, parent: &str, path: &str) -> Result<Option<Tree>> {
+        self.find_tree(&format!("agent_id IN {LINE} AND path=?2 AND request_id IS NULL"), [parent, path])
     }
 
     /// path が入っている worktree。

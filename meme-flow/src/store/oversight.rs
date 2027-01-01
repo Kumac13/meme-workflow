@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 
 use super::flow::ids;
 use super::*;
+use crate::external::Provider;
 
 /// 終わっていない依頼が、何を待っているか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -42,10 +43,11 @@ pub struct Cycle {
     pub requests: Vec<(String, String)>,
 }
 
-/// まだ Master が無いときに、作るための材料。
+/// まだ Master が無いときに、作るための材料。model が空なら、製品の設定のまま。
 #[derive(Debug, Clone)]
 pub struct NewMaster {
     pub project: Project,
+    pub provider: Provider,
     pub model: String,
 }
 
@@ -134,13 +136,8 @@ impl Store {
         handed(&self.db, key, digest)
     }
 
-    /// 新しい親を作り、text を依頼として渡す。同じ key では1つしか作らない。
+    /// runner で動く新しい親を作り、text を依頼として渡す。同じ key では1つしか作らない。起動は呼ぶ側が行う。
     /// source は引き継ぎ元。残っているものを後継の入力と記録に書くが、受け持ちは移さない(移すのは transfer)。
-    pub fn handoff(&mut self, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
-        self.handoff_on(NATIVE, by, source, next, key, digest, text)
-    }
-
-    /// runner で動く親に引き継ぐ。製品の CLI なら、起動は呼ぶ側が行う。
     #[allow(clippy::too_many_arguments)]
     pub fn handoff_on(&mut self, runner: &str, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
         not_agent(by)?;
@@ -186,17 +183,35 @@ impl Store {
         Ok(Handoff { agent_id: id, event_id, source_agent: source.map(|a| a.id), unfinished, duplicate: false })
     }
 
-    /// Master。無ければ作る。本人が呼んだときに使う。
+    /// Master の記録。無ければ、まだ開いていないものとして作る。起動は呼ぶ側が行う。
+    /// 一度も開いていなければ、new の製品で動くものにする(循環待ちを知らせるために作ったものと、API で動いていた前のもの)。開いた後は替えない。
     pub fn open_master(&mut self, by: &Principal, new: &NewMaster) -> Result<Agent> {
         not_agent(by)?;
         let project = self.project_id(&new.project)?;
+        let (runner, now) = (new.provider.as_str(), now_ms());
+        let found = self.master()?;
+        let opened = match &found {
+            Some(master) => self.external(&master.id)?,
+            None => None,
+        };
         let tx = self.tx()?;
-        let id = match master(&tx)? {
-            Some(id) => id,
+        let id = match found {
             None => {
                 let id = new_id();
-                create_master(&tx, &id, &project, new, now_ms())?;
+                create_master(&tx, &id, &project, new, AgentState::Stopped, now)?;
                 id
+            }
+            Some(master) if master.runner == runner => master.id,
+            Some(master) => {
+                if let Some(opened) = &opened {
+                    if opened.launching || opened.run.is_some() {
+                        return Err(Error::conflict(format!("The Master is a {} session. Open it without --provider", master.runner)));
+                    }
+                    tx.execute("DELETE FROM external_sessions WHERE agent_id=? AND run_id IS NULL AND launch IS NULL", [&master.id])?;
+                }
+                tx.execute("UPDATE agents SET runner=?,model=?,permissions='[]' WHERE id=?", params![runner, new.model, master.id])?;
+                set_state(&tx, &master.id, AgentState::Stopped, "", now)?;
+                master.id
             }
         };
         tx.commit()?;
@@ -217,14 +232,15 @@ impl Store {
         // 先に前の Master を外してから、移る先を作る
         tx.pragma_update(None, "defer_foreign_keys", true)?;
         tx.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![id, from])?;
-        create_master(&tx, &id, &project, new, now)?;
+        // 続けて開くので、開くまでの間も、止まっているとは知らせない
+        create_master(&tx, &id, &project, new, AgentState::Idle, now)?;
         hand_over(&tx, from, &id, now)?;
         tx.commit()?;
         self.agent(&id)
     }
 
     /// 知らせた循環待ちを見直す。解けていれば閉じ、再発したときに改めて知らせられるようにする。
-    /// Master が受け持ちを終えたか止まっているのに残っていれば、本人に1回だけ知らせる。
+    /// Master が開いていないか、受け持ちを終えたのに残っていれば、本人に1回だけ知らせる。開いていないと知らせた後でも、解かずに終えれば、もう1回知らせる。
     ///
     /// Master の指示で誰かが動いている間も、待ちの輪が切れるまでは閉じない。
     pub fn settle_cycles(&mut self) -> Result<()> {
@@ -243,17 +259,19 @@ impl Store {
             }
             let Some(master) = incident.given_up.filter(|_| !incident.told) else { continue };
             let Some(cycle) = stuck.iter().find(|c| incident.requests.iter().all(|r| c.requests.iter().any(|(id, _)| id == r))) else { continue };
-            let text = format!(
-                "The Master stopped working on this, but these requests still wait for each other and none of them can go on. Answer one of these agents, or cancel one of the requests:\n{}",
-                describe(&tx, cycle)?
-            );
+            let why = if incident.unread {
+                "The Master is not open, so it has not read this. These requests wait for each other and none of them can go on. Open the Master with `meme-flow master open`, answer one of these agents, or cancel one of the requests:"
+            } else {
+                "The Master stopped working on this, but these requests still wait for each other and none of them can go on. Answer one of these agents, or cancel one of the requests:"
+            };
+            let text = format!("{why}\n{}", describe(&tx, cycle)?);
             insert(&tx, &Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, &master, &text), now)?;
             tx.execute("UPDATE incidents SET told_at=? WHERE rowid=?", params![now, incident.row])?;
         }
         Ok(tx.commit()?)
     }
 
-    /// 循環待ちを Master に知らせて、動けるようにする。知らせた循環が解けるまでは1回だけで、2回目からは false を返す。
+    /// 循環待ちを Master 宛てに残す。知らせた循環が解けるまでは1回だけで、2回目からは false を返す。Master は開かない。
     /// Master も、作る材料も無ければ、本人にだけ知らせる。
     pub fn raise_cycle(&mut self, cycle: &Cycle, new: Option<&NewMaster>) -> Result<bool> {
         let requests: BTreeSet<String> = cycle.requests.iter().map(|(r, _)| r.clone()).collect();
@@ -277,7 +295,7 @@ impl Store {
             (Some(id), ..) => Some(id),
             (None, Some(new), Some(project)) => {
                 let id = new_id();
-                create_master(&tx, &id, project, new, now)?;
+                create_master(&tx, &id, project, new, AgentState::Stopped, now)?;
                 Some(id)
             }
             _ => None,
@@ -285,7 +303,7 @@ impl Store {
         let from = Principal::Program;
         let event = match &master {
             Some(master) => {
-                text += "\n\nDecide which one can go on without the other, and tell the agent that holds it with send_request.";
+                text += "\n\nDecide which one can go on without the other, and tell the agent that holds it with `meme-flow agent send`.";
                 let request = new_id();
                 let draft = Draft { to: Some(master), request: Some(&request), ..Draft::new(&from, Channel::Manager, EventKind::Monitor, master, &text) };
                 let event = insert(&tx, &draft, now)?;
@@ -321,57 +339,6 @@ impl Store {
         tx.commit()?;
         self.agent(to)
     }
-
-    /// 親(from)を、同じ場所・権限・題で model を使う新しい親に交代する。引き継ぐものは transfer と同じ。
-    /// 作成と交代は1つのトランザクションなので、できなければ何も残らない。
-    pub fn replace_parent(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
-        not_agent(by)?;
-        let now = now_ms();
-        let tx = self.tx()?;
-        let old = agent(&tx, from)?;
-        if old.role != Role::Parent {
-            return Err(Error::invalid("This agent is not a parent"));
-        }
-        if old.transferred_to.is_some() {
-            return Err(Error::conflict("This agent was already transferred"));
-        }
-        let id = copy_parent(&tx, from, model, now)?;
-        hand_over(&tx, from, &id, now)?;
-        tx.commit()?;
-        self.agent(&id)
-    }
-
-    /// 会話の写しから、model を使う新しい親を分岐する。終わっていない依頼・質問・担当は元に残し、写した側には引き取らせない。
-    pub fn fork(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
-        not_agent(by)?;
-        let now = now_ms();
-        let tx = self.tx()?;
-        let old = agent(&tx, from)?;
-        if old.role != Role::Parent {
-            return Err(Error::invalid("Only a parent can be forked"));
-        }
-        let id = copy_parent(&tx, from, model, now)?;
-        tx.execute("UPDATE agents SET forked_from=? WHERE id=?", params![from, id])?;
-        // 結果の揃っていないツール呼び出しで終わる応答は、写さない
-        tx.execute(
-            "INSERT INTO messages(agent_id,run_id,role,blocks,events,created_at)
-             SELECT ?1,run_id,role,blocks,events,created_at FROM messages m WHERE agent_id=?2
-             AND NOT (role='assistant' AND seq=(SELECT max(seq) FROM messages WHERE agent_id=?2) AND EXISTS(SELECT 1 FROM tool_calls WHERE message_seq=m.seq))
-             ORDER BY seq",
-            params![id, from],
-        )?;
-        prefix::copy_prefix(&tx, from, &id)?;
-        let run: Option<String> = tx.query_row("SELECT run_id FROM messages WHERE agent_id=? ORDER BY seq DESC LIMIT 1", [&id], |r| r.get(0)).optional()?;
-        if let Some(run) = run {
-            let text = format!("[meme-flow] You are agent {id}, forked from agent {from}. Everything above is history. Open requests, questions and subs above still belong to {from}; do not work on them.");
-            tx.execute(
-                "INSERT INTO messages(agent_id,run_id,role,blocks,created_at) VALUES(?,?,'user',?,?)",
-                params![id, run, serde_json::to_string(&[Block::Text { text }])?, now],
-            )?;
-        }
-        tx.commit()?;
-        self.agent(&id)
-    }
 }
 
 /// 引き継ぎの記録の、知らせの種類。
@@ -379,24 +346,13 @@ const TAKEN_OVER: &str = "taken_over";
 /// 引き継ぎの記録に入れる、済んだ操作の数の上限。
 const DONE: usize = 50;
 
-/// from と同じ Project・場所・権限・題で model を使う、休止している親を作る。
-fn copy_parent(db: &Connection, from: &str, model: &str, now: i64) -> Result<String> {
-    let id = new_id();
-    db.execute(
-        "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
-         SELECT ?1,project_id,role,title,runner,?2,cwd,permissions,'idle',?3,?3,?3 FROM agents WHERE id=?4",
-        params![id, model, now, from],
-    )?;
-    Ok(id)
-}
-
 /// from の受け持ちを、すべて to に移す。
 fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [from], |r| r.get(0))?;
     if busy {
         return Err(Error { code: "busy", message: "A call of this agent is still running".into(), retryable: true });
     }
-    db.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, from])?;
+    db.execute("UPDATE runs SET state='cancelled',ended_at=? WHERE agent_id=? AND state='running'", params![now, from])?;
     set_state(db, from, AgentState::Stopped, "", now)?;
     db.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![to, from])?;
     // from はもう受け持たないので、止まっているという知らせは古い。前の引き継ぎの記録は、下で作り直すものに入る
@@ -441,7 +397,7 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
             "You took over these open requests from agent {from}: {requests}. The record below says what that agent had already done and what is still waiting. \
              Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply.{missing} \
              The subs listed are yours now: their results and questions come to you, so do not start the same work again. \
-             worktree_add for the same request gives you the worktree listed for it.\n\n{record:#}"
+             `meme-flow worker start --mode edit --worktree NAME --for REQUEST_ID` for the same request uses the worktree listed for it.\n\n{record:#}"
         );
         let draft = Draft { to: Some(to), notice: TAKEN_OVER, ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
         let event = insert(db, &draft, now)?;
@@ -549,7 +505,7 @@ fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Res
         )?,
         "worktrees": list(&format!("SELECT path,branch,main,request_id FROM worktrees WHERE agent_id IN {LINE} ORDER BY rowid"), &[&to], |r| {
             let branch: String = r.get(1)?;
-            Ok(json!({"path": r.get::<_, String>(0)?, "branch": branch.trim_start_matches("refs/heads/"), "main": r.get::<_, String>(2)?, "for_request": r.get::<_, String>(3)?}))
+            Ok(json!({"path": r.get::<_, String>(0)?, "branch": branch.trim_start_matches("refs/heads/"), "main": r.get::<_, String>(2)?, "for_request": r.get::<_, Option<String>>(3)?}))
         })?,
     }))
 }
@@ -588,11 +544,11 @@ fn master(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row("SELECT id FROM agents WHERE role='master' AND transferred_to IS NULL", [], |r| r.get(0)).optional()?)
 }
 
-fn create_master(db: &Connection, id: &str, project: &str, new: &NewMaster, now: i64) -> Result<()> {
+fn create_master(db: &Connection, id: &str, project: &str, new: &NewMaster, state: AgentState, now: i64) -> Result<()> {
     db.execute(
         "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
-         VALUES(?,?,'master','Master',?,?,?,'[]','idle',?,?,?)",
-        params![id, project, NATIVE, new.model, new.project.root.to_string_lossy(), now, now, now],
+         VALUES(?,?,'master','Master',?,?,?,'[]',?,?,?,?)",
+        params![id, project, new.provider.as_str(), new.model, new.project.root.to_string_lossy(), state, now, now, now],
     )?;
     Ok(())
 }
@@ -603,6 +559,8 @@ struct Incident {
     requests: Vec<String>,
     /// Master が依頼を終えたか、止まっているときの、その Master
     given_up: Option<String>,
+    /// Master がまだ読んでいない
+    unread: bool,
     told: bool,
 }
 
@@ -613,15 +571,16 @@ impl Incident {
 }
 
 fn open_incidents(db: &Connection) -> Result<Vec<Incident>> {
+    // 知らせた後に Master が終えたなら、まだ知らせていない
     let mut query = db.prepare_cached(&format!(
-        "SELECT i.rowid,substr(i.key,length('cycle:')+1),i.told_at IS NOT NULL,
-            CASE WHEN r.state NOT IN {OPEN} OR a.state IN ('stopped','failed') THEN r.agent_id END
+        "SELECT i.rowid,substr(i.key,length('cycle:')+1),i.told_at IS NOT NULL AND (r.id IS NULL OR r.state IN {OPEN} OR r.updated_at<=i.told_at),
+            CASE WHEN r.state NOT IN {OPEN} OR a.state IN ('stopped','failed') THEN r.agent_id END,coalesce(r.state='accepted',0)
          FROM incidents i LEFT JOIN requests r ON r.event_id=i.event_id LEFT JOIN agents a ON r.agent_id=a.id
          WHERE i.kind='cycle' AND i.closed_at IS NULL ORDER BY i.rowid"
     ))?;
     let row = |r: &Row| {
         let requests = r.get::<_, String>(1)?.split(',').map(String::from).collect();
-        Ok(Incident { row: r.get(0)?, requests, told: r.get(2)?, given_up: r.get(3)? })
+        Ok(Incident { row: r.get(0)?, requests, told: r.get(2)?, given_up: r.get(3)?, unread: r.get(4)? })
     };
     Ok(query.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
 }
@@ -645,7 +604,7 @@ fn graph(db: &Connection) -> Result<HashMap<String, Node>> {
                 OR EXISTS(SELECT 1 FROM approvals p WHERE p.request_id=r.id AND p.state='requested'),
             EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
                 WHERE d.agent_id=r.agent_id AND d.presented_at IS NULL AND d.handled_at IS NULL AND d.moved_at IS NULL AND e.kind<>'progress'),
-            a.role='parent' AND a.runner<>'{NATIVE}'
+            a.role<>'sub' AND a.runner<>'{NATIVE}'
          FROM requests r JOIN agents a ON r.agent_id=a.id WHERE r.state IN {OPEN}"
     ))?;
     for row in query.query_map([], |r| {

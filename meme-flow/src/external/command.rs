@@ -164,7 +164,7 @@ mod tests {
     use super::*;
 
     fn project(root: &Path) -> Project {
-        Project { name: "demo".into(), root: root.into(), subdirs: vec!["in".into(), "../out".into()], default_model: String::new(), description: String::new(), skills: vec![] }
+        Project { name: "demo".into(), root: root.into(), subdirs: vec!["in".into(), "../out".into()], default_model: String::new(), description: String::new() }
     }
 
     fn words(provider: Provider, conversation: Option<&str>, resume: bool, model: &str, handed: bool) -> String {

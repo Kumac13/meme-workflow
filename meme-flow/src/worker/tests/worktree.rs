@@ -4,24 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use super::*;
-use crate::model::{Failure, Input, Model, OnSignal, Output, Stop};
-use crate::runtime;
 use crate::store::worktree::{NewTree, Tree};
-
-/// 途切れた worktree_add の結果を読んだ後、もう一度頼んで終わる、決まった応答。
-struct Scripted;
-
-impl Model for Scripted {
-    fn infer(&mut self, input: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
-        let seen = |made: &str| input.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { text, .. } if text.contains(made)));
-        let (blocks, stop) = match (seen(r#""created":true"#), seen(r#""created":false"#)) {
-            (true, false) => (vec![Block::ToolCall { id: new_id(), name: "worktree_add".into(), input: json!({"name": "again"}) }], Stop::Tools),
-            (true, true) => (vec![Block::Text { text: "終わり".into() }], Stop::End),
-            _ => (vec![Block::Text { text: "結果が無い".into() }], Stop::End),
-        };
-        Ok(Output { blocks, stop, input_tokens: 1, output_tokens: 1 })
-    }
-}
 
 fn git(folder: &Path, args: &[&str]) -> String {
     let who = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"];
@@ -55,7 +38,15 @@ impl Place {
     }
 
     fn add(&mut self, claim: &Claim, name: &str) -> PathBuf {
-        PathBuf::from(self.tool(claim, "worktree_add", json!({"name": name})).unwrap()["path"].as_str().unwrap())
+        let request = self.store.requests(&claim.agent.id).unwrap().into_iter().find(|r| !r.state.finished()).map(|r| r.id);
+        self.add_for(claim, request.as_deref(), name).unwrap()
+    }
+
+    /// 担当を予約する前に、worktree だけを用意する。
+    fn add_for(&mut self, claim: &Claim, request: Option<&str>, name: &str) -> Result<PathBuf> {
+        let project = Config::load(&self.workers.paths).projects.remove(0);
+        let root = self.root.clone();
+        self.workers.add_tree(&mut self.store, &claim.agent.id, &project, &root, request, name).map(|(_, t)| t.path.into())
     }
 
     fn stop_parent(&mut self) {
@@ -81,16 +72,13 @@ impl Place {
     }
 
     /// 作る予約まで済んで、落ちた。
-    fn reserved(&mut self, claim: &Claim, name: &str) -> (Call, Tree) {
-        let call = self.plan(claim, "worktree_add", json!({"name": name}));
-        assert!(self.store.begin_call(claim, &call, "", "").unwrap());
-        let request = self.store.request_for_worker(&self.parent, None, None).unwrap().unwrap();
+    fn reserved(&mut self, name: &str) -> Tree {
+        let request = self.store.requests(&self.parent).unwrap().remove(0).id;
         let (path, branch, head) = (self.root.join(".claude/worktrees").join(name), format!("refs/heads/{name}"), git(&self.root, &["rev-parse", "HEAD"]));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let (path, main) = (path.to_string_lossy(), self.root.to_string_lossy());
-        let new = NewTree { agent: &self.parent, request: &request, call: call.seq, path: &path, main: &main, branch: &branch, head: &head };
-        let t = self.store.reserve_tree(&new).unwrap();
-        (call, t)
+        let new = NewTree { agent: &self.parent, request: Some(&request), path: &path, main: &main, branch: &branch, head: &head };
+        self.store.reserve_tree(&new).unwrap()
     }
 }
 
@@ -98,17 +86,24 @@ impl Place {
 #[test]
 fn changes_survive_the_end_of_the_parent() {
     let (mut p, claim) = Place::with_repository();
-    let made = p.tool(&claim, "worktree_add", json!({"name": "直す"})).unwrap();
     let top = p.root.join(".claude/worktrees/直す");
-    assert_eq!(made, json!({"path": top, "branch": "直す", "main": p.root, "created": true}));
-    // 1つの依頼に1つ。別の名前でも、同じものを返す
-    let again = p.tool(&claim, "worktree_add", json!({"name": "other"})).unwrap();
-    assert_eq!((again["path"].clone(), again["created"].as_bool()), (json!(top), Some(false)));
+    let mut input = json!({"prompt": "work", "provider": "claude", "mode": "edit"});
+    assert!(p.employ(&claim, input.clone()).unwrap_err().message.contains("--worktree NAME")); // 本体は断る
 
-    let edit = |cwd: &str| json!({"prompt": "work", "provider": "claude", "mode": "edit", "cwd": cwd});
-    assert!(p.employ(&claim, "worker_start", edit("")).unwrap_err().message.contains("worktree add")); // 本体は断る
-    let d = p.employ(&claim, "worker_start", edit(&top.to_string_lossy())).unwrap();
-    assert_eq!(d.checkout, top.to_string_lossy());
+    // 担当を頼むと、worktree も用意される。送り直しでは、担当も worktree も増えない
+    input["worktree"] = json!("直す");
+    let order = p.order_of(&claim.agent.id, &input);
+    let (d, new) = p.reserve_as(&agent(&claim.agent.id), &order).unwrap();
+    assert_eq!((new, d.checkout.as_str(), d.worker.cwd.as_str()), (true, &*top.to_string_lossy(), &*top.to_string_lossy()));
+    let (again, new) = p.reserve_as(&agent(&claim.agent.id), &order).unwrap();
+    assert_eq!((again.id.as_str(), new), (d.id.as_str(), false));
+    // 1つの依頼に1つ。別の名前でも同じものを使うので、前の担当が終わるまで次は動かない
+    input["worktree"] = json!("other");
+    assert_eq!(code(p.employ(&claim, input.clone())), "conflict");
+    input["mode"] = json!("read-only");
+    assert_eq!(code(p.employ(&claim, input)), "conflict");
+    let list = git(&p.root, &["worktree", "list", "--porcelain"]);
+    assert!(list.matches("worktree ").count() == 2 && list.contains("branch refs/heads/直す"), "{list}");
     fs::write(top.join("kept.txt"), "one\ntwo\n").unwrap();
     git(&top, &["add", "kept.txt"]);
     fs::write(top.join("kept.txt"), "one\ntwo\nthree\n").unwrap();
@@ -192,8 +187,8 @@ fn what_git_does_not_show_survives() {
     let me = p.parent.clone();
     p.ask(&me, "続き");
     let claim = p.begin(&me);
-    let back = p.tool(&claim, "worktree_add", json!({"name": "fix", "request_id": t.request_id})).unwrap();
-    assert_eq!((&back["path"], &back["branch"]), (&json!(top), &json!("")));
+    let back = p.add_for(&claim, t.request_id.as_deref(), "fix").unwrap();
+    assert_eq!((&back, git(&top, &["rev-parse", "--abbrev-ref", "HEAD"]).as_str()), (&top, "HEAD"));
     assert_eq!((git(&top, &["rev-parse", "HEAD"]), git(&p.root, &["rev-parse", "fix"])), (before[1].clone(), ahead));
     assert_eq!(fs::read_to_string(top.join("kept.txt")).unwrap(), "stain\n");
 }
@@ -257,8 +252,11 @@ fn what_is_in_use_or_not_ours_stays() {
     let request = p.store.requests(&next).unwrap().remove(0).id;
     assert_eq!(tree, &json!({"path": top, "branch": "使用中", "main": p.root, "for_request": request}));
     let claim = p.begin(&next);
-    let again = p.tool(&claim, "worktree_add", json!({"name": "other"})).unwrap();
-    assert_eq!((&again["path"], &again["created"]), (&tree["path"], &json!(false)));
+    assert_eq!(json!(p.add(&claim, "other")), tree["path"]);
+    // 製品の画面で直接頼まれた仕事には、依頼が無い。同じ名前なら同じもの、別の名前なら別のものになる
+    let alone = p.add_for(&claim, None, "alone").unwrap();
+    assert_eq!(p.add_for(&claim, None, "alone").unwrap(), alone);
+    assert_ne!(p.add_for(&claim, None, "alone2").unwrap(), alone);
     p.store.stop(&Principal::Human, &next).unwrap();
 
     // 同じ場所に人が作り直したものは、もう meme-flow のものではない
@@ -275,7 +273,7 @@ fn what_is_in_use_or_not_ours_stays() {
 fn crash_while_making_leaves_one_worktree() {
     for stage in ["reserved", "branch", "half", "marked", "made"] {
         let (mut p, claim) = Place::with_repository();
-        let (call, t) = p.reserved(&claim, "fix");
+        let t = p.reserved("fix");
         match stage {
             "branch" => drop(git(&p.root, &["branch", "fix"])),
             "half" | "marked" => {
@@ -288,33 +286,20 @@ fn crash_while_making_leaves_one_worktree() {
             "made" => p.workers.tidy(&mut p.store).unwrap(), // 結果を残す前に落ちた
             _ => {}
         }
-        let told = p.workers.settle(&mut p.store, &call).unwrap().unwrap();
-        assert!(told.contains("\"path\""), "{stage}: {told}");
-        if stage == "half" {
-            // 親は、途切れたツールの結果を読んで続ける。もう一度頼んでも同じもの
-            assert_eq!(p.store.start_manager("m1", 1).unwrap().len(), 1);
-            p.store.end_call(&call, Ok(&told)).unwrap();
-            let claim = p.store.claim("m1").unwrap().unwrap();
-            let connect = |_: &_| Ok(Box::new(Scripted) as Box<dyn Model>);
-            let end = runtime::run(&mut p.store, &Config::load(&p.workers.paths), &connect, &p.workers, &claim, &false.into()).unwrap();
-            assert_eq!(end, runtime::End::Idle);
-            assert_eq!(p.store.events(&p.parent, 0).unwrap().last().unwrap().body, "終わり");
-        }
+        // もう一度頼むと、続きから作る
+        assert_eq!(p.add(&claim, "fix"), Path::new(&t.path), "{stage}");
         let list = git(&p.root, &["worktree", "list", "--porcelain"]);
         assert!(list.matches("worktree ").count() == 2 && !list.contains("locked"), "{stage}: {list}");
         assert_eq!((look(Path::new(&t.path))[0].as_str(), p.tree(Path::new(&t.path)).state), ("refs/heads/fix", TreeState::Ready), "{stage}");
     }
 
     let (mut p, claim) = Place::with_repository();
-    let call = p.plan(&claim, "worktree_add", json!({"name": "fix"}));
-    assert!(p.workers.settle(&mut p.store, &call).unwrap().unwrap_err().contains("Not made"));
-    p.store.end_call(&call, Err("")).unwrap();
-    p.store.save_results(&claim).unwrap();
     // 予約した後に、人が同じ名前のブランチを作っていた
-    let (call, t) = p.reserved(&claim, "fix");
+    let t = p.reserved("fix");
     let other = git(&p.root, &["commit-tree", "-m", "theirs", "HEAD^{tree}"]);
     git(&p.root, &["branch", "fix", &other]);
-    assert!(p.workers.settle(&mut p.store, &call).unwrap().unwrap_err().contains("Not made"));
+    let request = t.request_id.clone();
+    assert_eq!(code(p.add_for(&claim, request.as_deref(), "fix")), "conflict");
     assert_eq!(git(&p.root, &["rev-parse", "fix"]), other);
     assert!(!Path::new(&t.path).exists() && p.store.tree(&t.id).is_err());
 }

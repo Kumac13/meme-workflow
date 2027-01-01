@@ -12,7 +12,7 @@ use super::{Observer, Provider, Status, locks};
 use crate::cli::tool;
 use crate::config::Project;
 use crate::store::external::External;
-use crate::store::{Agent, Store, Successor};
+use crate::store::{Agent, NewMaster, Send, Store, Successor};
 use crate::types::*;
 
 /// 元を閉じた後、製品が終わるのを待つ時間。
@@ -24,9 +24,12 @@ pub type Start<'a> = dyn Fn(&mut Store, &Agent) -> Result<()> + 'a;
 /// 元を残して、同じ製品の新しい親を始める。元の依頼・質問・担当は、元が受け持ったままにする。
 pub fn fork(store: &mut Store, by: &Principal, from: &str, project: &Project, model: &str, start: &Start) -> Result<String> {
     let (old, external) = parent(store, from)?;
+    if old.role == Role::Master {
+        return Err(Error::conflict("There is only one Master, so it cannot be forked"));
+    }
     let text = message(&old, &external, false);
     let new = create(store, by, &old, Some(from), project, model, &text)?;
-    open(store, &new, start)
+    open(store, by, &new, start)
 }
 
 /// 元を閉じ、終わったのを確かめてから、受け持ちを新しい親に移して始める。
@@ -50,13 +53,20 @@ pub fn rotate(store: &mut Store, by: &Principal, from: &str, project: &Project, 
         thread::sleep(Duration::from_millis(200));
     }
     let text = message(&old, &external, true);
+    if old.role == Role::Master {
+        // Master は1つだけなので、作るのと受け持ちを移すのを、1度に行う
+        let next = NewMaster { project: project.clone(), provider: external.provider, model: model.into() };
+        let new = store.replace_master(by, from, &next).map_err(|e| kept(e.message))?;
+        store.send(by, Channel::Tui, &Send { to: new.id.clone(), key: new_id(), text, ..Send::default() })?;
+        return open(store, by, &new, start);
+    }
     let new = create(store, by, &old, None, project, model, &text).map_err(|e| kept(e.message))?;
     if let Err(e) = store.transfer(by, from, &new.id) {
         // 受け持ちは元に残っている。作ったものは動かさない
         store.stop(by, &new.id)?;
         return Err(kept(e.message));
     }
-    open(store, &new, start)
+    open(store, by, &new, start)
 }
 
 fn parent(store: &Store, id: &str) -> Result<(Agent, External)> {
@@ -78,11 +88,12 @@ fn create(store: &mut Store, by: &Principal, old: &Agent, source: Option<&str>, 
 }
 
 /// 開けなくても、依頼を渡した後継は残る。本人がやり直すまで動かない。
-fn open(store: &mut Store, new: &Agent, start: &Start) -> Result<String> {
-    match start(store, new) {
-        Ok(()) => Ok(new.id.clone()),
-        Err(e) => Err(Error { code: "launch_failed", message: format!("{}. The new session {} is kept. Press r on it to open it", e.message.trim_end_matches('.'), new.id.chars().take(8).collect::<String>()), retryable: true }),
+fn open(store: &mut Store, by: &Principal, new: &Agent, start: &Start) -> Result<String> {
+    let Err(e) = start(store, new) else { return Ok(new.id.clone()) };
+    if new.role == Role::Master {
+        store.stop(by, &new.id)?; // 開いていないことを、循環待ちの知らせに出せるようにする
     }
+    Err(Error { code: "launch_failed", message: format!("{}. The new session {} is kept. Press r on it to open it", e.message.trim_end_matches('.'), new.id.chars().take(8).collect::<String>()), retryable: true })
 }
 
 /// 後継に渡す文。中身は埋め込まず、どこにあるかだけを伝える。
@@ -134,7 +145,7 @@ mod tests {
         fn new() -> Desk {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
-            let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+            let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
             let store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
             Desk { _temp: temp, store, project, socket: root.join("no-tmux").to_string_lossy().into_owned() }
         }
@@ -175,6 +186,31 @@ mod tests {
         // 交代した後の元は、起動まで進めない
         assert_eq!(desk.reopen(&old).unwrap_err().code, "conflict");
         assert!(rotate(&mut desk.store, &me, &old, &project, "", &start).is_err() && opened.take().is_empty());
+    }
+
+    /// Master は分岐できず、交代しても1つのまま。後継を開けなければ、止まっているものとして残る。
+    #[test]
+    fn the_master_is_replaced_and_stays_alone() {
+        let (mut desk, me) = (Desk::new(), Principal::Human);
+        let project = desk.project.clone();
+        let new = NewMaster { project: project.clone(), provider: Provider::Codex, model: String::new() };
+        let old = desk.store.open_master(&me, &new).unwrap().id;
+        desk.parent(&old, None);
+        assert_eq!(fork(&mut desk.store, &me, &old, &project, "", &|_, _| panic!("must not start")).unwrap_err().code, "conflict");
+        let next = rotate(&mut desk.store, &me, &old, &project, "m", &|_, new| {
+            assert_eq!((new.role, new.model.as_str(), new.runner.as_str()), (Role::Master, "m", "codex"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(desk.store.master().unwrap().unwrap().id, next);
+        assert!(desk.store.handed_over(&next).unwrap(), "続きの文を、最初の発言で読ませる");
+        assert_eq!(desk.reopen(&old).unwrap_err().code, "conflict");
+
+        desk.parent(&next, None);
+        assert_eq!(rotate(&mut desk.store, &me, &next, &project, "", &|_, _| Err(Error::unavailable("no tmux"))).unwrap_err().code, "launch_failed");
+        let last = desk.store.master().unwrap().unwrap();
+        assert_eq!((last.state, desk.store.agent(&next).unwrap().transferred_to), (AgentState::Stopped, Some(last.id.clone())));
+        assert_eq!(desk.reopen(&last.id).unwrap_err().code, "reached");
     }
 
     #[test]

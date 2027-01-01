@@ -410,7 +410,7 @@ impl Store {
             ),
             params![now, me],
         )?;
-        tx.execute("UPDATE runs SET state='finished',ended_at=?,result_event=?,partial='' WHERE id=?", params![now, result, claim.run])?;
+        tx.execute("UPDATE runs SET state='finished',ended_at=?,result_event=? WHERE id=?", params![now, result, claim.run])?;
         set_state(&tx, me, AgentState::Idle, "", now)?;
         tx.commit()?;
         Ok(Finish::Idle)
@@ -483,7 +483,7 @@ fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, caps: Caps, now: 
             let mine = match own_request(db, &claim.agent.id, request.as_deref()) {
                 Ok(id) => Some(id),
                 // 製品の画面で本人に頼まれた仕事には、記録の依頼が無い
-                Err(e) if e.code == "not_found" && request.is_none() && claim.agent.role == Role::Parent && claim.agent.runner != NATIVE => None,
+                Err(e) if e.code == "not_found" && request.is_none() && claim.agent.role != Role::Sub && claim.agent.runner != NATIVE => None,
                 Err(e) => return Err(e),
             };
             let draft = Draft { run: Some(&claim.run), key: Some(key), ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", text) };

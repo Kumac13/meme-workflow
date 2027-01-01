@@ -1,5 +1,5 @@
-//! Master・取消・承認・待ちの表示と、管理プロセスの強制終了からの再開を、本物のコマンドで確かめる。
-//! モデルにはつながない。管理プロセスは一時の置き場で動かし、失敗しても残さない。
+//! 取消・承認・待ちの表示と、管理プロセスの強制終了からの再開を、本物のコマンドで確かめる。
+//! 製品の起動に至るもの(master open など)は動かさない。管理プロセスは一時の置き場で動かし、失敗しても残さない。
 
 mod common;
 
@@ -9,23 +9,15 @@ use std::time::{Duration, Instant};
 
 use common::Home;
 use meme_flow::config::Project;
-use meme_flow::store::{Claim, Op, Store};
+use meme_flow::store::Op;
 use meme_flow::types::*;
 use serde_json::{Value, json};
 
-/// 応答の代わりに、管理プロセスが居なくなるまで終わらない認証のコマンド。モデルへつなぐ前に止まる。
-const BLOCKED: &str = "while kill -0 \"$PPID\" 2>/dev/null; do sleep 0.1; done";
-
-fn configure(home: &Home, models: Value) {
-    let projects = json!([{"name": "demo", "root": home.path().join("demo")}, {"name": "other", "root": home.path().join("other")}]);
-    let config = json!({"version": 1, "default_model": "blocked", "models": models, "projects": projects});
-    fs::create_dir_all(home.paths().config).unwrap();
-    fs::write(home.paths().config_file(), config.to_string()).unwrap();
-}
-
 fn home() -> Home {
     let home = Home::new();
-    configure(&home, json!({"blocked": {"kind": "anthropic", "model": "none", "auth": {"command": ["/bin/sh", "-c", BLOCKED]}}}));
+    let projects = json!([{"name": "demo", "root": home.path().join("demo")}, {"name": "other", "root": home.path().join("other")}]);
+    fs::create_dir_all(home.paths().config).unwrap();
+    fs::write(home.paths().config_file(), json!({"version": 1, "projects": projects}).to_string()).unwrap();
     home
 }
 
@@ -45,10 +37,10 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_else(|| panic!("{value}"))
 }
 
-/// 管理プロセスが動かす親を、記録に作る。
+/// どの製品でもない親の記録を作る。
 fn open(home: &Home) -> String {
     let root = home.path().join("demo");
-    let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+    let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
     home.store().create_parent(&Principal::Human, &project, "blocked", &root, &["read", "write"]).unwrap().id
 }
 
@@ -58,19 +50,6 @@ fn wait(what: &str, ready: impl Fn() -> bool) {
         assert!(Instant::now() < until, "timed out: {what}");
         thread::sleep(Duration::from_millis(30));
     }
-}
-
-/// 開くだけではモデルを動かさない。2回目は同じ Master で、設定が無くても開ける。
-#[test]
-fn master_opens_without_running() {
-    let home = home();
-    let first = data(&home, &["master", "open"]);
-    assert_eq!((&first["role"], &first["state"], &first["created"]), (&json!("master"), &json!("idle"), &json!(true)));
-    fs::remove_file(home.paths().config_file()).unwrap();
-    let again = data(&home, &["master", "open"]);
-    assert_eq!((&again["id"], &again["created"]), (&first["id"], &json!(false)));
-    let shown = data(&home, &["agent", "show", text(&first["id"])]);
-    assert_eq!((&shown["requests"], &shown["runs"]), (&json!([]), &json!([])));
 }
 
 /// 依頼ごとに、誰の何を待っているかと、移管先が見える。本人と確かめられない接続からは、承認も本人の依頼の取消もできない。
@@ -132,62 +111,34 @@ fn kill(home: &Home) -> Option<i64> {
     Some(pid)
 }
 
-fn state(home: &Home, id: &str) -> AgentState {
-    home.store().agent(id).unwrap().state
-}
-
-/// いま動いている実行の権利。落ちる直前に、そこまで進んでいたことにするために使う。
-fn current(store: &Store, id: &str) -> Claim {
-    let runs = store.runs(id, 1).unwrap();
-    assert_eq!(runs[0]["state"], "running");
-    Claim { run: text(&runs[0]["id"]).into(), agent: store.agent(id).unwrap() }
-}
-
+/// 落ちた後に起動し直せば続けて見張り、途中だった操作は、やり直さずに結果不明と残す。
 #[test]
 fn manager_continues_after_being_killed() {
     let home = home();
-    let (answered, written, waiting) = (open(&home), open(&home), open(&home));
-    let send = |id: &str| data(&home, &["agent", "send", "--to", id, "--request-id", id, "--text", "頼む"]);
-    send(&answered);
-    send(&written);
+    let id = open(&home);
+    data(&home, &["agent", "send", "--to", &id, "--request-id", "k", "--text", "頼む"]);
     let _cleanup = Cleanup(&home);
     let first = data(&home, &["manager", "start"]);
     assert_eq!(first["started"], true);
     assert_eq!(home.run(&["manager", "run"], "").exit, 1, "2つ目は動かない");
-    wait("both run", || [&answered, &written].iter().all(|id| state(&home, id) == AgentState::Running));
 
-    // 応答を保存した直後と、ファイルを書いて結果を残す前
-    let mut store = home.store();
-    let run = current(&store, &answered);
-    store.save_response(&run, &[Block::Text { text: "もう出した答え".into() }], 1, 1).unwrap();
-    let run = current(&store, &written);
-    let file = home.path().join("demo/out.txt");
-    let block = Block::ToolCall { id: "1".into(), name: "write_file".into(), input: json!({"path": "out.txt", "content": "中身", "version": "new"}) };
+    // 操作を始めて、結果を残す前に落ちる
+    let (mut store, manager) = (home.store(), rusqlite::Connection::open(home.paths().db()).unwrap());
+    let manager: String = manager.query_row("SELECT id FROM managers ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    let run = store.claim(&manager).unwrap().unwrap();
+    store.take_in(&run).unwrap();
+    let block = Block::ToolCall { id: "1".into(), name: "write_file".into(), input: json!({}) };
     let call = store.save_response(&run, &[block], 1, 1).unwrap().remove(0);
-    assert!(store.begin_call(&run, &call, file.to_str().unwrap(), "new").unwrap());
-    fs::write(&file, "中身").unwrap();
+    assert!(store.begin_call(&run, &call, "/x", "new").unwrap());
 
     let pid = kill(&home).unwrap();
     assert_eq!(json!(pid), first["pid"]);
     wait("the lock is free", || data(&home, &["manager", "status"])["state"] == "stopped");
-    assert_eq!(send(&waiting)["waiting_for"], json!(["manager"]));
-
-    // モデルの設定を外しておき、続きの推論はつなぐ前に失敗させる
-    configure(&home, json!({}));
     let second = data(&home, &["manager", "start"]);
     assert!(second["started"] == true && second["pid"] != first["pid"]);
-    wait("all end", || state(&home, &answered) == AgentState::Idle && [&written, &waiting].iter().all(|id| state(&home, id) == AgentState::Failed));
-
-    let shown = data(&home, &["agent", "show", &answered]);
-    assert_eq!(shown["requests"][0]["state"], "done");
-    let runs = |shown: &Value| shown["runs"].as_array().unwrap().iter().map(|r| text(&r["state"]).to_string()).collect::<Vec<_>>();
-    assert_eq!(runs(&shown), ["interrupted", "finished"]);
-    let events = store.events(&answered, 0).unwrap();
-    assert_eq!(events.iter().map(|e| e.body.as_str()).collect::<Vec<_>>(), ["頼む", "もう出した答え"]);
-    let shown = data(&home, &["agent", "show", &written]);
-    assert_eq!((runs(&shown), &shown["calls"][0]["state"]), (vec!["interrupted".into(), "failed".into()], &json!("succeeded")));
-    assert_eq!(shown["calls"].as_array().unwrap().len(), 1);
-    assert_eq!(runs(&data(&home, &["agent", "show", &waiting])), ["failed"]);
+    wait("the call is settled", || data(&home, &["agent", "show", &id])["calls"][0]["state"] == "unknown");
+    let shown = data(&home, &["agent", "show", &id]);
+    assert_eq!((shown["calls"].as_array().unwrap().len(), shown["runs"].as_array().unwrap().len(), &shown["runs"][0]["state"]), (1, 1, &json!("interrupted")));
 
     assert_eq!(data(&home, &["manager", "stop"])["stopped"], true);
     // SAFETY: 0 は、居るかどうかを調べるだけ

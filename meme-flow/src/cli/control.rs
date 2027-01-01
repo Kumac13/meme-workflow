@@ -1,4 +1,4 @@
-//! Master を開く、新しい親に引き継ぐ、本人が取り消す・承認する。
+//! 新しい親に引き継ぐ、本人が取り消す・承認する。
 //!
 //! by は接続元から決めた主体。承認できるのは本人だけで、それは記録の側(Store::approve)が確かめる。
 
@@ -7,34 +7,12 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::args::{Body, Handoff};
-use super::{DEFAULT, Out, here, look, no_project, open_session, product, read_body, view};
+use super::{DEFAULT, Out, look, no_project, open_session, product, read_body, view};
 use crate::config::{self, Config, Paths};
 use crate::external::command::available;
 use crate::external::{Open, Provider, Which};
-use crate::store::{Agent, NewMaster, Store, Successor};
+use crate::store::{Agent, Store, Successor};
 use crate::types::*;
-
-/// 記録の上で開くだけで、モデルは動かさない。動くのは、依頼か循環待ちの知らせが届いたとき。
-pub fn open_master(paths: &Paths, by: &Principal) -> Result<Out> {
-    let found = Store::open_to_read(paths)?.master()?;
-    let created = found.is_none();
-    let agent = match found {
-        Some(agent) => agent,
-        None => {
-            let config = Config::load(paths);
-            // Master はどの Project の仕事もしない。Project は、置き場所とモデルの既定を決めるためだけに使う
-            let project = here(&config).ok().or(config.projects.first());
-            let project = project.ok_or_else(|| Error::unavailable("No project is registered. Add one with project add"))?;
-            let model = config.choose_model(project, None)?;
-            Store::open(paths)?.open_master(by, &NewMaster { project: project.clone(), model })?
-        }
-    };
-    let look = look(paths, &Store::open_to_read(paths)?)?;
-    let mut value = view::agent(&agent, &look)?;
-    value["created"] = created.into();
-    value["manager"] = look.manager.state.into();
-    Ok(Out::Data(value))
-}
 
 /// 新しい親を作って、指示を依頼として渡す。引き継ぎ元の依頼・質問・担当は、元が受け持ったままにする。
 /// 製品の CLI で開くところまで行う。開けなければ、依頼を渡したまま失敗にし、同じ KEY でやり直せるようにする。
@@ -172,8 +150,7 @@ mod tests {
         let paths = Paths { state: root.join("state"), config: root.join("config") };
         std::fs::create_dir_all(&paths.config).unwrap();
         let projects = json!([{"name": "demo", "root": root.join("demo")}, {"name": "other", "root": root.join("other")}]);
-        let models = json!({"m": {"kind": "anthropic", "model": "none", "auth": {"env": "NONE"}}});
-        std::fs::write(paths.config_file(), json!({"version": 1, "default_model": "m", "models": models, "projects": projects}).to_string()).unwrap();
+        std::fs::write(paths.config_file(), json!({"version": 1, "projects": projects}).to_string()).unwrap();
         let config = Config::load(&paths);
         let plan = |source: Option<&Agent>, here: &str, project: Option<&str>, cwd: Option<&str>, provider| {
             let prompt = crate::cli::args::Prompt { prompt_file: None, prompt: Some("続き".into()) };
@@ -206,7 +183,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths { state: dir.path().join("state"), config: dir.path().join("config") };
         let (root, human) = (dir.path().canonicalize().unwrap(), Principal::Human);
-        let project = config::Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let project = config::Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new() };
         let mut store = Store::open(&paths).unwrap();
         store.start_manager("m", 1).unwrap();
         let id = store.create_parent(&human, &project, "m", &root, &["write:approval"]).unwrap().id;

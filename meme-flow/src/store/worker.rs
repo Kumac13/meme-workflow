@@ -4,8 +4,8 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde_json::{Value, json};
 
-use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
-use super::{Draft, Event, Sent, Store, agent_id, deliver, event, event_row, exists, insert, render, set_state};
+use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, refuse_deep, tell_halted, work};
+use super::{Draft, Event, NATIVE, Sent, Store, agent_id, deliver, event_row, exists, insert, render, set_state};
 use crate::types::*;
 use crate::worker::task::Reading;
 
@@ -496,25 +496,12 @@ impl Store {
         accepted(&self.db, by, &saved_key(key), digest)
     }
 
-    /// 親のツール呼び出しで始めた試行か、保存した依頼。どちらも無ければ (None, None) で、何も始めていない。
-    pub fn begun_by_call(&self, seq: i64) -> Result<(Option<Dispatch>, Option<Event>)> {
-        let agent: String = self.db.query_row("SELECT agent_id FROM tool_calls WHERE seq=?", [seq], |r| r.get(0))?;
-        let (sender, key) = (Principal::Agent { id: agent }.key(), call_key(seq));
-        let found = self.db.query_row(&format!("{DISPATCH} WHERE d.sender=? AND d.request_id=?"), [&sender, &key], dispatch_row).optional()?;
-        let saved: Option<String> =
-            self.db.query_row("SELECT id FROM events WHERE sender=? AND request_key=?", [&sender, &saved_key(&key)], |r| r.get(0)).optional()?;
-        Ok((found, saved.map(|id| event(&self.db, &id)).transpose()?))
-    }
-
-    /// 親のツールが、どの依頼のために担当を使うか。省けるのは、開いている依頼が1つのときか、担当の質問に答えるとき。
-    pub fn request_for_worker(&self, parent: &str, asked: Option<&str>, worker: Option<&str>) -> Result<Option<String>> {
-        match own_request(&self.db, parent, asked) {
-            Err(e) if asked.is_none() => match worker.map(|id| open_question(&self.db, id)).transpose()?.flatten() {
-                Some(_) => Ok(None),
-                None => Err(e),
-            },
-            found => found.map(Some),
+    /// 書く担当を準備する前に、そうしてよいかを確かめ、for_id(親のイベントか依頼)が属する、親の依頼を返す。規則は、予約のときと同じ。
+    pub fn request_for_worker(&self, by: &Principal, parent: &str, for_id: Option<&str>) -> Result<Option<String>> {
+        if *by != Principal::Human && !may_write(&self.db, parent)? {
+            return Err(Error::forbidden("This parent cannot write without the user's approval, so it cannot prepare a worktree"));
         }
+        Ok(for_id.map(|id| origin(&self.db, id, Some(parent))).transpose()?.and_then(|(_, request)| request))
     }
 
     /// 製品を起動した。この時点で、依頼と届いていたものが担当の入力になる。
@@ -744,10 +731,17 @@ fn origin(db: &Connection, id: &str, parent: Option<&str>) -> Result<(String, Op
     Ok((event, request))
 }
 
+/// 承認を求めずに、書く担当を動かしてよい親か。
+/// 製品の親には、meme-flow の権限を付けない(空)。担当を動かすコマンドを許すかは、製品の側で決まる。Master は調整だけで、書かせない。
+fn may_write(db: &Connection, parent: &str) -> Result<bool> {
+    let allowed = "SELECT EXISTS(SELECT 1 FROM agents a, json_each(a.permissions) p WHERE a.id=?1 AND p.value='write')
+        OR EXISTS(SELECT 1 FROM agents WHERE id=?1 AND role='parent' AND runner<>?2 AND permissions='[]')";
+    Ok(db.query_row(allowed, [parent, NATIVE], |r| r.get(0))?)
+}
+
 /// 書く権限の無い親は、読むだけの担当しか動かせない。始めるときも、続きも、届いたもので続けるときも、ここを通る。本人が頼んだものは別。
 fn check_grant(db: &Connection, r: &Reservation, parent: &str) -> Result<()> {
-    let allowed = "SELECT EXISTS(SELECT 1 FROM agents a, json_each(a.permissions) p WHERE a.id=? AND p.value='write')";
-    if r.mode == "read-only" || *r.by == Principal::Human || db.query_row(allowed, [parent], |r| r.get(0))? {
+    if r.mode == "read-only" || *r.by == Principal::Human || may_write(db, parent)? {
         return Ok(());
     }
     if let (Some(request), Some(worker)) = (r.pending, r.worker) {
@@ -940,11 +934,6 @@ pub struct Pending {
 
 /// 手動で止めた担当に続きを頼んだときの、エラーの種類。
 pub const STOPPED: &str = "stopped";
-
-/// 親のツール呼び出しから決める依頼キー。同じ呼び出しでは、担当を1つしか始めない。
-pub fn call_key(seq: i64) -> String {
-    format!("call:{seq}")
-}
 
 fn saved_key(key: &str) -> String {
     format!("worker:{key}")

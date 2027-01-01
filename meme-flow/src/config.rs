@@ -1,11 +1,10 @@
 //! 置き場と設定。meme-workflow の置き場・設定・環境変数は読まない。
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::store::write_whole;
@@ -78,10 +77,9 @@ pub struct Project {
     pub name: String,
     pub root: PathBuf,
     pub subdirs: Vec<String>,
+    /// 現行と同じ項目。画面で直せて project show に出るが、起動にはまだ使っていない
     pub default_model: String,
     pub description: String,
-    /// 毎回の入力に入れる指示のファイル(SKILL.md など)
-    pub skills: Vec<String>,
 }
 
 impl Project {
@@ -102,36 +100,9 @@ impl Project {
     }
 }
 
-/// モデルの接続先。認証情報そのものは書かず、どこから取るかだけを書く。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelConfig {
-    pub kind: String,
-    pub model: String,
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default = "max_tokens")]
-    pub max_tokens: u32,
-    pub auth: Auth,
-}
-
-fn max_tokens() -> u32 {
-    16000
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Auth {
-    /// この名前の環境変数
-    Env(String),
-    /// このコマンドの標準出力
-    Command(Vec<String>),
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub projects: Vec<Project>,
-    pub models: BTreeMap<String, ModelConfig>,
-    pub default_model: String,
     pub warnings: Vec<String>,
 }
 
@@ -151,13 +122,6 @@ impl Config {
             config.warnings.push("config.json: invalid JSON, ignored".into());
             return config;
         };
-        config.default_model = text_of(&raw, "default_model");
-        for (name, value) in raw["models"].as_object().into_iter().flatten() {
-            match serde_json::from_value(value.clone()) {
-                Ok(model) => drop(config.models.insert(name.clone(), model)),
-                Err(e) => config.warnings.push(format!("config.json: model \"{name}\" skipped ({e})")),
-            }
-        }
         for (i, entry) in raw["projects"].as_array().into_iter().flatten().enumerate() {
             let root = text_of(entry, "root");
             if root.is_empty() {
@@ -179,7 +143,6 @@ impl Config {
                 subdirs: list_of(entry, "subdirs"),
                 default_model: text_of(entry, "default_model"),
                 description: text_of(entry, "description"),
-                skills: list_of(entry, "skills"),
             });
         }
         config
@@ -193,18 +156,6 @@ impl Config {
     pub fn project_at(&self, cwd: &Path) -> Option<&Project> {
         let length = |p: &Project| p.scope().iter().filter(|d| cwd.starts_with(d)).map(|d| d.components().count()).max();
         self.projects.iter().rev().filter_map(|p| length(p).map(|n| (n, p))).max_by_key(|(n, _)| *n).map(|(_, p)| p)
-    }
-
-    /// 使うモデルの名前。指定、Project の既定、全体の既定の順。
-    pub fn choose_model(&self, project: &Project, asked: Option<&str>) -> Result<String> {
-        let name = asked.filter(|m| !m.is_empty()).unwrap_or(if project.default_model.is_empty() { &self.default_model } else { &project.default_model });
-        if self.models.contains_key(name) {
-            return Ok(name.to_string());
-        }
-        Err(Error::unavailable(match name {
-            "" => "No model is configured. Set default_model and models in config.json".to_string(),
-            name => format!("Model \"{name}\" is not in models of config.json"),
-        }))
     }
 }
 
@@ -252,5 +203,5 @@ pub fn add_project(paths: &Paths, path: &str, name: Option<&str>) -> Result<Proj
     }
     entries.push(json!({"name": name, "root": short_path(&root)}));
     write_whole(&file, (serde_json::to_string_pretty(&raw)? + "\n").as_bytes())?;
-    Ok(Project { name, root, subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] })
+    Ok(Project { name, root, subdirs: vec![], default_model: String::new(), description: String::new() })
 }

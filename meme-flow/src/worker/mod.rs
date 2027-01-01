@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Paths, Project, expand, normalize};
-use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED, call_key};
-use crate::store::{Call, Sent, Store};
+use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED};
+use crate::store::{Sent, Store};
 use crate::types::*;
 use process::Seen;
 use providers::Provider;
@@ -117,11 +117,6 @@ impl Caller {
         Ok(Caller { principal, owner, nested })
     }
 
-    /// 管理プロセスの中で動いている meme-flow の親。
-    pub fn agent(id: &str) -> Caller {
-        Caller { principal: Principal::Agent { id: id.into() }, owner: Some(Owner::Agent(id.into())), nested: false }
-    }
-
     /// 依頼キーを分ける単位。外の会話は、会話ごとに分ける。
     fn sender(&self) -> String {
         match &self.owner {
@@ -142,6 +137,8 @@ pub struct Order {
     pub worker_id: Option<String>,
     /// 作業フォルダ。Project も、ここから決める
     pub cwd: String,
+    /// cwd のリポジトリから、この名前の worktree を作って(もうあれば、それを使って)、その中で動かす
+    pub worktree: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub mode: String,
@@ -185,7 +182,7 @@ impl Order {
     }
 }
 
-/// 担当の操作。CLI も、meme-flow の親のツールも、ここを使う。
+/// 担当の操作。
 #[derive(Clone)]
 pub struct Workers {
     paths: Paths,
@@ -270,45 +267,6 @@ impl Workers {
         failed
     }
 
-    /// 親のツールを1つ行う。始める操作は、同じ呼び出しでは1回だけ。
-    pub fn call(&self, store: &mut Store, parent: &str, call: &Call) -> Result<Value> {
-        let caller = Caller::agent(parent);
-        match call.name.as_str() {
-            "worker_start" | "worker_send" => {
-                let order = order_of(store, parent, call)?;
-                self.start(store, &caller, &order)
-            }
-            "worktree_add" => self.add_tree(store, parent, call),
-            "worker_stop" => self.stop(store, &caller, &needed(call, "dispatch_id")?),
-            "worker_result" => self.result(store, &caller, &needed(call, "dispatch_id")?),
-            other => Err(Error::new("invalid", format!("Unknown tool: {other}"))),
-        }
-    }
-
-    /// 結果を残す前に途切れたツールが、どうなったかを記録から確かめる。担当の起動はやり直さない。確かめられなければ None。
-    /// 始める操作は、予約が1つのトランザクションなので、予約が無ければ何も始まっていない。
-    pub fn settle(&self, store: &mut Store, call: &Call) -> Option<std::result::Result<String, String>> {
-        match call.name.as_str() {
-            "worktree_add" => self.settle_tree(store, call),
-            "worker_start" | "worker_send" => Some(match store.begun_by_call(call.seq).ok()? {
-                (Some(d), _) => Ok(started(&d).to_string()),
-                (None, Some(event)) => Ok(json!({"event_id": event.id, "state": "saved"}).to_string()),
-                (None, None) => Err("Not started: the run stopped before the worker was reserved".into()),
-            }),
-            "worker_stop" => {
-                let d = match store.dispatch(call.input["dispatch_id"].as_str().unwrap_or_default()) {
-                    Ok(d) => d,
-                    Err(e) if e.code == "not_found" => return Some(Err(e.message)),
-                    Err(_) => return None,
-                };
-                let asked = d.stop_requested_at.is_some() || !d.state.active();
-                Some(if asked { Ok(Value::Object(public(&d)).to_string()) } else { Err("Not stopped: the run stopped before asking".into()) })
-            }
-            "worker_result" => Some(Err("Not finished: the run stopped. Reading changes nothing, so it can be done again".into())),
-            _ => None,
-        }
-    }
-
     fn reserve(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
         match self.plan(store, caller, order)? {
             Planned::Before(d) => Ok((*d, false)),
@@ -354,10 +312,13 @@ impl Workers {
         };
         // 続きの所有者は担当から決まる。親が交代しても、送り直しは前の依頼と同じものとみなす
         let asker = owner.filter(|_| worker.is_none()).map(Owner::id);
-        let key = json!([
+        let mut key = json!([
             order.worker_id, order.prompt, provider, model, mode, std::path::absolute(expand(path))?, asker,
             order.for_id, order.tasks, order.task_next, order.task_report,
         ]);
+        if let (Some(name), Some(key)) = (&order.worktree, key.as_array_mut()) {
+            key.push(json!({"worktree": name})); // 指定の無いものの照合は、前の版と変えない
+        }
         let (sender, digest) = (caller.sender(), digest(key.to_string().as_bytes()));
         if let Some(previous) = store.same_request(&sender, &order.request_id, &digest)? {
             return Ok(Planned::Before(Box::new(previous)));
@@ -372,10 +333,12 @@ impl Workers {
             }
         };
         // 片付けてあれば、ここで戻る
-        let tree = self.hold_tree(store, path)?;
-        let (cwd, checkout) = check_directory(&project, path)?;
-        if mode == "edit" {
-            check_editable(&checkout)?;
+        let mut tree = self.hold_tree(store, path)?;
+        let (mut cwd, mut checkout) = check_directory(&project, path)?;
+        match &order.worktree {
+            Some(_) if mode != "edit" => return Err(Error::conflict("--worktree is for --mode edit")),
+            None if mode == "edit" => check_editable(&checkout)?,
+            _ => {}
         }
         let default = settings.provider.as_deref().unwrap_or("claude");
         let name = provider.unwrap_or(default);
@@ -393,6 +356,14 @@ impl Workers {
         settings.command_prefix(name)?;
         if !found.modes().contains(&mode.as_str()) {
             return Err(Error::new("unsupported", format!("{name} does not support --mode {mode}. Choose from: {}", found.modes().join(", "))));
+        }
+        if let Some(name) = &order.worktree {
+            // この後で断られても、同じ依頼でやり直せば、同じものを使う
+            let Some(Owner::Agent(parent)) = owner else { return Err(invalid("--worktree is for workers of a meme-flow parent. Pass the path of a worktree to --cwd")) };
+            let request = store.request_for_worker(&caller.principal, parent, order.for_id.as_deref())?;
+            drop(tree.take()); // 同じ worktree のロックを、2つ取らない
+            let (lock, made) = self.add_tree(store, parent, &project, &cwd, request.as_deref(), name)?;
+            (cwd, checkout, tree) = (made.path.clone().into(), made.path.into(), Some(lock));
         }
         Ok(Planned::New(Box::new(Plan {
             provider: found,
@@ -660,36 +631,6 @@ fn not_continued(store: &mut Store, p: &Pending, e: &Error) -> Result<()> {
     if e.retryable || e.code == STOPPED { Ok(()) } else { store.refuse_pending(p, &e.message) }
 }
 
-fn given(call: &Call, key: &str) -> Option<String> {
-    call.input[key].as_str().filter(|s| !s.is_empty()).map(String::from)
-}
-
-fn needed(call: &Call, key: &str) -> Result<String> {
-    given(call, key).ok_or_else(|| Error::new("invalid", format!("Missing \"{key}\"")))
-}
-
-/// 親のツール worker_start と worker_send の入力。
-fn order_of(store: &Store, parent: &str, call: &Call) -> Result<Order> {
-    let numbers = |key: &str| call.input[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>();
-    let worker_id = if call.name == "worker_send" { Some(needed(call, "worker_id")?) } else { None };
-    let base = store.agent(parent)?.cwd;
-    Ok(Order {
-        cwd: given(call, "cwd").map_or(base.clone(), |cwd| Path::new(&base).join(expand(&cwd)).to_string_lossy().into_owned()),
-        provider: given(call, "provider"),
-        model: given(call, "model"),
-        mode: given(call, "mode").unwrap_or("read-only".into()),
-        request_id: call_key(call.seq),
-        prompt: needed(call, "prompt")?,
-        title: given(call, "title"),
-        for_id: store.request_for_worker(parent, given(call, "request_id").as_deref(), worker_id.as_deref())?,
-        tasks: numbers("tasks"),
-        task_next: numbers("task_next"),
-        task_report: call.input["task_report"].as_array().into_iter().flatten().map(Value::to_string).collect(),
-        worker_id,
-        pending: None,
-    })
-}
-
 /// 1件の失敗で、ほかの担当を止めないように、panic もエラーにする。
 fn attempt(one: impl FnOnce() -> Result<()>) -> Result<()> {
     catch_unwind(AssertUnwindSafe(one)).unwrap_or_else(|_| Err(Error::unavailable("Panicked while checking a worker")))
@@ -842,7 +783,7 @@ fn check_editable(checkout: &Path) -> Result<()> {
     let here = text::quote(&checkout.to_string_lossy());
     Err(Error::new(
         "invalid",
-        format!("Edit workers do not run in the main checkout ({shown}). Create a worktree and pass it to --cwd: git -C {here} worktree add -b NAME .claude/worktrees/NAME"),
+        format!("Edit workers do not run in the main checkout ({shown}). Add --worktree NAME, or create a worktree and pass it to --cwd: git -C {here} worktree add -b NAME .claude/worktrees/NAME"),
     ))
 }
 

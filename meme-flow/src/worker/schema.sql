@@ -46,8 +46,7 @@ CREATE TABLE IF NOT EXISTS artifacts(
 -- meme-flow の親が、編集する担当のために作った worktree。ほかで作られたものは入れず、片付けもしない
 CREATE TABLE IF NOT EXISTS worktrees(
     id TEXT PRIMARY KEY,
-    agent_id TEXT NOT NULL REFERENCES agents, request_id TEXT NOT NULL REFERENCES requests,  -- 作った親と、その依頼
-    call INTEGER NOT NULL UNIQUE,                    -- 作ったツール呼び出し(tool_calls.seq)
+    agent_id TEXT NOT NULL REFERENCES agents, request_id TEXT REFERENCES requests,  -- 作った親と、その依頼。依頼の無い仕事なら NULL
     path TEXT NOT NULL UNIQUE, main TEXT NOT NULL,   -- 場所と、本体の checkout
     branch TEXT NOT NULL,                            -- 出しているブランチ(refs/heads/…)。無ければ空
     head TEXT NOT NULL,                              -- 作り始めた commit。片付けた後は、そのときの commit

@@ -21,8 +21,9 @@ pub const USAGE: &str = "Usage:
   meme-flow project list | show NAME | current
 
   meme-flow manager start | status | stop
-                              the process that runs agents; without it, messages are only stored
-  meme-flow master open
+                              the process that watches agents and continues workers
+  meme-flow master open [--provider claude|codex]
+                              opens the Master, which only settles agents that wait for each other
   meme-flow parent open --project NAME [--provider claude|codex] [--new] [--model MODEL]
                               opens Claude Code or Codex in tmux (claude by default)
   meme-flow agent list | show ID | stop ID | resume ID
@@ -36,7 +37,7 @@ pub const USAGE: &str = "Usage:
   meme-flow events wait --agent ID --after N --timeout SECONDS
   meme-flow session list --project NAME | show ID
   meme-flow session handoff --title TITLE --prompt-file FILE --request-id KEY
-  meme-flow worker start --cwd FOLDER --request-id KEY --prompt-file FILE [--mode MODE]
+  meme-flow worker start --cwd FOLDER --request-id KEY --prompt-file FILE [--mode MODE] [--worktree NAME]
   meme-flow worker send WORKER_ID --request-id KEY --prompt-file FILE
   meme-flow worker list | result ID | wait ID... --timeout SECONDS | stop ID
   meme-flow report --file FILE | ask --file FILE
@@ -135,7 +136,12 @@ pub enum Manager {
 
 #[derive(Subcommand)]
 pub enum Master {
-    Open,
+    /// Open the Master in Claude Code or Codex
+    Open {
+        /// The product of a Master that has never been opened (claude by default)
+        #[arg(long)]
+        provider: Option<Provider>,
+    },
 }
 
 #[derive(Subcommand)]

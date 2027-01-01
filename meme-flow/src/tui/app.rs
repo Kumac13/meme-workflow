@@ -10,25 +10,24 @@ use super::form::{Form, Step};
 use super::list::{Group, Key, Kind, MASTER, OTHER, RECENT_ENDED, Records, Row, build, hold, label_of};
 use super::text::clip;
 use super::tmux::{Layout, Pane, Target};
+use crate::cli::DEFAULT;
 use crate::config::{Paths, Project};
 use crate::external::Provider;
 use crate::external::command::available;
 use crate::external::product::Homes;
-use crate::store::view::{Said, Situation, Talk};
+use crate::store::view::{Situation, Talk};
 use crate::types::{AgentState, Result, Role};
 
-/// n で始められるもの。先頭が Enter で決まるもので、p で開くのもこれ。None にすれば管理プロセスが動かす親になるが、画面からは始めさせない。
-pub const STARTS: [Option<Provider>; 2] = [Some(Provider::Claude), Some(Provider::Codex)];
-
-pub fn start_name(start: Option<Provider>) -> &'static str {
-    start.map_or(crate::store::NATIVE, label_of)
-}
+/// n で始められる製品。先頭が Enter で決まるもので、p で開くのもこれ。
+pub const STARTS: [Provider; 2] = [DEFAULT, Provider::Codex];
 
 /// m で移す先を選ぶキー。0 は、変えた所属を元に戻す。
 pub const MOVE_KEYS: &str = "123456789abcdefghijklmnopqrstuvwxyz";
 
 /// f / R で選べる Claude Code のモデル。
 const CLAUDE_MODELS: [&str; 3] = ["fable", "opus", "sonnet"];
+
+const NO_SUCCESSOR: &str = "Only a Claude Code or Codex session can be forked or rotated";
 
 /// この端末に何があるか。ファイルがあるかを見るだけで、製品は動かさない。
 pub struct Machine {
@@ -80,13 +79,13 @@ pub enum Do {
     Requests,
     Beside { key: char, origin: String, target: Target, folder: String },
     Vim { target: Target, folder: String, file: String },
-    Create { project: Project, start: Option<Provider>, cwd: std::path::PathBuf },
+    Create { project: Project, start: Provider, cwd: std::path::PathBuf },
     /// Project で最後に選んだ、既定の製品の親を開く。無ければ作る
     Parent(Project),
     Stop { agent: String, title: String },
     Resume { agent: String },
-    /// Master を開く。無ければ作る
-    Master { project: Project, model: String },
+    /// Master を、既定の製品で開く。無ければ作る
+    Master,
     /// model が空なら、製品の設定のまま
     Fork { agent: String, title: String, project: Project, model: String },
     /// project は、Master の置き場所に使う
@@ -128,7 +127,7 @@ pub enum Ask {
     /// 新しく始めるもの
     Start { project: Project },
     /// 新しい会話の場所
-    Folder { project: Project, start: Option<Provider>, dirs: Vec<(String, std::path::PathBuf)> },
+    Folder { project: Project, start: Provider, dirs: Vec<(String, std::path::PathBuf)> },
     /// f / R で始める会話のモデル。(出す名前, 渡す値) の並びで、先頭が既定
     Model { agent: String, title: String, rotate: bool, project: Project, models: Vec<(String, String)> },
     /// 一覧で移す先
@@ -359,7 +358,7 @@ impl App {
         // 製品の親に届いたものは、右の会話には出ない。下段の経過に出したら、読んだことにする
         let shown = self.full && self.level != Level::Projects && self.current().is_some_and(|r| r.agent() == Some(&agent) && r.product.is_some());
         let unread = shown && self.records.as_ref().and_then(|r| r.seen(&agent)).is_some_and(|s| s.agent.unread > 0);
-        let last = detail.talk.iter().flat_map(|t| &t.said).filter_map(|(_, s)| if let Said::Event(e) = s { Some(e.seq) } else { None }).max();
+        let last = detail.talk.iter().flat_map(|t| &t.said).map(|e| e.seq).max();
         if let (true, Some(through)) = (unread, last) {
             self.todo.push(Do::Ack { agent: agent.clone(), through });
         }
@@ -817,7 +816,7 @@ impl App {
                 self.message = match &row.product {
                     _ if self.master(&agent) => "Session has ended. Press r to resume it",
                     Some(_) => "Session has ended. Press r to resume it, or f to fork from its records",
-                    None => "Session has ended. Press r to resume it, or f to fork from its history",
+                    None => NO_SUCCESSOR,
                 }
                 .into();
             }
@@ -862,53 +861,33 @@ impl App {
         let Some((records, seen)) = self.records.as_ref().and_then(|r| Some((r, r.seen(&agent)?))) else { return };
         // 一覧で別の Project に移してあっても、作業する Project は変わらない。設定から外れた Project の会話も、記録にある場所のまま引き継ぐ
         let here = records.config.projects.iter().find(|p| p.root.as_os_str() == seen.root.as_str());
-        let project = here.cloned().unwrap_or_else(|| Project { name: seen.agent.project.clone(), root: seen.root.clone().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] });
-        let product = row.product.as_ref().map(|p| p.provider);
-        let models = match product {
-            Some(provider) => {
-                if let Err(why) = (self.machine.available)(provider) {
-                    self.message = why.message;
-                    return;
-                }
-                let names = if provider == Provider::Codex { (self.machine.codex_models)() } else { CLAUDE_MODELS.map(String::from).to_vec() };
-                let default = (format!("default ({} default)", provider.as_str()), String::new());
-                std::iter::once(default).chain(names.into_iter().map(|n| (n.clone(), n))).collect()
-            }
-            None => {
-                let default = records.config.choose_model(&project, None);
-                let mut names: Vec<String> = records.config.models.keys().cloned().collect();
-                if names.is_empty() {
-                    self.message = default.err().map(|e| e.message).unwrap_or_default();
-                    return;
-                }
-                let default = default.unwrap_or_default();
-                names.sort_by_key(|m| *m != default);
-                names.into_iter().map(|n| (if n == default { format!("{n} (default)") } else { n.clone() }, n)).collect()
-            }
+        let project = here.cloned().unwrap_or_else(|| Project { name: seen.agent.project.clone(), root: seen.root.clone().into(), subdirs: vec![], default_model: String::new(), description: String::new() });
+        let Some(provider) = row.product.as_ref().map(|p| p.provider) else {
+            self.message = NO_SUCCESSOR.into();
+            return;
         };
+        if let Err(why) = (self.machine.available)(provider) {
+            self.message = why.message;
+            return;
+        }
+        let names = if provider == Provider::Codex { (self.machine.codex_models)() } else { CLAUDE_MODELS.map(String::from).to_vec() };
+        let default = (format!("default ({} default)", provider.as_str()), String::new());
+        let models = std::iter::once(default).chain(names.into_iter().map(|n| (n.clone(), n))).collect();
         let (title, short) = (row.title.clone(), clip(&row.title, 40));
         let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
-        self.message = match (rotate, product) {
-            (true, None) => format!("Rotate{busy} = stop it, continue in a new session: \"{short}\""),
-            (true, Some(_)) => format!("Rotate{busy} = close it, start fresh from its records: \"{short}\""),
-            (false, None) => format!("Fork = new session from its history: \"{short}\""),
-            (false, Some(_)) => format!("Fork = new session from its records: \"{short}\""),
-        };
+        self.message = if rotate { format!("Rotate{busy} = close it, start fresh from its records: \"{short}\"") } else { format!("Fork = new session from its records: \"{short}\"") };
         self.ask = Some(Ask::Model { agent, title, rotate, project, models });
     }
 
-    /// Master を開く。まだ無ければ、モデルの決まる最初の Project で作る。
+    /// まだ無い Master を、既定の製品で開く。
     fn open_master(&mut self) {
         let Some(config) = self.records.as_ref().map(|r| &r.config) else { return };
         if config.projects.is_empty() {
             self.message = "Press N to register a project".into();
-            return;
-        }
-        let found = config.projects.iter().map(|p| config.choose_model(p, None).map(|model| Do::Master { project: p.clone(), model }));
-        match found.reduce(Result::or) {
-            Some(Ok(todo)) => self.open(todo, None),
-            Some(Err(why)) => self.message = why.message,
-            None => {}
+        } else if let Err(why) = (self.machine.available)(DEFAULT) {
+            self.message = why.message;
+        } else {
+            self.open(Do::Master, Some(DEFAULT));
         }
     }
 
@@ -927,7 +906,7 @@ impl App {
             return;
         }
         match self.group().and_then(|g| g.project.clone()) {
-            Some(project) => self.open(Do::Parent(project), STARTS[0]),
+            Some(project) => self.open(Do::Parent(project), Some(STARTS[0])),
             None if self.project.as_deref() == Some(MASTER) && self.current().is_some() => self.enter(self.target()),
             None => self.message = "Press N to register a project".into(),
         }
@@ -946,19 +925,15 @@ impl App {
     }
 
     /// 始めるものが決まった。場所が2つ以上あれば選ばせる。モデルは、現行と同じく聞かない。
-    fn chosen(&mut self, project: Project, start: Option<Provider>) {
-        let ready = match start {
-            Some(provider) => (self.machine.available)(provider),
-            None => self.records.as_ref().map_or(Ok(()), |r| r.config.choose_model(&project, None).map(drop)),
-        };
-        if let Err(why) = ready {
+    fn chosen(&mut self, project: Project, start: Provider) {
+        if let Err(why) = (self.machine.available)(start) {
             self.message = why.message;
             return;
         }
         let mut dirs = project.folders();
         dirs.truncate(9);
         if dirs.len() == 1 {
-            self.open(Do::Create { cwd: project.root.clone(), project, start }, start);
+            self.open(Do::Create { cwd: project.root.clone(), project, start }, Some(start));
         } else {
             self.message.clear();
             self.ask = Some(Ask::Folder { project, start, dirs });
@@ -1014,7 +989,7 @@ impl App {
                 None => self.ask = Some(Ask::Model { agent, title, rotate, project, models }),
             },
             Ask::Folder { project, start, dirs } => match number.and_then(|n| dirs.get(n)) {
-                Some((_, cwd)) => self.open(Do::Create { cwd: cwd.clone(), project, start }, start),
+                Some((_, cwd)) => self.open(Do::Create { cwd: cwd.clone(), project, start }, Some(start)),
                 None => self.ask = Some(Ask::Folder { project, start, dirs }),
             },
             Ask::Move { agent, projects } => {

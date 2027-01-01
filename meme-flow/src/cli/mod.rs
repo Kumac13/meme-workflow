@@ -11,7 +11,6 @@ mod worker;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write, stderr, stdin, stdout};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,19 +23,16 @@ use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, P
 pub(crate) use caller::tool;
 pub(crate) use view::{Look, Sessions};
 
-use crate::config::{self, Auth, Config, Paths};
-use crate::external::command::{launch, which};
+use crate::config::{self, Config, Paths};
+use crate::external::command::{available, launch, which};
 use crate::external::{self, Open, Opened, Provider, Which};
 use crate::manager::{self, Status};
-use crate::model;
 use crate::store::external::Act;
-use crate::store::{Agent as Found, Claim, Send, Sent, Store};
+use crate::store::{Agent as Found, Claim, NewMaster, Send, Sent, Store};
 use crate::types::*;
 
-/// 製品を指定しないときに、親を開く製品。現行と同じ。
-const DEFAULT: Provider = Provider::Claude;
-/// 管理プロセスが動かす親ができること。
-pub const PARENT_PERMISSIONS: [&str; 2] = ["read", "write"];
+/// 製品を指定しないときに、親と Master を開く製品。現行と同じ。
+pub(crate) const DEFAULT: Provider = Provider::Claude;
 const POLL: Duration = Duration::from_millis(100);
 
 /// コマンドの結果。
@@ -115,7 +111,13 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::List => list(paths),
         Command::Project(action) => project(paths, action),
         Command::Manager(action) => manage(paths, action),
-        Command::Master(Master::Open) => control::open_master(paths, &caller::writer(paths)?.principal),
+        Command::Master(Master::Open { .. }) if caller::delegated() => Err(Error::forbidden("Workers cannot open the Master")),
+        Command::Master(Master::Open { provider }) => {
+            let by = caller::writer(paths)?.principal;
+            let mut store = Store::open(paths)?;
+            let opened = open_master(paths, &mut store, &by, provider)?;
+            shown_open(paths, &store, &opened)
+        }
         Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider, new, model.as_deref()),
         Command::Agent(action) => agent(paths, action),
         Command::Events(action) => events(paths, &action),
@@ -344,7 +346,7 @@ fn manage(paths: &Paths, action: Manager) -> Result<Out> {
                 libc::signal(libc::SIGTERM, handler);
                 libc::signal(libc::SIGINT, handler);
             }
-            manager::run(paths, Arc::new(model::connect), &QUIT)?;
+            manager::run(paths, &QUIT)?;
             Ok(Out::Silent)
         }
     }
@@ -362,7 +364,12 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     let mut store = Store::open(paths)?;
     let ask = Open { project, provider: provider.unwrap_or(DEFAULT), which: if new { Which::New } else { Which::Last }, model: asked, cwd: None };
     let opened = open_session(paths, &mut store, &by, &ask)?;
-    let look = look(paths, &store)?;
+    shown_open(paths, &store, &opened)
+}
+
+/// 開いた親か Master を、出力の形にする。
+fn shown_open(paths: &Paths, store: &Store, opened: &Opened) -> Result<Out> {
+    let look = look(paths, store)?;
     let mut value = view::agent(&opened.agent, &look)?;
     value["created"] = opened.created.into();
     value["launched"] = opened.launched.into();
@@ -370,9 +377,29 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     Ok(Out::Data(value))
 }
 
-/// 製品の CLI で動く親なら、その製品。担当の runner も製品の名前になりうる。
+/// Master を製品の CLI で開く。いまの Master があれば、同じ会話を続ける。製品を省けば、いまの Master の製品か、既定の製品。
+/// Master はどの Project の仕事もしない。Project は、置き場所を決めるためだけに使う。
+pub(crate) fn open_master(paths: &Paths, store: &mut Store, by: &Principal, provider: Option<Provider>) -> Result<Opened> {
+    let (config, found) = (Config::load(paths), store.master()?);
+    let project = match &found {
+        Some(master) => config.project(&master.project)?,
+        None => here(&config).ok().or(config.projects.first()).ok_or_else(|| Error::unavailable("No project is registered. Add one with project add"))?,
+    };
+    let provider = provider.or(found.as_ref().and_then(product)).unwrap_or(DEFAULT);
+    available(provider)?;
+    let master = store.open_master(by, &NewMaster { project: project.clone(), provider, model: String::new() })?;
+    let opened = open_session(paths, store, by, &Open { project, provider, which: Which::Agent(&master.id), model: None, cwd: None })?;
+    Ok(Opened { created: found.is_none(), ..opened })
+}
+
+/// 製品の CLI で動く親か Master なら、その製品。担当の runner も製品の名前になりうる。
 pub(crate) fn product(agent: &Found) -> Option<Provider> {
-    Provider::parse(&agent.runner).filter(|_| agent.role == Role::Parent)
+    Provider::parse(&agent.runner).filter(|_| agent.role != Role::Sub)
+}
+
+/// モデルの API で動いていた、前の版の親。記録だけが残っていて、動かす道は無い。
+pub(crate) fn retired() -> Error {
+    Error::conflict("This parent ran on the model API, which meme-flow no longer runs. Its records are kept. Open another parent")
 }
 
 /// 製品の CLI で開く。起動してすぐ終わったものは、開けたことにしない。
@@ -397,15 +424,24 @@ pub(crate) fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
 /// 終わったものか、止めたものを続ける。製品の CLI で動く親なら、同じ会話で開き直す。
 pub(crate) fn resume(paths: &Paths, store: &mut Store, by: &Principal, id: &str) -> Result<Option<Opened>> {
     let found = store.agent(id)?;
-    let Some(provider) = product(&found) else {
-        store.resume(by, id)?;
+    if found.role == Role::Sub {
+        store.resume(by, id)?; // 届いているもので続けるのは、管理プロセスが行う
         return Ok(None);
+    }
+    if let Some(next) = &found.transferred_to {
+        return Err(Error::conflict(format!("This agent was transferred to {next}")));
+    }
+    let opened = match product(&found) {
+        _ if found.role == Role::Master => open_master(paths, store, by, None)?,
+        None => return Err(retired()),
+        Some(provider) => {
+            let config = Config::load(paths);
+            let ask = Open { project: config.project(&found.project)?, provider, which: Which::Agent(id), model: None, cwd: None };
+            open_session(paths, store, by, &ask)?
+        }
     };
-    let config = Config::load(paths);
-    let ask = Open { project: config.project(&found.project)?, provider, which: Which::Agent(id), model: None, cwd: None };
-    let opened = open_session(paths, store, by, &ask)?;
     if !opened.launched {
-        return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", provider.as_str(), opened.seen.status.as_str())));
+        return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", opened.agent.runner, opened.seen.status.as_str())));
     }
     Ok(Some(opened))
 }
@@ -578,18 +614,6 @@ fn doctor(paths: &Paths) -> Result<Out> {
     let config = Config::load(paths);
     let (store, look) = read(paths)?;
     let caller = caller::identify(paths);
-    let models: serde_json::Map<String, Value> = config
-        .models
-        .iter()
-        .map(|(name, m)| {
-            // 値は読まない。コマンドは引数に秘密を含みうるので、名前だけを出す
-            let auth = match &m.auth {
-                Auth::Env(name) => format!("environment variable {name}"),
-                Auth::Command(argv) => format!("output of {}", argv.first().map(String::as_str).unwrap_or("(empty)")),
-            };
-            (name.clone(), json!({"kind": m.kind, "model": m.model, "auth": auth}))
-        })
-        .collect();
     let agents = store.agents()?;
     let stuck: Vec<Value> = agents
         .iter()
@@ -599,7 +623,7 @@ fn doctor(paths: &Paths) -> Result<Out> {
     Ok(Out::Data(json!({
         "state_dir": paths.state, "config_file": paths.config_file(), "log": paths.log(), "manager": look.manager,
         "caller": {"origin": caller.principal.origin(), "reason": caller.reason},
-        "default_model": config.default_model, "models": models, "warnings": config.warnings,
+        "warnings": config.warnings,
         "tmux": {"path": which("tmux")},
         "providers": {"claude": {"path": which("claude")}, "codex": {"path": which("codex")}},
         "agents": stuck, "unknown": store.unknown_calls()?,

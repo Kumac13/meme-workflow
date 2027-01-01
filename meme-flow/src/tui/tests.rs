@@ -7,19 +7,23 @@ use std::time::Duration;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
-use super::app::{App, Ask, Detail, Did, Do, Level, Start};
+use super::app::{App, Ask, Detail, Did, Do, Level, Machine};
 use super::canvas::plain;
 use super::chat::{self, Chat, Feed, Mode};
-use super::list::{Key, Records};
+use super::list::{Key, Product, Records};
 use super::text::{pad, width};
 use super::tmux::{Layout, Pane, SESSION};
-use super::{draw, read_detail, read_feed, read_records, rotate, send};
+use super::{draw, follow, read_detail, read_feed, read_records, rotate, send};
+use crate::cli::{Look, show_under};
 use crate::config::{Auth, Config, ModelConfig, Paths, Project};
+use crate::external::tmux::Place;
+use crate::external::{self, Provider, Status};
 use crate::manager;
 use crate::model::{Connect, Failure, Input, Model, OnSignal, Output, Signal, Stop};
 use crate::store::view::{Seen, Situation, Talk};
 use crate::store::{Agent, Approval, Begin, Call, Claim, NewMaster, NewSub, Op, Store};
-use crate::types::{AgentState, Block, Channel, Principal, RequestState, Role};
+use crate::store::external::{External, Reserve};
+use crate::types::{AgentState, Block, Channel, Error, Principal, RequestState, Role};
 
 const HOUR: i64 = 90 * 60 * 1000;
 const NOW: i64 = 1_800_000_000_000;
@@ -83,6 +87,8 @@ fn detail(id: &str) -> Detail {
 fn app() -> App {
     let paths = Paths { state: "/nonexistent".into(), config: "/nonexistent".into() };
     let mut app = App::new(paths, None);
+    // この端末に製品があるかで、結果が変わらないようにする
+    app.machine = Machine { available: |_| Ok(()), codex_models: || vec!["gpt-x".into()] };
     app.on_records(records());
     // 記録は、並べ替える前の行を画面に渡して作ってある(capture.py の build_rows)。その並びのまま止めておく
     let main = app.groups.iter_mut().find(|g| g.name == "main").unwrap();
@@ -193,15 +199,15 @@ fn the_screen_matches_the_recorded_one() {
 
 /// 現行と違う文にしたもの。(開始の位置, キー, meme-flow の文)
 const SAID: [(&str, &str, &str); 12] = [
+    ("project", "p", "Starting Claude Code"),
+    ("empty project", "p", "Starting Claude Code"),
     ("empty project", "Enter", "No sessions in other. Press n to start one"),
     ("ended", "f", "Fork = new session from its history: \"Old 0\""),
     ("ended", "R", "Session has ended. Press r to resume it, or f to fork from its history"),
-    ("ended", "m", "未対応: m (move project)"),
     ("session", "x", "Close session \"架空の画面を直す\" (running)? (y/n)"),
     ("session", "r", "Only stopped, failed or unknown sessions can be resumed"),
     ("session", "f", "Fork = new session from its history: \"架空の画面を直す\""),
     ("session", "R", "Rotate (running) = stop it, continue in a new session: \"架空の画面を直す\""),
-    ("session", "m", "未対応: m (move project)"),
     ("session", "o", "This session is not in a tmux pane"),
     ("*", "a", "Showing panes without an agent"),
     ("*", "p", ""),
@@ -277,8 +283,9 @@ fn each_key_does_what_it_did() {
                 ("project" | "empty project", "p") => assert!(asked(|d| matches!(d, Do::Parent(_))), "{at}"),
                 ("ended", "r" | "p") => assert!(asked(|d| matches!(d, Do::Resume { agent } if agent == "old0")), "{at}"),
                 ("project" | "empty project", "q" | "Esc") => assert!(asked(|d| matches!(d, Do::Leave(None))), "{at}"),
-                (_, "n") => assert!(matches!(app.ask, Some(Ask::Model { start: Start::New, .. })), "{at}"),
-                ("session" | "ended", "f") => assert!(matches!(app.ask, Some(Ask::Model { start: Start::Fork { .. }, .. })), "{at}"),
+                (_, "n") => assert!(matches!(app.ask, Some(Ask::Start { .. })), "{at}"),
+                ("session" | "ended", "f") => assert!(matches!(app.ask, Some(Ask::Model { rotate: false, .. })), "{at}"),
+                ("session" | "ended", "m") => assert!(matches!(app.ask, Some(Ask::Move { .. })), "{at}"),
                 (_, "N") => assert!(matches!(app.ask, Some(Ask::Form(_))), "{at}"),
                 ("session", "e") => assert!(asked(|d| matches!(d, Do::Detail { agent, full: true } if agent == "a1")), "{at}"),
                 _ => {}
@@ -294,10 +301,169 @@ fn each_key_does_what_it_did() {
         assert_eq!(did.iter().any(|d| matches!(d, Do::Stop { agent, .. } if agent == "a1")), closed);
         assert_eq!(app.message, if closed { "" } else { "Cancelled" });
     }
-    // n は、モデルを選ぶまで作らない
+}
+
+/// 始めるものを選び、場所が2つ以上あれば場所を選ぶ。聞くことと順は現行と同じで、モデルは聞かない。
+#[test]
+fn starting_asks_what_it_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("client")).unwrap();
+    let in_two_folders = || {
+        let mut app = app();
+        let mut next = records();
+        next.config.projects[0].root = root.clone();
+        next.seen.iter_mut().for_each(|s| s.root = root.to_string_lossy().into());
+        next.at += 1;
+        app.on_records(next);
+        app
+    };
+    let made = |did: &[Do]| did.iter().find_map(|d| if let Do::Create { start, cwd, .. } = d { Some((*start, cwd.clone())) } else { None });
+    for (answer, start) in [("Enter", Some(Provider::Claude)), ("1", Some(Provider::Claude)), ("2", Some(Provider::Codex)), ("3", None)] {
+        let mut one = app();
+        assert!(made(&press(&mut one, &["n"])).is_none());
+        has(&lines(&mut one, 100, 42).join("\n"), &["Start:   [1] Claude Code (default)   [2] Codex   [3] native   Esc: cancel", " PROJECTS  main"]);
+        assert_eq!(made(&press(&mut one, &[answer])), Some((start, "/usr".into())), "{answer}");
+
+        let mut two = in_two_folders();
+        assert!(made(&press(&mut two, &["n", answer])).is_none(), "{answer}");
+        has(&lines(&mut two, 100, 42).join("\n"), &["Dir:", "[2] client"]);
+        assert_eq!(made(&press(&mut two, &["2"])), Some((start, root.join("client"))), "{answer}");
+    }
+    for answer in ["Esc", "9"] {
+        let mut app = app();
+        assert!(made(&press(&mut app, &["n", answer])).is_none());
+        assert_eq!(app.ask.is_none(), answer == "Esc");
+    }
+    // 製品が無ければ、場所を聞く前に伝える
+    let mut app = in_two_folders();
+    app.machine.available = |_| Err(Error::unavailable("not installed"));
+    press(&mut app, &["n", "2"]);
+    assert_eq!((app.ask.is_none(), app.message.as_str()), (true, "not installed"));
+}
+
+fn open(provider: Provider, conversation: Option<&str>) -> Product {
+    Product { provider, closed: false, approval: false, place: Some(Place { socket: "s".into(), pane: "%7".into() }), conversation: conversation.map(String::from), waiting: vec!["next_input"], note: String::new() }
+}
+
+/// a1 を製品で動く親にし、そのペインが tmux にある画面。その行を選んである。
+fn with_product(product: Product, pane: bool) -> App {
     let mut app = app();
-    assert!(!press(&mut app, &["n"]).iter().any(|d| matches!(d, Do::Create { .. })));
-    assert!(press(&mut app, &["Enter"]).iter().any(|d| matches!(d, Do::Create { model, .. } if model == "demo")));
+    press(&mut app, &["j"]);
+    let mut next = records();
+    next.seen[0].agent.unread = 2;
+    next.products.insert("a1".into(), product);
+    next.at += 1;
+    app.on_records(next);
+    if pane {
+        let mut lay = layout(false);
+        lay.panes.push(Pane::of("%7", "a1"));
+        app.on_layout(lay, app.turn);
+    }
+    app.todo.clear();
+    app
+}
+
+#[test]
+fn a_product_is_entered_closed_and_resumed() {
+    let closed = |provider, conversation| Product { closed: true, place: None, waiting: vec!["resume"], ..open(provider, conversation) };
+    for name in ["Enter", "i", "p"] {
+        let mut app = with_product(open(Provider::Claude, Some("c")), true);
+        assert!(press(&mut app, &[name]).iter().any(|d| matches!(d, Do::Enter(t) if t.pane == "%7")), "{name}");
+
+        // Codex は、Desktop で開いているかを先に見る。閉じていても、Desktop では開いていることがある
+        let mut app = with_product(open(Provider::Codex, Some("thread-1")), true);
+        let did = press(&mut app, &[name]);
+        assert!(did.iter().any(|d| matches!(d, Do::Codex { conversation, target, refused: None } if conversation == "thread-1" && target.pane == "%7")), "{did:?}");
+        assert!(!did.iter().any(|d| matches!(d, Do::Enter(_))), "{did:?}");
+        app.on_done(Did::Entered(Err(String::new())));
+        assert_eq!((app.level, app.message.as_str()), (Level::Sessions, ""));
+        if name == "p" {
+            continue;
+        }
+        let mut app = with_product(closed(Provider::Codex, Some("thread-1")), false);
+        assert!(press(&mut app, &[name]).iter().any(|d| matches!(d, Do::Codex { refused: Some(why), .. } if why.contains("Press r"))));
+
+        // 右に出せるペインが無ければ、入らずに理由を出す
+        let other = open(Provider::Claude, None);
+        for (product, why) in [(closed(Provider::Claude, None), "Session is not open. Press r to resume"), (Product { place: None, ..other.clone() }, "This session is not in a tmux pane"), (other, "This session is in another tmux server (s)")] {
+            let mut app = with_product(product, false);
+            assert!(!press(&mut app, &[name]).iter().any(|d| matches!(d, Do::Enter(_) | Do::Codex { .. })));
+            assert_eq!(app.message, why);
+        }
+    }
+    assert_eq!(super::desktop_url("thread-1"), "codex://threads/thread-1");
+
+    let mut app = with_product(open(Provider::Codex, None), true);
+    press(&mut app, &["r"]);
+    assert_eq!(app.message, "Only ended sessions can be resumed");
+    press(&mut app, &["x"]);
+    assert_eq!(app.message, "Close Codex session \"架空の画面を直す\" (running)? (y/n)");
+    assert!(press(&mut app, &["y"]).iter().any(|d| matches!(d, Do::Stop { agent, .. } if agent == "a1")));
+    for name in ["r", "p"] {
+        let mut app = with_product(closed(Provider::Claude, None), false);
+        assert!(press(&mut app, &[name]).iter().any(|d| matches!(d, Do::Resume { agent } if agent == "a1")));
+        assert_eq!(app.message, "Starting Claude Code");
+    }
+}
+
+/// 起動を待つ間に打ったキーは、一覧の操作にも、製品の画面への入力にもならない。
+#[test]
+fn keys_typed_while_a_product_starts_are_not_sent() {
+    let closed = Product { closed: true, place: None, ..open(Provider::Claude, None) };
+    let mut app = with_product(closed.clone(), false);
+    press(&mut app, &["r", "x", "y", "あ"]);
+    assert!(app.ask.is_none());
+    app.on_done(Did::Opened { agent: "a1".into(), pane: "%7".into(), group: None, said: String::new() });
+    let did = serve(&mut app);
+    assert!(did.iter().any(|d| matches!(d, Do::Enter(t) if t.pane == "%7")), "{did:?}");
+    assert!(did.iter().any(|d| matches!(d, Do::Notify(_))) && !did.iter().any(|d| matches!(d, Do::Type(_) | Do::Stop { .. })), "{did:?}");
+    assert_eq!(app.level, Level::Input);
+
+    // 中に居る間の着信では、ペインにも居場所にも触らない
+    app.todo.clear();
+    let mut next = records();
+    next.seen[0].agent.unread = 9;
+    next.products.insert("a1".into(), open(Provider::Claude, None));
+    next.at += 2;
+    app.on_records(next);
+    app.settle();
+    assert!(app.todo.iter().all(|d| matches!(d, Do::Detail { .. } | Do::SaveView(_))), "{:?}", app.todo);
+
+    // 開けなければ、理由を出して、打ったキーは捨てる
+    let mut app = with_product(closed, false);
+    press(&mut app, &["r", "x", "y"]);
+    app.on_done(Did::NotOpened("could not start".into()));
+    assert!(!serve(&mut app).iter().any(|d| matches!(d, Do::Stop { .. } | Do::Type(_) | Do::Enter(_))));
+    assert_eq!((app.message.as_str(), app.ask.is_none(), app.level), ("could not start", true, Level::Sessions));
+}
+
+/// 借りていたペインがほかから閉じられたら、右の画面を戻す。
+#[test]
+fn a_pane_closed_elsewhere_gives_the_right_side_back() {
+    let mut app = with_product(open(Provider::Claude, None), true);
+    let mut lay = layout(false);
+    lay.panes[1].session = "mflow-demo".into();
+    app.on_layout(lay, app.turn);
+    app.settle();
+    assert!(app.todo.iter().any(|d| matches!(d, Do::Show(_))), "{:?}", app.todo);
+}
+
+/// 製品の親に届いたものは右に出ないので、下段に出したら読んだことにする。
+#[test]
+fn what_a_product_received_is_read_in_the_details() {
+    let mut app = with_product(Product { note: "codex reads it at its next input".into(), ..open(Provider::Codex, None) }, true);
+    let mut read = detail("a1");
+    read.situation.as_mut().unwrap().waiting = 1;
+    app.on_detail("a1".into(), read.clone());
+    has(&lines(&mut app, 100, 60).join("\n"), &["codex reads it at its next input", "e: read 2 unread"]);
+    assert!(!app.todo.iter().any(|d| matches!(d, Do::Ack { .. })));
+    let mut desk = Desk::new();
+    let id = desk.parent("届いた依頼");
+    read.talk = Some(desk.store.talk(&id, 10).unwrap());
+    press(&mut app, &["e"]);
+    app.on_detail("a1".into(), read);
+    assert!(app.todo.iter().any(|d| matches!(d, Do::Ack { agent, through } if agent == "a1" && *through > 0)));
 }
 
 /// f と R は、同じ手順でモデルを選んでから頼む。Esc なら何もしない。
@@ -340,22 +506,23 @@ fn forking_and_rotating_ask_for_the_model() {
     assert!(app.ask.is_none() && app.message.starts_with("There is only one Master"), "{}", app.message);
     press(&mut app, &["R"]);
     has(&lines(&mut app, 100, 42).join("\n"), &["(master)  >  rotate"]);
-}
 
-/// Desktop で開いている会話は、右ではなく Desktop で開く。ここでは頼むところまでを見て、開かない。
-#[test]
-fn a_session_open_in_desktop_is_opened_there() {
-    for name in ["Enter", "i"] {
-        let mut app = app();
-        let mut next = records();
-        next.desktop.insert("a1".into(), "thread-1".into());
-        next.at += 1;
-        app.on_records(next);
-        let did = press(&mut app, &["j", name]);
-        assert!(did.iter().any(|d| matches!(d, Do::Desktop(id) if id == "thread-1")), "{did:?}");
-        assert!(!did.iter().any(|d| matches!(d, Do::Enter(_))) && app.level == Level::Sessions, "{did:?}");
+    // 製品の親は、製品のモデルから選ぶ。既定なら何も指定しない
+    for (provider, shown) in [(Provider::Claude, "[1] default (claude default)   [2] fable   [3] opus   [4] sonnet"), (Provider::Codex, "[1] default (codex default)   [2] gpt-x")] {
+        for name in ["f", "R"] {
+            for (answer, model) in [("Enter", ""), ("2", if provider == Provider::Claude { "fable" } else { "gpt-x" })] {
+                let mut app = with_product(open(provider, None), true);
+                assert!(asked(press(&mut app, &[name])).is_none());
+                assert!(app.message.contains("from its records"), "{}", app.message);
+                has(&lines(&mut app, 120, 42).join("\n"), &[shown]);
+                assert_eq!(asked(press(&mut app, &[answer])).unwrap().2, model);
+            }
+        }
     }
-    assert_eq!(super::desktop_url("thread-1"), "codex://threads/thread-1");
+    let mut app = with_product(open(Provider::Codex, None), true);
+    app.machine.available = |_| Err(Error::unavailable("not installed"));
+    press(&mut app, &["R"]);
+    assert_eq!((app.ask.is_none(), app.message.as_str()), (true, "not installed"));
 }
 
 fn layout(inside: bool) -> Layout {
@@ -479,6 +646,7 @@ fn feed(agent: &str) -> Feed {
         open: vec![],
         own: vec![],
         manager: true,
+        product: None,
         draft: None,
         limit: 100,
         at: NOW,
@@ -781,6 +949,86 @@ fn rotating_moves_the_work_and_forking_leaves_it() {
     assert_eq!(running, 2, "後継と分岐だけが残る");
 }
 
+/// 一覧で移す。コマンド(project assign)と同じ関数なので、どちらで変えても一覧に出る。
+#[test]
+fn a_session_is_moved_to_another_project() {
+    let mut desk = Desk::new();
+    let text = std::fs::read_to_string(desk.paths.config_file()).unwrap();
+    let mut config: Value = serde_json::from_str(&text).unwrap();
+    let other = desk.project.root.parent().unwrap().join("other");
+    config["projects"].as_array_mut().unwrap().push(serde_json::json!({"name": "other", "root": other}));
+    std::fs::write(desk.paths.config_file(), config.to_string()).unwrap();
+    let id = desk.parent("移す仕事");
+    let mut app = App::new(desk.paths.clone(), None);
+    let mut at = 1;
+    let mut reload = |app: &mut App, desk: &Desk| {
+        at += 1;
+        app.on_records(Records { at, ..read_records(&desk.paths, &desk.store).unwrap() });
+    };
+    reload(&mut app, &desk);
+    let place = |app: &App| app.groups.iter().find(|g| g.find(&Key::Agent(id.clone())).is_some()).unwrap().name.clone();
+    let assign = |desk: &Desk, name: Option<&str>| show_under(&desk.paths, &Config::load(&desk.paths), || Ok(Principal::Human), &id, name).map(|(_, written)| written.map(String::from));
+
+    press(&mut app, &["j"]);
+    for (answer, group, said) in [("2", "other", "Moved to \"other\""), ("1", "demo", "Already in \"demo\" by its directory. Override removed"), ("2", "other", "Moved to \"other\""), ("0", "demo", "Override removed. Now in demo")] {
+        press(&mut app, &["m"]);
+        has(&lines(&mut app, 100, 42).join("\n"), &["Move to:   [1] demo   [2] other   [0] clear (use cwd)   Esc: cancel"]);
+        let did = press(&mut app, &[answer]);
+        let Some(Do::Move { agent, project }) = did.into_iter().find(|d| matches!(d, Do::Move { .. })) else { panic!() };
+        let written = assign(&desk, project.as_deref()).unwrap();
+        reload(&mut app, &desk);
+        app.on_done(Did::Moved { agent, asked: project, written });
+        // 選んでいる行は、移った先へ付いていく
+        assert_eq!((place(&app).as_str(), app.project.as_deref(), app.message.as_str()), (group, Some(group), said));
+        assert_eq!(app.current().unwrap().agent(), Some(id.as_str()));
+    }
+    assert!(!press(&mut app, &["m", "9", "Esc"]).iter().any(|d| matches!(d, Do::Move { .. })));
+    // 画面の外から変えた
+    assign(&desk, Some("other")).unwrap();
+    reload(&mut app, &desk);
+    assert_eq!(place(&app), "other");
+    assert!(assign(&desk, Some("none")).is_err());
+
+    // 後継は、移した先に出す
+    let new = desk.store.fork(&Principal::Human, &id, "demo").unwrap().id;
+    follow(&mut desk.store, &id, &new).unwrap();
+    assert_eq!(desk.store.shown_under().unwrap().get(&new).map(String::as_str), Some("other"));
+}
+
+/// 製品の親へ送ったものが、いつ読まれるか。コマンドと同じ文にする。起動はせず、記録と、見えたことにした状態だけを使う。
+#[test]
+fn a_product_says_when_it_reads_what_was_sent() {
+    let mut desk = Desk::new();
+    let socket = desk.paths.state.join("no-tmux").to_string_lossy().into_owned();
+    let start = external::command::Start {
+        run: "r".into(), cwd: desk.project.root.clone(), prompt: None, provider: Provider::Codex, conversation: None, resume: false, model: String::new(), agent: "00000000-product".into(),
+    };
+    let id = start.agent.clone();
+    desk.store.reserve_external(&Principal::Human, &Reserve { project: &desk.project, start: &start, before: None, last: false }).unwrap();
+    desk.store.launched(&id, "r", &Place { socket: socket.clone(), pane: "%1".into() }, None, "").unwrap();
+
+    // ペインが無い。再開を待つ
+    let said = send(&desk.paths, &mut desk.store, &id, "k", &Mode::Request, "頼む").unwrap();
+    assert!(said.ends_with(&format!("Resume it with: meme-flow agent resume {id}")), "{said}");
+    let records = read_records(&desk.paths, &desk.store).unwrap();
+    assert_eq!((records.products[&id].closed, records.products[&id].note.as_str()), (true, said.as_str()));
+    has(&desk.screen(&id), &["r: resume", "the codex session is not open"]);
+    has(&desk.talk(&id), &["保存済み・再開待ち"]);
+
+    // 開いていれば、次の入力のときに読む。管理プロセスは待たない
+    let external: External = desk.store.external(&id).unwrap().unwrap();
+    let seen = external::Seen { status: Status::Approval, conversation: None, exit: None, place: Some(Place { socket, pane: "%1".into() }) };
+    let look = Look { manager: manager::Status { state: "stopped", pid: None, started_at: None }, sessions: [(id.clone(), (external, seen))].into(), states: Default::default() };
+    let product = Product::of(&desk.store.agent(&id).unwrap(), &look).unwrap();
+    assert!(!product.closed && product.approval && product.note.contains("codex reads it at its next input"), "{product:?}");
+    let mut chat = Chat::default();
+    chat.aim(&id, true);
+    chat.on_feed(Feed { product: Some(product), ..read_feed(&desk.paths, &desk.store, &id, 100).unwrap() });
+    let (buf, _) = chat.draw(100, 40);
+    let shown = (0..40).map(|y| plain(&buf, y)).collect::<Vec<_>>().join("\n");
+    assert!(shown.contains("保存済み・次の入力時") && !shown.contains("実行待ち"), "{shown}");
+}
+
 /// 承認と取消を、画面から記録まで通す。
 #[test]
 fn approvals_and_cancels_reach_the_records() {
@@ -836,7 +1084,7 @@ fn the_master_and_what_is_waited_for_are_shown() {
     let Some(Do::Master { project, model }) = did.iter().find(|d| matches!(d, Do::Master { .. })) else { panic!("{did:?}") };
     let master = desk.store.open_master(&Principal::Human, &NewMaster { project: project.clone(), model: model.clone() }).unwrap().id;
     app.on_records(Records { at: i64::MAX, ..read_records(&desk.paths, &desk.store).unwrap() });
-    app.on_done(Did::Opened { agent: master.clone(), group: None, said: String::new() });
+    app.on_done(Did::Opened { agent: master.clone(), pane: String::new(), group: None, said: String::new() });
     assert!(app.todo.iter().any(|d| matches!(d, Do::Enter(t) if t.agent == master)));
 
     let (a, b) = (desk.parent("まとめる"), desk.parent("幅を決める"));

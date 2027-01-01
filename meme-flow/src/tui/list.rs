@@ -1,15 +1,18 @@
 //! 記録と tmux のペインから、一覧の行を組み立てる。DB にも tmux にも触らない。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use super::text::{clip, elapsed, line, width};
 use super::tmux::Pane;
+use crate::cli::{Look, product};
 use crate::config::{Config, Project, normalize, short_path};
+use crate::external::tmux::Place;
+use crate::external::{Provider, Status};
 use crate::store::view::{Called, Seen};
-use crate::store::{Wait, WaitState};
+use crate::store::{Agent, Wait, WaitState};
 use crate::types::{AgentState, RequestState, Role};
 
 /// Master のまとまり。一覧の最初に出す。
@@ -32,9 +35,55 @@ pub struct Records {
     pub holders: HashMap<String, (String, String)>,
     /// Master が出した依頼。終わっていないものが先
     pub calls: Vec<Called>,
-    /// エージェントの ID → Codex Desktop がいま開いている会話の ID
-    pub desktop: HashMap<String, String>,
+    /// 製品の CLI で動く親の、いま見えた様子
+    pub products: HashMap<String, Product>,
+    /// 一覧での所属を変えたエージェントの ID → Project の名前
+    pub moved: BTreeMap<String, String>,
     pub at: i64,
+}
+
+/// 製品の CLI(Claude Code、Codex)で動く親。
+#[derive(Debug, Clone)]
+pub struct Product {
+    pub provider: Provider,
+    /// 画面が開いていない。まだ一度も開いていないものも入る
+    pub closed: bool,
+    /// 製品の画面で、本人の承認か返事を待っている
+    pub approval: bool,
+    pub place: Option<Place>,
+    pub conversation: Option<String>,
+    /// 届いたものが、いつ読まれるか。言葉は CLI と同じ
+    pub waiting: Vec<&'static str>,
+    pub note: String,
+}
+
+impl Product {
+    pub fn of(agent: &Agent, look: &Look) -> Option<Product> {
+        let provider = product(agent)?;
+        let (external, seen) = look.sessions.get(&agent.id).map(|(e, s)| (e, s)).unzip();
+        let mut waiting = look.waiting_for(agent);
+        let closed = waiting.contains(&"resume");
+        if waiting.is_empty() && agent.transferred_to.is_none() {
+            waiting.push("next_input"); // 作業の途中には割り込まない
+        }
+        Some(Product {
+            provider,
+            closed,
+            approval: seen.is_some_and(|s| s.status == Status::Approval),
+            place: seen.and_then(|s| s.place.clone()),
+            conversation: seen.and_then(|s| s.conversation.clone()).or_else(|| external.and_then(|e| e.conversation.clone())),
+            note: look.note(agent, &waiting),
+            waiting,
+        })
+    }
+}
+
+/// 製品の名前。
+pub fn label_of(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "Claude Code",
+        Provider::Codex => "Codex",
+    }
 }
 
 impl Records {
@@ -137,8 +186,8 @@ pub struct Row {
     pub ended: bool,
     /// 右に借りてくる tmux のペイン。無ければ、右の会話の画面に出す
     pub pane: Option<String>,
-    /// Codex Desktop が開いている会話の ID。この間は、右ではなく Desktop で開く
-    pub desktop: Option<String>,
+    /// 製品の CLI で動く親なら、いま見えた様子
+    pub product: Option<Product>,
     pub folder: String,
 }
 
@@ -219,6 +268,10 @@ fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Opti
         counts.push((plural(seen.approvals, "approval"), Tone::Waiting));
         short.push((format!("{}a", seen.approvals), Tone::Waiting));
     }
+    let product = records.products.get(&a.id);
+    if product.is_some_and(|p| p.approval) {
+        [&mut counts, &mut short].into_iter().for_each(|tags| tags.push(("approval".into(), Tone::Waiting)));
+    }
     // 誰の返事を待っているか。本人を待つものは、質問と承認の数で分かる
     let wait = records.wait(&a.id).filter(|w| w.state != WaitState::User || (a.open_questions == 0 && seen.approvals == 0));
     let on = |w: &Wait| match w.on.first().and_then(|r| records.holders.get(r)) {
@@ -245,7 +298,7 @@ fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Opti
         state: Some(a.state),
         ended,
         pane: pane.map(|p| p.id.clone()),
-        desktop: records.desktop.get(&a.id).cloned(),
+        product: product.cloned(),
         folder: a.cwd.clone(),
     }
 }
@@ -263,7 +316,7 @@ fn beneath(agent: &str, left: String, shown: &str, tone: Tone, done: bool) -> Ro
         state: None,
         ended: done,
         pane: None,
-        desktop: None,
+        product: None,
         folder: String::new(),
     }
 }
@@ -315,16 +368,21 @@ fn branches(rows: &mut [Row]) {
     rows.iter_mut().enumerate().for_each(|(i, r)| r.tree = if i == last { "└ " } else { "├ " });
 }
 
-fn group_of<'a>(seen: &Seen, config: &'a Config) -> Option<&'a Project> {
+fn group_of<'a>(seen: &Seen, records: &'a Records) -> Option<&'a Project> {
+    let projects = &records.config.projects;
+    // m か project assign で変えた所属。無くなった Project なら、元の所属に出す
+    let moved = records.moved.get(&seen.agent.id).and_then(|name| projects.iter().find(|p| p.name == *name));
     // 名前を変えた直後は、記録の名前がまだ古い。フォルダのほうを先に見る
     let root = Path::new(&seen.root);
-    config.projects.iter().find(|p| p.root == root).or_else(|| config.projects.iter().find(|p| p.name == seen.agent.project))
+    moved.or_else(|| projects.iter().find(|p| p.root == root)).or_else(|| projects.iter().find(|p| p.name == seen.agent.project))
 }
 
 /// 並びは現行と同じ。入力を待っているものを待ちの長い順に、次に動いているもの、最後に止めたものを新しい順に置く。
-fn order(seen: &Seen) -> (u8, i64, &str) {
+fn order<'a>(seen: &'a Seen, records: &Records) -> (u8, i64, &'a str) {
     let a = &seen.agent;
     match a.state {
+        // 製品の画面で本人を待っている
+        AgentState::Running if records.products.get(&a.id).is_some_and(|p| p.approval) => (0, a.state_since, &a.id),
         AgentState::Idle | AgentState::Failed | AgentState::Unknown => (0, a.state_since, &a.id),
         AgentState::Running | AgentState::Runnable => (1, a.state_since, &a.id),
         AgentState::Stopped => (2, -a.state_since, &a.id),
@@ -354,19 +412,21 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
     let mut groups: Vec<Group> = names()
         .map(|name| Group { name: name.to_string(), project: config.projects.iter().find(|p| p.name == name).cloned(), rows: vec![], right: String::new(), tone: Tone::Plain })
         .collect();
-    let pane_of = |id: &str| panes.iter().find(|p| p.agent == id);
+    // 終わった後の出力が残っているペインより、動いているものを先に見る
+    let pane_of = |id: &str| panes.iter().filter(|p| p.agent == id).min_by_key(|p| p.dead);
     let (mut live, mut ended): (Vec<(usize, &Seen)>, Vec<(usize, &Seen)>) = (vec![], vec![]);
     let place = |name: &str| names().position(|n| n == name).unwrap_or(0);
     for seen in &records.seen {
         let at = match seen.agent.role {
             Role::Sub => continue,
             Role::Master => 0,
-            Role::Parent => place(group_of(seen, config).map_or(OTHER, |p| &p.name)),
+            Role::Parent => place(group_of(seen, records).map_or(OTHER, |p| &p.name)),
         };
         if seen.agent.state == AgentState::Stopped { ended.push((at, seen)) } else { live.push((at, seen)) }
     }
-    live.sort_by(|a, b| order(a.1).cmp(&order(b.1)));
-    ended.sort_by(|a, b| order(a.1).cmp(&order(b.1)));
+    for rows in [&mut live, &mut ended] {
+        rows.sort_by(|a, b| order(a.1, records).cmp(&order(b.1, records)));
+    }
     let mut orphans: Vec<&Seen> = records.seen.iter().filter(|s| s.agent.role == Role::Sub).collect();
     let mut take = |owner: &str| {
         let mut rows: Vec<Row> = vec![];
@@ -393,7 +453,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
             state: None,
             ended: false,
             pane: None,
-            desktop: None,
+            product: None,
             folder: String::new(),
         });
     }
@@ -422,7 +482,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
                 state: None,
                 ended: false,
                 pane: Some(pane.id.clone()),
-                desktop: None,
+                product: None,
                 folder: pane.path.clone(),
             });
         }

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::canvas::{BOLD, DIM, PLAIN, canvas, put};
 use super::draw::{WAITING, kind_name, sender};
+use super::list::Product;
 use super::text::{clean, clip, clock, graphemes, line, pack, reveal, tail, width, wrap};
 use crate::store::view::{Said, Seen, Talk};
 use crate::store::{Approval, Event, Question, Request};
@@ -62,6 +63,8 @@ pub struct Feed {
     /// 訂正できる、本人の依頼。新しい順
     pub own: Vec<Event>,
     pub manager: bool,
+    /// 製品の CLI で動く親なら、いま見えた様子
+    pub product: Option<Product>,
     /// 前に残した下書き。最初に読んだときだけ使う
     pub draft: Option<String>,
     pub limit: i64,
@@ -618,6 +621,15 @@ impl Chat {
     }
 }
 
+/// 製品の親が、まだ読んでいないものの印。
+fn pending(product: &Product) -> &'static str {
+    match product.waiting.first() {
+        Some(&"resume") => "  保存済み・再開待ち",
+        Some(&"next_input") => "  保存済み・次の入力時",
+        _ => "  保存済み", // 開いているかを確かめられない
+    }
+}
+
 /// 会話を、画面の行にする。
 fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
     let mut out: Vec<(String, Style)> = vec![];
@@ -651,6 +663,7 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
                 event.tasks.iter().for_each(|t| head += &format!("  #{t}"));
                 if event.delivery.as_ref().is_some_and(|d| d.agent_id == feed.agent && d.presented_at.is_none()) {
                     head += match state {
+                        _ if feed.product.is_some() => feed.product.as_ref().map_or("", pending),
                         Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown) if !unwatched => "  保存済み・再開待ち",
                         _ if !feed.manager => "  保存済み・実行待ち",
                         _ => "  保存済み",
@@ -702,6 +715,8 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
             gap(&mut out, &mut spaced);
             out.push(("作業中".into(), DIM));
         }
+        // 製品の親は、管理プロセスが居なくても進む
+        _ if feed.product.is_some() => {}
         _ if unwatched || (state == Some(AgentState::Runnable) && !feed.manager) => {
             gap(&mut out, &mut spaced);
             out.push((format!("{WAITING} (manager not running)"), BOLD));

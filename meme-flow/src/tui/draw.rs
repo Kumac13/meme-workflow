@@ -3,7 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Style};
 
-use super::app::{App, Ask, Detail, Level, Start};
+use super::app::{App, Ask, Detail, Level, MOVE_KEYS, STARTS, start_name};
 use super::canvas::{BOLD, DIM, PLAIN, REVERSE, canvas, put};
 use super::list::{Group, Key, Kind, Records, Row, Tone, join, project_lines, wait_name};
 use super::text::{clean, clip, clock, elapsed, line, pack, pad, tail, width, wrap};
@@ -57,12 +57,15 @@ fn help(app: &App) -> Vec<String> {
 /// 問いの選択肢。
 fn choices(ask: &Ask) -> Option<Vec<String>> {
     let (head, names) = match ask {
-        Ask::Model { default, models, start, .. } => (if matches!(start, Start::New) { "Start:" } else { "Model:" }, models.iter().map(|m| if m == default { format!("{m} (default)") } else { m.clone() }).take(9).collect::<Vec<_>>()),
+        Ask::Start { .. } => ("Start:", STARTS.iter().map(|s| format!("{}{}", start_name(*s), if *s == STARTS[0] { " (default)" } else { "" })).collect::<Vec<_>>()),
+        Ask::Model { models, .. } => ("Model:", models.iter().map(|m| m.0.clone()).take(9).collect()),
         Ask::Folder { dirs, .. } => ("Dir:", dirs.iter().map(|(label, _)| label.clone()).collect()),
+        Ask::Move { projects, .. } => ("Move to:", projects.iter().take(MOVE_KEYS.len()).cloned().collect()),
         _ => return None,
     };
-    let numbered = names.iter().enumerate().map(|(i, n)| format!("[{}] {n}", i + 1));
-    Some(std::iter::once(head.to_string()).chain(numbered).chain(["Esc: cancel".to_string()]).collect())
+    let numbered = names.iter().zip(MOVE_KEYS.chars()).map(|(n, key)| format!("[{key}] {n}"));
+    let clear = matches!(ask, Ask::Move { .. }).then(|| "[0] clear (use cwd)".to_string());
+    Some(std::iter::once(head.to_string()).chain(numbered).chain(clear).chain(["Esc: cancel".to_string()]).collect())
 }
 
 pub fn draw(app: &mut App, columns: u16, rows: u16) -> Buffer {
@@ -103,9 +106,8 @@ pub fn draw(app: &mut App, columns: u16, rows: u16) -> Buffer {
     let label = format!(" {} ", app.level.name());
     put(&mut buf, y + 1, 0, &label, REVERSE.patch(BOLD));
     let mut place = match &app.ask {
-        Some(Ask::Model { start: Start::Fork { .. }, .. }) => format!("{}  >  fork", app.project.as_deref().unwrap_or_default()),
-        Some(Ask::Model { start: Start::Rotate { .. }, .. }) => format!("{}  >  rotate", app.project.as_deref().unwrap_or_default()),
-        Some(Ask::Model { group, .. } | Ask::Folder { group, .. }) => group.clone(),
+        Some(Ask::Model { rotate, .. }) => format!("{}  >  {}", app.project.as_deref().unwrap_or_default(), if *rotate { "rotate" } else { "fork" }),
+        Some(Ask::Start { project } | Ask::Folder { project, .. }) => project.name.clone(),
         _ if app.level == Level::Projects => String::new(),
         _ => app.project.clone().unwrap_or_default(),
     };
@@ -297,11 +299,21 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
     let mut out: Vec<String> = vec![];
 
     out.push("# Next".into());
-    let waiting = seen.unwatched || (!records.manager && (s.waiting > 0 || a.state == AgentState::Runnable));
+    let product = records.products.get(&a.id);
+    let waiting = product.is_none() && (seen.unwatched || (!records.manager && (s.waiting > 0 || a.state == AgentState::Runnable)));
     if waiting {
         out.push(format!("  {WAITING} (manager not running)"));
     }
+    // 製品の親は管理プロセスが動かさない。いつ読まれるかを、CLI と同じ文で出す
+    if let Some(note) = product.map(|p| &p.note).filter(|n| s.waiting > 0 && !n.is_empty()) {
+        out.push(format!("  {note}"));
+    }
     match a.state {
+        _ if product.is_some_and(|p| p.closed) => out.push("  r: resume".into()),
+        AgentState::Unknown if product.is_some() => out.push(format!("  whether the {} session is open cannot be observed now", a.runner)),
+        _ if product.is_some_and(|p| p.approval) => out.push("  Enter: answer on its screen".into()),
+        AgentState::Running if product.is_some() => out.push("  Running".into()),
+        AgentState::Idle | AgentState::Runnable if product.is_some() => out.push("  Enter: input".into()),
         AgentState::Failed | AgentState::Unknown if !seen.unwatched => {
             out.extend(body(if a.failure.is_empty() { a.state.as_str() } else { &a.failure }));
             out.push("  r: resume".into());
@@ -315,6 +327,10 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
         AgentState::Runnable if !waiting => out.push("  Starts soon".into()),
         AgentState::Runnable | AgentState::Failed | AgentState::Unknown => {}
         AgentState::Idle => out.push("  Enter: send a request".into()),
+    }
+    // 右には製品の画面が出るので、届いたものはここで読む
+    if product.is_some() && a.unread > 0 && !full {
+        out.push(format!("  e: read {} unread", a.unread));
     }
     let before = records.before(&a.id).map(|b| ("Rotated from", b.agent.id.as_str()));
     let links = [a.transferred_to.as_deref().map(|id| ("Rotated to", id)), before, a.forked_from.as_deref().map(|id| ("Forked from", id))];

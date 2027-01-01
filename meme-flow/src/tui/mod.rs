@@ -15,6 +15,7 @@ mod tmux;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal};
 use std::process::{Command, Stdio};
@@ -27,15 +28,18 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal;
 
-use crate::cli::PARENT_PERMISSIONS;
+use crate::cli::{self, Look, PARENT_PERMISSIONS};
 use crate::config::{Config, Paths, Project};
+use crate::external::product::Homes;
+use crate::external::{self, Open, Opened, Provider, Which, locks, succeed};
 use crate::manager;
-use crate::store::{NewMaster, Send, Sent, Store};
+use crate::store::view::Seen;
+use crate::store::{Agent, NewMaster, Send, Sent, Store};
 use crate::types::{Applies, Channel, Error, Principal, Result, Role, now_ms};
 use app::{App, Detail, Did, Do};
 use canvas::{Paper, Terminal};
 use chat::{Chat, Feed, Mode};
-use list::Records;
+use list::{Product, Records};
 use tmux::{Focus, Layout, Target, Tmux};
 
 /// DB が変わったかを見に行く間隔。見るのは変更の番号だけで、変わっていなければ読まない。
@@ -84,7 +88,7 @@ pub fn ui(paths: &Paths) -> Result<()> {
     let mut app = App::new(paths.clone(), view.as_deref());
     spawn(&out, { let paths = paths.clone(); move |out| watch_records(&paths, &out, &wants) });
     let (write, writes) = channel();
-    spawn(&out, { let paths = paths.clone(); move |out| write_records(&paths, &out, &writes) });
+    spawn(&out, { let paths = paths.clone(); move |out| write_records(&paths, &tmux, &out, &writes) });
     spawn(&out, { let (paths, tmux, turn) = (paths.clone(), tmux, turn.clone()); move |out| move_panes(&paths, &tmux, &turn, &out, &rights) });
     spawn(&out, { let (tmux, turn) = (tmux, turn.clone()); move |out| look(&tmux, &turn, &out) });
     if let Some(prefix) = tmux.prefix() {
@@ -102,7 +106,7 @@ pub fn ui(paths: &Paths) -> Result<()> {
                 Do::Refresh => want.send(Want::Now).is_ok(),
                 Do::Detail { agent, full } => want.send(Want::Detail(agent, full)).is_ok(),
                 Do::SaveView(_) | Do::Create { .. } | Do::Parent(_) | Do::Stop { .. } | Do::Resume { .. } | Do::Rename(_) | Do::Select(_) => write.send(todo).is_ok(),
-                Do::Master { .. } | Do::Fork { .. } | Do::Rotate { .. } => write.send(todo).is_ok(),
+                Do::Master { .. } | Do::Fork { .. } | Do::Rotate { .. } | Do::Move { .. } | Do::Ack { .. } => write.send(todo).is_ok(),
                 todo => right.send(todo).is_ok(),
             };
         }
@@ -257,12 +261,19 @@ fn read_keys(out: Sender<Msg>) {
 
 fn read_records(paths: &Paths, store: &Store) -> Result<Records> {
     let at = now_ms();
-    let seen = store.overview()?;
+    let look = Look { manager: manager::status(paths, store)?, sessions: external::observe(store)?, states: HashMap::new() };
+    let mut seen = store.overview()?;
+    let products = seen.iter_mut().filter_map(|s| Some((s.agent.id.clone(), as_seen(s, &look)?))).collect();
     let master = seen.iter().find(|s| s.agent.role == Role::Master && s.agent.transferred_to.is_none());
     let calls = master.map(|m| store.called(&m.agent.id)).transpose()?.unwrap_or_default();
-    // 製品の会話の ID と、Desktop が開いているかは、まだ記録に無い。外部の CLI の会話を一覧に出すときに、ここで入れる
-    let desktop = HashMap::new();
-    Ok(Records { calls, desktop, seen, config: Config::load(paths), manager: manager::status(paths, store)?.running(), waits: store.waits()?, holders: store.holders()?, at })
+    Ok(Records { calls, products, moved: store.shown_under()?, seen, config: Config::load(paths), manager: look.manager.running(), waits: store.waits()?, holders: store.holders()?, at })
+}
+
+/// 製品の CLI で動く親なら、記録の状態を、いま見えた状態に替える。管理プロセスが居なくても、分からなくはならない。
+fn as_seen(seen: &mut Seen, look: &Look) -> Option<Product> {
+    let product = Product::of(&seen.agent, look)?;
+    (seen.agent.state, seen.unwatched) = (look.state(&seen.agent), false);
+    Some(product)
 }
 
 fn read_detail(store: &Store, agent: &str, full: bool) -> Result<Detail> {
@@ -273,6 +284,7 @@ fn read_detail(store: &Store, agent: &str, full: bool) -> Result<Detail> {
 fn watch_records(paths: &Paths, out: &Sender<Msg>, wants: &Receiver<Want>) {
     let mut store: Option<Store> = None;
     let (mut version, mut read, mut detail): (i64, Option<Instant>, Option<(String, bool)>) = (0, None, None);
+    let (mut alone, mut kept) = (false, Instant::now());
     loop {
         let (mut now, mut asked) = (false, false);
         let first = match wants.recv_timeout(WATCH) {
@@ -291,11 +303,16 @@ fn watch_records(paths: &Paths, out: &Sender<Msg>, wants: &Receiver<Want>) {
             if store.is_none() {
                 store = Some(Store::open(paths)?);
             }
-            let Some(store) = &store else { return Ok(()) };
+            let Some(store) = &mut store else { return Ok(()) };
+            if alone && kept.elapsed() >= external::KEEP {
+                kept = Instant::now();
+                external::keep_up(store)?; // 管理プロセスが居ない間は、画面が代わりに写す
+            }
             let seen = store.version()?;
             let changed = seen != version;
             if now || changed || read.is_none_or(|r| r.elapsed() >= RELOAD) {
                 let records = read_records(paths, store)?;
+                alone = !records.manager;
                 (version, read) = (seen, Some(Instant::now()));
                 let _ = out.send(Msg::Records(Box::new(records)));
             }
@@ -312,7 +329,7 @@ fn watch_records(paths: &Paths, out: &Sender<Msg>, wants: &Receiver<Want>) {
 }
 
 /// 記録を変える操作。頼まれた順に行い、済んだら、変わった後の一覧を結果より先に渡す。
-fn write_records(paths: &Paths, out: &Sender<Msg>, jobs: &Receiver<Do>) {
+fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<Do>) {
     let (mut store, me) = (None, Principal::Human);
     for job in jobs.iter() {
         let mut work = || -> Result<Option<Did>> {
@@ -333,47 +350,88 @@ fn write_records(paths: &Paths, out: &Sender<Msg>, jobs: &Receiver<Do>) {
                     store.project_id(project)?;
                     None
                 }
-                Do::Create { project, model, cwd } => {
+                Do::Ack { agent, through } => {
+                    store.ack(&me, agent, *through)?;
+                    None
+                }
+                Do::Create { project, start, cwd } => {
                     if !cwd.is_dir() {
                         return Err(Error::unavailable(format!("Directory not found: {}", crate::config::short_path(cwd))));
                     }
-                    let agent = store.create_parent(&me, project, model, cwd, &PARENT_PERMISSIONS)?;
-                    Some(opened(agent.id, Some(project)))
-                }
-                Do::Master { project, model } => {
-                    let agent = store.open_master(&me, &NewMaster { project: project.clone(), model: model.clone() })?;
-                    Some(Did::Opened { agent: agent.id, group: Some(list::MASTER.into()), said: String::new() })
-                }
-                Do::Fork { agent, title, model } => {
-                    let new = store.fork(&me, agent, model)?;
-                    Some(Did::Opened { agent: new.id, group: None, said: format!("Forked \"{title}\"") })
-                }
-                Do::Rotate { agent, title, project, model } => {
-                    let new = rotate(store, agent, project, model)?;
-                    Some(Did::Opened { agent: new, group: None, said: format!("Rotated \"{title}\"") })
-                }
-                Do::Parent(project) => {
-                    let agent = match store.last_parent(project)? {
-                        Some(agent) => agent,
+                    Some(match start {
+                        Some(provider) => {
+                            let ask = Open { project, provider: *provider, which: Which::New, model: None, cwd: Some(cwd) };
+                            opened(tmux, &cli::open_session(paths, store, &me, &ask)?, Some(project), String::new())?
+                        }
                         None => {
                             let model = Config::load(paths).choose_model(project, None)?;
-                            store.create_parent(&me, project, &model, &project.root, &PARENT_PERMISSIONS)?
+                            native(store.create_parent(&me, project, &model, cwd, &PARENT_PERMISSIONS)?.id, Some(&project.name), String::new())
                         }
+                    })
+                }
+                Do::Parent(project) => match app::STARTS[0] {
+                    Some(provider) => {
+                        let ask = Open { project, provider, which: Which::Last, model: None, cwd: None };
+                        Some(opened(tmux, &cli::open_session(paths, store, &me, &ask)?, Some(project), String::new())?)
+                    }
+                    None => None,
+                },
+                Do::Master { project, model } => {
+                    let agent = store.open_master(&me, &NewMaster { project: project.clone(), model: model.clone() })?;
+                    Some(native(agent.id, Some(list::MASTER), String::new()))
+                }
+                Do::Fork { agent, title, project, model } | Do::Rotate { agent, title, project, model } => {
+                    let rotating = matches!(job, Do::Rotate { .. });
+                    let said = format!("{} \"{title}\"", if rotating { "Rotated" } else { "Forked" });
+                    let Some(provider) = cli::product(&store.agent(agent)?) else {
+                        let new = if rotating { rotate(store, agent, project, model)? } else { store.fork(&me, agent, model)?.id };
+                        follow(store, agent, &new)?;
+                        return Ok(Some(native(new, None, said)));
                     };
-                    Some(opened(agent.id, Some(project)))
+                    let place = RefCell::new(None);
+                    let start = |store: &mut Store, new: &Agent| {
+                        follow(store, agent, &new.id)?;
+                        let ask = Open { project, provider, which: Which::Agent(&new.id), model: None, cwd: None };
+                        *place.borrow_mut() = Some(cli::open_session(paths, store, &me, &ask)?);
+                        Ok(())
+                    };
+                    if rotating {
+                        tmux.restore()?;
+                        succeed::rotate(store, &me, agent, project, model, &start)?;
+                    } else {
+                        succeed::fork(store, &me, agent, project, model, &start)?;
+                    }
+                    place.take().map(|new| opened(tmux, &new, None, said)).transpose()?
                 }
                 Do::Stop { agent, title } => {
-                    store.stop(&me, agent)?;
-                    Some(Did::Said(format!("Closed \"{title}\"")))
+                    let done = match cli::product(&store.agent(agent)?) {
+                        Some(_) => tmux.restore().and_then(|()| cli::stop(store, &me, agent)).map_err(|e| Error { message: format!("Could not close \"{title}\": {}", e.message), ..e }),
+                        None => cli::stop(store, &me, agent),
+                    };
+                    done.map(|()| Some(Did::Said(format!("Closed \"{title}\""))))?
                 }
                 Do::Resume { agent } => {
-                    store.resume(&me, agent)?;
-                    Some(opened(agent.clone(), None))
+                    let conversation = store.external(agent)?.filter(|e| e.provider == Provider::Codex).and_then(|e| e.conversation);
+                    if conversation.is_some_and(|c| locks::in_desktop(&Homes::from_env().codex, &c)) {
+                        return Err(Error::conflict("This session is open in Codex Desktop. Close it there, then press r"));
+                    }
+                    if cli::product(&store.agent(agent)?).is_some() {
+                        tmux.restore()?; // 前の出力が残っているペインは、開き直すと閉じる
+                    }
+                    Some(match cli::resume(paths, store, &me, agent)? {
+                        Some(new) => opened(tmux, &new, None, String::new())?,
+                        None => native(agent.clone(), None, String::new()),
+                    })
+                }
+                Do::Move { agent, project } => {
+                    let (_, written) = cli::show_under(paths, &Config::load(paths), || Ok(me.clone()), agent, project.as_deref()).map_err(|e| Error { message: format!("Could not move: {}", e.message), ..e })?;
+                    Some(Did::Moved { agent: agent.clone(), asked: project.clone(), written: written.map(String::from) })
                 }
                 _ => None,
             })
         };
-        let did = work().unwrap_or_else(|e| Some(Did::Said(e.message)));
+        let opening = matches!(job, Do::Create { .. } | Do::Parent(_) | Do::Master { .. } | Do::Fork { .. } | Do::Rotate { .. } | Do::Resume { .. });
+        let did = work().unwrap_or_else(|e| Some(if opening { Did::NotOpened(e.message) } else { Did::Said(e.message) }));
         if let Some(did) = did {
             if let Some(records) = store.as_ref().and_then(|s| read_records(paths, s).ok()) {
                 let _ = out.send(Msg::Records(Box::new(records)));
@@ -383,8 +441,24 @@ fn write_records(paths: &Paths, out: &Sender<Msg>, jobs: &Receiver<Do>) {
     }
 }
 
-fn opened(agent: String, project: Option<&Project>) -> Did {
-    Did::Opened { agent, group: project.map(|p| p.name.clone()), said: String::new() }
+/// 管理プロセスが動かす会話を開いた。
+fn native(agent: String, group: Option<&str>, said: String) -> Did {
+    Did::Opened { agent, pane: String::new(), group: group.map(String::from), said }
+}
+
+/// 製品の会話を開いた。右に出せるのは、この画面と同じ tmux サーバーにあるペインだけ。
+fn opened(tmux: &Tmux, new: &Opened, project: Option<&Project>, said: String) -> Result<Did> {
+    let Some(place) = &new.seen.place else { return Err(Error::unavailable("The session was opened, but its tmux pane was not found")) };
+    if place.socket != tmux.socket() {
+        return Err(Error::unavailable(format!("The session was opened in another tmux server ({})", place.socket)));
+    }
+    Ok(Did::Opened { agent: new.agent.id.clone(), pane: place.pane.clone(), group: project.map(|p| p.name.clone()), said })
+}
+
+/// 一覧での所属を変えてあった会話の後継は、同じ Project の下に出す。
+fn follow(store: &mut Store, from: &str, to: &str) -> Result<()> {
+    let Some(name) = store.shown_under()?.remove(from) else { return Ok(()) };
+    store.show_under(&Principal::Human, to, Some(&name))
 }
 
 /// 新しい会話を作り、元の仕事を引き継がせる。引き継げなければ、元のまま何も残らない。
@@ -446,7 +520,11 @@ fn move_panes(paths: &Paths, tmux: &Tmux, turn: &AtomicU64, out: &Sender<Msg>, j
                 tmux.notify(&text);
                 None
             }
-            Do::Desktop(id) => (!open_desktop(&id)).then(|| Did::Said("Could not open the session".into())),
+            Do::Codex { conversation, target, refused } => Some(Did::Entered(match refused {
+                _ if locks::in_desktop(&Homes::from_env().codex, &conversation) => Err(if open_desktop(&conversation) { "" } else { "Could not open the session" }.into()),
+                Some(why) => Err(why),
+                None => tmux.show(paths, &target, Focus::Enter).map_err(|e| e.message),
+            })),
             Do::Type(keys) => {
                 tmux.type_keys(&keys.iter().filter_map(key_name).collect::<Vec<_>>());
                 None
@@ -529,16 +607,24 @@ fn beside(tmux: &Tmux, key: char, origin: &str, target: Target, folder: String) 
 
 fn read_feed(paths: &Paths, store: &Store, agent: &str, limit: i64) -> Result<Feed> {
     let at = now_ms();
+    let manager = manager::status(paths, store)?;
+    let running = manager.running();
+    let mut seen = store.overview()?.into_iter().find(|s| s.agent.id == agent);
+    let product = match &mut seen {
+        Some(seen) if cli::product(&seen.agent).is_some() => as_seen(seen, &Look { manager, sessions: external::observe(store)?, states: HashMap::new() }),
+        _ => None,
+    };
     Ok(Feed {
         agent: agent.to_string(),
-        seen: store.overview()?.into_iter().find(|s| s.agent.id == agent),
+        seen,
+        product,
         titles: store.titles()?,
         talk: store.talk(agent, limit)?,
         questions: store.open_questions(agent)?,
         approvals: store.open_approvals(agent)?,
         open: store.requests(agent)?.into_iter().rev().filter(|r| !r.state.finished()).collect(),
         own: store.own_events(agent, 5)?,
-        manager: manager::status(paths, store)?.running(),
+        manager: running,
         draft: store.view(&draft_name(agent))?,
         limit,
         at,
@@ -633,8 +719,12 @@ fn send(paths: &Paths, store: &mut Store, agent: &str, key: &str, mode: &Mode, t
     Ok(applies(paths, store, &sent))
 }
 
-/// いつ相手の入力になるか。すぐなら空。
+/// いつ相手の入力になるか。すぐなら空。製品の CLI で動く親なら、コマンドと同じ文にする。
 fn applies(paths: &Paths, store: &Store, sent: &Sent) -> String {
+    let product = sent.event.to_agent.as_ref().and_then(|id| cli::product(&store.agent(id).ok()?));
+    if product.is_some() {
+        return cli::sent_note(paths, store, sent).unwrap_or_else(|e| format!("Stored. {}", e.message));
+    }
     let running = manager::status(paths, store).is_ok_and(|s| s.running());
     match sent.applies {
         Some(Applies::WaitingResume) => "保存済み・再開待ち (r: resume)".into(),

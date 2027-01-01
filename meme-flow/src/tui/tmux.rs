@@ -54,6 +54,10 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// エージェントを、いま開いたペイン。ほかのことは、次に読むまで分からない。
+    pub fn of(id: &str, agent: &str) -> Pane {
+        Pane { id: id.into(), agent: agent.into(), ..Pane::default() }
+    }
     /// 一覧に出してよい、ほかのところのペインか。借りているものも含む。
     pub fn free(&self) -> bool {
         self.owner.is_empty() && !self.dead && (self.borrowed || (self.session != SESSION && self.session != SIDES && !FOREIGN.iter().any(|f| self.session.starts_with(f))))
@@ -114,6 +118,10 @@ impl Layout {
     /// 右に借りているペイン。
     pub fn borrowed(&self) -> Option<&Pane> {
         self.here().find(|p| p.borrowed && p.id != self.ui && p.id != self.slot)
+    }
+    /// 借りていたペインがほかから閉じられて、右の会話の画面が、その元の場所に残っている。
+    pub fn lost(&self) -> bool {
+        self.borrowed().is_none() && self.pane(&self.ui).is_some() && self.pane(&self.slot).is_some_and(|p| p.session != SESSION)
     }
     pub fn visible(&self) -> bool {
         self.here().any(|p| p.attached)
@@ -255,11 +263,26 @@ impl Tmux {
         ["prefix", "prefix2"].map(read).into_iter().filter(|p| !p.is_empty() && p != "None").collect()
     }
 
+    /// この tmux サーバーのソケット。ペインの ID は、サーバーごとに付くので、合わせて見る。
+    pub fn socket(&self) -> String {
+        self.run(&["display-message", "-p", "#{socket_path}"]).unwrap_or_default().trim().to_string()
+    }
+
     // ---------- 右のペイン ----------
+
+    /// 配置を読む。右の会話の画面がほかのセッションに残っていれば、先に右へ戻す。
+    fn settled(&self) -> Option<Layout> {
+        let lay = self.read()?;
+        if !lay.lost() {
+            return Some(lay);
+        }
+        self.send(&[step!["move-pane", "-d", "-h", "-s", lay.slot, "-t", lay.ui], step!["resize-pane", "-t", lay.ui, "-x", list_width(lay.window_width())]]);
+        self.read()
+    }
 
     /// target を右に出す。利用者が右に居ることになったら真。
     pub fn show(&self, paths: &Paths, target: &Target, focus: Focus) -> Result<bool> {
-        let lay = self.read().filter(|l| l.pane(&l.ui).is_some() && l.pane(&l.slot).is_some()).ok_or_else(|| unavailable("Could not find the panes of meme-flow. Run meme-flow again"))?;
+        let lay = self.settled().filter(|l| l.pane(&l.ui).is_some() && l.pane(&l.slot).is_some()).ok_or_else(|| unavailable("Could not find the panes of meme-flow. Run meme-flow again"))?;
         let now = lay.borrowed().map(|p| p.id.clone()).unwrap_or_default();
         let wanted = lay.pane(&target.pane).filter(|p| p.id == now || p.session != SESSION).map(|p| p.id.clone()).unwrap_or_default();
         if !target.pane.is_empty() && wanted.is_empty() {
@@ -314,7 +337,7 @@ impl Tmux {
 
     /// 借りているペインを、元の場所へ戻す。
     pub fn restore(&self) -> Result<()> {
-        let Some(lay) = self.read() else { return Ok(()) };
+        let Some(lay) = self.settled() else { return Ok(()) };
         if self.send(&self.give_back(&lay)) { Ok(()) } else { Err(unavailable("Could not put the session back")) }
     }
 
@@ -691,6 +714,11 @@ mod tests {
         // meme-workflow が動かしているペインは出さない
         let free: Vec<&str> = lay.panes.iter().filter(|p| p.free() && p.id != lay.slot).map(|p| p.id.as_str()).collect();
         assert_eq!(free, ["%9"]);
+        // 借りていたペインが閉じられると、右の会話の画面だけが、よそに残る
+        let mut lay = lay.clone();
+        assert!(!lay.lost());
+        lay.panes.retain(|p| p.id != "%9");
+        assert!(lay.lost());
     }
 
     #[test]

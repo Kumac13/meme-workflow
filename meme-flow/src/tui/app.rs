@@ -7,12 +7,34 @@ use serde_json::{Value, json};
 
 use super::draw::WAITING;
 use super::form::{Form, Step};
-use super::list::{Group, Key, Kind, MASTER, OTHER, RECENT_ENDED, Records, Row, build, hold};
+use super::list::{Group, Key, Kind, MASTER, OTHER, RECENT_ENDED, Records, Row, build, hold, label_of};
 use super::text::clip;
 use super::tmux::{Layout, Pane, Target};
 use crate::config::{Paths, Project};
-use crate::store::view::{Situation, Talk};
-use crate::types::{AgentState, Role};
+use crate::external::Provider;
+use crate::external::command::available;
+use crate::external::product::Homes;
+use crate::store::view::{Said, Situation, Talk};
+use crate::types::{AgentState, Result, Role};
+
+/// n で始められるもの。None は、管理プロセスが動かす親。先頭が Enter で決まるもので、p で開くのもこれ。
+pub const STARTS: [Option<Provider>; 3] = [Some(Provider::Claude), Some(Provider::Codex), None];
+
+pub fn start_name(start: Option<Provider>) -> &'static str {
+    start.map_or(crate::store::NATIVE, label_of)
+}
+
+/// m で移す先を選ぶキー。0 は、変えた所属を元に戻す。
+pub const MOVE_KEYS: &str = "123456789abcdefghijklmnopqrstuvwxyz";
+
+/// f / R で選べる Claude Code のモデル。
+const CLAUDE_MODELS: [&str; 3] = ["fable", "opus", "sonnet"];
+
+/// この端末に何があるか。ファイルがあるかを見るだけで、製品は動かさない。
+pub struct Machine {
+    pub available: fn(Provider) -> Result<()>,
+    pub codex_models: fn() -> Vec<String>,
+}
 
 /// いま操作している場所。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,17 +80,23 @@ pub enum Do {
     Requests,
     Beside { key: char, origin: String, target: Target, folder: String },
     Vim { target: Target, folder: String, file: String },
-    Create { project: Project, model: String, cwd: std::path::PathBuf },
+    Create { project: Project, start: Option<Provider>, cwd: std::path::PathBuf },
+    /// Project で最後に選んだ、既定の製品の親を開く。無ければ作る
     Parent(Project),
     Stop { agent: String, title: String },
     Resume { agent: String },
     /// Master を開く。無ければ作る
     Master { project: Project, model: String },
-    Fork { agent: String, title: String, model: String },
+    /// model が空なら、製品の設定のまま
+    Fork { agent: String, title: String, project: Project, model: String },
     /// project は、Master の置き場所に使う
     Rotate { agent: String, title: String, project: Project, model: String },
-    /// Codex Desktop で、その会話を開く
-    Desktop(String),
+    /// Codex の会話へ入る。Desktop が開いていれば、そちらで開く。refused は、右では開けない理由
+    Codex { conversation: String, target: Target, refused: Option<String> },
+    /// 一覧での所属を変える。None なら元に戻す
+    Move { agent: String, project: Option<String> },
+    /// 本人が読んだ位置
+    Ack { agent: String, through: i64 },
     /// 名前を直した Project を、記録にも伝える
     Rename(Project),
     /// 最後に入った会話として覚える
@@ -77,34 +105,34 @@ pub enum Do {
 
 #[derive(Debug, Clone)]
 pub enum Did {
-    Entered(Result<bool, String>),
+    Entered(std::result::Result<bool, String>),
     /// turn は、tmux を読み始めたときの番号
     Shown { inside: bool, turn: u64 },
-    /// 会話を開いた(作った・再開した・引き継いだ)。中へ入る。group は、新しく作ったときの Project
-    Opened { agent: String, group: Option<String>, said: String },
+    /// 会話を開いた(作った・再開した・引き継いだ)。中へ入る。group は、新しく作ったときの Project。pane は、製品の画面のペイン
+    Opened { agent: String, pane: String, group: Option<String>, said: String },
+    /// 会話を開けなかった
+    NotOpened(String),
+    /// 一覧での所属を変えた。written は書いた名前、asked は頼んだ名前
+    Moved { agent: String, asked: Option<String>, written: Option<String> },
     Requests(Vec<(char, String)>),
     /// vim で開く候補が2つ以上ある
     Files { target: Target, folder: String, top: String, files: Vec<String> },
-    Beside(Result<(), String>),
+    Beside(std::result::Result<(), String>),
     Said(String),
-}
-
-/// モデルを選んだ後に始める会話。
-#[derive(Debug, Clone)]
-pub enum Start {
-    New,
-    Fork { agent: String, title: String },
-    Rotate { agent: String, title: String },
 }
 
 /// 答えを待っている問い。
 #[derive(Debug, Clone)]
 pub enum Ask {
     Close { key: Key, title: String },
-    /// 新しい会話のモデル
-    Model { group: String, project: Project, default: String, models: Vec<String>, start: Start },
+    /// 新しく始めるもの
+    Start { project: Project },
     /// 新しい会話の場所
-    Folder { group: String, project: Project, model: String, dirs: Vec<(String, std::path::PathBuf)> },
+    Folder { project: Project, start: Option<Provider>, dirs: Vec<(String, std::path::PathBuf)> },
+    /// f / R で始める会話のモデル。(出す名前, 渡す値) の並びで、先頭が既定
+    Model { agent: String, title: String, rotate: bool, project: Project, models: Vec<(String, String)> },
+    /// 一覧で移す先
+    Move { agent: String, projects: Vec<String> },
     Form(Form),
     File { target: Target, folder: String, top: String, files: Vec<String>, at: usize, inside: bool },
 }
@@ -117,6 +145,7 @@ pub struct Detail {
 
 pub struct App {
     pub paths: Paths,
+    pub machine: Machine,
     pub records: Option<Records>,
     pub panes: Vec<Pane>,
     pub groups: Vec<Group>,
@@ -150,6 +179,8 @@ pub struct App {
     pub moving: bool,
     /// 右へ入る途中。済むまでキーを待たせる
     pub entering: Option<Target>,
+    /// 会話を始めているか、開き直している途中。済めば中へ入るので、同じくキーを待たせる
+    opening: bool,
     held: Vec<KeyEvent>,
     /// 問いが済んでから出す知らせ
     heard: Vec<String>,
@@ -164,6 +195,7 @@ impl App {
     pub fn new(paths: Paths, view: Option<&str>) -> App {
         let mut app = App {
             paths,
+            machine: Machine { available, codex_models: || Homes::from_env().codex_models() },
             records: None,
             panes: vec![],
             groups: vec![],
@@ -189,6 +221,7 @@ impl App {
             moved: true,
             moving: false,
             entering: None,
+            opening: false,
             held: vec![],
             heard: vec![],
             saved: String::new(),
@@ -223,7 +256,7 @@ impl App {
         if self.records.is_none() {
             return;
         }
-        if self.moved && self.entering.is_none() && !matches!(self.ask, Some(Ask::Close { .. })) {
+        if self.moved && !self.on_the_way() && !matches!(self.ask, Some(Ask::Close { .. })) {
             self.moved = false;
             self.todo.push(Do::Show(self.target()));
         }
@@ -235,7 +268,12 @@ impl App {
     }
 
     pub fn unsettled(&self) -> bool {
-        self.moved && self.entering.is_none() || self.view() != self.saved
+        self.moved && !self.on_the_way() || self.view() != self.saved
+    }
+
+    /// 右へ入る途中か、これから入る会話を開いている途中。
+    fn on_the_way(&self) -> bool {
+        self.entering.is_some() || self.opening
     }
 
     /// 行を移るキーが止まって、しばらく経った。移っている間に変わった分を、本来の並びに直す。
@@ -318,6 +356,13 @@ impl App {
     }
 
     pub fn on_detail(&mut self, agent: String, detail: Detail) {
+        // 製品の親に届いたものは、右の会話には出ない。下段の経過に出したら、読んだことにする
+        let shown = self.full && self.level != Level::Projects && self.current().is_some_and(|r| r.agent() == Some(&agent) && r.product.is_some());
+        let unread = shown && self.records.as_ref().and_then(|r| r.seen(&agent)).is_some_and(|s| s.agent.unread > 0);
+        let last = detail.talk.iter().flat_map(|t| &t.said).filter_map(|(_, s)| if let Said::Event(e) = s { Some(e.seq) } else { None }).max();
+        if let (true, Some(through)) = (unread, last) {
+            self.todo.push(Do::Ack { agent: agent.clone(), through });
+        }
         self.details.insert(agent, detail);
     }
 
@@ -348,7 +393,7 @@ impl App {
         if lay.asked {
             self.todo.push(Do::Requests);
         }
-        let (visible, inside, window) = (lay.visible(), lay.inside(), lay.window_width());
+        let (visible, inside, window, lost) = (lay.visible(), lay.inside(), lay.window_width(), lay.lost());
         let borrowed = lay.borrowed().map(|p| p.id.clone()).unwrap_or_default();
         let stray = lay.panes.iter().any(|p| p.session == super::tmux::SESSION && p.id != lay.ui && p.id != lay.slot && !p.borrowed && p.owner.is_empty());
         let (ui, slot) = (lay.ui, lay.slot);
@@ -358,8 +403,11 @@ impl App {
             self.rebuild();
         }
         // 読んでいる間にキーか操作があれば、居場所は次に見直す
-        if turn != self.turn || self.entering.is_some() {
+        if turn != self.turn || self.on_the_way() {
             return;
+        }
+        if lost {
+            self.moved = true; // 借りていたペインが、ほかから閉じられた。右の画面を戻す
         }
         if stray {
             self.todo.push(Do::Adopt(self.target()));
@@ -403,7 +451,7 @@ impl App {
 
     pub fn on_done(&mut self, did: Did) {
         if let Did::Shown { inside, turn } = did {
-            if turn == self.turn && self.entering.is_none() {
+            if turn == self.turn && !self.on_the_way() {
                 self.set_inside(inside);
             }
             return;
@@ -431,13 +479,42 @@ impl App {
                         }
                         rest.into_iter().for_each(|k| self.key(k));
                     }
+                    // 空なら、Desktop で開いた
                     Err(why) => self.tell(why),
                 }
             }
+            Did::NotOpened(why) => {
+                // 開くはずだった会話へのキーを、一覧の操作にしない
+                self.opening = false;
+                self.held.clear();
+                self.message.clear();
+                self.tell(why);
+            }
+            Did::Moved { agent, asked, written } => {
+                let key = Key::Agent(agent);
+                let now = self.groups.iter().find(|g| g.find(&key).is_some()).map(|g| g.name.clone()).unwrap_or_default();
+                // 移した行を選んだままにする。その間に行を移っていれば、動かさない
+                if !now.is_empty() && self.project.as_ref().is_some_and(|p| self.inner.get(p) == Some(&key)) {
+                    self.select(&now, key);
+                }
+                self.tell(match (written, asked) {
+                    (Some(name), _) => format!("Moved to \"{name}\""),
+                    (None, Some(name)) => format!("Already in \"{name}\" by its directory. Override removed"),
+                    (None, None) => format!("Override removed. Now in {now}"),
+                });
+            }
             Did::Shown { .. } => {}
-            Did::Opened { agent, group, said } => {
+            Did::Opened { agent, pane, group, said } => {
+                self.opening = false;
+                self.message.clear();
                 if !said.is_empty() {
                     self.tell(said);
+                }
+                if !pane.is_empty() {
+                    // 次に tmux を読むまで、いま開いたペインを知らないままにしない
+                    self.panes.retain(|p| p.agent != agent);
+                    self.panes.push(Pane::of(&pane, &agent));
+                    self.rebuild();
                 }
                 let found = self.groups.iter().find(|g| g.find(&Key::Agent(agent.clone())).is_some()).map(|g| g.name.clone());
                 if let Some(group) = found.or(group) {
@@ -446,7 +523,7 @@ impl App {
                 if self.level == Level::Projects {
                     self.level = Level::Sessions;
                 }
-                self.enter(Target { agent, pane: String::new() });
+                self.enter(Target { agent, pane });
             }
             Did::Requests(asked) => self.on_requests(asked),
             Did::Files { target, folder, top, files } => {
@@ -474,6 +551,8 @@ impl App {
     fn on_requests(&mut self, asked: Vec<(char, String)>) {
         let doing = match &self.ask {
             Some(Ask::Close { .. }) => Some("Waiting for y or n to close. Press n"),
+            Some(Ask::Start { .. }) => Some("Choosing what to start. Press Esc"),
+            Some(Ask::Move { .. }) => Some("Choosing where to move a session. Press Esc"),
             Some(Ask::Model { .. }) => Some("Choosing a model. Press Esc"),
             Some(Ask::Folder { .. }) => Some("Choosing a folder for a new session. Press Esc"),
             Some(Ask::Form(_)) => Some("Editing a project. Press Esc"),
@@ -501,6 +580,36 @@ impl App {
         self.todo.push(Do::Enter(target));
     }
 
+    /// 選んでいる行の中へ入る。製品の親で右に出せるペインが無ければ、理由を出す。
+    fn go_in(&mut self, row: &Row) {
+        let (target, product) = (self.target(), row.product.as_ref());
+        let refused = match product {
+            _ if row.ended => Some("Session has ended. Press r to resume".to_string()),
+            Some(p) if p.closed => Some("Session is not open. Press r to resume".into()),
+            Some(p) if row.pane.is_none() => Some(p.place.as_ref().map_or("This session is not in a tmux pane".into(), |at| format!("This session is in another tmux server ({})", at.socket))),
+            _ => None,
+        };
+        match (product.filter(|p| p.provider == Provider::Codex).and_then(|p| p.conversation.clone()), refused) {
+            (Some(conversation), refused) => {
+                self.entering = Some(target.clone());
+                self.todo.push(Do::Codex { conversation, target, refused });
+            }
+            (None, Some(why)) => self.message = why,
+            (None, None) => self.enter(target),
+        }
+    }
+
+    /// 会話を開くことを頼む。製品の起動には数秒かかるので、済むまでキーを待たせる。
+    fn open(&mut self, todo: Do, product: Option<Provider>) {
+        self.message = product.map(|p| format!("Starting {}", label_of(p))).unwrap_or_default();
+        self.opening = true;
+        self.todo.push(todo);
+    }
+
+    fn provider(&self, agent: &str) -> Option<Provider> {
+        self.records.as_ref()?.products.get(agent).map(|p| p.provider)
+    }
+
     pub fn paste(&mut self, text: &str) {
         self.turn += 1;
         if let Some(Ask::Form(form)) = &mut self.ask {
@@ -509,7 +618,7 @@ impl App {
     }
 
     pub fn key(&mut self, key: KeyEvent) {
-        if self.entering.is_some() {
+        if self.on_the_way() {
             self.held.push(key);
             return;
         }
@@ -644,8 +753,9 @@ impl App {
         };
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.todo.push(Do::Leave(None)),
-            KeyCode::Char('i') => match self.current() {
+            KeyCode::Char('i') => match self.current().cloned() {
                 Some(row) if row.key == Key::Master => self.open_master(),
+                Some(row) if row.product.is_some() => self.go_in(&row),
                 Some(_) => self.enter(self.target()),
                 None => self.message = "Nothing to open".into(),
             },
@@ -676,19 +786,14 @@ impl App {
             return;
         }
         match (code, agent) {
-            (KeyCode::Enter | KeyCode::Char('i'), _) => {
-                if let Some(id) = &row.desktop {
-                    self.todo.push(Do::Desktop(id.clone()));
-                } else if row.ended {
-                    self.message = "Session has ended. Press r to resume".into();
-                } else {
-                    self.enter(self.target());
-                }
-            }
+            (KeyCode::Enter | KeyCode::Char('i'), _) => self.go_in(row),
             (KeyCode::Char('x'), _) if row.ended => self.message = "Session has already ended".into(),
             (KeyCode::Char('x'), _) => {
                 let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
-                let what = if row.kind == Kind::Pane { "pane" } else { "session" };
+                let what = match &row.product {
+                    Some(p) => format!("{} session", label_of(p.provider)),
+                    None => if row.kind == Kind::Pane { "pane" } else { "session" }.into(),
+                };
                 self.message = format!("Close {what} \"{}\"{busy}? (y/n)", clip(&row.title, 40));
                 self.ask = Some(Ask::Close { key: row.key.clone(), title: row.title.clone() });
             }
@@ -699,19 +804,35 @@ impl App {
             (KeyCode::Char('e' | 'r' | 'm' | 'f' | 'R'), None) => self.message = "Not an agent session".into(),
             (KeyCode::Char('e'), Some(_)) => self.full = !self.full,
             (KeyCode::Char('r'), Some(agent)) => {
-                if matches!(row.state, Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown)) {
+                if row.product.as_ref().map_or(matches!(row.state, Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown)), |p| p.closed || row.ended) {
                     self.resume(agent);
+                } else if row.product.is_some() {
+                    self.message = "Only ended sessions can be resumed".into();
                 } else {
                     self.message = "Only stopped, failed or unknown sessions can be resumed".into();
                 }
             }
             (KeyCode::Char('f'), Some(agent)) if self.master(&agent) => self.message = "There is only one Master, so it cannot be forked. Press R to rotate it".into(),
             (KeyCode::Char('R'), Some(agent)) if row.ended => {
-                self.message = if self.master(&agent) { "Session has ended. Press r to resume it" } else { "Session has ended. Press r to resume it, or f to fork from its history" }.into();
+                self.message = match &row.product {
+                    _ if self.master(&agent) => "Session has ended. Press r to resume it",
+                    Some(_) => "Session has ended. Press r to resume it, or f to fork from its records",
+                    None => "Session has ended. Press r to resume it, or f to fork from its history",
+                }
+                .into();
             }
+            (KeyCode::Char('f' | 'R'), Some(_)) if row.product.as_ref().is_some_and(|p| p.closed && !row.ended) => self.message = "Session is not open. Press r to resume".into(),
             (KeyCode::Char('f' | 'R'), Some(agent)) => self.succeed(agent, row, code == KeyCode::Char('R')),
-            // 記録の側の操作が、まだ無い
-            (KeyCode::Char('m'), _) => self.message = "未対応: m (move project)".into(),
+            // Master は、いつも一番上に出す
+            (KeyCode::Char('m'), Some(agent)) if self.master(&agent) => self.message = "The Master belongs to no project".into(),
+            (KeyCode::Char('m'), Some(agent)) => {
+                let projects: Vec<String> = self.records.iter().flat_map(|r| &r.config.projects).map(|p| p.name.clone()).collect();
+                if projects.is_empty() {
+                    self.message = "No projects. Press N to add one".into();
+                } else {
+                    self.ask = Some(Ask::Move { agent, projects });
+                }
+            }
             _ => {}
         }
     }
@@ -729,23 +850,51 @@ impl App {
         let next = self.records.as_ref().and_then(|r| Some(r.title(r.seen(&agent)?.agent.transferred_to.as_ref()?)));
         match next {
             Some(title) => self.message = format!("Rotated to \"{}\". It continues there", clip(&title, 40)),
-            None => self.todo.push(Do::Resume { agent }),
+            None => {
+                let product = self.provider(&agent);
+                self.open(Do::Resume { agent }, product);
+            }
         }
     }
 
     /// f / R。元の会話に続く新しい会話のモデルを選ばせる。
     fn succeed(&mut self, agent: String, row: &Row, rotate: bool) {
         let Some((records, seen)) = self.records.as_ref().and_then(|r| Some((r, r.seen(&agent)?))) else { return };
-        // Master の行には Project が無い。設定から外れた Project の会話も、記録にある場所のまま引き継ぐ
-        let here = self.group().and_then(|g| g.project.as_ref()).or_else(|| records.config.projects.iter().find(|p| p.root.as_os_str() == seen.root.as_str()));
+        // 一覧で別の Project に移してあっても、作業する Project は変わらない。設定から外れた Project の会話も、記録にある場所のまま引き継ぐ
+        let here = records.config.projects.iter().find(|p| p.root.as_os_str() == seen.root.as_str());
         let project = here.cloned().unwrap_or_else(|| Project { name: seen.agent.project.clone(), root: seen.root.clone().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] });
+        let product = row.product.as_ref().map(|p| p.provider);
+        let models = match product {
+            Some(provider) => {
+                if let Err(why) = (self.machine.available)(provider) {
+                    self.message = why.message;
+                    return;
+                }
+                let names = if provider == Provider::Codex { (self.machine.codex_models)() } else { CLAUDE_MODELS.map(String::from).to_vec() };
+                let default = (format!("default ({} default)", provider.as_str()), String::new());
+                std::iter::once(default).chain(names.into_iter().map(|n| (n.clone(), n))).collect()
+            }
+            None => {
+                let default = records.config.choose_model(&project, None);
+                let mut names: Vec<String> = records.config.models.keys().cloned().collect();
+                if names.is_empty() {
+                    self.message = default.err().map(|e| e.message).unwrap_or_default();
+                    return;
+                }
+                let default = default.unwrap_or_default();
+                names.sort_by_key(|m| *m != default);
+                names.into_iter().map(|n| (if n == default { format!("{n} (default)") } else { n.clone() }, n)).collect()
+            }
+        };
         let (title, short) = (row.title.clone(), clip(&row.title, 40));
-        if rotate {
-            let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
-            self.choose(project, Start::Rotate { agent, title }, format!("Rotate{busy} = stop it, continue in a new session: \"{short}\""));
-        } else {
-            self.choose(project, Start::Fork { agent, title }, format!("Fork = new session from its history: \"{short}\""));
-        }
+        let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
+        self.message = match (rotate, product) {
+            (true, None) => format!("Rotate{busy} = stop it, continue in a new session: \"{short}\""),
+            (true, Some(_)) => format!("Rotate{busy} = close it, start fresh from its records: \"{short}\""),
+            (false, None) => format!("Fork = new session from its history: \"{short}\""),
+            (false, Some(_)) => format!("Fork = new session from its records: \"{short}\""),
+        };
+        self.ask = Some(Ask::Model { agent, title, rotate, project, models });
     }
 
     /// Master を開く。まだ無ければ、モデルの決まる最初の Project で作る。
@@ -757,7 +906,7 @@ impl App {
         }
         let found = config.projects.iter().map(|p| config.choose_model(p, None).map(|model| Do::Master { project: p.clone(), model }));
         match found.reduce(Result::or) {
-            Some(Ok(todo)) => self.todo.push(todo),
+            Some(Ok(todo)) => self.open(todo, None),
             Some(Err(why)) => self.message = why.message,
             None => {}
         }
@@ -771,43 +920,49 @@ impl App {
             return;
         }
         if let Some(row) = chosen {
-            match row.agent().filter(|_| row.ended) {
+            match row.agent().filter(|_| row.ended || row.product.as_ref().is_some_and(|p| p.closed)) {
                 Some(agent) => self.resume(agent.to_string()),
-                None => self.enter(self.target()),
+                None => self.go_in(&row),
             }
             return;
         }
         match self.group().and_then(|g| g.project.clone()) {
-            Some(project) => self.todo.push(Do::Parent(project)),
+            Some(project) => self.open(Do::Parent(project), STARTS[0]),
             None if self.project.as_deref() == Some(MASTER) && self.current().is_some() => self.enter(self.target()),
             None => self.message = "Press N to register a project".into(),
         }
     }
 
-    /// n。新しい会話のモデルを選ばせる。
+    /// n。新しく始めるもの(製品か、管理プロセスが動かす親)を選ばせる。
     fn start(&mut self) {
         let Some(group) = self.group() else {
             self.message = "No project selected".into();
             return;
         };
         match group.project.clone() {
-            Some(project) => self.choose(project, Start::New, String::new()),
+            Some(project) => self.ask = Some(Ask::Start { project }),
             None => self.message = "Select a project to start a session".into(),
         }
     }
 
-    fn choose(&mut self, project: Project, start: Start, message: String) {
-        let Some(records) = &self.records else { return };
-        let default = records.config.choose_model(&project, None);
-        let mut models: Vec<String> = records.config.models.keys().cloned().collect();
-        if models.is_empty() {
-            self.message = default.err().map(|e| e.message).unwrap_or_default();
+    /// 始めるものが決まった。場所が2つ以上あれば選ばせる。モデルは、現行と同じく聞かない。
+    fn chosen(&mut self, project: Project, start: Option<Provider>) {
+        let ready = match start {
+            Some(provider) => (self.machine.available)(provider),
+            None => self.records.as_ref().map_or(Ok(()), |r| r.config.choose_model(&project, None).map(drop)),
+        };
+        if let Err(why) = ready {
+            self.message = why.message;
             return;
         }
-        let default = default.unwrap_or_default();
-        models.sort_by_key(|m| *m != default);
-        self.message = message;
-        self.ask = Some(Ask::Model { group: project.name.clone(), project, default, models, start });
+        let mut dirs = project.folders();
+        dirs.truncate(9);
+        if dirs.len() == 1 {
+            self.open(Do::Create { cwd: project.root.clone(), project, start }, start);
+        } else {
+            self.message.clear();
+            self.ask = Some(Ask::Folder { project, start, dirs });
+        }
     }
 
     /// 問いの途中のキー。
@@ -847,34 +1002,30 @@ impl App {
                     Key::Master => {}
                 }
             }
-            Ask::Model { group, project, default, models, start } => {
-                let chosen = if enter { Some(default.clone()).filter(|d| !d.is_empty()) } else { number.and_then(|n| models.get(n)).cloned() };
-                let Some(model) = chosen else {
-                    self.ask = Some(Ask::Model { group, project, default, models, start });
-                    return;
-                };
-                let todo = match start {
-                    Start::New => None,
-                    Start::Fork { agent, title } => Some(Do::Fork { agent, title, model: model.clone() }),
-                    Start::Rotate { agent, title } => Some(Do::Rotate { agent, title, project: project.clone(), model: model.clone() }),
-                };
-                if let Some(todo) = todo {
-                    self.message.clear();
-                    self.todo.push(todo);
-                    return;
+            Ask::Start { project } => match if enter { Some(0) } else { number }.and_then(|n| STARTS.get(n)) {
+                Some(start) => self.chosen(project, *start),
+                None => self.ask = Some(Ask::Start { project }),
+            },
+            Ask::Model { agent, title, rotate, project, models } => match if enter { Some(0) } else { number }.and_then(|n| models.get(n)).cloned() {
+                Some((_, model)) => {
+                    let product = self.provider(&agent);
+                    self.open(if rotate { Do::Rotate { agent, title, project, model } } else { Do::Fork { agent, title, project, model } }, product);
                 }
-                let mut dirs = project.folders();
-                dirs.truncate(9);
-                if dirs.len() == 1 {
-                    self.todo.push(Do::Create { cwd: project.root.clone(), project, model });
+                None => self.ask = Some(Ask::Model { agent, title, rotate, project, models }),
+            },
+            Ask::Folder { project, start, dirs } => match number.and_then(|n| dirs.get(n)) {
+                Some((_, cwd)) => self.open(Do::Create { cwd: cwd.clone(), project, start }, start),
+                None => self.ask = Some(Ask::Folder { project, start, dirs }),
+            },
+            Ask::Move { agent, projects } => {
+                let pressed = if let KeyCode::Char(c) = key.code { Some(c) } else { None };
+                let to = pressed.and_then(|c| MOVE_KEYS.find(c)).and_then(|at| projects.get(at)).cloned();
+                if to.is_some() || pressed == Some('0') {
+                    self.todo.push(Do::Move { agent, project: to });
                 } else {
-                    self.ask = Some(Ask::Folder { group, project, model, dirs });
+                    self.ask = Some(Ask::Move { agent, projects });
                 }
             }
-            Ask::Folder { group, project, model, dirs } => match number.and_then(|n| dirs.get(n)) {
-                Some((_, cwd)) => self.todo.push(Do::Create { cwd: cwd.clone(), project, model }),
-                None => self.ask = Some(Ask::Folder { group, project, model, dirs }),
-            },
             Ask::File { target, folder, top, files, at, inside } => {
                 let chosen = if enter { Some(at) } else { number.filter(|n| *n < files.len()) };
                 if let Some(chosen) = chosen {

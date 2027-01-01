@@ -9,11 +9,11 @@
 
 | 現行 | 対応 | 違いと理由、または誰の部分か |
 | --- | --- | --- |
-| `(引数なし)` | 未対応 | 画面の担当(src/tui)。入口の src/cli/screen.rs だけがある |
+| `(引数なし)` | 違う | キーと見た目は同じ。Master の行があり、サーバーの行と Note の編集は無い。`n` で native も選べる。製品の親の `f` は、Note ではなく記録の場所を伝える |
 | `-h` | 違う | `--help` も同じ。現行と同じく、使い方を標準エラーに出して 2 で終わる。使い方の文は meme-flow のもの。サブコマンドの `-h` / `--help` は、標準出力に出して 0 で終わる(`project -h` / `project --help` だけは、現行と同じく 2) |
-| `ui` | 未対応 | 画面の担当(src/tui) |
-| `placeholder` | 未対応 | 画面の担当(src/tui) |
-| `reload` | 未対応 | 画面の担当(src/tui) |
+| `ui` | 違う | 端末の外では `forbidden` で断る |
+| `placeholder` | 違う | 端末の外では `forbidden` で断る。現行の案内の代わりに、エージェントの会話と入力欄を出す |
+| `reload` | 同じ | 開いている画面を、いまの版で起動し直す |
 | `list` | 違う | 状態の名前がエージェントのものになる。担当を親の下に出す。`--json` も受け付ける。meme-flow が開いていない製品の会話は出ない |
 | `project add` | 違う | `--json` も受け付ける。`--help` は標準出力に出して 0 で終わる。登録先は meme-flow の config.json。**要判断**: meme-workflow の設定(`projects.json`)を読むか。いまは読まない |
 | `project assign` | 違う | 無い ID は `not_found`。現行は無いセッションにも Note を作る。`--json` も受け付ける。**要判断**: meme-workflow の Note にある `project:` の指定を読むか。いまは読まない |

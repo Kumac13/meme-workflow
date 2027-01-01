@@ -67,6 +67,7 @@ pub fn hint(error: &str) -> Option<&'static str> {
         "launch_failed" => {
             "担当の CLI を起動できなかった。CLI の場所と、config.json の worker.command_prefix を確かめる。Task の担当なら、meme-gtd の MCP の登録も確かめる。"
         }
+        "task_evidence_expired" => "起動前に Task の照合が失効した。編集が必要なら、現在の親のセッションで Task の状態を確かめ、新しい request-id で頼む。",
         "runner_lost" => "担当を見届けるプロセスが途中で消え、担当も結果を残さずに終わった。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
         _ => return None,
     })
@@ -244,6 +245,7 @@ impl Workers {
     }
 
     /// 新しい担当か、同じ担当への続きを始める。同じキー・同じ内容なら、前に始めた試行を返す。
+    /// 予約だけが残っていれば、その試行の起動を引き受ける。
     /// 手動で止められている担当への続きは、保存だけして、そのことを返す。
     pub fn start(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
         if order.worker_id.is_some()
@@ -251,23 +253,33 @@ impl Workers {
         {
             return Ok(kept(&sent));
         }
-        let (d, new) = match self.reserve(store, caller, order) {
+        let (d, _) = match self.reserve(store, caller, order) {
             Err(e) if e.code == STOPPED => return save(store, caller, order),
             reserved => reserved?,
         };
-        if new {
-            self.launch_or_end(store, &d)?;
-        }
+        self.launch_or_end(store, &d)?;
         self.receive(store, caller, &d.id)?; // 起動の失敗などは、この応答で伝わる
         Ok(started(&store.dispatch(&d.id)?))
     }
 
     fn launch_or_end(&self, store: &mut Store, d: &Dispatch) -> Result<()> {
+        if d.state != DispatchState::Starting || !d.launch_pending || !store.begin_dispatch_launch(&d.id)? {
+            return Ok(());
+        }
         if self.launch(d).is_err() {
             let failed = Ending { error: Some("launch_failed".into()), ..ending(d, &Default::default(), None) };
             store.end_dispatch(&d.id, None, &failed)?;
         }
         Ok(())
+    }
+
+    /// 予約を保存した後、起動を試す前に管理プロセスが止まった試行を引き継ぐ。
+    pub(crate) fn recover_reserved(&self, store: &mut Store) -> Result<()> {
+        let mut failed = Ok(());
+        for d in store.reserved_dispatches()? {
+            failed = failed.and(attempt(|| self.launch_or_end(store, &d)));
+        }
+        failed
     }
 
     /// 質問への返事・訂正・新しい依頼が届いている担当を、それを入力にして続ける。管理プロセスが定期的に呼ぶ。
@@ -278,8 +290,7 @@ impl Workers {
             let one = || -> Result<()> {
                 let (caller, order) = continuation(store, &p)?;
                 match self.reserve(store, &caller, &order) {
-                    Ok((d, true)) => self.launch_or_end(store, &d),
-                    Ok((_, false)) => Ok(()),
+                    Ok((d, _)) => self.launch_or_end(store, &d),
                     Err(e) => not_continued(store, &p, &e),
                 }
             };
@@ -474,7 +485,7 @@ impl Workers {
         store.reserve(&reservation, keep)
     }
 
-    /// 見届けるプロセスを、呼んだ側から切り離して起動する。予約した側が、1回だけ呼ぶ。
+    /// 見届けるプロセスを、呼んだ側から切り離して起動する。起動の権利を得た側が、1回だけ呼ぶ。
     fn launch(&self, d: &Dispatch) -> Result<()> {
         let mut command = self.supervisor(d)?;
         // SAFETY: fork の後に呼んでよい setsid だけを使う
@@ -628,7 +639,8 @@ impl Workers {
     fn reconcile_one(&self, store: &mut Store, d: &Dispatch, age: i64) -> Result<()> {
         let folder = self.folder(&d.id);
         if d.pid.is_none() {
-            if age >= self.patience.starting {
+            // 未起動と分かる予約は、再送または管理プロセスが引き継げるよう残す。
+            if !(d.state == DispatchState::Starting && d.launch_pending) && age >= self.patience.starting {
                 let lost = Ending { error: Some("runner_lost".into()), ..ending(d, &Default::default(), None) };
                 store.end_dispatch(&d.id, None, &lost)?;
             }

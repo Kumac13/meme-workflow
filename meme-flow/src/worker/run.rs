@@ -62,7 +62,15 @@ pub fn supervise(paths: &Paths, dispatch: &str, quit: &AtomicBool) -> Result<()>
 
 /// 試行を引き受ける。None なら、起動してはいけない。始まる前に止められていれば、終わりを記録する。
 pub(super) fn take(store: &mut Store, dispatch: &str, token: &str) -> Result<Option<Dispatch>> {
-    let taken = store.claim_dispatch(dispatch, std::process::id(), &digest(token.as_bytes()))?;
+    let taken = match store.claim_dispatch(dispatch, std::process::id(), &digest(token.as_bytes())) {
+        Err(e) if e.code == "task_evidence_expired" => {
+            let d = store.dispatch(dispatch)?;
+            let expired = Response { error: Some(e.code.into()), ..Response::default() };
+            store.end_dispatch(dispatch, None, &ending(&d, &expired, None))?;
+            return Ok(None);
+        }
+        other => other?,
+    };
     if taken.is_none() {
         let d = store.dispatch(dispatch)?;
         if d.state == DispatchState::Stopping && d.pid.is_none() {

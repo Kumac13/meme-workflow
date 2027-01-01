@@ -31,6 +31,10 @@ CREATE INDEX IF NOT EXISTS dispatches_request ON dispatches(request);
 CREATE UNIQUE INDEX IF NOT EXISTS dispatches_active ON dispatches(worker_id)
     WHERE state IN ('starting','running','stopping','unknown');
 
+-- 予約と一緒に作り、プロセスの起動を試す前に attempted_at を記録する。旧版の試行には行が無い。
+CREATE TABLE IF NOT EXISTS dispatch_launches(
+    dispatch_id TEXT PRIMARY KEY REFERENCES dispatches, attempted_at TEXT);
+
 -- 試行に関連する Task。edit では、始める前に Task を確かめた照合も、予約と同時に残す
 CREATE TABLE IF NOT EXISTS dispatch_tasks(
     dispatch_id TEXT NOT NULL REFERENCES dispatches, task INTEGER NOT NULL,

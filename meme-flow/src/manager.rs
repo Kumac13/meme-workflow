@@ -210,7 +210,10 @@ fn tend(paths: &Paths, workers: &Arc<Workers>, stopping: &Arc<AtomicBool>) -> Jo
         let (mut store, mut said) = (None, String::new());
         while !stopping.load(Ordering::Relaxed) {
             let result = match &mut store {
-                Some(store) => workers.reconcile(store).and(workers.resume_pending(store)).and(workers.tidy(store)),
+                Some(store) => workers.reconcile(store)
+                    .and(workers.recover_reserved(store))
+                    .and(workers.resume_pending(store))
+                    .and(workers.tidy(store)),
                 empty => Store::open(&paths).map(|opened| *empty = Some(opened)),
             };
             let error = result.err().map(|e| e.message).unwrap_or_default();

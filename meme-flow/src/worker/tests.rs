@@ -1,6 +1,7 @@
 //! 担当の規則と記録。製品の CLI も、見届けるプロセスも起動しない。
 //!
-//! 製品を動かして確かめる所(usable)と起動する所(launch、run::supervise)は通さない。その手前までの関数(plan、book、prepare など)を直接呼び、
+//! 製品を動かして確かめる所(usable)と実際の起動(run::supervise)は通さない。起動の失敗は、存在しない実行ファイルを指定して確かめる。
+//! 手前までの関数(plan、book、prepare など)を直接呼び、
 //! 動いている担当は、試行の記録と、試験が持つロックで表す。終わりは、製品が返したはずの応答を渡して記録する。
 
 use rusqlite::Connection;
@@ -929,14 +930,96 @@ fn failure_is_told_with_what_to_do() {
     assert_eq!(p.told_kinds(), [EventKind::Failed, EventKind::Failed]);
 }
 
+#[test]
+fn launch_recovery_replays_a_reservation_after_restart() {
+    let mut p = Place::new();
+    let order = p.order("before-launch");
+    let (reserved, _) = p.reserve(&order).unwrap();
+    // 予約の commit の直後に止まり、起動を一度も呼んでいない。
+    p.store = Store::open(&p.workers.paths).unwrap();
+    p.store.start_manager("m1", 2).unwrap();
+    p.workers.patience.starting = 0;
+    p.workers.reconcile(&mut p.store).unwrap();
+
+    let caller = p.caller();
+    let replay = p.workers.start(&mut p.store, &caller, &order).unwrap();
+    assert_eq!(replay["dispatch_id"], reserved.id);
+    // 存在しない実行ファイルなので OS が失敗を返す。製品は起動しない。
+    assert_eq!(p.state(&reserved), (DispatchState::Failed, Some("launch_failed".into())));
+    let log = p.workers.folder(&reserved.id).join("supervisor.log");
+    fs::remove_file(&log).unwrap();
+    assert_eq!(p.workers.start(&mut p.store, &caller, &order).unwrap()["dispatch_id"], reserved.id);
+    assert!(!log.exists());
+}
+
+#[test]
+fn launch_recovery_manager_starts_only_unattempted_reservations() {
+    let mut p = Place::new();
+    let (pending, _) = p.reserve(&p.order("pending")).unwrap();
+    let attempted_order = p.order("attempted");
+    let (attempted, _) = p.reserve(&attempted_order).unwrap();
+    p.db.execute("UPDATE dispatches SET created_at=datetime('now','-1 hour') WHERE id=?", [&attempted.id]).unwrap();
+    let mut other = Store::open(&p.workers.paths).unwrap();
+    assert!(p.store.begin_dispatch_launch(&attempted.id).unwrap());
+    assert!(!other.begin_dispatch_launch(&attempted.id).unwrap());
+    // 起動する権利を得た直後に止まった。実際に起動したかは、次の管理プロセスには分からない。
+    p.store = other;
+    p.store.start_manager("m1", 2).unwrap();
+    p.workers.recover_reserved(&mut p.store).unwrap();
+    assert_eq!(p.state(&pending), (DispatchState::Failed, Some("launch_failed".into())));
+    let caller = p.caller();
+    let (stopped, _) = p.reserve(&p.order("stopped")).unwrap();
+    p.workers.stop(&mut p.store, &caller, &stopped.id).unwrap();
+    p.workers.recover_reserved(&mut p.store).unwrap();
+    assert!(!p.workers.folder(&stopped.id).exists());
+    assert_eq!(p.workers.start(&mut p.store, &caller, &attempted_order).unwrap()["state"], "starting");
+    assert!(!p.workers.folder(&attempted.id).exists());
+    p.workers.reconcile(&mut p.store).unwrap();
+    assert_eq!(p.state(&attempted), (DispatchState::Starting, None)); // 待ち時間は起動を試した時点から数える
+    p.workers.patience.starting = 0;
+    p.workers.reconcile(&mut p.store).unwrap();
+    assert_eq!(p.state(&attempted), (DispatchState::Interrupted, Some("runner_lost".into())));
+}
+
+#[test]
+fn launch_recovery_rejects_edit_evidence_expired_after_reservation() {
+    let mut p = Place::new();
+    let owner = program(Some("abcdef12"));
+    let order = Order {
+        mode: "edit".into(), task_next: vec![7], task_report: vec![reading(&p, "-2 seconds", json!({}))], ..p.order("edit")
+    };
+    let (d, _) = p.reserve_as(&owner, &order).unwrap();
+    let completion = reading(&p, "-1 seconds", json!({"phase": "finish", "after": "done"}));
+    task_finished(&mut p.store, &owner, &completion).unwrap();
+    p.store = Store::open(&p.workers.paths).unwrap();
+    assert!(p.store.begin_dispatch_launch(&d.id).unwrap());
+    assert!(run::take(&mut p.store, &d.id, TOKEN).unwrap().is_none());
+    let ended = p.store.dispatch(&d.id).unwrap();
+    assert_eq!((ended.state, ended.error.as_deref(), ended.pid), (DispatchState::Failed, Some("task_evidence_expired"), None));
+
+    let fresh = Order { request_id: "fresh".into(), task_report: vec![reading(&p, "+0 seconds", json!({}))], ..order };
+    let (reserved, _) = p.reserve_as(&owner, &fresh).unwrap();
+    assert!(p.store.begin_dispatch_launch(&reserved.id).unwrap());
+    assert!(run::take(&mut p.store, &reserved.id, TOKEN).unwrap().is_some());
+    assert!(run::take(&mut p.store, &reserved.id, TOKEN).unwrap().is_none());
+}
+
 /// 1件を書き込めなくても、後の担当の終わりは拾う。
 #[test]
-fn attempt_that_never_starts_is_given_up() {
+fn launch_recovery_legacy_and_attempted_reservations_are_given_up() {
     let mut p = Place::new();
-    let (d, _) = p.reserve(&p.order("lost")).unwrap();
+    let old_order = p.order("lost");
+    let (d, _) = p.reserve(&old_order).unwrap();
+    p.db.execute_batch("DROP TABLE dispatch_launches").unwrap(); // 旧版の DB には起動の記録が無い
+    p.store = Store::open(&p.workers.paths).unwrap();
+    p.workers.recover_reserved(&mut p.store).unwrap();
+    let caller = p.caller();
+    assert_eq!(p.workers.start(&mut p.store, &caller, &old_order).unwrap()["state"], "starting");
+    assert!(!p.workers.folder(&d.id).exists());
     p.workers.reconcile(&mut p.store).unwrap();
     assert_eq!(p.state(&d), (DispatchState::Starting, None)); // まだ待つ
     let (later, _) = p.reserve(&p.order("later")).unwrap();
+    assert!(p.store.begin_dispatch_launch(&later.id).unwrap());
     p.workers.patience.starting = 0;
     p.db.execute_batch(&format!("CREATE TRIGGER broken BEFORE UPDATE ON dispatches WHEN OLD.id='{}' BEGIN SELECT RAISE(ABORT,'broken'); END", d.id)).unwrap();
     assert!(p.workers.reconcile(&mut p.store).unwrap_err().message.contains("broken"));

@@ -120,6 +120,7 @@ pub struct Dispatch {
     pub checkout: String,
     pub state: DispatchState,
     pub pid: Option<i64>,
+    pub(crate) launch_pending: bool,
     token_hash: Option<String>,
     pub report: Option<String>,
     pub question: Option<String>,
@@ -140,8 +141,9 @@ pub struct Dispatch {
 // 親が引き継がれると agents.owner_id が変わるので、試行には写さず、いつもここから読む
 const WORKER: &str = "SELECT w.*, w.id AS worker_id, a.owner_id AS parent_agent FROM workers w LEFT JOIN agents a ON a.id=w.id";
 const DISPATCH: &str = "SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model,w.parent_session, a.owner_id AS parent_agent,
+    (l.dispatch_id IS NOT NULL AND l.attempted_at IS NULL) AS launch_pending,
     (SELECT json_group_array(task) FROM (SELECT task FROM dispatch_tasks WHERE dispatch_id=d.id ORDER BY task)) AS tasks
-    FROM dispatches d JOIN workers w ON w.id=d.worker_id LEFT JOIN agents a ON a.id=w.id";
+    FROM dispatches d JOIN workers w ON w.id=d.worker_id LEFT JOIN agents a ON a.id=w.id LEFT JOIN dispatch_launches l ON l.dispatch_id=d.id";
 
 fn worker_row(r: &Row) -> rusqlite::Result<Worker> {
     let agent = r.get::<_, Option<String>>("parent_agent")?.map(Owner::Agent);
@@ -173,6 +175,7 @@ fn dispatch_row(r: &Row) -> rusqlite::Result<Dispatch> {
         checkout: r.get("checkout")?,
         state: r.get("state")?,
         pid: r.get("pid")?,
+        launch_pending: r.get("launch_pending")?,
         token_hash: r.get("token_hash")?,
         report: r.get("report")?,
         question: r.get("question")?,
@@ -276,11 +279,16 @@ impl Store {
         Ok(query.query_map([project_id, parent], dispatch_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// 終わっていない試行と、作られてからの秒数。
+    /// 終わっていない試行と、起動を試してからの秒数。起動の記録が無ければ、作られてからの秒数。
     pub fn active_dispatches(&self) -> Result<Vec<(Dispatch, i64)>> {
-        let sql = DISPATCH.replacen("SELECT ", "SELECT strftime('%s','now')-strftime('%s',d.created_at) AS age, ", 1);
+        let sql = DISPATCH.replacen("SELECT ", "SELECT strftime('%s','now')-strftime('%s',coalesce(l.attempted_at,d.created_at)) AS age, ", 1);
         let mut query = self.db.prepare_cached(&format!("{sql} WHERE d.state IN {ACTIVE} ORDER BY d.rowid"))?;
         Ok(query.query_map([], |r| Ok((dispatch_row(r)?, r.get("age")?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn reserved_dispatches(&self) -> Result<Vec<Dispatch>> {
+        let mut query = self.db.prepare_cached(&format!("{DISPATCH} WHERE d.state='starting' AND d.pid IS NULL AND launch_pending ORDER BY d.rowid"))?;
+        Ok(query.query_map([], dispatch_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 試行を予約する。確かめと予約は、1つのトランザクションで行う。新しく作ったら true。
@@ -377,6 +385,7 @@ impl Store {
             named_params! {":id": id, ":worker": worker, ":sender": r.sender, ":key": r.request_id, ":digest": r.digest, ":prompt": r.prompt,
                 ":title": r.title, ":checkout": r.checkout, ":for_event": for_event, ":request": request, ":event": asked},
         )?;
+        tx.execute("INSERT INTO dispatch_launches(dispatch_id) VALUES(?)", [&id])?;
         for (task, check) in &checks {
             let c = check.as_ref();
             tx.execute(
@@ -397,6 +406,17 @@ impl Store {
         Ok((made, true))
     }
 
+    /// 起動をまだ試していない予約を、1つの呼び出しだけが引き受ける。
+    /// この書き込みの後に止まったら、起動の有無が分からないので試し直さない。
+    pub(crate) fn begin_dispatch_launch(&mut self, id: &str) -> Result<bool> {
+        let changed = self.db.execute(
+            "UPDATE dispatch_launches SET attempted_at=CURRENT_TIMESTAMP WHERE dispatch_id=? AND attempted_at IS NULL
+             AND EXISTS(SELECT 1 FROM dispatches WHERE id=? AND state='starting' AND pid IS NULL)",
+            params![id, id],
+        )?;
+        Ok(changed != 0)
+    }
+
     /// 見届けるプロセスが、試行を引き受ける。ほかが引き受けたか、始まる前に止められていれば None。
     pub fn claim_dispatch(&mut self, id: &str, pid: u32, token_hash: &str) -> Result<Option<Dispatch>> {
         let tx = self.tx()?;
@@ -407,6 +427,9 @@ impl Store {
         let claimed = dispatch(&tx, id)?;
         if changed == 0 {
             return Ok(None);
+        }
+        if claimed.worker.mode == "edit" && expired_launch_evidence(&tx, &claimed)? {
+            return Err(Error::new("task_evidence_expired", "Task evidence expired before the worker started"));
         }
         tx.execute("UPDATE requests SET state='working',updated_at=? WHERE id=? AND state='accepted'", params![now_ms(), claimed.request])?;
         tx.commit()?;
@@ -804,6 +827,25 @@ struct Check {
     version: Option<String>,
 }
 
+fn task_issuer(owner: &Owner) -> String {
+    match owner {
+        Owner::Agent(id) => Principal::Agent { id: id.clone() }.key(),
+        Owner::Session(id) => format!("{}:{id}", Principal::Program.key()),
+    }
+}
+
+/// 予約から起動までの間に、Task の完了が確認されたり、親が替わったりしていないか。
+fn expired_launch_evidence(db: &Connection, dispatch: &Dispatch) -> Result<bool> {
+    let issuer = dispatch.worker.owner.as_ref().map(task_issuer);
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dispatch_launches l JOIN dispatch_tasks t ON t.dispatch_id=l.dispatch_id
+         LEFT JOIN task_completions c ON c.task=t.task WHERE l.dispatch_id=?1
+           AND (?2 IS NULL OR t.issuer IS NOT ?2 OR t.read_at IS NULL OR t.read_at<=c.observed_at))",
+        params![dispatch.id, issuer],
+        |r| r.get(0),
+    )?)
+}
+
 /// 関連する Task と、その照合。続きの試行は、前の試行の Task を引き継ぐ。edit では、すべての Task に照合が要る。
 /// 同じ親のセッションでは照合を共有できる。完了の観測時刻以前の照合は、保存済みでも渡し直しても使えない。
 fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, Option<Check>)>> {
@@ -819,10 +861,7 @@ fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, O
     }
     // 本人が頼んだ続きも、担当を所有する親のセッションに属する。
     let owner = r.owner.ok_or_else(|| Error::forbidden("Cannot tell which parent session read the Task"))?;
-    let issuer = match owner {
-        Owner::Agent(id) => Principal::Agent { id: id.clone() }.key(),
-        Owner::Session(id) => format!("{}:{id}", Principal::Program.key()),
-    };
+    let issuer = task_issuer(owner);
     let mut checks = vec![];
     for task in tasks {
         let reading = r.readings.iter().find(|reading| reading.task == task);

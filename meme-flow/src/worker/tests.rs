@@ -654,7 +654,7 @@ fn linked_edit_rejects_readings_at_or_before_task_completion() {
     p.ask(&parent, "完了の確認");
     let claim = p.begin(&parent);
     let call = p.plan(&claim, "worker_task_finished", json!({"task_report": observed}));
-    assert_eq!(p.workers.call(&mut p.store, &parent, &call).unwrap(), json!({"task": 7, "recorded": true}));
+    assert_eq!(p.workers.call(&mut p.store, &claim, &call).unwrap(), json!({"task": 7, "recorded": true}));
     p.store = Store::open(&p.workers.paths).unwrap();
     for order in [follow("send"), start("replay", old), start("unused", unused), start("same-time", same_time)] {
         let error = p.reserve_as(&owner, &order).unwrap_err();
@@ -1069,7 +1069,7 @@ fn crash_around_the_start_makes_one_worker() {
         let call = p.plan(&claim, "worker_start", work());
         assert!(p.store.begin_call(&claim, &call, "", "").unwrap());
         if *parent == after {
-            let order = order_of(&p.store, parent, &call).unwrap();
+            let order = order_of(&p.store, &claim, &call).unwrap();
             made = Some((p.reserve_as(&agent(parent), &order).unwrap().0, order));
         }
     }
@@ -1082,8 +1082,95 @@ fn crash_around_the_start_makes_one_worker() {
             Err(why) => assert!(why.contains("Not started") && call.seq != cut[1].0.seq, "{why}"),
         }
     }
-    let (again, new) = p.reserve_as(&agent(&after), &order).unwrap();
+    assert_eq!(code(p.workers.start(&mut p.store, &agent(&after), &order)), "stale");
+    let (again, new) = p.reserve_as(&agent(&after), &Order { parent_run: None, ..order }).unwrap();
     assert!(again.id == d.id && !new);
+}
+
+#[test]
+fn worker_reservation_rechecks_parent_after_probe() {
+    for (name, change, expected) in [
+        ("worker_start", "correct", "request_changed"),
+        ("worker_send", "correct", "request_changed"),
+        ("worker_start", "cancel", "request_changed"),
+        ("worker_start", "replace", "stale"),
+        ("worker_start", "other", "ok"),
+    ] {
+        let mut p = Place::new();
+        let parent = p.parent.clone();
+        let (event, request) = p.ask(&parent, "赤で作る");
+        let (other, _) = p.ask(&parent, "別件");
+        let claim = p.begin(&parent);
+        let mut input = work();
+        input["request_id"] = json!(request);
+        if name == "worker_send" {
+            let worker = p.employ(&claim, work()).unwrap();
+            let running = p.run(&worker);
+            p.finish(running, answer("done"));
+            p.store.take_in(&claim).unwrap();
+            input["worker_id"] = json!(worker.worker.id);
+        }
+        let before = p.store.dispatches(None, Some(&parent)).unwrap().len();
+        let call = p.plan(&claim, name, input);
+        assert!(p.store.begin_call(&claim, &call, "", "").unwrap());
+        let order = order_of(&p.store, &claim, &call).unwrap();
+        let caller = p.caller();
+        let Planned::New(plan) = p.workers.plan(&mut p.store, &caller, &order).unwrap() else { panic!("already planned") };
+        assert!(p.workers.book(&mut p.store, &caller, &order, &plan, false).unwrap().1);
+
+        // 仮の照合と実際の予約の間に、別の接続で入力を確定させる。
+        let mut incoming = Store::open(&p.workers.paths).unwrap();
+        match change {
+            "cancel" => { incoming.cancel(&Principal::Human, Channel::Cli, &request, "change", "やめる").unwrap(); }
+            "replace" => {
+                let calls = incoming.start_manager("m1", 1).unwrap();
+                assert_eq!(calls.len(), 1);
+                let result = p.workers.settle(&mut incoming, &call).unwrap();
+                incoming.end_call(&call, result.as_deref().map_err(String::as_str)).unwrap();
+                assert_ne!(incoming.claim("m1").unwrap().unwrap().run, claim.run);
+            }
+            _ => {
+                let corrects = if change == "other" { other } else { event };
+                let send = crate::store::Send { to: parent.clone(), key: "change".into(), text: "青で作る".into(), corrects: Some(corrects), ..Default::default() };
+                incoming.send(&Principal::Human, Channel::Cli, &send).unwrap();
+            }
+        }
+        assert_eq!(code(p.workers.book(&mut p.store, &caller, &order, &plan, true)), expected, "{name} {change}");
+        assert_eq!(p.store.begun_by_call(call.seq).unwrap().0.is_some(), expected == "ok", "{change}");
+        assert_eq!(p.store.dispatches(None, Some(&parent)).unwrap().len(), before + usize::from(expected == "ok"), "{change}");
+    }
+}
+
+#[test]
+fn worker_reservation_exposes_the_event_for_parent_corrections() {
+    for already_running in [false, true] {
+        let mut p = Place::new();
+        let parent = p.parent.clone();
+        let (event, request) = p.ask(&parent, "赤で作る");
+        let claim = p.begin(&parent);
+        let worker = p.employ(&claim, work()).unwrap();
+        let started = started(&worker);
+        let other = p.employ(&claim, work()).unwrap();
+        let running = already_running.then(|| p.run(&worker));
+
+        let send = crate::store::Send { to: parent.clone(), key: "change".into(), text: "青で作る".into(), corrects: Some(event), ..Default::default() };
+        p.store.send(&Principal::Human, Channel::Cli, &send).unwrap();
+        p.store.take_in(&claim).unwrap();
+        let input = json!({"to": started["worker_id"], "corrects": started["event_id"], "request_id": request, "text": "青で作る"});
+        assert!(started["event_id"].is_string());
+        let op = crate::tools::op("send_request", &input).unwrap().unwrap();
+        p.act(&claim, op);
+        assert!(p.store.worker_inputs(&other).unwrap().is_empty());
+
+        if let Some(running) = running {
+            assert!(!running.prompt.contains("青で作る"));
+            p.finish(running, answer("赤で作った"));
+            let next = p.go_on().remove(0);
+            assert!(p.run(&next).prompt.contains("青で作る"));
+        } else {
+            assert!(p.run(&worker).prompt.contains("青で作る"));
+        }
+    }
 }
 
 /// 書く操作に承認が要る親のツールは、read-only の担当だけを使える。

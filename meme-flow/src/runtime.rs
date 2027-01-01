@@ -175,8 +175,13 @@ fn perform(store: &mut Store, workers: &Workers, claim: &Claim, scope: &[PathBuf
         if !store.begin_call(claim, call, target, "")? {
             return Ok(());
         }
-        let result = match workers.call(store, &claim.agent.id, call) {
+        let result = match workers.call(store, claim, call) {
             Ok(out) => Some(Ok(out.to_string())),
+            Err(e) if e.code == "stale" => {
+                store.end_call(call, Err(&e.message))?;
+                return Err(e);
+            }
+            Err(e) if e.code == "request_changed" => Some(Err(e.message)),
             // 予約した後で失敗したのなら、担当はもう動いているかもしれない
             Err(e) => workers.settle(store, call).map(|found| found.or(Err(e.message))),
         };

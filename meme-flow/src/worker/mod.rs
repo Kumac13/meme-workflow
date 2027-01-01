@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use crate::config::{Config, Paths, Project, expand, normalize};
 use crate::external::command::KEYS;
 use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED, call_key};
-use crate::store::{Call, Sent, Store};
+use crate::store::{Call, Claim, Sent, Store};
 use crate::types::*;
 use process::Seen;
 use providers::Provider;
@@ -176,6 +176,8 @@ pub struct Order {
     pub task_report: Vec<String>,
     /// 担当に届いているもので続けるとき、その依頼。Workers::resume_pending だけが使う
     pub(crate) pending: Option<String>,
+    /// Runtime の親が頼むとき、予約の時点でも有効でなければならない実行
+    pub(crate) parent_run: Option<Claim>,
 }
 
 impl Order {
@@ -248,6 +250,9 @@ impl Workers {
     /// 予約だけが残っていれば、その試行の起動を引き受ける。
     /// 手動で止められている担当への続きは、保存だけして、そのことを返す。
     pub fn start(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
+        if let Some(claim) = &order.parent_run {
+            store.check_worker_order(claim, order.for_id.as_deref())?;
+        }
         if order.worker_id.is_some()
             && let Some(sent) = store.saved_for_worker(&caller.principal, &order.request_id, &order.saved_digest())?
         {
@@ -300,11 +305,12 @@ impl Workers {
     }
 
     /// 親のツールを1つ行う。始める操作は、同じ呼び出しでは1回だけ。
-    pub fn call(&self, store: &mut Store, parent: &str, call: &Call) -> Result<Value> {
+    pub fn call(&self, store: &mut Store, claim: &Claim, call: &Call) -> Result<Value> {
+        let parent = &claim.agent.id;
         let caller = Caller::agent(parent);
         match call.name.as_str() {
             "worker_start" | "worker_send" => {
-                let order = order_of(store, parent, call)?;
+                let order = order_of(store, claim, call)?;
                 self.start(store, &caller, &order)
             }
             "worker_task_finished" => task_finished(store, &caller, &call.input["task_report"].to_string()),
@@ -463,6 +469,7 @@ impl Workers {
         let title = text::headline(order.title.as_deref(), &order.prompt);
         let reservation = Reservation {
             by: &caller.principal,
+            parent_run: order.parent_run.as_ref(),
             sender: &plan.sender,
             owner: plan.owner.as_ref(),
             project_id: &project_id,
@@ -691,7 +698,9 @@ fn usable(plan: &Plan, resumes: bool) -> Result<()> {
 fn save(store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
     let worker = order.worker_id.as_deref().unwrap_or_default();
     let tasks = order.checked_tasks(&store.worker(worker)?.mode)?.0;
-    let sent = store.save_for_worker(&caller.principal, worker, &order.request_id, &order.saved_digest(), &order.prompt, &tasks, order.for_id.as_deref())?;
+    let sent = store.save_for_worker(
+        &caller.principal, worker, &order.request_id, &order.saved_digest(), &order.prompt, &tasks, order.for_id.as_deref(), order.parent_run.as_ref(),
+    )?;
     Ok(kept(&sent))
 }
 
@@ -723,7 +732,8 @@ fn needed(call: &Call, key: &str) -> Result<String> {
 }
 
 /// 親のツール worker_start と worker_send の入力。
-fn order_of(store: &Store, parent: &str, call: &Call) -> Result<Order> {
+fn order_of(store: &Store, claim: &Claim, call: &Call) -> Result<Order> {
+    let parent = &claim.agent.id;
     let numbers = |key: &str| call.input[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>();
     let worker_id = if call.name == "worker_send" { Some(needed(call, "worker_id")?) } else { None };
     let base = store.agent(parent)?.cwd;
@@ -740,6 +750,7 @@ fn order_of(store: &Store, parent: &str, call: &Call) -> Result<Order> {
         task_next: numbers("task_next"),
         task_report: call.input["task_report"].as_array().into_iter().flatten().map(Value::to_string).collect(),
         worker_id,
+        parent_run: Some(claim.clone()),
         ..Order::default()
     })
 }
@@ -790,7 +801,7 @@ fn public(d: &Dispatch) -> Map<String, Value> {
         "provider_id": d.worker.provider_id, "state": d.state.as_str(), "mode": d.worker.mode, "cwd": d.worker.cwd, "model": d.worker.model,
         "pane": null, "pid": d.pid, "error": d.error, "parent_session": owner.map(Owner::id), "title": d.title,
         "created_at": d.created_at, "updated_at": d.updated_at, "parent_agent": agent.map(Owner::id), "tasks": d.tasks,
-        "for_event": d.for_event, "for_request": d.for_request, "stop_requested_at": d.stop_requested_at,
+        "event_id": d.request_event, "for_event": d.for_event, "for_request": d.for_request, "stop_requested_at": d.stop_requested_at,
         "ended_at": d.ended_at, "received_at": d.received_at, "applies": applies(d.state, d.worker.provider_id.is_some()),
     });
     let Value::Object(mut out) = out else { return Map::new() };

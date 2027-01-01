@@ -88,13 +88,13 @@ impl Place {
 #[test]
 fn the_tool_returns_the_worktree_it_was_making() {
     let (mut p, claim) = Place::with_repository();
-    let (me, t) = (p.parent.clone(), p.reserved("fix"));
+    let t = p.reserved("fix");
     let call = p.plan(&claim, "worktree_add", json!({"name": "fix"}));
     assert!(p.store.begin_call(&claim, &call, "", "").unwrap());
     assert!(p.workers.settle(&mut p.store, &call).unwrap().unwrap_err().contains("Call worktree_add again"));
     for name in ["fix", "other"] {
         let again = Call { input: json!({"name": name}), ..call.clone() };
-        assert_eq!(p.workers.call(&mut p.store, &me, &again).unwrap(), json!({"path": t.path, "branch": "fix", "main": p.root}));
+        assert_eq!(p.workers.call(&mut p.store, &claim, &again).unwrap(), json!({"path": t.path, "branch": "fix", "main": p.root}));
     }
 }
 

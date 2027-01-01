@@ -44,10 +44,10 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
         ),
         tool(
             "send_request",
-            "Ask another agent to do something, or correct what you asked before. Your request stays open until theirs ends. The result arrives later as an event.",
+            "Ask another agent to do something, or correct what you asked before. If your request is corrected, use this to pass the change to workers it affects. Your request stays open until theirs ends. The result arrives later as an event.",
             &["to", "text"],
             json!({"to": text("Agent ID"), "text": text("What to do"), "request_id": request,
-                "corrects": text("The event of yours that this corrects"), "tasks": {"type": "array", "items": {"type": "integer"}}}),
+                "corrects": text("The event of yours that this corrects. For a worker, use event_id from worker_start or worker_send and the worker_id as to. Corrections arrive in the worker's next input."), "tasks": {"type": "array", "items": {"type": "integer"}}}),
         ),
         tool(
             "hold_request",

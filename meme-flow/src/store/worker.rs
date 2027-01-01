@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde_json::{Value, json};
 
 use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
-use super::{Draft, Event, NATIVE, Sent, Store, agent_id, deliver, event, event_row, exists, insert, render, set_state};
+use super::{Claim, Draft, Event, NATIVE, Sent, Store, agent_id, deliver, event, event_row, exists, guard, insert, render, set_state};
 use crate::types::*;
 use crate::worker::task::{Completion, Reading};
 
@@ -127,7 +127,7 @@ pub struct Dispatch {
     pub result: Option<String>,
     pub error: Option<String>,
     pub exit_code: Option<i64>,
-    request_event: Option<String>,
+    pub(crate) request_event: Option<String>,
     report_event: Option<String>,
     question_event: Option<String>,
     pub end_event: Option<String>,
@@ -197,6 +197,7 @@ fn dispatch_row(r: &Row) -> rusqlite::Result<Dispatch> {
 /// 試行を始める予約。確かめ終わった値だけを入れる。
 pub struct Reservation<'a> {
     pub by: &'a Principal,
+    pub parent_run: Option<&'a Claim>,
     /// 依頼キーを分ける送り手
     pub sender: &'a str,
     /// 担当を所有する親
@@ -296,6 +297,9 @@ impl Store {
     pub fn reserve(&mut self, r: &Reservation, keep: bool) -> Result<(Dispatch, bool)> {
         let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
+        if let Some(claim) = r.parent_run {
+            check_worker_order(&tx, claim, r.for_id)?;
+        }
         if let Some(previous) = same_request(&tx, r.sender, r.request_id, r.digest)? {
             return Ok((previous, false));
         }
@@ -489,9 +493,12 @@ impl Store {
 
     /// 手動で止められている担当への依頼を、保存だけする。本人が再開した後に、担当の入力になる。
     #[allow(clippy::too_many_arguments)]
-    pub fn save_for_worker(&mut self, by: &Principal, worker: &str, key: &str, digest: &str, text: &str, tasks: &[i64], for_id: Option<&str>) -> Result<Sent> {
+    pub fn save_for_worker(&mut self, by: &Principal, worker: &str, key: &str, digest: &str, text: &str, tasks: &[i64], for_id: Option<&str>, parent_run: Option<&Claim>) -> Result<Sent> {
         let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
+        if let Some(claim) = parent_run {
+            check_worker_order(&tx, claim, for_id)?;
+        }
         let key = saved_key(key);
         if let Some(sent) = accepted(&tx, by, &key, digest)? {
             return Ok(sent);
@@ -530,11 +537,15 @@ impl Store {
     pub fn request_of_call(&self, parent: &str, asked: Option<&str>, worker: Option<&str>) -> Result<Option<String>> {
         match own_request(&self.db, parent, asked) {
             Err(e) if asked.is_none() => match worker.map(|id| open_question(&self.db, id)).transpose()?.flatten() {
-                Some(_) => Ok(None),
+                Some(question) => Ok(question.theirs),
                 None => Err(e),
             },
             found => found.map(Some),
         }
+    }
+
+    pub(crate) fn check_worker_order(&self, claim: &Claim, request: Option<&str>) -> Result<()> {
+        check_worker_order(&self.db, claim, request)
     }
 
     /// 書く担当を準備する前に、そうしてよいかを確かめ、for_id(親のイベントか依頼)が属する、親の依頼を返す。規則は、予約のときと同じ。
@@ -769,6 +780,21 @@ impl Store {
 
 fn is_parent(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND role<>'sub')", [id], |r| r.get(0))?)
+}
+
+/// Runtime が判断してから、使う依頼への訂正や取消が届いていれば予約しない。
+fn check_worker_order(db: &Connection, claim: &Claim, request: Option<&str>) -> Result<()> {
+    guard(db, claim)?;
+    let changed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN events e ON e.id=d.event_id
+         WHERE d.agent_id=? AND e.request_id=? AND d.presented_run IS NULL AND d.moved_at IS NULL AND e.kind IN ('correction','cancel'))",
+        params![claim.agent.id, request],
+        |r| r.get(0),
+    )?;
+    if changed {
+        return Err(Error::new("request_changed", "Not executed: the request was corrected or cancelled. Read the new input and decide again."));
+    }
+    Ok(())
 }
 
 /// 依頼の元。イベントか依頼の ID から、親のイベントと、それが属する親の依頼を決める。前の親から引き継いだものも使える。

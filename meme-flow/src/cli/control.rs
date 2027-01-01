@@ -122,7 +122,7 @@ fn open_successor(paths: &Paths, by: &Principal, agent: &Agent, provider: Provid
     }
     let config = Config::load(paths);
     let opened = config.project(&agent.project).and_then(|project| {
-        open_session(paths, &mut store, by, &Open { project, provider, which: Which::Agent(&agent.id), model: None })
+        open_session(paths, &mut store, by, &Open { project, provider, which: Which::Agent(&agent.id), model: None, cwd: None })
     });
     opened.map(drop).map_err(|e| Error {
         code: "launch_failed",

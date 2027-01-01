@@ -1,12 +1,14 @@
 //! 製品の CLI(Claude Code、Codex)で動く親。起動して見届けるだけで、モデルの入力は作らず、画面にも何も打ち込まない。
 
 pub mod command;
+pub mod locks;
 pub mod process;
 pub mod product;
+pub mod succeed;
 pub mod tmux;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -27,8 +29,8 @@ use tmux::{Pane, Place, Tmux};
 const GRACE_MS: i64 = 30_000;
 /// 開いた後に、起動を見届ける時間。過ぎたら starting のまま返す。
 const SETTLE: Duration = Duration::from_secs(3);
-/// 管理プロセスが、製品の親の状態を記録に写す間隔。
-const KEEP: Duration = Duration::from_secs(3);
+/// 管理プロセス(居なければ画面)が、製品の親の状態を記録に写す間隔。
+pub const KEEP: Duration = Duration::from_secs(3);
 
 /// 名前と文の対応を1か所に書く列挙。
 macro_rules! named {
@@ -180,6 +182,11 @@ fn keep_once(paths: &Paths, kept: &mut Option<Store>) -> Result<()> {
         Some(store) => store,
         None => kept.insert(Store::open(paths)?),
     };
+    keep_up(store)
+}
+
+/// 開いている製品の親の、いまの状態を記録に写す。
+pub fn keep_up(store: &mut Store) -> Result<()> {
     if watched(&store.externals()?) {
         sync(store)?;
     }
@@ -222,6 +229,8 @@ pub struct Open<'a> {
     pub which: Which<'a>,
     /// None なら、前と同じか、製品の設定のまま
     pub model: Option<&'a str>,
+    /// 新しい親を始める場所。None なら Project のメインフォルダ
+    pub cwd: Option<&'a Path>,
 }
 
 pub struct Opened {
@@ -319,7 +328,7 @@ fn plan(ask: &Open, homes: &Homes, before: Option<&Agent>, conversation: Option<
     Start {
         run: new_id(),
         // 引き継ぎで作った親は、メインのフォルダ以外で始めることがある
-        cwd: before.map_or_else(|| ask.project.root.clone(), |a| PathBuf::from(&a.cwd)),
+        cwd: before.map_or_else(|| ask.cwd.unwrap_or(&ask.project.root).to_path_buf(), |a| PathBuf::from(&a.cwd)),
         prompt: (!resume && handed).then(|| command::first_message(&id)),
         provider: ask.provider,
         conversation: match ask.provider {
@@ -372,7 +381,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
-    use std::path::Path;
 
     fn homes(root: &Path) -> Homes {
         Homes { claude: root.join("claude"), codex: root.join("codex") }
@@ -385,13 +393,17 @@ mod tests {
         let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
         let mut store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
         let before = store.create_parent(&Principal::Human, &project, "m", &root.join("in"), &[]).unwrap();
-        let ask = |provider, model| Open { project: &project, provider, which: Which::Last, model };
+        let ask = |provider, model| Open { project: &project, provider, which: Which::Last, model, cwd: None };
 
         // 新しい親。Claude Code の会話の ID はこちらが決め、Codex のものは始まってから分かる
         let new = plan(&ask(Provider::Claude, None), &homes, None, None, false);
         assert!(new.conversation.is_some_and(|c| c != new.agent));
         assert_eq!((new.cwd, new.resume, new.model.as_str(), new.prompt), (root.clone(), false, "", None));
         assert_eq!(plan(&ask(Provider::Codex, None), &homes, None, None, false).conversation, None);
+        // 場所を選べるのは、新しい親だけ
+        let inside = root.join("sub");
+        let chosen = Open { cwd: Some(&inside), ..ask(Provider::Claude, None) };
+        assert_eq!((plan(&chosen, &homes, None, None, false).cwd, plan(&chosen, &homes, Some(&before), None, false).cwd), (inside.clone(), root.join("in")));
 
         // 製品の記録に無い会話は、続けられない。Claude Code では、同じ ID で始め直す
         let said = Some("c".to_string());

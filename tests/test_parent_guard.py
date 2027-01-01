@@ -349,6 +349,20 @@ class Guard(Original):
         # checkout の中を指すと、別のブランチに切り替えたときに、開いている親がすべて止まる
         self.assertEqual(Path(hook["args"][-1]).parent, store.state_dir())
         self.assertEqual(Path(hook["args"][-1]).read_bytes(), Path(parent_guard.__file__).read_bytes())
+        # コンパイル済みのものが無くても、壊れていても、ソースから同じ答えを出す。ソースも無ければ異常終了する
+        def run():
+            return subprocess.run([hook["command"], *hook["args"]], input=text, capture_output=True, text=True)
+        source, first = Path(hook["args"][-1]), run()
+        self.assertEqual((first.returncode, first.stdout), (0, out.getvalue()))
+        find = "import importlib.util, sys; print(importlib.util.cache_from_source(sys.argv[1]))"      # macOS 付属の Python は、HOME の下に置く
+        compiled = Path(subprocess.run([hook["command"], *hook["args"][:2], "-c", find, str(source)], capture_output=True, text=True).stdout.strip())
+        self.addCleanup(compiled.unlink, missing_ok=True)
+        good = compiled.read_bytes()
+        for broken in (good, b"", b"x" * 40, good[:16], good[:16] + b"x" * 40, good[:len(good) // 2]):
+            compiled.write_bytes(broken)
+            self.assertEqual((run().returncode, run().stdout), (0, out.getvalue()))
+        source.unlink()
+        self.assertNotEqual(run().returncode, 0)
 
 
 class Note(Original):

@@ -6,16 +6,32 @@ from contextlib import closing
 from pathlib import Path
 import shlex
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from meme_workflow import data, store, tui
 
 
+def busy(screen):
+    """裏の処理か、待たせているキーが残っているか。"""
+    return screen.work or screen.task or screen.next or screen.held or screen.due
+
+
+def finish(screen):
+    """run を通さずに始めた裏の処理を、終わらせる。"""
+    while screen.work or screen.task or screen.next:
+        for work in (screen.work, screen.task):
+            if work is not None:
+                work.join(5)
+        screen.collect()
+
+
 class Terminal:
     """Drive the curses event loop and retain the text of the last frame."""
 
     size = (42, 72)
+    screen = None
 
     def getmaxyx(self):
         return self.size
@@ -34,7 +50,13 @@ class Terminal:
         self.wait = ms
 
     def get_wch(self):
-        return next(self.keys)
+        try:
+            return next(self.keys)
+        except StopIteration:
+            if self.screen is None or not busy(self.screen):
+                raise
+            time.sleep(0.001)                # 裏の処理の結果が出るまで待つ
+            raise curses.error("no input") from None
 
 
 class OriginalScreen(unittest.TestCase):
@@ -74,7 +96,9 @@ class OriginalScreen(unittest.TestCase):
         self.ok = self.replace(tui, "tmux_ok", return_value=True)
         self.window = Terminal()
         self.screen = tui.Screen(self.window)
-        self.screen.slot = Mock(ui="%0")
+        self.window.screen = self.screen
+        self.screen.slot = Mock(ui="%0", borrowed="")
+        self.replace(tui, "raw_panes", return_value=self.panes)
         self.screen.slot.focused.return_value = False
         self.launch = self.replace(self.screen, "launch")
 
@@ -156,7 +180,7 @@ class OriginalScreen(unittest.TestCase):
             self.press(*keys)
             self.assertEqual((self.screen.ws, self.screen.current().key), ("main", key))
         self.press("g", "j", "\n")
-        self.screen.slot.show.assert_called_with("%1")
+        self.screen.slot.show.assert_called_with("%1", True)
         self.screen.slot.focus.assert_called_once_with()
         for _ in range(4):
             self.press(tui.NEXT_KEY)
@@ -186,7 +210,7 @@ class OriginalScreen(unittest.TestCase):
 
     def test_input_switch_and_back(self):
         self.assertIn("INPUT", self.press("i"))
-        self.screen.slot.show.assert_called_with("%1")
+        self.screen.slot.show.assert_called_with("%1", True)
         self.assertEqual(self.screen.back_level, tui.PROJECTS)
         self.press("\n")
         self.assertEqual(self.screen.level, tui.SESSIONS)

@@ -396,6 +396,9 @@ class HandoffTest(Base):
             self.assertEqual(self.arguments(data.claude_command(None, "", prompt=text)), [text, *data.guide_args()])
 
 
+from test_original_tui import finish
+
+
 class FakeSlot:
     """tmux に触らない、右の枠の代わり。"""
     ui = placeholder = borrowed = ""
@@ -404,7 +407,7 @@ class FakeSlot:
     def ready(self):
         return False
 
-    def show(self, pane_id):
+    def show(self, pane_id, enter=False):
         self.borrowed = pane_id
 
     def focus(self):
@@ -477,6 +480,7 @@ class HandoffKeysTest(Base):
         s.handle_modeler("j")                                     # 選んでいる間、ほかのキーは受けない
         self.assertIsNotNone(s.modeler)
         s.handle_modeler("3")
+        finish(s)
         self.assertIsNone(s.modeler)
         # 元のセッションは閉じない。subdirs のある Project でも、ディレクトリは選ばせず元の cwd で起動する
         self.assertEqual([c[0] for c in self.calls], ["open"])
@@ -500,6 +504,7 @@ class HandoffKeysTest(Base):
         self.assertIn("(busy)", s.message)
         self.assertEqual(self.calls, [])
         s.handle_modeler("4")
+        finish(s)
         self.assertEqual([c[0] for c in self.calls], ["close", "wait", "open"])     # 閉じてから起動する
         self.assertEqual(self.calls[:2], [("close", LIVE), ("wait", [self.dead])])
         _, group, cwd, command = self.calls[2]
@@ -516,6 +521,7 @@ class HandoffKeysTest(Base):
         s, row = self.screen, self.live()
         s.key_session("R", self.item(row))
         s.handle_modeler("1")
+        finish(s)
         saved, = db.execute("SELECT id,source,pane,thread FROM handoffs").fetchall()
         self.assertEqual(tuple(saved)[1:], (LIVE, "%77", None))
         self.assertIn("--session-id " + saved["id"], self.opened()[0][3])
@@ -529,6 +535,7 @@ class HandoffKeysTest(Base):
         self.close_ok = False
         s.key_session("R", self.item(row))
         s.handle_modeler("1")
+        finish(s)
         self.assertEqual([c[0] for c in self.calls], ["close"])
         self.assertIn("Could not close", s.message)
         # 終了シグナルは送れたが、待ってもプロセスが終わらないときも、起動しない(2つ同時に動かさない)
@@ -536,6 +543,7 @@ class HandoffKeysTest(Base):
         self.calls.clear()
         s.key_session("R", self.item(self.live(pid=os.getpid())))
         s.handle_modeler("1")
+        finish(s)
         self.assertEqual(self.calls, [("close", LIVE), ("wait", [os.getpid()])])
         self.assertIn("Still closing", s.message)
         self.assertEqual((s.homes, s.pending), ({}, {}))

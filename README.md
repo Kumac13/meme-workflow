@@ -116,7 +116,7 @@ Claude Code の親として動く指示は [meme_workflow/parent_guide.md](meme_
 
 #### Claude Code の親の権限
 
-[parent_guard.py](meme_workflow/parent_guard.py) を `PreToolUse` の hook にした設定を、`--settings` で渡す(状態の保存先の `parent-settings-*.json`)。Claude Code 2.1.314 以降が要る。hook も、会話を開いた時点の写し(`parent-guard-*.py`)を指すので、本体の checkout を別のブランチに切り替えても、開いている親は止まらない。
+[parent_guard.py](meme_workflow/parent_guard.py) を `PreToolUse` の hook にした設定を、`--settings` で渡す(状態の保存先の `parent-settings-*.json`)。Claude Code 2.1.314 以降が要る。hook も、会話を開いた時点の写し(`parent-guard-*.py`)を指すので、本体の checkout を別のブランチに切り替えても、開いている親は止まらない。写しは [guard_start.py](meme_workflow/guard_start.py) の写しが、コンパイル済みのもの(Python のキャッシュ)から動かす。それが無いか読めなければ、ソースから動く。
 
 - 効くのは、meme-workflow が開いた会話だけ。担当と、手で起動した会話には効かない。手で起動した Project の中の会話には、仕組みが無いことを指示と一緒に伝える
 - 許可した操作は確認なしで通し、元に戻せない操作は、対象・消えるもの・戻し方を書いた確認画面を出す。利用者の設定に `Bash(git *)` や `Bash(gh *)` の許可があっても出る

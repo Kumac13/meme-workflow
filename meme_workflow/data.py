@@ -989,8 +989,8 @@ def worker_settings() -> Path:
 
 
 def keep_settings(role, settings) -> Path:
-    """hook の写しを置き、settings(写しのパス) を書いたファイルを返す。"""
-    from . import parent_guard, store
+    """hook と入口の写しを置き、settings(入口の写し, hook の写し) を書いたファイルを返す。"""
+    from . import guard_start, parent_guard, store
 
     def keep(name, content):
         path = store.state_dir() / (name % hashlib.sha256(content).hexdigest()[:12])
@@ -1002,7 +1002,8 @@ def keep_settings(role, settings) -> Path:
         return path
 
     guard = keep("parent-guard-%s.py", Path(parent_guard.__file__).read_bytes())
-    return keep(role + "-settings-%s.json", json.dumps(settings(guard), ensure_ascii=False, indent=1).encode("utf-8"))
+    start = keep("parent-guard-start-%s.py", Path(guard_start.__file__).read_bytes())
+    return keep(role + "-settings-%s.json", json.dumps(settings(start, guard), ensure_ascii=False, indent=1).encode("utf-8"))
 
 
 def guide_env() -> dict:

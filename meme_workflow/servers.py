@@ -24,7 +24,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
 
-from . import data, shells, store
+from . import data, reads, shells, store
 from .sessions import tmux, tmux_ok
 from .store import Error
 
@@ -53,21 +53,26 @@ def register(groups):
 
 # ---------- 状態 ----------
 
+PANES = ("list-panes", "-a", "-F", "\t".join((
+    "#{@mw_server}", "#{pane_id}", "#{pane_pid}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_dead_signal}", "#{pane_dead_time}",
+    "#{@mw_server_at}", "#{@mw_server_stopped}")))
+
+
 def server_panes() -> dict:
     """{@mw_server の値: ペインの状態}。tmux が動いていなければ空。読めなければ Error(無いものとして二重に起動しないため)。"""
     names = ("mw_server", "id", "pid", "dead", "status", "signal", "dead_at", "started_at", "stopped")
-    fmt = "\t".join(("#{@mw_server}", "#{pane_id}", "#{pane_pid}", "#{pane_dead}", "#{pane_dead_status}",
-                     "#{pane_dead_signal}", "#{pane_dead_time}", "#{@mw_server_at}", "#{@mw_server_stopped}"))
-    try:
-        out = subprocess.run(["tmux", "list-panes", "-a", "-F", fmt], capture_output=True, text=True,
-                             errors="replace", timeout=5)
-    except (OSError, subprocess.SubprocessError) as e:
-        raise Error("unavailable", "Could not read tmux panes") from e
-    if out.returncode:
-        if any(s in out.stderr for s in ("no server running", "No such file", "Connection refused")):
-            return {}
-        raise Error("unavailable", "Could not read tmux panes: " + out.stderr.strip())
-    rows = (dict(zip(names, line.split("\t"))) for line in out.stdout.splitlines())
+    text = reads.answer(PANES)
+    if text is None:
+        try:
+            out = subprocess.run(["tmux", *PANES], capture_output=True, text=True, errors="replace", timeout=5)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise Error("unavailable", "Could not read tmux panes") from e
+        if out.returncode:
+            if any(s in out.stderr for s in ("no server running", "No such file", "Connection refused")):
+                return {}
+            raise Error("unavailable", "Could not read tmux panes: " + out.stderr.strip())
+        text = out.stdout
+    rows = (dict(zip(names, line.split("\t"))) for line in text.splitlines())
     return {row["mw_server"]: row for row in rows if row["mw_server"]}
 
 
@@ -471,6 +476,8 @@ def background(action, id, fd) -> None:
 def take_said() -> list:
     """裏の処理が書いた知らせ [うまくいったか, 文] の並び。読んだら消す。"""
     target = "=%s:" % shells.MANAGER
+    if not tmux("show-options", "-qv", "-t", target, SAID):
+        return []
     out = tmux("show-options", "-qv", "-t", target, SAID, ";", "set-option", "-qu", "-t", target, SAID)
     return [json.loads(line) for line in out.splitlines() if line]
 

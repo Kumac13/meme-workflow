@@ -6,12 +6,15 @@ import subprocess
 import time
 import uuid
 
-from . import codex_threads, data, providers, wake, workers
+from . import codex_threads, data, providers, reads, wake, workers
 from .shells import SHELLS
 from .store import Error, project
 
 
 def tmux(*args) -> str:
+    found = reads.answer(args)
+    if found is not None:
+        return found
     try:
         out = subprocess.run(["tmux"] + list(args), capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
@@ -20,12 +23,14 @@ def tmux(*args) -> str:
 
 
 def tmux_ok(*args) -> bool:
+    reads.answer(args)
     try:
         return subprocess.run(["tmux"] + list(args), capture_output=True, timeout=5).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
+TAGS = ("list-panes", "-a", "-F", "#{pane_id} #{@mw_dispatch}")
 START_GRACE = 30   # 打ち込んだ行をシェルが実行し始めるまで待つ秒数
 
 
@@ -264,7 +269,7 @@ def dashboard(db, projects, rows):
     # 起動したサブエージェントか Worker が動いている会話
     delegating = {row.session_id for row in rows if any(not a.finished for a in row.subagents)}
     tags = {}
-    for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{@mw_dispatch}").splitlines():
+    for line in tmux(*TAGS).splitlines():
         if len(line.split()) == 2:
             pane, dispatch = line.split()
             tags[pane] = dispatch

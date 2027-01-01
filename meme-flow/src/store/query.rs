@@ -28,7 +28,7 @@ impl Store {
             // 別のプロセスが、いま作っている
             0 => Self::empty(),
             _ if number("application_id")? != APPLICATION => Err(Error::new("unsupported", "This is not a meme-flow database")),
-            VERSION => Ok(Store { db, lock: Some(paths.lock()), depth: Limits::default().depth }),
+            VERSION => Ok(Store { db, lock: Some(paths.lock()), caps: (&Limits::default()).into() }),
             n if n > VERSION => Err(Error::new("unsupported", "State was written by a newer meme-flow")),
             _ => Err(Error::new("unsupported", "State was written by an older meme-flow. Run manager start to update it")),
         }
@@ -37,7 +37,7 @@ impl Store {
     fn empty() -> Result<Store> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(include_str!("../schema.sql"))?;
-        Ok(Store { db, lock: None, depth: Limits::default().depth })
+        Ok(Store { db, lock: None, caps: (&Limits::default()).into() })
     }
 
     /// 登録してある Project の ID。まだ使っていなければ None。

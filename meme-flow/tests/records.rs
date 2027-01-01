@@ -112,6 +112,8 @@ fn input_just_before_the_end_keeps_the_earlier_answer() {
     assert_eq!(w.store.finish(&run, "二つ目の答え").unwrap(), Finish::MoreInput);
     assert_eq!(w.request_state(&a, &r2), RequestState::Working);
     assert_eq!(w.heard(&a).pop().unwrap(), (EventKind::Progress, "二つ目の答え".to_string()));
+    let told = format!("{:?}", w.store.conversation(&a).unwrap().last());
+    assert!(told.contains("kept only as a progress note") && told.contains(&r2), "{told}");
 
     // 返事を待つ文を書いている間に、その返事が届く
     w.store.take_in(&run).unwrap();
@@ -124,6 +126,27 @@ fn input_just_before_the_end_keeps_the_earlier_answer() {
     w.store.take_in(&run).unwrap();
     assert_eq!(w.store.finish(&run, "青で直しました").unwrap(), Finish::Idle);
     assert_eq!(w.request_state(&a, &r2), RequestState::Done);
+
+    // X1。別の依頼への返信・訂正・取消は、いまの答えを変えない
+    let answer = w.store.events(&a, 0).unwrap().into_iter().find(|e| e.body == "一つ目の答え").unwrap().id;
+    for other in ["返信", "訂正", "取消"] {
+        let current = request_of(&w.say(&a, "今の件"));
+        let run = w.begin(&a);
+        match other {
+            "返信" => drop(w.store.reply(&Principal::Human, Channel::Tui, &answer, "more", "影も").unwrap()),
+            "訂正" => drop(w.correct(&a, &first.event.id, "影は青で")),
+            _ => {
+                let unread = request_of(&w.say(&a, "やめる件"));
+                w.store.cancel(&Principal::Human, Channel::Tui, &unread, "c", "やめる").unwrap();
+            }
+        }
+        assert_eq!(w.store.finish(&run, "今の件の答え").unwrap(), Finish::MoreInput);
+        assert_eq!(w.request_state(&a, &current), RequestState::Done, "{other}");
+        assert_eq!(w.heard(&a).pop().unwrap(), (EventKind::Reply, "今の件の答え".to_string()));
+        w.store.take_in(&run).unwrap();
+        assert_eq!(w.store.finish(&run, "影を付けました").unwrap(), Finish::Idle);
+        assert!(w.store.requests(&a).unwrap().iter().all(|r| matches!(r.state, RequestState::Done | RequestState::Cancelled)));
+    }
 }
 
 /// 欠陥2・3。頼んだ返事を待つ間は終わらず、頼まれた側が答えないまま眠ることもない。
@@ -175,6 +198,7 @@ fn request_between_agents_always_ends() {
     w.store.fail(&run, "落ちた").unwrap();
     assert_eq!((halts(&w), w.state(&a), w.request_state(&b, &rb)), (1, AgentState::Runnable, RequestState::Working));
     let run = w.begin(&a);
+    w.store.receive(&run).unwrap();
     assert_eq!(w.store.finish(&run, "B が止まっています").unwrap(), Finish::Idle);
     assert_eq!(w.request_state(&a, &w.last_request(&a)), RequestState::WaitingReply);
     w.store.stop(&Principal::Human, &b).unwrap();
@@ -182,6 +206,31 @@ fn request_between_agents_always_ends() {
     w.store.resume(&Principal::Human, &b).unwrap();
     w.store.stop(&Principal::Human, &b).unwrap();
     assert_eq!((halts(&w), w.state(&a)), (2, AgentState::Runnable));
+
+    // X6。読む前に再開していれば、止まっているとは伝えず、起こしもしない
+    w.store.resume(&Principal::Human, &b).unwrap();
+    assert_eq!(w.state(&a), AgentState::Idle);
+    assert_eq!(w.request_state(&a, &w.last_request(&a)), RequestState::WaitingReply);
+
+    // X5。止まっている親へ交代しても、頼んだ側に知らせる
+    let c = w.parent();
+    w.store.stop(&Principal::Human, &c).unwrap();
+    w.store.transfer(&Principal::Human, &b, &c).unwrap();
+    assert_eq!(w.state(&a), AgentState::Runnable);
+    let run = w.begin(&a);
+    let read = format!("{:?}", w.store.conversation(&a).unwrap());
+    let halted = |id: &str| read.matches(&format!("Agent {id} is not running")).count();
+    assert_eq!((halted(&c), halted(&b)), (1, 1), "B のものは、最初に読んだものだけ");
+
+    // 止まっている相手への質問は、保存したと分かる。質問した後に相手が止まっても知らせる
+    let question = |to: &str| Op::Ask { to: Some(to.into()), request: None, step: "次".into(), text: "色は?".into() };
+    assert!(w.act(&run, question(&c)).unwrap().contains("until the user resumes it"));
+    let d = w.parent();
+    assert!(w.act(&run, question(&d)).unwrap().contains("arrives later"));
+    w.store.finish(&run, "").unwrap();
+    w.store.stop(&Principal::Human, &d).unwrap();
+    w.begin(&a);
+    assert!(format!("{:?}", w.store.conversation(&a).unwrap().last()).contains(&format!("Agent {d} is not running")));
 }
 
 /// A が受け取っても、B の配送も、本人の読んだ位置も動かない。
@@ -205,7 +254,7 @@ fn positions_are_kept_apart() {
 fn recorded_operations_happen_once_and_only_in_the_current_run() {
     let mut w = World::new();
     let (a, b) = (w.parent(), w.parent());
-    w.say(&a, "直す");
+    let first = w.say(&a, "直す");
     let run = w.begin(&a);
     let call = w.plan(&run, "ask_user", json!({}));
     assert!(w.store.act(&run, &call, &ask("色は?")).unwrap());
@@ -219,6 +268,8 @@ fn recorded_operations_happen_once_and_only_in_the_current_run() {
     w.store.take_in(&run).unwrap();
     assert_eq!(w.store.act_with_key(&run, "send", &send).unwrap(), sent);
     assert_eq!(code(w.store.act_with_key(&run, "send", &send_to(&b, "別のこと"))), "conflict");
+    // X1。別の依頼への、読んでいない訂正は、答えを拒む理由にならない
+    w.correct(&a, &first.event.id, "青で");
     let cancel = Op::Cancel { request: w.last_request(&b), text: "要らない".into() };
     for (key, op) in [("cancel", cancel), ("answer", complete(&second, "別件の答え"))] {
         let first = w.store.act_with_key(&run, key, &op).unwrap();
@@ -376,10 +427,11 @@ fn transfer_moves_open_work_once() {
     w.store.finish(&run, "前の件の答え").unwrap();
     let first = w.say(&a, "直す");
     let run = w.begin(&a);
-    for target in ["/done.txt", "/lost.txt"] {
+    let many = (0..60).map(|n| format!("/{}.txt", n % 55));
+    for target in many.chain(["/done.txt".into(), "/lost.txt".into()]) {
         let call = w.plan(&run, "write_file", json!({}));
-        assert!(w.store.begin_call(&run, &call, target, "new").unwrap());
-        if target == "/done.txt" { w.store.end_call(&call, Ok("Written.")).unwrap() } else { w.store.lose_call(&call).unwrap() }
+        assert!(w.store.begin_call(&run, &call, &target, "new").unwrap());
+        if target == "/lost.txt" { w.store.lose_call(&call).unwrap() } else { w.store.end_call(&call, Ok("Written.")).unwrap() }
         w.store.save_results(&run).unwrap();
     }
     w.act(&run, send_to(&b, "調べて")).unwrap();
@@ -390,10 +442,20 @@ fn transfer_moves_open_work_once() {
     let working = w.store.claim_sub("m0", "external", 1).unwrap().unwrap();
     w.store.take_in(&working).unwrap();
 
-    w.store.transfer(&Principal::Human, &a, &c).unwrap();
-    let told = w.store.events(&c, 0).unwrap().into_iter().find(|e| e.body.starts_with("You took over")).unwrap().body;
+    // X4。読まれる前に交代が重なっても、前の前の担い手の操作が残り、古い引き継ぎは入らない
+    let between = w.parent();
+    w.store.transfer(&Principal::Human, &a, &between).unwrap();
+    w.store.transfer(&Principal::Human, &between, &c).unwrap();
+    let told: Vec<_> = w.store.events(&c, 0).unwrap().into_iter().filter(|e| e.body.starts_with("You took over")).collect();
+    assert_eq!(told.len(), 1);
+    let told = &told[0].body;
     let told: serde_json::Value = serde_json::from_str(&told[told.find("\n\n{").unwrap()..]).unwrap();
-    assert_eq!((&told["done"][0]["target"], &told["result_unknown"][0]["target"]), (&json!("/done.txt"), &json!("/lost.txt")));
+    // 済んだ操作は、対象ごとに最後の1件を、新しいものから50件まで。省いた数も分かる
+    let done: Vec<&str> = told["done"].as_array().unwrap().iter().map(|x| x["target"].as_str().unwrap_or_default()).collect();
+    let listed = |target: &str| done.iter().filter(|x| **x == target).count();
+    assert_eq!((done.len(), listed("/done.txt"), listed("/0.txt"), listed("/5.txt")), (50, 1, 1, 0));
+    assert_eq!(told["done_omitted"]["count"], json!(64 - 50));
+    assert_eq!(told["result_unknown"][0]["target"], json!("/lost.txt"));
     assert_eq!(told["result_unknown"].as_array().unwrap().len(), 1);
     assert_eq!(told["open_questions"][0]["event_id"], json!(question));
     assert_eq!((&told["sent_requests"][0]["request_id"], &told["sent_requests"][0]["agent_id"]), (&json!(w.last_request(&b)), &json!(b)));
@@ -419,6 +481,7 @@ fn transfer_moves_open_work_once() {
     for text in ["直す", "調べた", "青", "幅も", "どこまで?", "taken over from agent"] {
         assert!(input.contains(text), "{text}");
     }
+    assert_eq!(input.matches("You took over these").count(), 1);
     w.act(&run, complete(&w.last_request(&c), "全部")).unwrap();
     w.store.take_in(&working).unwrap();
     w.store.finish(&working, "調査の結果").unwrap();
@@ -509,7 +572,7 @@ fn approval_covers_one_exact_operation() {
     w.act(&run, complete(&request, "書きました")).unwrap();
 }
 
-/// N5。断られた操作は、本人が後から何か言うまで、求め直せない。親が交代しても同じ。
+/// N5・X3。断られた操作は、その依頼への本人の訂正か返信があるまで、版や中身を変えても求め直せない。親が交代しても同じ。
 #[test]
 fn refused_operation_needs_the_user_to_speak_again() {
     let mut w = World::new();
@@ -533,12 +596,31 @@ fn refused_operation_needs_the_user_to_speak_again() {
     w.store.transfer(&Principal::Human, &a, &c).unwrap();
     let run = w.begin(&c);
     assert_eq!(write_approved(&mut w, &run, &request, "v1", "中身"), Begin::NotApproved);
+    // 中身を変えても、別の件で何か言われても、求め直せない。別の件のためなら求められる
+    let other = request_of(&w.say(&c, "別件で書いて"));
+    w.store.take_in(&run).unwrap();
+    assert_eq!(write_approved(&mut w, &run, &request, "v3", "中身 "), Begin::NotApproved);
     assert!(w.store.open_approvals(&c).unwrap().is_empty());
+    assert_eq!(write_approved(&mut w, &run, &other, "v3", "中身 "), Begin::NotApproved);
+    let open = |w: &World| w.store.open_approvals(&c).unwrap().len();
+    assert_eq!(open(&w), 1);
 
     w.correct(&c, &first.event.id, "やはり書いて");
     w.store.take_in(&run).unwrap();
     assert_eq!(write_approved(&mut w, &run, &request, "v1", "中身"), Begin::NotApproved);
-    assert_eq!(w.store.open_approvals(&c).unwrap().len(), 1);
+    assert_eq!(open(&w), 2);
+
+    // 承認して、まだ使っていないものも、後の断りで無効になる。断りが解けても戻らない
+    for (version, granted) in [("v1", true), ("v2", false)] {
+        assert_eq!(write_approved(&mut w, &run, &request, version, "中身"), Begin::NotApproved);
+        let asked = w.store.open_approvals(&c).unwrap().into_iter().find(|x| x.request_id.as_ref() == Some(&request)).unwrap().event_id;
+        w.store.approve(&Principal::Human, Channel::Tui, &asked, version, granted).unwrap();
+        w.store.take_in(&run).unwrap();
+    }
+    w.correct(&c, &first.event.id, "もう一度考えて");
+    w.store.take_in(&run).unwrap();
+    assert_eq!(write_approved(&mut w, &run, &request, "v1", "中身"), Begin::NotApproved);
+    assert_eq!(open(&w), 2);
 }
 
 /// 依頼が2つあるときの承認は、どの依頼のためかを決めてから求め、承認を待つ依頼を失敗で終わらせない。
@@ -557,6 +639,26 @@ fn approval_belongs_to_one_request() {
     w.act(&run, complete(&r2, "二つ目の答え")).unwrap();
     assert_eq!(w.store.finish(&run, "承認待ち").unwrap(), Finish::Idle);
     assert_eq!((w.request_state(&a, &r1), w.request_state(&a, &r2)), (RequestState::WaitingReply, RequestState::Done));
+
+    // X2。同じ書き込みを3つの依頼が求める。どれかの取消・承認・完了は、ほかの求めを変えない
+    let (r3, r4) = (request_of(&w.say(&a, "三つ目")), request_of(&w.say(&a, "四つ目")));
+    let run = w.begin(&a);
+    for request in [&r3, &r4] {
+        assert_eq!(write_approved(&mut w, &run, request, "v1", "中身"), Begin::NotApproved);
+        assert_eq!(w.request_state(&a, request), RequestState::WaitingReply);
+    }
+    assert_eq!(w.store.finish(&run, "").unwrap(), Finish::Idle);
+    let asked = |w: &World| w.store.open_approvals(&a).unwrap().into_iter().map(|x| x.request_id.unwrap()).collect::<Vec<_>>();
+    assert_eq!(asked(&w), [r1.clone(), r3.clone(), r4.clone()]);
+    w.store.cancel(&Principal::Human, Channel::Tui, &r1, "c", "やめる").unwrap();
+    assert_eq!(asked(&w), [r3.clone(), r4.clone()]);
+    let first = w.store.open_approvals(&a).unwrap().remove(0).event_id;
+    w.store.approve(&Principal::Human, Channel::Tui, &first, "ok", true).unwrap();
+    let run = w.begin(&a);
+    assert_eq!(write_approved(&mut w, &run, &r4, "v1", "中身"), Begin::NotApproved);
+    assert_eq!(write_approved(&mut w, &run, &r3, "v1", "中身"), Begin::Started);
+    w.act(&run, complete(&r3, "書きました")).unwrap();
+    assert_eq!((asked(&w), w.request_state(&a, &r4)), (vec![r4.clone()], RequestState::WaitingReply));
 }
 
 /// 取消は、頼んだ先まで届き、終わっていた操作は残る。
@@ -574,6 +676,18 @@ fn cancel_reaches_the_work_it_caused() {
     assert_eq!((w.request_state(&a, &r1), w.request_state(&b, &rb)), (RequestState::Cancelled, RequestState::Cancelled));
     assert!(!w.store.begin_call(&run, &call, "x", "new").unwrap());
     assert_eq!(w.store.events(&b, 0).unwrap().pop().unwrap().kind, EventKind::Cancel);
+
+    // X1。待っていた自分の別の依頼が取り消されたら、それを読むまで、待っていると書いた文を答えにしない
+    w.store.save_results(&run).unwrap();
+    let (r2, r3) = (request_of(&w.say(&a, "先の件")), request_of(&w.say(&a, "後の件")));
+    w.store.take_in(&run).unwrap();
+    w.act(&run, Op::Hold { request: r3.clone(), on: r2.clone() }).unwrap();
+    w.store.cancel(&Principal::Human, Channel::Tui, &r2, "c2", "やめる").unwrap();
+    assert_eq!(w.store.finish(&run, "先の件を待っています").unwrap(), Finish::MoreInput);
+    assert_eq!(w.request_state(&a, &r3), RequestState::Working);
+    w.store.take_in(&run).unwrap();
+    assert_eq!(w.store.finish(&run, "後の件の答え").unwrap(), Finish::Idle);
+    assert_eq!(w.request_state(&a, &r3), RequestState::Done);
 }
 
 fn new_master(w: &World) -> NewMaster {
@@ -676,6 +790,30 @@ fn cycle_is_watched_until_it_is_solved() {
     w.store.finish(&run, "").unwrap();
     assert_eq!((watch(&mut w), watch(&mut w)), (1, 0));
     assert_eq!(w.store.requests(&master).unwrap().len(), 2);
+
+    // 輪に3人目が加わって大きくなっても、同じ循環の続き
+    let run = w.begin(&master);
+    w.act(&run, ask("どうしますか?")).unwrap();
+    w.store.finish(&run, "").unwrap();
+    let c = w.parent();
+    let rb = w.store.requests(&b).unwrap().remove(0);
+    w.say(&b, "C にも聞いて");
+    let run = w.begin(&b);
+    w.act(&run, Op::Ask { to: Some(c.clone()), request: Some(rb.id), step: "高さ".into(), text: "高さは?".into() }).unwrap();
+    w.act(&run, complete(&w.last_request(&b), "聞きました")).unwrap();
+    w.store.finish(&run, "").unwrap();
+    let rc = w.last_request(&c);
+    let run = w.begin(&c);
+    w.act(&run, Op::Ask { to: Some(a.clone()), request: Some(rc), step: "高さ".into(), text: "幅は?".into() }).unwrap();
+    w.store.finish(&run, "").unwrap();
+    let from_c = w.last_request(&a);
+    let r1 = w.store.requests(&a).unwrap().remove(0).id;
+    let run = w.begin(&a);
+    w.act(&run, Op::Hold { request: from_c, on: r1 }).unwrap();
+    w.store.finish(&run, "").unwrap();
+    let grown = w.store.cycles().unwrap();
+    assert!(grown.len() == 1 && grown[0].requests.len() > 3, "{grown:?}");
+    assert_eq!((watch(&mut w), w.store.requests(&master).unwrap().len()), (0, 2));
 }
 
 /// Master の交代。受け持ちが移り、有効な Master は1つのまま。送り直しても、もう一度は交代しない。
@@ -722,6 +860,48 @@ fn chain_of_questions_has_a_limit() {
     assert_eq!(code(w.store.act_with_key(&run, "k", &op)), "too_deep");
     assert_eq!(w.heard(&pair[1]).iter().filter(|(k, body)| *k == EventKind::Monitor && body.contains("3 deep")).count(), 1);
     assert_eq!(w.request_state(&pair[1], &w.last_request(&pair[1])), RequestState::Working);
+
+    // X7。担当から任せた親への質問は、深さに数えない
+    w.configure(|config| config["limits"] = json!({"depth": 1}));
+    w.store = Store::open(&w.paths).unwrap();
+    let a = w.parent();
+    w.say(&a, "調べて");
+    let parent = w.begin(&a);
+    w.act(&parent, Op::Delegate { request: None, sub: sub("調査する") }).unwrap();
+    w.store.finish(&parent, "").unwrap();
+    let run = w.store.claim_sub("m0", "external", 1).unwrap().unwrap();
+    w.store.take_in(&run).unwrap();
+    w.store.ask(&run, None, "範囲", "どこまで?").unwrap();
+    // その質問のために、さらに別の親へ頼むのは、本人の依頼から頼むのと同じ深さ
+    let parent = w.begin(&a);
+    let request = Some(w.last_request(&a));
+    assert!(w.act(&parent, Op::Request { to: pair[0].clone(), request, text: "調べて".into(), corrects: None, tasks: vec![] }).unwrap_err().contains("1 deep"));
+}
+
+/// 1つの依頼のために同じ相手へ何度も送ったら、回数が分かり、多すぎれば本人に1回知らせる。止めはしない。
+#[test]
+fn exchanges_are_counted_and_told_once() {
+    let mut w = World::new();
+    w.configure(|config| config["limits"] = json!({"exchanges": 2}));
+    w.store = Store::open(&w.paths).unwrap();
+    let (a, b, c) = (w.parent(), w.parent(), w.parent());
+    let request = request_of(&w.say(&a, "まとめて"));
+    let run = w.begin(&a);
+    let told = |w: &World| w.heard(&a).iter().filter(|(k, body)| *k == EventKind::Monitor && body.contains("limits.exchanges")).count();
+    w.act(&run, send_to(&b, "調べて")).unwrap();
+    w.act(&run, Op::Ask { to: Some(b.clone()), request: None, step: "次".into(), text: "色は?".into() }).unwrap();
+    w.act(&run, send_to(&c, "別のことを調べて")).unwrap();
+    assert_eq!(told(&w), 0);
+    let sent = w.store.events(&b, 0).unwrap().remove(0).id;
+    w.act(&run, Op::Request { to: b.clone(), request: None, text: "こちらで".into(), corrects: Some(sent), tasks: vec![] }).unwrap();
+    assert_eq!(told(&w), 1);
+    // 相手が交代しても、同じ相手として数える
+    let next = w.parent();
+    w.store.transfer(&Principal::Human, &b, &next).unwrap();
+    assert!(w.act(&run, send_to(&b, "もう一度")).unwrap().starts_with("Sent"));
+    assert_eq!(told(&w), 1);
+    let counted: Vec<_> = w.store.exchanges(&request).unwrap().into_iter().map(|x| (x.agent_id, x.count)).collect();
+    assert_eq!(counted, [(next, 4), (c, 1)]);
 }
 
 /// 新しい DB を同時に開き、別々の接続から同時に書いても、失われず、同じキーは1回だけになる。

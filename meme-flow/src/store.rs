@@ -20,10 +20,10 @@ mod flow;
 mod oversight;
 mod query;
 
-pub use flow::{NewSub, Op};
+pub use flow::{Exchange, NewSub, Op};
 pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
 
-use flow::{Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed, tell_halted};
+use flow::{Caps, Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed, tell_halted, untell_halted};
 
 const VERSION: i64 = 1;
 /// "mflw"。ほかのプログラムの DB を開かない
@@ -41,8 +41,8 @@ pub struct Store {
     db: Connection,
     /// 管理プロセスが動いている間だけ持つロックのファイル。記録がまだ無ければ None
     lock: Option<PathBuf>,
-    /// 依頼の連なりの深さの上限。開いたときの設定を使う
-    depth: usize,
+    /// エージェントどうしの頼みごとの上限。開いたときの設定を使う
+    caps: Caps,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,11 +204,13 @@ pub struct Limits {
     pub projects: HashMap<String, usize>,
     /// 依頼や質問のために、さらに頼んだり聞いたりできる深さ。本人の依頼から直接頼むものが 1
     pub depth: usize,
+    /// 1つの依頼のために同じ相手へ送る回数。超えたら本人に1回知らせる。止めはしない
+    pub exchanges: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { running: 4, per_project: 2, projects: HashMap::new(), depth: 8 }
+        Limits { running: 4, per_project: 2, projects: HashMap::new(), depth: 8, exchanges: 10 }
     }
 }
 
@@ -337,7 +339,7 @@ impl Store {
         if found > VERSION {
             return Err(Error::new("unsupported", "State was written by a newer meme-flow"));
         }
-        Ok(Store { db, lock: Some(paths.lock()), depth: crate::manager::limits(paths).depth })
+        Ok(Store { db, lock: Some(paths.lock()), caps: Caps::from(&crate::manager::limits(paths)) })
     }
 
     fn tx(&mut self) -> Result<Transaction<'_>> {
@@ -446,6 +448,7 @@ impl Store {
         tx.execute("UPDATE deliveries SET scheduled_at=? WHERE agent_id=? AND scheduled_at IS NULL AND moved_at IS NULL", params![now, id])?;
         tx.execute("UPDATE agents SET retry_at=0 WHERE id=?", [id])?;
         set_state(&tx, id, next, "", now)?;
+        untell_halted(&tx, id, now)?;
         tx.commit()?;
         self.agent(id)
     }
@@ -681,8 +684,8 @@ impl Store {
 
     /// 本人の承認が要る操作を始める。同じ操作・対象・版・中身への、まだ使っていない承認があるときだけ始め、その承認を使い切る。
     /// 無ければ本人に承認を求める。shown は、本人に見せる操作の中身。
-    /// 同じ依頼の同じ操作・対象に、版か中身を変えて求め直したら、答えの無い前の求めは無効にする。
-    /// 断られた操作は、その後に本人の依頼・訂正・返信を読んでいれば、もう一度求められる。
+    /// 求めと承認は依頼ごとに持つ。同じ依頼の同じ操作・対象に、版か中身を変えて求め直したら、答えの無い前の求めは無効にする。
+    /// 断りは、同じ依頼の同じ操作・対象なら、版や中身を変えても効く。その依頼への本人の訂正か返信があれば、もう一度求められる。
     pub fn begin_approved(&mut self, claim: &Claim, call: &Call, target: &str, version: &str, content: &str, shown: &str) -> Result<Begin> {
         let now = now_ms();
         let tx = self.tx()?;
@@ -693,43 +696,51 @@ impl Store {
             tx.commit()?;
             return Ok(Begin::Held);
         }
+        let held = |reason: &str| -> Result<()> {
+            tx.execute("UPDATE tool_calls SET state='held',target=?,target_version=?,result=? WHERE seq=?", params![target, version, reason, call.seq])?;
+            Ok(())
+        };
+        let named = call.input["request_id"].as_str().filter(|s| !s.is_empty());
+        let request = match own_request(&tx, me, named) {
+            Ok(request) => Some(request),
+            Err(e) if e.code == "not_found" && named.is_none() => None,
+            // どの依頼のための承認か決められないまま求めると、承認を待っている依頼が分からなくなる
+            Err(e) => {
+                held(&format!("Not executed: {}", e.message))?;
+                tx.commit()?;
+                return Ok(Begin::NotApproved);
+            }
+        };
         let content = digest(content.as_bytes());
+        let refused: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM approvals p JOIN events n ON p.answer_event=n.id
+                 WHERE p.agent_id IN {LINE} AND p.request_id IS ?2 AND p.action=?3 AND p.target=?4 AND p.state='refused'
+                 AND NOT EXISTS(SELECT 1 FROM events e WHERE e.request_id=?2 AND e.origin='human' AND e.kind IN ('correction','reply') AND e.seq>n.seq))"
+            ),
+            params![me, request, call.name, target],
+            |r| r.get(0),
+        )?;
         let found: Option<(String, String)> = tx
             .query_row(
-                &format!(
-                    "SELECT p.event_id,p.state FROM approvals p LEFT JOIN events n ON p.answer_event=n.id
-                     WHERE p.agent_id IN {LINE} AND p.action=?2 AND p.target=?3 AND p.version=?4 AND p.content=?5
-                     AND (p.state IN ('requested','active') OR (p.state='refused' AND NOT EXISTS(
-                         SELECT 1 FROM events e JOIN deliveries d ON d.event_id=e.id
-                         WHERE d.agent_id IN {LINE} AND e.origin='human' AND e.kind IN ('request','correction','reply') AND e.seq>n.seq)))
-                     ORDER BY p.rowid DESC LIMIT 1"
-                ),
-                params![me, call.name, target, version, content],
+                "SELECT event_id,state FROM approvals WHERE agent_id=? AND request_id IS ? AND action=? AND target=? AND version=? AND content=?
+                 AND state IN ('requested','active') ORDER BY rowid DESC LIMIT 1",
+                params![me, request, call.name, target, version, content],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let reason = match found {
+            _ if refused => "Not executed: the user refused this operation on this target for this request, whatever the version or content. \
+                 It can be asked for again only after the user corrects or replies to this request."
+                .to_string(),
             Some((event, state)) if state == "active" => {
                 tx.execute("UPDATE approvals SET state='used',used_by=? WHERE event_id=?", params![call.seq, event])?;
                 start_call(&tx, call, target, version)?;
                 tx.commit()?;
                 return Ok(Begin::Started);
             }
-            Some((_, state)) if state == "refused" => "Not executed: the user refused this operation. It can be asked for again only after the user writes to you.".to_string(),
             Some((event, _)) => format!("Not executed: still waiting for the user to approve it (event {event})."),
             None => {
-                let named = call.input["request_id"].as_str().filter(|s| !s.is_empty());
-                let request = match own_request(&tx, me, named) {
-                    Ok(request) => Some(request),
-                    Err(e) if e.code == "not_found" && named.is_none() => None,
-                    // どの依頼のための承認か決められないまま求めると、承認を待っている依頼が分からなくなる
-                    Err(e) => {
-                        let reason = format!("Not executed: {}", e.message);
-                        tx.execute("UPDATE tool_calls SET state='held',target=?,target_version=?,result=? WHERE seq=?", params![target, version, reason, call.seq])?;
-                        tx.commit()?;
-                        return Ok(Begin::NotApproved);
-                    }
-                };
                 let from = Principal::Agent { id: me.clone() };
                 let draft = Draft { run: Some(&claim.run), request: request.as_deref(), ..Draft::new(&from, Channel::Runtime, EventKind::Approval, me, shown) };
                 let event = insert(&tx, &draft, now)?;
@@ -747,7 +758,7 @@ impl Store {
                 format!("Not executed: asked the user to approve it (event {event}). After the approval arrives, call it again with exactly the same input.")
             }
         };
-        tx.execute("UPDATE tool_calls SET state='held',target=?,target_version=?,result=? WHERE seq=?", params![target, version, reason, call.seq])?;
+        held(&reason)?;
         tx.commit()?;
         Ok(Begin::NotApproved)
     }

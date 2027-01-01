@@ -345,6 +345,11 @@ impl Store {
     }
 }
 
+/// 引き継ぎの記録の、知らせの種類。
+const TAKEN_OVER: &str = "taken_over";
+/// 引き継ぎの記録に入れる、済んだ操作の数の上限。
+const DONE: usize = 50;
+
 /// from の受け持ちを、すべて to に移す。
 fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [from], |r| r.get(0))?;
@@ -354,6 +359,9 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     db.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, from])?;
     set_state(db, from, AgentState::Stopped, "", now)?;
     db.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![to, from])?;
+    // from はもう受け持たないので、止まっているという知らせは古い。前の引き継ぎの記録は、下で作り直すものに入る
+    flow::untell_halted(db, from, now)?;
+    db.execute("UPDATE deliveries SET moved_at=? WHERE agent_id=? AND moved_at IS NULL AND event_id IN (SELECT id FROM events WHERE notice=?)", params![now, from, TAKEN_OVER])?;
     // 終わっていない依頼に結んだものと、まだ読んでいないものを、新しい親の入力に入れ直す
     let moving = strings(
         db,
@@ -389,9 +397,12 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
             moved.join(", "),
             taken_over(db, from, to, &moved)?
         );
-        let draft = Draft { to: Some(to), ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
+        let draft = Draft { to: Some(to), notice: TAKEN_OVER, ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
         let event = insert(db, &draft, now)?;
         deliver(db, &event, to, to, true, now)?;
+    }
+    if matches!(exists(db, to)?, AgentState::Stopped | AgentState::Failed) {
+        flow::tell_askers(db, to, &moved, &format!("It took the request over from agent {from}"), now)?;
     }
     let text = format!("Transferred to agent {to}");
     insert(db, &Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, from, &text), now)?;
@@ -400,18 +411,19 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
 
 /// 交代した親に渡す記録。requests は移した依頼。前の親が書いた文ではなく、記録にある操作と待ちだけを入れる。
 /// 操作は、移した依頼のうち最も古いものを受けてからの、前の担い手すべてのもの。どの依頼のための操作かは、記録に無い。
+/// 結果の分からない操作と待ちは、全件入れる。済んだ操作は、対象ごとに最後の1件だけを、新しいものから DONE 件まで入れる。
 fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Result<Value> {
     let list = |sql: &str, params: &[&dyn rusqlite::ToSql], row: fn(&Row) -> rusqlite::Result<Value>| -> Result<Vec<Value>> {
         Ok(db.prepare(sql)?.query_map(params, row)?.collect::<rusqlite::Result<_>>()?)
     };
     let requests = json!(requests).to_string();
-    let calls = |state: &str| {
+    let since = format!(
+        "agent_id IN {LINE} AND state=?2 AND name NOT IN ('read_file','list_files','list_agents')
+         AND started_at>=(SELECT min(created_at) FROM requests WHERE id IN (SELECT value FROM json_each(?3)))"
+    );
+    let calls = |state: &str, only: &str| {
         list(
-            &format!(
-                "SELECT seq,agent_id,name,target,target_version,substr(result,1,300),input FROM tool_calls
-                 WHERE agent_id IN {LINE} AND state=?2 AND name NOT IN ('read_file','list_files','list_agents')
-                 AND started_at>=(SELECT min(created_at) FROM requests WHERE id IN (SELECT value FROM json_each(?3))) ORDER BY seq"
-            ),
+            &format!("SELECT seq,agent_id,name,target,target_version,substr(result,1,300),input FROM tool_calls WHERE {since} {only} ORDER BY seq"),
             &[&from, &state, &requests],
             |r| {
                 let input: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
@@ -428,9 +440,20 @@ fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Res
             },
         )
     };
+    // 質問や依頼のように対象の無い操作は、1件ずつ別のもの
+    let last = format!("AND seq IN (SELECT max(seq) FROM tool_calls WHERE {since} GROUP BY CASE target WHEN '' THEN seq ELSE target END ORDER BY 1 DESC LIMIT {DONE})");
+    let done = calls("succeeded", &last)?;
+    let all: i64 = db.query_row(&format!("SELECT count(*) FROM tool_calls WHERE {since}"), params![from, "succeeded", requests], |r| r.get(0))?;
     Ok(json!({
-        "done": calls("succeeded")?,
-        "result_unknown": calls("unknown")?,
+        "done": done,
+        "done_omitted": {
+            "count": all as usize - done.len(),
+            "note": format!(
+                "Only the last call for each target is listed, up to {DONE} calls. Read a target to see its current state. \
+                 The user can see recent calls with `meme-flow agent show AGENT_ID`, and every call is in the tool_calls table of flow.db."
+            ),
+        },
+        "result_unknown": calls("unknown", "")?,
         "open_questions": list(
             "SELECT q.event_id,q.request_id,q.answerer,q.step,e.body FROM questions q JOIN events e ON q.event_id=e.id WHERE q.asker=? AND q.state='open' ORDER BY e.seq",
             &[&to],

@@ -15,7 +15,7 @@ use crate::config::{Config, Paths, normalize};
 use crate::model::Connect;
 use crate::store::{Claim, Cycle, Limits, NewMaster, Store};
 use crate::types::{Error, Result, new_id};
-use crate::{runtime, tools};
+use crate::{external, runtime, tools};
 
 /// 記録を見に行く間隔。見るのは DB だけで、モデルは動かさない。
 const TICK: Duration = Duration::from_millis(100);
@@ -161,6 +161,7 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
         }
     }
     let stopping = Arc::new(AtomicBool::new(false));
+    external::keep(paths.clone(), stopping.clone());
     let (mut jobs, mut ended): (Vec<Job>, Vec<Job>) = (vec![], vec![]);
     let mut watched: Option<Instant> = None;
     while !quit.load(Ordering::Relaxed) {

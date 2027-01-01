@@ -252,7 +252,7 @@ impl Store {
 
     // ---------- 実行中のエージェントの操作 ----------
 
-    /// 記録の上だけで済むツールを行う。前提を変えうる入力が届いていれば、行わずに false を返す。
+    /// 記録の上だけで済むツールを行う。前提を変えうる入力が届いていれば、行わずに false を返す。依頼を終わらせる操作では、その依頼についての入力だけを見る。
     /// 開始・本体・結果は1つのトランザクションなので、途中で落ちても、二重にも結果不明にもならない。
     pub fn act(&mut self, claim: &Claim, call: &Call, op: &Op) -> Result<bool> {
         let (now, caps) = (now_ms(), self.caps);
@@ -262,7 +262,11 @@ impl Store {
         if !planned {
             return Ok(true);
         }
-        if premise_changed(&tx, &claim.agent.id)? {
+        let held = match op {
+            Op::Complete { request, .. } => overtaken(&tx, &claim.agent.id, request)?,
+            _ => premise_changed(&tx, &claim.agent.id)?,
+        };
+        if held {
             hold_call(&tx, call)?;
             tx.commit()?;
             return Ok(false);
@@ -282,33 +286,12 @@ impl Store {
     /// ツール呼び出しを通さずに操作する。外部の CLI で動く担当が使う。同じ key の操作は1回だけ行い、再送には前の結果を返す。
     /// 依頼を終わらせる操作は、その依頼についての、読んでいない訂正・返事・結果があれば拒む。
     pub fn act_with_key(&mut self, claim: &Claim, key: &str, op: &Op) -> Result<String> {
-        if key.trim().is_empty() {
-            return Err(Error::invalid("Empty request ID"));
-        }
         let (now, caps) = (now_ms(), self.caps);
-        let digest = digest(json!(op).to_string().as_bytes());
         let mut tx = self.tx()?;
         guard(&tx, claim)?;
-        let me = &claim.agent.id;
-        let done: Option<(String, String)> = tx
-            .query_row("SELECT digest,result FROM operations WHERE agent_id=? AND request_key=?", params![me, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        match done {
-            Some((before, result)) if before == digest => return Ok(result),
-            Some(_) => return Err(Error::conflict(REUSED)),
-            None => {}
-        }
-        if let Op::Complete { request, .. } = op
-            && overtaken(&tx, me, request)?
-        {
-            return Err(Error::conflict("Not answered: new input about this request arrived before this answer. Read it and decide again"));
-        }
-        let result = attempt(&mut tx, claim, op.request(), now, |db| perform(db, claim, key, op, caps, now));
-        if let Ok(text) = &result {
-            tx.execute("INSERT INTO operations(agent_id,request_key,digest,result,created_at) VALUES(?,?,?,?,?)", params![me, key, digest, text, now])?;
-        }
+        let done = once(&mut tx, claim, key, &json!(op), caps, now, |_| Ok(op.clone()));
         tx.commit()?;
-        result
+        done.map(|(text, _)| text)
     }
 
     /// 本人(担当なら、任せた親)に質問する。止まるのは request の、この工程だけ。
@@ -436,6 +419,34 @@ impl Store {
 
 // ---------- 操作の本体。どれも、呼ぶ側のトランザクションの中で動く ----------
 
+/// key の操作を1回だけ行う。再送なら、前の結果と真を返す。content は、同じ内容かを比べるもの。
+/// key の照合は、ほかのどの判定よりも先に行う。op を決めるのも、その後。
+/// 依頼を終わらせる操作は、その依頼についての、読んでいない訂正・返事・結果があれば拒む。
+/// 失敗でも、本人への知らせを残していることがあるので、呼ぶ側は確定する。
+pub(super) fn once(tx: &mut Transaction, claim: &Claim, key: &str, content: &Value, caps: Caps, now: i64, op: impl FnOnce(&Connection) -> Result<Op>) -> Result<(String, bool)> {
+    if key.trim().is_empty() {
+        return Err(Error::invalid("Empty request ID"));
+    }
+    let (me, digest) = (&claim.agent.id, digest(content.to_string().as_bytes()));
+    let done: Option<(String, String)> = tx
+        .query_row("SELECT digest,result FROM operations WHERE agent_id=? AND request_key=?", params![me, key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    match done {
+        Some((before, result)) if before == digest => return Ok((result, true)),
+        Some(_) => return Err(Error::conflict(REUSED)),
+        None => {}
+    }
+    let op = op(tx)?;
+    if let Op::Complete { request, .. } = &op
+        && overtaken(tx, me, request)?
+    {
+        return Err(Error::conflict("Not answered: new input about this request arrived before this answer. Read it and decide again"));
+    }
+    let text = attempt(tx, claim, op.request(), now, |db| perform(db, claim, key, &op, caps, now))?;
+    tx.execute("INSERT INTO operations(agent_id,request_key,digest,result,created_at) VALUES(?,?,?,?,?)", params![me, key, digest, text, now])?;
+    Ok((text, false))
+}
+
 /// 1つの操作を行う。できなければ、その操作の書き込みだけを戻す。深さの上限を超えたときは、本人に1回だけ知らせる。
 fn attempt(tx: &mut Transaction, claim: &Claim, request: Option<&str>, now: i64, work: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
     let step = tx.savepoint()?;
@@ -477,9 +488,14 @@ fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, caps: Caps, now: 
             check_text(key, text)?;
             let to = resolve(db, to)?;
             reachable(db, &claim.agent, &to)?;
-            let mine = own_request(db, &claim.agent.id, request.as_deref())?;
+            let mine = match own_request(db, &claim.agent.id, request.as_deref()) {
+                Ok(id) => Some(id),
+                // 製品の画面で本人に頼まれた仕事には、記録の依頼が無い
+                Err(e) if e.code == "not_found" && request.is_none() && claim.agent.role == Role::Parent && claim.agent.runner != NATIVE => None,
+                Err(e) => return Err(e),
+            };
             let draft = Draft { run: Some(&claim.run), key: Some(key), ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", text) };
-            let sent = deliver_request(db, draft, &to, corrects.as_deref(), tasks, Some(Mine { request: &mine, caps }), now)?;
+            let sent = deliver_request(db, draft, &to, corrects.as_deref(), tasks, mine.as_deref().map(|request| Mine { request, caps }), now)?;
             let when = if sent.applies == Some(Applies::WaitingResume) { SAVED } else { "The answer arrives later as an event." };
             Ok(format!("Sent (event {}, request {}). {when}", sent.event.id, sent.event.request_id.unwrap_or_default()))
         }
@@ -855,7 +871,7 @@ fn waiting_for_others(db: &Connection, request: &str) -> Result<bool> {
 }
 
 /// 待っているものがあり、いまは進められないか。
-fn blocked(db: &Connection, request: &str) -> Result<bool> {
+pub(super) fn blocked(db: &Connection, request: &str) -> Result<bool> {
     let held: bool = db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM requests r JOIN requests w ON r.waits_on=w.id WHERE r.id=? AND w.state IN {OPEN})"),
         [request],
@@ -873,7 +889,7 @@ pub(super) fn release(db: &Connection, request: &str, now: i64) -> Result<()> {
 }
 
 /// 話してよい相手か。担当は、任せた親とだけ話す。
-fn reachable(db: &Connection, me: &Agent, to: &str) -> Result<()> {
+pub(super) fn reachable(db: &Connection, me: &Agent, to: &str) -> Result<()> {
     if to == me.id {
         return Err(Error::invalid("An agent cannot send to itself"));
     }
@@ -1020,7 +1036,7 @@ pub(super) fn insert(db: &Connection, d: &Draft, now: i64) -> Result<String> {
     Ok(id)
 }
 
-fn applies(state: AgentState) -> Applies {
+pub(super) fn applies(state: AgentState) -> Applies {
     match state {
         AgentState::Running => Applies::CurrentRun,
         AgentState::Idle | AgentState::Runnable => Applies::NextInput,

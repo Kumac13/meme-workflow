@@ -147,6 +147,15 @@ fn input_just_before_the_end_keeps_the_earlier_answer() {
         assert_eq!(w.store.finish(&run, "影を付けました").unwrap(), Finish::Idle);
         assert!(w.store.requests(&a).unwrap().iter().all(|r| matches!(r.state, RequestState::Done | RequestState::Cancelled)));
     }
+
+    // complete_request も同じ。別の依頼の訂正では保留にせず、その依頼の訂正なら保留にする
+    let (one, two) = (w.say(&a, "一つ"), w.say(&a, "二つ"));
+    let run = w.begin(&a);
+    w.correct(&a, &two.event.id, "二つ目は青で");
+    w.act(&run, complete(&request_of(&one), "一つの答え")).unwrap();
+    let call = w.plan(&run, "complete_request", json!({}));
+    assert!(!w.store.act(&run, &call, &complete(&request_of(&two), "二つの答え")).unwrap());
+    assert_eq!((w.request_state(&a, &request_of(&one)), w.request_state(&a, &request_of(&two))), (RequestState::Done, RequestState::Working));
 }
 
 /// 欠陥2・3。頼んだ返事を待つ間は終わらず、頼まれた側が答えないまま眠ることもない。

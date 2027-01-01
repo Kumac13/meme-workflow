@@ -1,43 +1,93 @@
 //! 記録を、CLI の出力の形にする。受付 ID・対象・状態・保留理由・実行 ID は、どの出力でも同じ名前にする。
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use serde::Serialize;
 use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Value, json};
 
+use crate::external::{Seen, Status as Session};
 use crate::manager::Status;
+use crate::store::external::External;
 use crate::store::{Agent, Event, Request, Sent, Store};
 use crate::types::*;
 
 /// 終わった依頼と、実行と、ツールの履歴を出す数。残りの数も出す。
 const RECENT: usize = 20;
 
-/// 進むために要ること。manager は管理プロセスの起動、resume は agent resume、run は順番(待てば進む)、reply は返事。
-fn waiting_for(state: AgentState, manager: &Status) -> Vec<&'static str> {
-    let mut out = vec![];
-    match state {
-        AgentState::Stopped | AgentState::Failed | AgentState::Unknown => out.push("resume"),
-        AgentState::Runnable if manager.running() => out.push("run"),
-        AgentState::Runnable | AgentState::Running | AgentState::Idle => {}
-    }
-    if !manager.running() && state != AgentState::Idle {
-        out.push("manager");
-    }
-    out
+/// 製品の CLI で動く親の、記録と、いま見えた状態。
+pub type Sessions = HashMap<String, (External, Seen)>;
+
+/// いま見えるもの。
+pub struct Look {
+    pub manager: Status,
+    pub sessions: Sessions,
+    /// エージェントごとの Store::shown_state
+    pub states: HashMap<String, AgentState>,
 }
 
-/// waiting_for を、次にすることの文にする。
-pub fn note(agent: &Agent, manager: &Status) -> String {
-    let steps: Vec<String> = waiting_for(agent.state, manager)
-        .into_iter()
-        .filter_map(|what| match what {
-            "manager" => Some("the manager is stopped. Start it with: meme-flow manager start".to_string()),
-            "resume" => Some(format!("the agent is {}. Resume it with: meme-flow agent resume {}", agent.state, agent.id)),
-            _ => None,
-        })
-        .collect();
-    if steps.is_empty() { String::new() } else { format!("Stored and waiting to run: {}", steps.join("; ")) }
+impl Look {
+    fn session(&self, agent: &Agent) -> Option<&(External, Seen)> {
+        self.sessions.get(&agent.id)
+    }
+
+    /// 製品で動く親は、記録より、いま見える状態を優先する。
+    pub fn state(&self, agent: &Agent) -> AgentState {
+        match self.session(agent).filter(|_| agent.transferred_to.is_none()).map(|(_, seen)| seen.status.agent()) {
+            Some(AgentState::Idle) if agent.state == AgentState::Runnable => AgentState::Runnable,
+            Some(state) => state,
+            None => self.states.get(&agent.id).copied().unwrap_or(agent.state),
+        }
+    }
+
+    /// 進むために要ること。manager は管理プロセスの起動、resume は agent resume、run は順番(待てば進む)、reply は返事、
+    /// next_input は製品の画面での次の入力、observe は製品の状態の確認。
+    pub fn waiting_for(&self, agent: &Agent) -> Vec<&'static str> {
+        let state = self.state(agent);
+        if agent.transferred_to.is_some() {
+            return vec![];
+        }
+        if let Some((_, seen)) = self.session(agent) {
+            return match seen.status {
+                Session::Ended | Session::Gone => vec!["resume"],
+                Session::Unknown => vec!["observe"],
+                _ if state == AgentState::Runnable => vec!["next_input"],
+                _ => vec![],
+            };
+        }
+        if super::product(agent).is_some() {
+            return vec!["resume"]; // 引き継ぎで作った後、まだ一度も開けていない
+        }
+        let mut out = vec![];
+        // 管理プロセスが居ない間の「実行中」は、unknown と見せるが、管理プロセスを起動すれば続く
+        match agent.state {
+            AgentState::Stopped | AgentState::Failed | AgentState::Unknown => out.push("resume"),
+            AgentState::Runnable if self.manager.running() => out.push("run"),
+            AgentState::Runnable | AgentState::Running | AgentState::Idle => {}
+        }
+        if !self.manager.running() && state != AgentState::Idle {
+            out.push("manager");
+        }
+        out
+    }
+
+    /// waiting_for を、次にすることの文にする。
+    pub fn note(&self, agent: &Agent, waiting: &[&str]) -> String {
+        let (id, state) = (&agent.id, self.state(agent));
+        let steps: Vec<String> = waiting
+            .iter()
+            .filter_map(|what| match *what {
+                "manager" => Some("the manager is stopped. Start it with: meme-flow manager start".to_string()),
+                "resume" if self.session(agent).is_some() => Some(format!("the {} session is not open. Resume it with: meme-flow agent resume {id}", agent.runner)),
+                "resume" => Some(format!("the agent is {state}. Resume it with: meme-flow agent resume {id}")),
+                "next_input" => Some(format!("{} reads it at its next input, when it runs meme-flow events. Nothing is typed into its screen", agent.runner)),
+                "observe" => Some(format!("whether the {} session is open cannot be observed now", agent.runner)),
+                _ => None,
+            })
+            .collect();
+        if steps.is_empty() { String::new() } else { format!("Stored and waiting to run: {}", steps.join("; ")) }
+    }
 }
 
 fn with(base: impl Serialize, more: Value) -> Result<Value> {
@@ -48,12 +98,23 @@ fn with(base: impl Serialize, more: Value) -> Result<Value> {
     Ok(base)
 }
 
-pub fn agent(agent: &Agent, manager: &Status) -> Result<Value> {
-    with(agent, json!({"waiting_for": waiting_for(agent.state, manager)}))
+pub fn agent(agent: &Agent, look: &Look) -> Result<Value> {
+    let mut value = with(agent, json!({"state": look.state(agent), "waiting_for": look.waiting_for(agent)}))?;
+    if let Some((external, seen)) = look.session(agent) {
+        value["session"] = json!({
+            "provider": external.provider, "conversation_id": external.conversation, "status": seen.status,
+            "exit_status": seen.exit, "place": seen.place,
+        });
+        // 製品の中で、ほかの親の会話に切り替えている
+        if seen.conversation.is_some() && seen.conversation != external.conversation {
+            value["session"]["open_conversation"] = json!(seen.conversation);
+        }
+    }
+    Ok(value)
 }
 
 /// 依頼と、その状態。返事待ちなら、誰の何を待っているか(waiting_on)と、待ちの種類(wait)を付ける。
-fn requests(store: &Store, found: &Agent, manager: &Status, list: &[Request]) -> Result<Vec<Value>> {
+fn requests(store: &Store, found: &Agent, look: &Look, list: &[Request]) -> Result<Vec<Value>> {
     let (questions, approvals, waits) = (store.open_questions(&found.id)?, store.open_approvals(&found.id)?, store.waits()?);
     let mut out = vec![];
     for request in list {
@@ -69,7 +130,7 @@ fn requests(store: &Store, found: &Agent, manager: &Status, list: &[Request]) ->
         let waiting: Vec<&str> = match request.state {
             RequestState::WaitingReply => ["reply", "approval", "agent"].into_iter().filter(|what| on.iter().any(|o| o["for"] == *what)).collect(),
             state if state.finished() => vec![],
-            _ => waiting_for(found.state, manager),
+            _ => look.waiting_for(found),
         };
         out.push(with(request, json!({"waiting_for": waiting, "questions": asked, "waiting_on": on, "wait": wait.map(|w| w.state)}))?);
     }
@@ -77,12 +138,12 @@ fn requests(store: &Store, found: &Agent, manager: &Status, list: &[Request]) ->
 }
 
 /// 終わっていない依頼。
-pub fn open_requests(store: &Store, found: &Agent, manager: &Status) -> Result<Vec<Value>> {
+pub fn open_requests(store: &Store, found: &Agent, look: &Look) -> Result<Vec<Value>> {
     let open: Vec<Request> = store.requests(&found.id)?.into_iter().filter(|r| !r.state.finished()).collect();
-    requests(store, found, manager, &open)
+    requests(store, found, look, &open)
 }
 
-pub fn agent_detail(store: &Store, found: &Agent, manager: &Status) -> Result<Value> {
+pub fn agent_detail(store: &Store, found: &Agent, look: &Look) -> Result<Value> {
     let mut all = store.requests(&found.id)?;
     let finished = all.iter().filter(|r| r.state.finished()).count();
     let mut old = finished.saturating_sub(RECENT);
@@ -92,32 +153,39 @@ pub fn agent_detail(store: &Store, found: &Agent, manager: &Status) -> Result<Va
         !skip
     });
     let more = json!({
-        "manager": manager.state,
-        "note": if found.state == AgentState::Idle { String::new() } else { note(found, manager) },
-        "requests": requests(store, found, manager, &all)?,
+        "manager": look.manager.state,
+        "note": if look.state(found) == AgentState::Idle { String::new() } else { look.note(found, &look.waiting_for(found)) },
+        "requests": requests(store, found, look, &all)?,
         "omitted_requests": finished.saturating_sub(RECENT),
         "questions": store.open_questions(&found.id)?,
         "approvals": store.open_approvals(&found.id)?,
         "runs": store.runs(&found.id, RECENT as i64)?,
         "calls": store.calls(&found.id, RECENT as i64)?,
     });
-    with(agent(found, manager)?, more)
+    with(agent(found, look)?, more)
 }
 
 /// 配送がどこまで進んだか。読んだ位置(ack)とも、依頼の完了とも別。
-fn delivery(event: &Event, agent: Option<&Agent>, manager: &Status) -> Value {
-    let (Some(d), Some(agent)) = (&event.delivery, agent) else { return json!({}) };
+fn delivery(event: &Event, agent: Option<&Agent>, look: &Look) -> (&'static str, Vec<&'static str>) {
+    let (Some(d), Some(agent)) = (&event.delivery, agent) else { return ("", vec![]) };
     let status = match d {
         _ if d.handled_at.is_some() => "handled",
         _ if d.received_at.is_some() => "received",
-        _ if d.presented_run.is_some() => "presented",
+        _ if d.presented_at.is_some() => "presented",
         _ => "stored",
     };
-    let mut waiting = if status == "stored" { waiting_for(agent.state, manager) } else { vec![] };
+    let mut waiting = if status == "stored" { look.waiting_for(agent) } else { vec![] };
     if status == "stored" && waiting.is_empty() {
-        waiting.push("run");
+        waiting.push(if look.session(agent).is_some() { "next_input" } else { "run" });
     }
-    json!({"status": status, "waiting_for": waiting, "run_id": d.presented_run})
+    (status, waiting)
+}
+
+fn progress(event: &Event, status: &str, waiting: &[&str]) -> Value {
+    match &event.delivery {
+        Some(d) => json!({"status": status, "waiting_for": waiting, "run_id": d.presented_run}),
+        None => json!({}),
+    }
 }
 
 /// いま受け取るエージェント。引き継いだ後は、送った時点の宛先(to_agent)と違う。
@@ -125,26 +193,32 @@ fn receiver(store: &Store, event: &Event) -> Result<Option<Agent>> {
     event.delivery.as_ref().map(|d| store.agent(&d.agent_id)).transpose()
 }
 
-pub fn event(store: &Store, event: &Event, manager: &Status) -> Result<Value> {
+pub fn event(store: &Store, event: &Event, look: &Look) -> Result<Value> {
+    let (status, waiting) = delivery(event, receiver(store, event)?.as_ref(), look);
     let request = event.request_id.as_deref().map(|id| store.request(id)).transpose()?;
     let moved = event.delivery.as_ref().filter(|d| d.agent_id != d.original_agent).map(|d| &d.agent_id);
     let more = json!({"request_state": request.map(|r| r.state), "transferred_to": moved, "approval": store.approval(&event.id)?});
-    with(with(event, delivery(event, receiver(store, event)?.as_ref(), manager))?, more)
+    with(with(event, progress(event, status, &waiting))?, more)
 }
 
 /// 受け付けた結果。同じキーで送り直したときも、いまの状態を返す。
-pub fn sent(store: &Store, sent: &Sent, manager: &Status) -> Result<Value> {
+pub fn sent(store: &Store, sent: &Sent, look: &Look) -> Result<Value> {
     let event = &sent.event;
     let to = receiver(store, event)?;
-    let progress = delivery(event, to.as_ref(), manager);
-    let stored = progress["status"] == "stored";
+    let (status, waiting) = delivery(event, to.as_ref(), look);
+    // 製品の画面では、途中の実行に割り込ませない
+    let applies = match to.as_ref().and_then(|a| look.session(a)) {
+        Some((_, seen)) if matches!(seen.status, Session::Ended | Session::Gone) => Some(Applies::WaitingResume),
+        Some(_) => Some(Applies::NextInput),
+        None => sent.applies,
+    };
     let base = json!({
         "event_id": event.id, "seq": event.seq, "request_id": event.request_id, "kind": event.kind, "origin": event.origin,
-        "to": event.to_agent, "corrects": event.corrects, "reply_to": event.reply_to, "duplicate": sent.duplicate,
-        "applies": sent.applies, "agent_state": to.as_ref().map(|a| a.state), "manager": manager.state,
+        "from": event.from_agent, "to": event.to_agent, "corrects": event.corrects, "reply_to": event.reply_to, "duplicate": sent.duplicate,
+        "applies": applies, "agent_state": to.as_ref().map(|a| look.state(a)), "manager": look.manager.state,
     });
-    let text = to.as_ref().filter(|_| stored).map(|a| note(a, manager)).unwrap_or_default();
-    with(with(base, progress)?, json!({"note": text}))
+    let text = to.as_ref().filter(|_| status == "stored").map(|a| look.note(a, &waiting)).unwrap_or_default();
+    with(with(base, progress(event, status, &waiting))?, json!({"note": text}))
 }
 
 /// 一覧の1行に出す文。制御文字は端末に渡さない。
@@ -170,4 +244,39 @@ pub fn one_line(value: &Value) -> String {
     // 書き先はメモリで、値は JSON なので、失敗しない
     let _ = value.serialize(&mut Serializer::with_formatter(&mut out, Spaced));
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Paths, Project};
+    use crate::external::Provider;
+    use crate::store::Send;
+
+    /// 製品で動く親に送ったものが、いつ読まれるか。管理プロセスの起動は求めない。
+    #[test]
+    fn tells_when_a_product_reads_what_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&Paths { state: dir.path().join("state"), config: dir.path().join("config") }).unwrap();
+        let project = Project { name: "demo".into(), root: dir.path().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let id = store.create_parent(&Principal::Human, &project, "m", dir.path(), &[]).unwrap().id;
+        let stored = store.send(&Principal::Human, Channel::Cli, &Send { to: id.clone(), key: "k".into(), text: "t".into(), ..Send::default() }).unwrap();
+        for (status, state, applies, waiting) in [
+            (Session::Idle, "runnable", "next_input", "next_input"),
+            (Session::Busy, "running", "next_input", "next_input"),
+            (Session::Unknown, "unknown", "next_input", "observe"),
+            (Session::Ended, "stopped", "waiting_resume", "resume"),
+        ] {
+            let external = External {
+                agent: id.clone(), provider: Provider::Codex, conversation: None, socket: String::new(), pane: None, pid: None, pid_started: String::new(),
+                launching: false, run: None, launched_at: 0, status, exit: None,
+            };
+            let seen = Seen { status, conversation: None, exit: None, place: None };
+            let look = Look { manager: Status { state: "stopped", pid: None, started_at: None }, sessions: HashMap::from([(id.clone(), (external, seen))]), states: HashMap::new() };
+            let shown = sent(&store, &stored, &look).unwrap();
+            assert_eq!((&shown["status"], &shown["agent_state"]), (&json!("stored"), &json!(state)));
+            assert_eq!((&shown["applies"], &shown["waiting_for"]), (&json!(applies), &json!([waiting])));
+            assert!(!shown["note"].as_str().unwrap().contains("manager"), "{shown}");
+        }
+    }
 }

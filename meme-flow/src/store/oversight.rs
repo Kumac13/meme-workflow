@@ -131,6 +131,12 @@ impl Store {
     /// 新しい親を作り、text を依頼として渡す。同じ key では1つしか作らない。
     /// source は引き継ぎ元。残っているものを後継の入力と記録に書くが、受け持ちは移さない(移すのは transfer)。
     pub fn handoff(&mut self, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
+        self.handoff_on(NATIVE, by, source, next, key, digest, text)
+    }
+
+    /// runner で動く親に引き継ぐ。製品の CLI なら、起動は呼ぶ側が行う。
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_on(&mut self, runner: &str, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
         not_agent(by)?;
         check_text(key, text)?;
         let project = self.project_id(&next.project)?;
@@ -147,7 +153,7 @@ impl Store {
         tx.execute(
             "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
              VALUES(?1,?2,'parent',?3,?4,?5,?6,?7,'idle',?8,?8,?8)",
-            params![id, project, next.title, NATIVE, next.model, next.cwd.to_string_lossy(), json!(next.permissions).to_string(), now],
+            params![id, project, next.title, runner, next.model, next.cwd.to_string_lossy(), json!(next.permissions).to_string(), now],
         )?;
         let unfinished = match &source {
             None => json!({}),
@@ -391,9 +397,12 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
         flow::release(db, &request, now)?;
     }
     if !moved.is_empty() {
+        // 製品の中でした作業は、CLI で meme-flow に送ったもののほかは記録に無い
+        let outside: bool = db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM agents WHERE id IN {LINE} AND runner<>?2)"), [from, NATIVE], |r| r.get(0))?;
+        let missing = if outside { " What was done inside Claude Code or Codex, such as editing files, is not in this record, so check the files." } else { "" };
         let text = format!(
             "You took over these open requests from agent {from}: {}. The record below says what that agent had already done and what is still waiting. \
-             Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply.\n\n{:#}",
+             Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply.{missing}\n\n{:#}",
             moved.join(", "),
             taken_over(db, from, to, &moved)?
         );
@@ -444,6 +453,15 @@ fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Res
     let last = format!("AND seq IN (SELECT max(seq) FROM tool_calls WHERE {since} GROUP BY CASE target WHEN '' THEN seq ELSE target END ORDER BY 1 DESC LIMIT {DONE})");
     let done = calls("succeeded", &last)?;
     let all: i64 = db.query_row(&format!("SELECT count(*) FROM tool_calls WHERE {since}"), params![from, "succeeded", requests], |r| r.get(0))?;
+    // 製品の中の親が、CLI で行ったもの。送る・答える・取り消すなので、対象ごとにはまとめない
+    let acted = format!("FROM operations WHERE agent_id IN {LINE} AND created_at>=(SELECT min(created_at) FROM requests WHERE id IN (SELECT value FROM json_each(?2)))");
+    let operated: i64 = db.query_row(&format!("SELECT count(*) {acted}"), params![from, requests], |r| r.get(0))?;
+    let mut operations = list(
+        &format!("SELECT agent_id,request_key,substr(result,1,300) {acted} ORDER BY rowid DESC LIMIT {DONE}"),
+        &[&from, &requests],
+        |r| Ok(json!({"agent_id": r.get::<_, String>(0)?, "request_key": r.get::<_, String>(1)?, "result": r.get::<_, String>(2)?})),
+    )?;
+    operations.reverse();
     Ok(json!({
         "done": done,
         "done_omitted": {
@@ -454,6 +472,11 @@ fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Res
             ),
         },
         "result_unknown": calls("unknown", "")?,
+        "operations": operations,
+        "operations_omitted": {
+            "count": operated as usize - operations.len(),
+            "note": format!("Only the last {DONE} operations are listed. Every operation is in the operations table of flow.db."),
+        },
         "open_questions": list(
             "SELECT q.event_id,q.request_id,q.answerer,q.step,e.body FROM questions q JOIN events e ON q.event_id=e.id WHERE q.asker=? AND q.state='open' ORDER BY e.seq",
             &[&to],

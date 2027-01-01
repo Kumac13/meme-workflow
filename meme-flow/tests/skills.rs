@@ -77,7 +77,8 @@ fn installs_next_to_what_is_there() {
     let actions = |all: &[(String, String)]| all.iter().map(|(_, action)| action.clone()).collect::<Vec<_>>();
     let hooks = |home: &Home| home.run(&["doctor", "--json"], "").json()["data"]["hooks"].clone();
 
-    assert_eq!(hooks(&home)["claude"]["state"], "missing");
+    // Claude Code には、入れなくても、親を開くときに渡す
+    assert_eq!((&hooks(&home)["claude"]["state"], &hooks(&home)["codex"]["state"]), (&json!("at_launch"), &json!("missing")));
     let planned = install(&["--dry-run"]);
     assert_eq!(actions(&planned), ["create", "create", "update", "create", "create", "update"]);
     assert_eq!(read(&claude), others);
@@ -93,6 +94,11 @@ fn installs_next_to_what_is_there() {
             // meme-flow の外の会話では、何も起動しない
             assert!(last.starts_with("[ -z \"$MEME_FLOW_AGENT\" ] || [ ! -x ") && last.contains(" hook c"), "{last}");
         }
+    }
+    // 起動の引数で渡すものと同じ中身。Claude Code は、同じものを1回だけ動かす
+    let launched: Value = serde_json::from_str(&meme_flow::external::hook::settings()).unwrap();
+    for (event, groups) in launched["hooks"].as_object().unwrap() {
+        assert_eq!(now["hooks"][event].as_array().unwrap().last(), Some(&groups[0]));
     }
     assert!(home.path().join(".agents/skills/meme-flow/SKILL.md").is_file() && !home.path().join(".codex/rules").exists());
     let bytes = [fs::read(&claude).unwrap(), fs::read(&codex).unwrap()];

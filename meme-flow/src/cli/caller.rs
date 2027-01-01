@@ -8,13 +8,12 @@ use crate::external::process::Processes;
 use crate::external;
 use crate::store::{Claim, Store};
 use crate::types::{Error, Principal, Result};
+use crate::worker::DISPATCH_ENV;
 
 /// AI の道具が、自分の動かすコマンドに渡す環境変数。
 pub const MARKS: [&str; 7] = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX", "GEMINI_CLI", "AI_AGENT"];
 /// AI の道具のコマンド名。
 const TOOLS: [&str; 7] = ["claude", "codex", "gemini", "opencode", "aider", "cursor-agent", "copilot"];
-/// 担当の実行が、起動した製品に渡す環境変数。src/worker が入ったら、そこの DISPATCH_ENV を使う
-const DISPATCH_ENV: &str = "MEME_FLOW_DISPATCH";
 
 pub struct Caller {
     pub principal: Principal,

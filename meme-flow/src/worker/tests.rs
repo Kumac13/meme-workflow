@@ -1,0 +1,1055 @@
+//! 担当の規則と記録。製品の CLI も、見届けるプロセスも起動しない。
+//!
+//! 製品を動かして確かめる所(usable)と起動する所(launch、run::supervise)は通さない。その手前までの関数(plan、book、prepare など)を直接呼び、
+//! 動いている担当は、試行の記録と、試験が持つロックで表す。終わりは、製品が返したはずの応答を渡して記録する。
+
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+use super::providers::Response;
+use super::*;
+use crate::store::{Claim, Event, Op};
+
+mod worktree;
+
+const TOKEN: &str = "secret";
+
+struct Place {
+    _temp: TempDir,
+    root: PathBuf,
+    workers: Workers,
+    store: Store,
+    db: Connection,
+    parent: String,
+}
+
+/// 動いているものとして記録した試行。lock を持っている間、見届けるプロセスがいるように見える。
+struct Running {
+    d: Dispatch,
+    /// 担当に渡るはずの全文
+    prompt: String,
+    lock: File,
+}
+
+/// 製品を確かめる所を除いて、reserve と同じ。
+fn reserve(workers: &Workers, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
+    match workers.plan(store, caller, order)? {
+        Planned::Before(d) => Ok((*d, false)),
+        Planned::New(plan) => workers.book(store, caller, order, &plan),
+    }
+}
+
+impl Place {
+    fn new() -> Place {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let (root, paths) = (home.join("project"), Paths { state: home.join("state"), config: home.join("config") });
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::create_dir_all(&paths.config).unwrap();
+        // モデルは、プロセスの中の決まった応答だけを使う
+        let models = json!({"m": {"kind": "scripted", "model": "m", "auth": {"env": "MEME_FLOW_TEST_UNUSED"}}});
+        let config = json!({"models": models, "worker": {"max_parallel": 2}, "projects": [{"name": "demo", "root": root}]});
+        fs::write(paths.config_file(), config.to_string()).unwrap();
+        let mut store = Store::open(&paths).unwrap();
+        store.start_manager("m0", 1).unwrap();
+        let project = Config::load(&paths).projects.remove(0);
+        let parent = store.create_parent(&Principal::Human, &project, "m", &root, &["read", "write"]).unwrap();
+        let db = Connection::open(paths.db()).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        let workers = Workers { paths, program: "/none/meme-flow".into(), patience: PATIENCE, opened: |_| Ok(vec![]) };
+        Place { _temp: temp, root, workers, store, db, parent: parent.id }
+    }
+
+    fn caller(&self) -> Caller {
+        agent(&self.parent)
+    }
+
+    /// 同じ Project の、もう1人の親。
+    fn another_parent(&mut self) -> Caller {
+        let project = Config::load(&self.workers.paths).projects.remove(0);
+        agent(&self.store.create_parent(&Principal::Human, &project, "m", &self.root, &["read", "write"]).unwrap().id)
+    }
+
+    fn configure(&self, worker: Value) {
+        let config = json!({"worker": worker, "projects": [{"name": "demo", "root": self.root}]});
+        fs::write(self.workers.paths.config_file(), config.to_string()).unwrap();
+    }
+
+    fn state(&self, d: &Dispatch) -> (DispatchState, Option<String>) {
+        let now = self.store.dispatch(&d.id).unwrap();
+        (now.state, now.error)
+    }
+
+    fn order(&self, key: &str) -> Order {
+        Order {
+            cwd: self.root.to_string_lossy().into(),
+            provider: Some("claude".into()),
+            model: Some("opus".into()),
+            mode: "read-only".into(),
+            request_id: key.into(),
+            prompt: "work".into(),
+            ..Order::default()
+        }
+    }
+
+    fn reserve(&mut self, order: &Order) -> Result<(Dispatch, bool)> {
+        self.reserve_as(&self.caller(), order)
+    }
+
+    fn reserve_as(&mut self, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
+        reserve(&self.workers, &mut self.store, caller, order)
+    }
+
+    /// 起動するはずだったコマンドと、渡すはずだった入力。
+    fn prepare(&self, d: &Dispatch) -> Option<(Command, Vec<String>)> {
+        let folder = self.workers.folder(&d.id);
+        fs::create_dir_all(&folder).unwrap();
+        run::prepare(&self.workers.paths, &self.store, d, providers::find(&d.worker.provider).unwrap(), &folder, TOKEN).unwrap()
+    }
+
+    /// 見届けるプロセスが引き受けて、製品を起動したことにする。
+    fn run(&mut self, d: &Dispatch) -> Running {
+        let folder = self.workers.folder(&d.id);
+        fs::create_dir_all(&folder).unwrap();
+        let lock = process::hold(&folder.join("lock"), Duration::ZERO).unwrap().unwrap();
+        let d = run::take(&mut self.store, &d.id, TOKEN).unwrap().unwrap();
+        let inputs = self.prepare(&d).unwrap().1;
+        self.store.worker_presented(&d, &inputs).unwrap();
+        Running { d, prompt: fs::read_to_string(folder.join("prompt.txt")).unwrap(), lock }
+    }
+
+    /// 製品が response を返して終わったことにする。
+    fn finish(&mut self, running: Running, response: Response) -> Dispatch {
+        let (d, folder) = (&running.d, self.workers.folder(&running.d.id));
+        let code = if response.error.is_some() { 3 } else { 0 };
+        run::conclude(&mut self.store, d, &folder, &response, Some(code)).unwrap();
+        self.store.dispatch(&d.id).unwrap() // ロックは、ここで外れる
+    }
+
+    /// 引き受ける前の試行も含めて、終わったことだけを記録する。
+    fn end(&mut self, d: &Dispatch) {
+        assert!(self.store.end_dispatch(&d.id, d.pid, &ending(d, &answer("ok"), Some(0))).unwrap());
+    }
+
+    fn wait(&mut self, d: &Dispatch) -> Value {
+        let caller = self.caller();
+        self.workers.wait(&mut self.store, &caller, std::slice::from_ref(&d.id), 0.0, false).unwrap()
+    }
+
+    fn result(&mut self, d: &Dispatch) -> Value {
+        let caller = self.caller();
+        self.workers.result(&mut self.store, &caller, &d.id).unwrap()
+    }
+
+    /// 親に届いた知らせ。
+    fn told(&self) -> Vec<Event> {
+        let events = self.store.events(&self.parent, 0).unwrap();
+        events.into_iter().filter(|e| e.to_agent.as_ref() == Some(&self.parent)).collect()
+    }
+
+    fn told_kinds(&self) -> Vec<EventKind> {
+        self.told().iter().map(|e| e.kind).collect()
+    }
+
+    /// 本人からの依頼。返すのは (イベント, 親の依頼)。
+    fn ask(&mut self, parent: &str, text: &str) -> (String, String) {
+        let send = crate::store::Send { to: parent.into(), key: new_id(), text: text.into(), ..Default::default() };
+        let event = self.store.send(&Principal::Human, Channel::Cli, &send).unwrap().event;
+        (event.id, event.request_id.unwrap())
+    }
+
+    /// 親の実行を始めて、届いているものを取り込む。
+    fn begin(&mut self, parent: &str) -> Claim {
+        let claim = self.store.claim("m0").unwrap().expect("nothing to run");
+        assert_eq!(claim.agent.id, parent);
+        self.store.take_in(&claim).unwrap();
+        claim
+    }
+
+    fn plan(&mut self, claim: &Claim, name: &str, input: Value) -> Call {
+        self.store.save_response(claim, &[Block::ToolCall { id: new_id(), name: name.into(), input }], 1, 1).unwrap().remove(0)
+    }
+
+    /// 親が、記録の上の操作を1つ行う。
+    fn act(&mut self, claim: &Claim, op: Op) {
+        let call = self.plan(claim, "op", json!({}));
+        assert!(self.store.act(claim, &call, &op).unwrap(), "held");
+        self.store.save_results(claim).unwrap();
+        let last = self.store.calls(&claim.agent.id, 1).unwrap()[0].clone();
+        assert_eq!(last["state"], "succeeded", "{last}");
+    }
+
+    /// 親のツールを1つ、最後まで行う。担当を始めるものには employ を使う。
+    fn tool(&mut self, claim: &Claim, name: &str, input: Value) -> Result<Value> {
+        assert!(!matches!(name, "worker_start" | "worker_send"));
+        self.step(claim, name, input, |p, parent, call| p.workers.call(&mut p.store, parent, call))
+    }
+
+    /// 親が worker_start か worker_send で頼む。予約までで、起動はしない。
+    fn employ(&mut self, claim: &Claim, name: &str, input: Value) -> Result<Dispatch> {
+        self.step(claim, name, input, |p, parent, call| {
+            let order = order_of(&p.store, parent, call)?;
+            p.reserve_as(&agent(parent), &order).map(|(d, _)| d)
+        })
+    }
+
+    fn step<T>(&mut self, claim: &Claim, name: &str, input: Value, act: impl FnOnce(&mut Place, &str, &Call) -> Result<T>) -> Result<T> {
+        let call = self.plan(claim, name, input);
+        assert!(self.store.begin_call(claim, &call, "", "").unwrap(), "held");
+        let result = act(self, &claim.agent.id, &call);
+        self.store.end_call(&call, Ok("")).unwrap();
+        self.store.save_results(claim).unwrap();
+        result
+    }
+
+    /// 届いたものがある担当の、続きを予約する。起動を除いて、resume_pending と同じ。
+    fn go_on(&mut self) -> Vec<Dispatch> {
+        let mut begun = vec![];
+        for pending in self.store.pending_workers().unwrap() {
+            let (caller, order) = continuation(&self.store, &pending).unwrap();
+            match self.reserve_as(&caller, &order) {
+                Ok((d, true)) => begun.push(d),
+                Ok((_, false)) => {}
+                Err(e) => not_continued(&mut self.store, &pending, &e).unwrap(),
+            }
+        }
+        begun
+    }
+
+    fn request_state(&self, agent: &str, request: &str) -> RequestState {
+        self.store.requests(agent).unwrap().into_iter().find(|r| r.id == request).unwrap().state
+    }
+
+    fn agent_state(&self, d: &Dispatch) -> AgentState {
+        self.store.agent(&d.worker.id).unwrap().state
+    }
+}
+
+fn answer(text: &str) -> Response {
+    Response { conversation: Some("c1".into()), text: Some(text.into()), error: None, complete: true }
+}
+
+fn broken(error: &str) -> Response {
+    Response { error: Some(error.into()), text: None, ..answer("") }
+}
+
+const WHICH: &str = r#"{"question":"which?"}"#;
+
+fn agent(id: &str) -> Caller {
+    Caller::agent(id)
+}
+
+/// 親のツールで担当を始める入力。
+fn work() -> Value {
+    json!({"prompt": "work", "provider": "claude", "model": "opus"})
+}
+
+/// meme-flow の外の会話。None なら、どの会話か分からない。
+fn program(session: Option<&str>) -> Caller {
+    Caller { principal: Principal::Program, owner: session.map(|id| Owner::Session(id.into())), nested: false }
+}
+
+fn human() -> Caller {
+    Caller { principal: Principal::Human, owner: None, nested: false }
+}
+
+fn code<T>(result: Result<T>) -> &'static str {
+    result.err().map_or("ok", |e| e.code)
+}
+
+/// 結果は残り、親への知らせになり、同じキーでは二度と始まらない。
+#[test]
+fn result_is_kept_and_started_once() {
+    let mut p = Place::new();
+    let order = p.order("one");
+    let (d, new) = p.reserve(&order).unwrap();
+    let row = started(&d);
+    assert_eq!((new, row["state"].as_str(), row["applies"].as_str()), (true, Some("starting"), Some("next_input")));
+    assert_eq!(p.wait(&d)["timed_out"], true);
+    let running = p.run(&d);
+    assert!(running.prompt.ends_with("# 依頼\n\nwork") && !running.prompt.contains("worktree でサーバーを起動しない"), "{}", running.prompt);
+    assert!(run::take(&mut p.store, &d.id, TOKEN).unwrap().is_none()); // 引き受けるのは1回だけ
+    p.finish(running, answer("done"));
+    let done = p.wait(&d);
+    assert_eq!((done["state"].as_str(), done["timed_out"].as_bool()), (Some("succeeded"), Some(false)));
+    let (again, new) = p.reserve(&order).unwrap();
+    assert!(again.id == d.id && !new);
+    assert_eq!(code(p.reserve(&Order { prompt: "other".into(), ..order })), "conflict");
+    assert!(run::take(&mut p.store, &d.id, TOKEN).unwrap().is_none()); // 終わった試行も引き受けない
+
+    // 受領と、知らせの処理は別
+    let result = p.result(&d);
+    assert_eq!((result["result"].as_str(), result["exit_code"].as_i64()), (Some("done"), Some(0)));
+    assert!(result["received_at"].is_string() && result["handled_at"].is_null());
+    let told = p.told();
+    assert_eq!((told.len(), told[0].kind, told[0].from_agent.as_ref()), (1, EventKind::Completed, Some(&d.worker.id)));
+    let asked = p.store.event(told[0].reply_to.as_ref().unwrap()).unwrap();
+    assert_eq!((asked.body.as_str(), told[0].request_id.as_ref()), ("work", None)); // 親のどの依頼のためかは、渡さなければ空
+    assert_eq!(p.store.agent(&p.parent).unwrap().state, AgentState::Runnable);
+    p.db.execute("UPDATE deliveries SET handled_at=5 WHERE event_id=?", [&told[0].id]).unwrap();
+    assert_eq!(p.result(&d)["handled_at"], 5);
+    // 依頼や出力は消し、結果だけを残す
+    let folder = p.workers.folder(&d.id);
+    assert!(!folder.join("prompt.txt").exists() && !folder.join("output.jsonl").exists() && folder.join("result.json").exists());
+}
+
+/// 起動するはずのコマンドの中身。値を見るだけで、起動しない。
+#[test]
+fn commands_carry_only_what_the_worker_needs() {
+    let mut p = Place::new();
+    let nested = p.root.join("nested");
+    let (d, _) = p.reserve(&Order { mode: "inspect".into(), cwd: nested.to_string_lossy().into(), ..p.order("one") }).unwrap();
+    let env = |command: &Command, name: &str| command.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+    let args = |command: &Command| command.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+
+    let (command, inputs) = p.prepare(&d).unwrap();
+    assert_eq!((command.get_program().to_str(), command.get_current_dir(), inputs.len()), (Some("claude"), Some(nested.as_path()), 0));
+    assert!(!args(&command).iter().any(|a| a.contains("work") || a.contains(TOKEN))); // 依頼と資格は引数に出さない
+    assert_eq!((env(&command, DISPATCH_ENV), env(&command, TOKEN_ENV)), (Some(Some(d.id.clone())), Some(Some(TOKEN.into()))));
+    assert_eq!(env(&command, "CLAUDE_CODE_SESSION_ID"), Some(None)); // 親の会話のものは渡さない
+
+    let watcher = p.workers.supervisor(&d).unwrap();
+    assert_eq!((watcher.get_program().to_str(), args(&watcher)), (Some("/none/meme-flow"), vec!["worker".into(), "supervise".into(), d.id.clone()]));
+    assert_eq!((env(&watcher, TOKEN_ENV), env(&watcher, "MEME_FLOW_STATE_DIR").flatten()), (Some(None), Some(p.workers.paths.state.to_string_lossy().into())));
+
+    // 前に付けるコマンドは、実行できるファイルかだけを確かめる
+    p.configure(json!({"command_prefix": {"claude": ["/usr/bin/env", "--"]}}));
+    let (command, _) = p.prepare(&d).unwrap();
+    assert_eq!((command.get_program().to_str(), &args(&command)[..2]), (Some("/usr/bin/env"), &["--".to_string(), "claude".into()][..]));
+    for (prefix, expected) in [
+        (json!({"claude": ["/none/wrapper"]}), "unavailable"),
+        (json!({"claude": "x"}), "invalid"),
+        (json!({"claude": [""]}), "invalid"),
+        (json!(["x"]), "invalid"),
+        (json!({"codex": ["/none"]}), "ok"),
+    ] {
+        p.configure(json!({"command_prefix": prefix}));
+        assert_eq!(code(p.reserve(&p.order("refused"))), expected, "{prefix}");
+    }
+}
+
+/// 頼んだ後に作業フォルダが無くなるか、別の場所を指すようになったら、起動するコマンドを作らない。
+#[test]
+fn moved_directory_is_not_used() {
+    let mut p = Place::new();
+    let (nested, moved) = (p.root.join("nested"), p.root.join("moved"));
+    let (d, _) = p.reserve(&Order { cwd: nested.to_string_lossy().into(), ..p.order("one") }).unwrap();
+    assert!(p.prepare(&d).is_some());
+    fs::rename(&nested, &moved).unwrap();
+    assert!(p.prepare(&d).is_none());
+    std::os::unix::fs::symlink(&moved, &nested).unwrap();
+    assert!(p.prepare(&d).is_none());
+}
+
+/// 見届けるプロセスが消えた後の試行。子がまだ動いていれば決めつけず、消えれば、残された出力から終わりを拾う。
+/// 子として置くのは、製品と関係の無い sleep。
+#[test]
+fn end_is_read_from_what_a_lost_supervisor_left() {
+    let mut p = Place::new();
+    let line = r#"{"type":"result","subtype":"success","session_id":"c1","result":"done"}"#;
+    for (key, output, state) in [("whole", line, "succeeded"), ("cut", "", "interrupted")] {
+        let (d, _) = p.reserve(&Order { mode: "edit".into(), ..p.order(key) }).unwrap();
+        let (running, folder) = (p.run(&d), p.workers.folder(&d.id));
+        drop(running.lock);
+        let mut child = process::spawn(Command::new("sleep").arg("60"), &folder.join("child")).unwrap();
+        assert_eq!(p.result(&d)["state"], "unknown");
+        // 失敗とは扱わず、場所の予約も残す
+        let another = Order { mode: "edit".into(), ..p.order("another") };
+        assert_eq!(code(p.reserve(&another)), "conflict");
+        let caller = p.caller();
+        assert_eq!(code(p.workers.stop(&mut p.store, &caller, &d.id)), "unknown");
+        if state == "succeeded" {
+            say(&mut p.store, &d.id, TOKEN, false, "said while unwatched").unwrap();
+        }
+        fs::write(folder.join("output.jsonl"), output).unwrap(); // 最後の行は、改行で終わらないことがある
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let done = p.result(&d);
+        assert_eq!((done["state"].as_str(), done["error"].as_str()), (Some(state), (state == "interrupted").then_some("runner_lost")), "{done}");
+        assert!(!folder.join("output.jsonl").exists());
+    }
+    assert_eq!(p.told_kinds(), [EventKind::Progress, EventKind::Completed, EventKind::Failed]);
+}
+
+#[test]
+fn only_the_owner_stops_and_the_end_is_recorded_apart() {
+    let mut p = Place::new();
+    let (d, _) = p.reserve(&p.order("long")).unwrap();
+    let running = p.run(&d);
+    // 管理プロセスの起動が担当の状態を書き換えても、動いているとおりに戻す
+    p.store.start_manager("m", 1).unwrap();
+    p.result(&d);
+    assert_eq!(p.agent_state(&d), AgentState::Running);
+    // 同じ ID を名乗る外の会話も、別の親も、この親ではない
+    let claimed = program(Some(&p.parent));
+    for stranger in [program(None), claimed, p.another_parent(), Caller { nested: true, ..p.caller() }, Caller { nested: true, ..human() }] {
+        assert_eq!(code(p.workers.stop(&mut p.store, &stranger, &d.id)), "forbidden", "{stranger:?}");
+    }
+    let caller = p.caller();
+    let asked = p.workers.stop(&mut p.store, &caller, &d.id).unwrap();
+    assert_eq!(asked["state"], "stopping");
+    assert!(asked["stop_requested_at"].is_string() && asked["ended_at"].is_null());
+    let done = p.finish(running, Response::default());
+    assert!(done.state == DispatchState::Cancelled && done.ended_at.is_some());
+    assert_eq!(p.agent_state(&d), AgentState::Idle); // 親が止めただけなら、続きを頼める
+
+    // 始まる前に止めたものは、引き受けない
+    let (d, _) = p.reserve(&p.order("early")).unwrap();
+    p.workers.stop(&mut p.store, &human(), &d.id).unwrap();
+    assert!(run::take(&mut p.store, &d.id, TOKEN).unwrap().is_none());
+    assert_eq!(p.state(&d).0, DispatchState::Cancelled);
+}
+
+#[test]
+fn reports_and_questions_reach_the_parent_with_their_origin() {
+    let mut p = Place::new();
+    let parent = p.parent.clone();
+    let (_, mine) = p.ask(&parent, "仕事");
+    let (d, _) = p.reserve(&Order { mode: "inspect".into(), for_id: Some(mine.clone()), ..p.order("ask") }).unwrap();
+    let running = p.run(&d);
+    assert!(running.prompt.contains("worktree でサーバーを起動しない"));
+    let other = p.reserve(&p.order("other")).unwrap().0.id;
+    for (to, token) in [(d.id.as_str(), "wrong"), (&d.id, ""), (&other, TOKEN), ("none", TOKEN)] {
+        assert_eq!(code(say(&mut p.store, to, token, false, "x")), "forbidden");
+    }
+    for _ in 0..2 {
+        say(&mut p.store, &d.id, TOKEN, false, "half").unwrap();
+    }
+    assert_eq!(say(&mut p.store, &d.id, TOKEN, true, "which?").unwrap(), json!({"dispatch_id": d.id, "recorded": true}));
+    let told = p.told();
+    assert_eq!(p.told_kinds(), [EventKind::Request, EventKind::Progress, EventKind::Question]);
+    assert!(told[2].body.ends_with("which?") && told[2].reply_to.is_some());
+
+    // 親の返事は、いまの推論には入らない。終わった後、同じ担当の続きの入力になる
+    let theirs = told[2].request_id.clone().unwrap();
+    let claim = p.begin(&parent);
+    p.act(&claim, Op::Complete { request: theirs.clone(), done: true, text: "the left one".into() });
+    assert_eq!((p.request_state(&parent, &theirs), p.agent_state(&d)), (RequestState::Done, AgentState::Running));
+    p.finish(running, answer("ok"));
+    let done = p.wait(&d);
+    assert_eq!((done["state"].as_str(), done["applies"].as_str()), (Some("waiting_input"), Some("next_input")));
+    assert_eq!(p.result(&d)["question"], "which?");
+    assert_eq!(code(say(&mut p.store, &d.id, TOKEN, false, "late")), "forbidden");
+    let next = p.go_on().remove(0);
+    assert!(p.go_on().is_empty() && next.id != d.id && next.worker.id == d.worker.id);
+    assert_eq!(next.for_request.as_ref(), Some(&mine));
+    let running = p.run(&next);
+    assert!(running.prompt.contains("the left one") && running.prompt.ends_with(text::GO_ON), "{}", running.prompt);
+    assert_eq!(p.finish(running, answer("done")).state, DispatchState::Succeeded);
+    assert_eq!(p.told().last().unwrap().kind, EventKind::Completed);
+    // 前の試行も、そのまま読める
+    assert_eq!(p.result(&d)["question"], "which?");
+    let caller = p.caller();
+    let list = p.workers.list(&mut p.store, &caller, None, None).unwrap();
+    let worker = list["workers"].as_array().unwrap().iter().find(|w| w["id"] == json!(d.worker.id)).unwrap();
+    assert_eq!((&worker["dispatch_id"], worker["attempts"].as_array().unwrap().len()), (&json!(next.id), 2));
+}
+
+#[test]
+fn wait_returns_the_first_end_or_news_for_the_parent() {
+    let mut p = Place::new();
+    let (a, _) = p.reserve(&p.order("a")).unwrap();
+    let (b, _) = p.reserve(&p.order("b")).unwrap();
+    let (caller, ids) = (p.caller(), [a.id.clone(), b.id.clone(), a.id.clone()]);
+    let wait = |p: &mut Place, events| p.workers.wait(&mut p.store, &caller, &ids, 0.0, events).unwrap();
+    let out = wait(&mut p, true);
+    assert_eq!((out["timed_out"].as_bool(), &out["waiting"]), (Some(true), &json!([a.id, b.id])));
+    let send = crate::store::Send { to: p.parent.clone(), key: "k".into(), text: "news".into(), ..Default::default() };
+    p.store.send(&Principal::Human, Channel::Cli, &send).unwrap();
+    assert_eq!(wait(&mut p, false)["timed_out"], true); // 付けなければ、新着では返らない
+    let out = wait(&mut p, true);
+    assert_eq!((out["timed_out"].as_bool(), out["events"][0]["body"].as_str(), out["state"].as_str()), (Some(false), Some("news"), Some("starting")));
+    assert_eq!(wait(&mut p, true)["timed_out"], true); // 同じ知らせでは、もう返らない
+    p.end(&b);
+    let out = wait(&mut p, true);
+    assert_eq!((out["dispatch_id"].as_str(), &out["waiting"]), (Some(b.id.as_str()), &json!([a.id])));
+    assert!(out["received_at"].is_string());
+    let stranger = program(Some(&p.parent));
+    assert_eq!(code(p.workers.wait(&mut p.store, &stranger, &ids, 0.0, true)), "invalid");
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(code(p.workers.wait(&mut p.store, &stranger, &ids, bad, false)), "invalid");
+    }
+}
+
+#[test]
+fn start_is_refused_when_the_rules_say_so() {
+    let mut p = Place::new();
+    let base = p.order("r");
+    let model = |m: &str| Order { model: Some(m.into()), ..base.clone() };
+    for (order, expected) in [
+        (model("claude-fable-5"), "invalid"),
+        (model("gpt-Astra"), "invalid"),
+        (model("-x"), "invalid"),
+        (Order { cwd: "/".into(), ..base.clone() }, "invalid"),
+        (Order { tasks: vec![0], ..base.clone() }, "invalid"),
+        (Order { worker_id: Some("none".into()), ..base.clone() }, "not_found"),
+        (Order { request_id: " ".into(), ..base.clone() }, "invalid"),
+        (Order { provider: Some("other".into()), ..base.clone() }, "invalid"),
+        (Order { provider: Some("codex".into()), model: None, mode: "inspect".into(), ..base.clone() }, "unsupported"),
+    ] {
+        assert_eq!(code(p.reserve(&order)), expected, "{order:?}");
+    }
+    let nested = Caller { nested: true, ..p.caller() };
+    assert_eq!(code(p.reserve_as(&nested, &base)), "forbidden");
+
+    // git の本体では edit を断る。リンク worktree では動かす(.git の形だけを置く)
+    let edit = |key: &str, cwd: &Path| Order { mode: "edit".into(), request_id: key.into(), cwd: cwd.to_string_lossy().into(), ..base.clone() };
+    let tree = p.root.join("tree");
+    fs::create_dir_all(p.root.join(".git/worktrees/tree")).unwrap();
+    fs::create_dir_all(tree.join("inner")).unwrap();
+    fs::write(p.root.join(".git/worktrees/tree/commondir"), "../..\n").unwrap();
+    fs::write(tree.join(".git"), format!("gitdir: {}\n", p.root.join(".git/worktrees/tree").display())).unwrap();
+    assert!(p.reserve(&edit("main", &p.root.join("nested"))).unwrap_err().message.contains("worktree add -b NAME"));
+    let (first, _) = p.reserve(&edit("tree", &tree)).unwrap();
+    assert_eq!(p.reserve(&edit("inner", &tree.join("inner"))).unwrap_err().message, "Checkout already has an editor");
+    let follow = Order { worker_id: Some(first.worker.id.clone()), request_id: "follow".into(), ..base.clone() };
+    assert_eq!(p.reserve(&follow).unwrap_err().message, "Worker is running");
+    p.reserve(&base).unwrap();
+    assert_eq!(p.reserve(&Order { request_id: "third".into(), ..base.clone() }).unwrap_err().message, "Parent session parallel limit reached");
+    p.end(&first);
+    assert!(p.reserve(&follow).unwrap().1);
+}
+
+/// 同時に同じキーで頼んでも、試行は1つ。
+#[test]
+fn simultaneous_requests_make_one_attempt() {
+    let p = Place::new();
+    let (order, caller, workers) = (p.order("same"), p.caller(), &p.workers);
+    let ids: Vec<(String, bool)> = thread::scope(|s| {
+        let start = || {
+            let (d, new) = reserve(workers, &mut Store::open(&workers.paths).unwrap(), &caller, &order).unwrap();
+            (d.id, new)
+        };
+        let threads: Vec<_> = (0..4).map(|_| s.spawn(start)).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(ids.iter().all(|(id, _)| *id == ids[0].0));
+    assert_eq!(ids.iter().filter(|(_, new)| *new).count(), 1);
+}
+
+/// Task を読み直した結果。offset は、いまからずらす時間。
+fn reading(p: &Place, offset: &str, change: Value) -> String {
+    let now: String = p.db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',?)", [offset], |r| r.get(0)).unwrap();
+    let mut body = json!({"id": 7, "phase": "start", "before": "open", "after": "next", "confirmed": true, "read_at": now});
+    change.as_object().unwrap().iter().for_each(|(k, v)| body[k] = v.clone());
+    body.to_string()
+}
+
+#[test]
+fn linked_edit_needs_a_fresh_readback() {
+    let mut p = Place::new();
+    let base = Order { mode: "edit".into(), ..p.order("t") };
+    let with = |number, report: &str| Order { task_next: vec![number], task_report: vec![report.into()], ..base.clone() };
+    assert_eq!(code(p.reserve(&Order { tasks: vec![7], ..base.clone() })), "invalid"); // 照合が無い
+    for wrong in [json!({"confirmed": false}), json!({"after": "open"}), json!({"phase": "end"}), json!({"before": "done"}), json!({"read_at": "now"})] {
+        let report = reading(&p, "+0 seconds", wrong.clone());
+        assert_eq!(code(p.reserve(&with(7, &report))), "invalid", "{wrong}");
+    }
+    let ahead = reading(&p, "+1 hour", json!({}));
+    assert_eq!(code(p.reserve(&with(7, &ahead))), "invalid");
+    let report = reading(&p, "+0 seconds", json!({"issuer": "human", "version": 3}));
+    assert_eq!(code(p.reserve(&with(8, &report))), "conflict"); // 番号が違う
+    assert_eq!(code(p.reserve(&Order { mode: "read-only".into(), ..with(7, &report) })), "conflict");
+    assert_eq!(code(p.reserve(&Order { task_next: vec![], ..with(7, &report) })), "conflict");
+    assert_eq!(code(p.reserve(&Order { tasks: vec![9], ..with(7, &report) })), "invalid"); // 9 の照合が無い
+    assert_eq!(code(p.reserve_as(&program(None), &with(7, &report))), "forbidden"); // 誰が読んだか分からない
+    let left: i64 = p.db.query_row("SELECT (SELECT count(*) FROM dispatches)+(SELECT count(*) FROM dispatch_tasks)", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0); // 断ったものは、何も残さない
+
+    let (d, _) = p.reserve(&with(7, &report)).unwrap();
+    assert_eq!((d.tasks.clone(), p.reserve(&with(7, &report)).unwrap().0.id), (vec![7], d.id.clone()));
+    // 誰が照合したかは、本文の名乗りではなく接続元
+    let kept: (String, String, String) =
+        p.db.query_row("SELECT issuer,state_before,version FROM dispatch_tasks WHERE used_at IS NOT NULL", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(kept, (format!("agent:{}", p.parent), "open".into(), "3".into()));
+    p.end(&d);
+
+    // 使った照合は、続きにも、別の親の依頼にも使えない
+    let again = |key: &str, report: &str| Order { worker_id: Some(d.worker.id.clone()), request_id: key.into(), ..with(7, report) };
+    assert!(p.reserve(&again("again", &report)).unwrap_err().message.contains("again"));
+    let other = p.another_parent();
+    assert_eq!(code(p.reserve_as(&other, &with(7, &report))), "conflict");
+    // 続きは Task を引き継ぐので、付けなくても照合が要る
+    assert_eq!(code(p.reserve(&Order { task_next: vec![], task_report: vec![], ..again("bare", "") })), "invalid");
+    thread::sleep(Duration::from_millis(5));
+    let fresh = reading(&p, "+0 seconds", json!({}));
+    assert_eq!(p.reserve(&again("again", &fresh)).unwrap().0.tasks, [7]);
+}
+
+#[test]
+fn caller_is_only_who_the_connection_shows() {
+    let p = Place::new();
+    let env = |pairs: &[(&str, &str)]| {
+        let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    };
+    let made = |by: Principal, explicit: Option<&str>, pairs: &[(&str, &str)]| Caller::new(&p.store, by, explicit, &env(pairs));
+    let (own, me) = ("abcdef12-0", p.parent.as_str());
+    let claude = [("CLAUDE_CODE_SESSION_ID", own)];
+    let session = |id: &str| Some(Owner::Session(id.into()));
+
+    // 外の会話。名乗れるのは、製品が渡した自分の ID だけ
+    for explicit in [None, Some(own)] {
+        let caller = made(Principal::Program, explicit, &claude).unwrap();
+        assert_eq!((caller.sender(), caller.owner, caller.nested), (format!("program:{own}"), session(own), false));
+    }
+    assert_eq!(code(made(Principal::Program, Some(me), &claude)), "forbidden");
+    assert_eq!(code(made(Principal::Program, Some(me), &[])), "forbidden");
+    assert_eq!(code(made(Principal::Program, Some("not an id"), &claude)), "invalid");
+    assert_eq!(made(Principal::Program, None, &[]).unwrap().owner, None);
+    // 環境変数を親の ID に変えても、meme-flow の親にはならない
+    assert_eq!(made(Principal::Program, None, &[("CLAUDE_CODE_SESSION_ID", me)]).unwrap().owner, session(me));
+    assert!(made(Principal::Program, None, &[(DISPATCH_ENV, "d")]).unwrap().nested);
+    assert!(made(Principal::Program, None, &[("CODEX_SESSION_ID", "abcdef12"), ("CODEX_THREAD_ID", "abcdef34")]).unwrap().nested);
+
+    // 確かめた親は、いつも自分。本人は、どの親のために頼むかを選べる
+    let parent = Principal::Agent { id: me.into() };
+    assert_eq!(made(parent.clone(), None, &claude).unwrap().owner, Some(Owner::Agent(me.into())));
+    assert_eq!(code(made(parent, Some(own), &claude)), "forbidden");
+    assert_eq!(made(Principal::Human, None, &claude).unwrap().owner, None);
+    assert_eq!(made(Principal::Human, Some(me), &[]).unwrap().owner, Some(Owner::Agent(me.into())));
+    assert_eq!(made(Principal::Human, Some(own), &[]).unwrap().owner, session(own));
+}
+
+#[test]
+fn workers_belong_to_the_parent_that_started_them() {
+    let mut p = Place::new();
+    let order = p.order("same");
+    let (own, other, unknown) = (program(Some("abcdef12")), program(Some("abcdef34")), program(None));
+    // 同じ依頼キーでも、送り手が違えば別の依頼
+    let mut made = vec![];
+    for caller in [p.caller(), own.clone(), other.clone(), unknown.clone(), human()] {
+        let (d, new) = p.reserve_as(&caller, &order).unwrap();
+        assert!(new && d.worker.owner == caller.owner);
+        made.push(d);
+    }
+    let (mine, outside, nobody) = (&made[0], &made[1], &made[3]);
+    for d in [outside, nobody] {
+        p.end(d);
+    }
+    // 読むのは誰でもよい。受領になるのは、所有する親だけ。分からないものどうしは、同じ親ではない
+    for (d, caller, received) in [(outside, &other, false), (outside, &p.caller(), false), (outside, &own, true), (nobody, &unknown, false)] {
+        let row = p.workers.result(&mut p.store, caller, &d.id).unwrap();
+        assert_eq!((row["result"].as_str(), row["received_at"].is_string()), (Some("ok"), received), "{caller:?}");
+    }
+    let follow = |d: &Dispatch| Order { worker_id: Some(d.worker.id.clone()), request_id: "follow".into(), ..order.clone() };
+    for (d, caller, expected) in [(outside, &other, "forbidden"), (nobody, &unknown, "forbidden"), (outside, &own, "ok"), (nobody, &human(), "ok")] {
+        assert_eq!(code(p.reserve_as(caller, &follow(d))), expected, "{caller:?}");
+    }
+    assert_eq!(code(p.workers.stop(&mut p.store, &unknown, &nobody.id)), "forbidden");
+    assert_eq!(code(p.workers.stop(&mut p.store, &other, &outside.id)), "forbidden");
+
+    // 一覧は Project か親で絞る
+    let count = |p: &mut Place, caller: &Caller, project, parent| p.workers.list(&mut p.store, caller, project, parent).map(|l| l["workers"].as_array().unwrap().len());
+    let parent = p.parent.clone();
+    assert_eq!(count(&mut p, &own, None, None).unwrap(), 1);
+    assert_eq!(count(&mut p, &human(), None, Some(&parent)).unwrap(), 1);
+    assert_eq!(count(&mut p, &human(), Some("demo"), None).unwrap(), 5);
+    assert_eq!(count(&mut p, &human(), Some("demo"), Some("abcdef34")).unwrap(), 1);
+    assert_eq!(code(count(&mut p, &human(), None, None)), "invalid");
+    assert_eq!(code(count(&mut p, &human(), Some("none"), None)), "not_found");
+    assert_eq!(public(mine)["parent_agent"], json!(parent));
+}
+
+#[test]
+fn work_is_tied_to_the_request_it_is_for() {
+    let mut p = Place::new();
+    let (asked, request) = p.ask(&p.parent.clone(), "please");
+    for (key, from) in [("event", &asked), ("request", &request)] {
+        let (d, _) = p.reserve(&Order { for_id: Some(from.clone()), tasks: vec![2, 1, 2], ..p.order(key) }).unwrap();
+        assert_eq!((d.for_event.as_ref(), d.for_request.as_ref(), &d.tasks[..]), (Some(&asked), Some(&request), &[1, 2][..]));
+        p.end(&d);
+    }
+    assert!(p.told().iter().filter(|e| e.kind == EventKind::Completed).all(|e| e.request_id.as_ref() == Some(&request)));
+    // 別の親のものや、知らないものには結ばない
+    let order = Order { for_id: Some(asked), ..p.order("other") };
+    let other = p.another_parent();
+    assert_eq!(code(p.reserve_as(&other, &order)), "not_found");
+    assert_eq!(code(p.reserve(&Order { for_id: Some("none".into()), ..order.clone() })), "not_found");
+    assert_eq!(code(p.reserve_as(&program(Some("abcdef12")), &order)), "invalid");
+}
+
+/// 失敗は、次にすることと一緒に残り、親に1回伝わる。
+#[test]
+fn failure_is_told_with_what_to_do() {
+    let mut p = Place::new();
+    for (key, error, state) in [("launch", "launch_failed", DispatchState::Failed), ("quit", "interrupted", DispatchState::Interrupted)] {
+        let (d, _) = p.reserve(&p.order(key)).unwrap();
+        let running = p.run(&d);
+        let done = p.finish(running, broken(error));
+        assert_eq!((done.state, done.error.as_deref(), done.exit_code), (state, Some(error), Some(3)));
+        assert_eq!(public(&done).contains_key("hint"), key == "launch");
+    }
+    assert_eq!(p.told_kinds(), [EventKind::Failed, EventKind::Failed]);
+}
+
+/// 1件を書き込めなくても、後の担当の終わりは拾う。
+#[test]
+fn attempt_that_never_starts_is_given_up() {
+    let mut p = Place::new();
+    let (d, _) = p.reserve(&p.order("lost")).unwrap();
+    p.workers.reconcile(&mut p.store).unwrap();
+    assert_eq!(p.state(&d), (DispatchState::Starting, None)); // まだ待つ
+    let (later, _) = p.reserve(&p.order("later")).unwrap();
+    p.workers.patience.starting = 0;
+    p.db.execute_batch(&format!("CREATE TRIGGER broken BEFORE UPDATE ON dispatches WHEN OLD.id='{}' BEGIN SELECT RAISE(ABORT,'broken'); END", d.id)).unwrap();
+    assert!(p.workers.reconcile(&mut p.store).unwrap_err().message.contains("broken"));
+    let given_up = (DispatchState::Interrupted, Some("runner_lost".to_string()));
+    assert_eq!((p.state(&d), p.state(&later)), ((DispatchState::Starting, None), given_up.clone()));
+    p.db.execute_batch("DROP TRIGGER broken").unwrap();
+    p.workers.reconcile(&mut p.store).unwrap();
+    assert_eq!(p.state(&d), given_up);
+    // 見届けるプロセスが遅れて動き出しても、引き受けない
+    assert!(run::take(&mut p.store, &d.id, TOKEN).unwrap().is_none());
+    assert_eq!(p.told_kinds(), [EventKind::Failed, EventKind::Failed]);
+}
+
+#[test]
+fn lasting_unknown_is_told_once() {
+    let mut p = Place::new();
+    let (d, _) = p.reserve(&p.order("unknown")).unwrap();
+    let mut running = p.run(&d);
+    let lock = p.workers.folder(&d.id).join("lock");
+    fs::remove_file(&lock).unwrap(); // 見届けるプロセスがいるか、確かめられない
+    assert_eq!((p.result(&d)["state"].as_str(), p.told().len()), (Some("unknown"), 0)); // 一時的かもしれない間は伝えない
+    p.workers.patience.unknown = 0;
+    for _ in 0..2 {
+        p.workers.reconcile(&mut p.store).unwrap();
+    }
+    let told = p.told();
+    assert_eq!((told.len(), told[0].kind), (1, EventKind::Monitor));
+    assert!(told[0].body.contains("Do not start the same work again"));
+    running.lock = process::hold(&lock, Duration::ZERO).unwrap().unwrap();
+    assert_eq!(p.result(&d)["state"], "running"); // また確かめられた
+    p.finish(running, answer("done"));
+    assert_eq!(p.result(&d)["result"], "done");
+    assert_eq!(p.told_kinds(), [EventKind::Monitor, EventKind::Completed]);
+}
+
+// ---------- meme-flow の親と合わせる ----------
+
+/// 担当を予約する前か、予約した後に管理プロセスが落ちても、担当は1つより多くならない。
+#[test]
+fn crash_around_the_start_makes_one_worker() {
+    let mut p = Place::new();
+    let (before, after) = (p.parent.clone(), p.another_parent().sender()["agent:".len()..].to_string());
+    let mut made = None;
+    for parent in [&before, &after] {
+        p.ask(parent, "仕事");
+        let claim = p.begin(parent);
+        let call = p.plan(&claim, "worker_start", work());
+        assert!(p.store.begin_call(&claim, &call, "", "").unwrap());
+        if *parent == after {
+            let order = order_of(&p.store, parent, &call).unwrap();
+            made = Some((p.reserve_as(&agent(parent), &order).unwrap().0, order));
+        }
+    }
+    let (d, order) = made.unwrap();
+    let cut = p.store.start_manager("m1", 1).unwrap();
+    assert_eq!(cut.len(), 2);
+    for (call, ..) in &cut {
+        match p.workers.settle(&mut p.store, call).unwrap() {
+            Ok(text) => assert!(text.contains(&d.id), "{text}"),
+            Err(why) => assert!(why.contains("Not started") && call.seq != cut[1].0.seq, "{why}"),
+        }
+    }
+    let (again, new) = p.reserve_as(&agent(&after), &order).unwrap();
+    assert!(again.id == d.id && !new);
+}
+
+/// 親の依頼の取消だけが、そのための担当を止める。ほかの終わり方なら動き続け、結果が届く。
+#[test]
+fn only_a_cancelled_request_stops_its_worker() {
+    let mut p = Place::new();
+    let me = p.parent.clone();
+    let (_, request) = p.ask(&me, "一つ目");
+    let claim = p.begin(&me);
+    let d = p.employ(&claim, "worker_start", work()).unwrap();
+    let running = p.run(&d);
+    p.store.finish(&claim, "").unwrap();
+    assert_eq!((p.request_state(&me, &request), p.store.agent(&me).unwrap().state), (RequestState::WaitingReply, AgentState::Idle));
+    p.store.cancel(&Principal::Human, Channel::Cli, &request, "cancel", "やめる").unwrap();
+    let now = p.store.dispatch(&d.id).unwrap();
+    assert!(now.state == DispatchState::Stopping && now.stop_requested_at.is_some() && now.ended_at.is_none());
+    let done = p.finish(running, Response::default());
+    assert!(done.state == DispatchState::Cancelled && done.ended_at.is_some());
+    assert_eq!(p.agent_state(&d), AgentState::Idle);
+
+    let (_, request) = p.ask(&me, "二つ目");
+    let claim = p.begin(&me);
+    let d = p.employ(&claim, "worker_start", work()).unwrap();
+    let running = p.run(&d);
+    p.act(&claim, Op::Complete { request: request.clone(), done: false, text: "できない".into() });
+    p.store.finish(&claim, "").unwrap();
+    assert_eq!(p.request_state(&me, &request), RequestState::Failed);
+    assert_eq!(p.finish(running, answer("done")).state, DispatchState::Succeeded);
+    assert_eq!((p.told().last().unwrap().kind, p.store.agent(&me).unwrap().state), (EventKind::Completed, AgentState::Runnable));
+}
+
+/// 担当が止まったことは、止め方によらず、頼んだ親に1回だけ伝わる。
+#[test]
+fn stopped_worker_is_told_once() {
+    for how in ["agent stop", "worker stop", "cancel", "waiting"] {
+        let mut p = Place::new();
+        let me = p.parent.clone();
+        p.ask(&me, "仕事");
+        let claim = p.begin(&me);
+        let d = p.employ(&claim, "worker_start", work()).unwrap();
+        let running = p.run(&d);
+        // いま進めている依頼とは別に、次の依頼も待たせておく
+        p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "次".into(), corrects: None, tasks: vec![] });
+        let requests = p.store.requests(&d.worker.id).unwrap();
+        let (now, next) = (requests[0].id.clone(), requests[1].id.clone());
+        let about = |p: &Place, event: &str| p.told().into_iter().filter(|e| e.body.contains(event) || e.reply_to.as_deref() == Some(event)).map(|e| e.kind).collect::<Vec<_>>();
+        let expected = match how {
+            "agent stop" => {
+                p.store.stop(&Principal::Human, &d.worker.id).unwrap();
+                p.workers.reconcile(&mut p.store).unwrap(); // 見回りが、プロセスに止まるよう頼む
+                assert_eq!(p.finish(running, Response::default()).state, DispatchState::Cancelled);
+                EventKind::Monitor
+            }
+            "worker stop" => {
+                p.workers.stop(&mut p.store, &human(), &d.id).unwrap();
+                p.finish(running, Response::default());
+                EventKind::Monitor
+            }
+            "cancel" => {
+                p.store.cancel(&Principal::Human, Channel::Cli, &now, "c", "やめる").unwrap();
+                p.finish(running, Response::default());
+                EventKind::Failed
+            }
+            _ => {
+                // 答えを待って休んでいる担当。動いていないので、基盤の知らせだけが届く
+                p.finish(running, answer(WHICH));
+                assert_eq!(about(&p, &requests[0].event_id), [EventKind::Question]);
+                p.store.stop(&Principal::Human, &d.worker.id).unwrap();
+                assert_eq!(about(&p, &requests[0].event_id), [EventKind::Question, EventKind::Monitor]);
+                continue;
+            }
+        };
+        assert_eq!(about(&p, &requests[0].event_id), [expected], "{how}");
+        assert_eq!(p.request_state(&d.worker.id, &now), RequestState::Cancelled, "{how}");
+        // 止めた担当が読まないままの依頼は開いていて、そのことも1回伝わる。取り消しただけなら、続きとして進む
+        let told = if how == "cancel" { vec![] } else { vec![EventKind::Monitor] };
+        assert_eq!((p.request_state(&d.worker.id, &next), about(&p, &requests[1].event_id)), (RequestState::Accepted, told), "{how}");
+    }
+}
+
+/// 動いている間に訂正が届いていれば、終わっても依頼を閉じず、訂正を入力にして続ける。本人が止めていれば、待っていることを伝える。
+#[test]
+fn correction_while_running_keeps_the_request_open() {
+    for stopped in [false, true] {
+        let mut p = Place::new();
+        let me = p.parent.clone();
+        p.ask(&me, "仕事");
+        let claim = p.begin(&me);
+        let d = p.employ(&claim, "worker_start", work()).unwrap();
+        let running = p.run(&d);
+        let asked = p.store.requests(&d.worker.id).unwrap().remove(0);
+        p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "青で".into(), corrects: Some(asked.event_id), tasks: vec![] });
+        if stopped {
+            p.store.stop(&Principal::Human, &d.worker.id).unwrap();
+        }
+        assert_eq!(p.finish(running, answer("赤で作った")).state, DispatchState::Succeeded);
+        assert_eq!(p.request_state(&d.worker.id, &asked.id), RequestState::Working);
+        let told = p.told().pop().unwrap();
+        assert_eq!((told.kind, told.body.contains("stopped this worker")), (if stopped { EventKind::Monitor } else { EventKind::Progress }, stopped));
+        if stopped {
+            assert!(p.go_on().is_empty());
+            p.store.resume(&Principal::Human, &d.worker.id).unwrap();
+        }
+        let next = p.go_on().remove(0);
+        let running = p.run(&next);
+        assert!(running.prompt.contains("青で"));
+        p.finish(running, answer("青で作った"));
+        assert_eq!((p.request_state(&d.worker.id, &asked.id), p.told().pop().unwrap().kind), (RequestState::Done, EventKind::Completed));
+    }
+}
+
+/// 担当に頼むことは、依頼の連なりの深さに数える。超えれば何も始めず、本人に1回知らせる。
+/// 担当から任せた親への質問は、任された仕事の続きなので数えない。
+#[test]
+fn workers_count_toward_the_depth_limit() {
+    let mut p = Place::new();
+    let config = p.workers.paths.config_file();
+    let mut limited: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    limited["limits"] = json!({"depth": 1});
+    fs::write(&config, limited.to_string()).unwrap();
+    p.store = Store::open(&p.workers.paths).unwrap();
+    let warned = |p: &Place, agent: &str| p.store.events(agent, 0).unwrap().iter().filter(|e| e.kind == EventKind::Monitor && e.to_agent.is_none() && e.body.contains("1 deep")).count();
+
+    let me = p.parent.clone();
+    let (_, request) = p.ask(&me, "仕事");
+    let claim = p.begin(&me);
+    let d = p.employ(&claim, "worker_start", work()).unwrap();
+    let running = p.run(&d);
+    let done = p.finish(running, answer(WHICH));
+    assert_eq!((done.state, done.error.as_deref()), (DispatchState::WaitingInput, None));
+    assert_eq!((p.told().pop().unwrap().kind, warned(&p, &d.worker.id)), (EventKind::Question, 0));
+
+    // 別の親の依頼のために動く親は、もう担当に頼めない
+    let other = p.another_parent().owner.unwrap().id().to_string();
+    p.store.take_in(&claim).unwrap();
+    p.act(&claim, Op::Request { to: other.clone(), request: Some(request), text: "調べて".into(), corrects: None, tasks: vec![] });
+    let deep = p.begin(&other);
+    for _ in 0..2 {
+        assert_eq!(p.employ(&deep, "worker_start", work()).unwrap_err().code, "too_deep");
+    }
+    assert_eq!((warned(&p, &other), p.store.dispatches(None, Some(&other)).unwrap().len()), (1, 0));
+}
+
+/// 交代した後の結果と質問は新しい親に届き、新しい親は、引き継いだイベントのために担当を頼める。
+#[test]
+fn successor_gets_the_results_and_questions() {
+    let mut p = Place::new();
+    let old = p.parent.clone();
+    let (event, request) = p.ask(&old, "仕事");
+    let claim = p.begin(&old);
+    let made = [(); 2].map(|()| p.employ(&claim, "worker_start", work()).unwrap());
+    let running = [p.run(&made[0]), p.run(&made[1])];
+    p.store.finish(&claim, "").unwrap();
+    let next = p.another_parent();
+    let new = next.owner.as_ref().unwrap().id().to_string();
+    p.store.transfer(&Principal::Human, &old, &new).unwrap();
+    // 引き継いだ担当が、何をしているかまで分かる
+    let record = taken_over(&p, &new);
+    let subs: Vec<_> = record["subs"].as_array().unwrap().iter().map(|s| (s["agent_id"].clone(), s["dispatch_id"].clone(), s["dispatch_state"].clone())).collect();
+    assert_eq!(subs, made.each_ref().map(|d| (json!(d.worker.id), json!(d.id), json!("running"))));
+    for (running, text) in running.into_iter().zip(["done", WHICH]) {
+        p.finish(running, answer(text));
+    }
+    let got: Vec<Event> = p.store.events(&new, 0).unwrap().into_iter().filter(|e| e.from_agent.is_some() && e.to_agent.as_ref() == Some(&new)).collect();
+    assert!(got.iter().any(|e| e.kind == EventKind::Completed && e.request_id.as_ref() == Some(&request)));
+    let question = got.iter().find(|e| e.kind == EventKind::Question).unwrap().request_id.clone().unwrap();
+    assert_eq!(p.request_state(&new, &question), RequestState::Accepted);
+    let order = Order { for_id: Some(event), ..p.order("for") };
+    assert_eq!(code(p.reserve_as(&agent(&old), &order)), "ok"); // 元の宛先でもある
+    let (d, _) = p.reserve_as(&next, &order).unwrap();
+    assert_eq!(d.for_request.as_ref(), Some(&request));
+    assert_eq!(code(p.workers.stop(&mut p.store, &agent(&old), &made[0].id)), "forbidden");
+
+    // 本人が続きを頼んだ後に、また交代しても、送り直しは前の試行を返す
+    let follow = Order { worker_id: Some(made[0].worker.id.clone()), request_id: "follow".into(), prompt: "続き".into(), ..Order::default() };
+    let (first, _) = p.reserve_as(&human(), &follow).unwrap();
+    let last = p.another_parent().owner.unwrap().id().to_string();
+    p.store.transfer(&Principal::Human, &new, &last).unwrap();
+    let (again, fresh) = p.reserve_as(&human(), &follow).unwrap();
+    assert!(again.id == first.id && !fresh);
+}
+
+/// 交代した親の入力にある、引き継いだものの記録。
+fn taken_over(p: &Place, parent: &str) -> Value {
+    let told = p.store.events(parent, 0).unwrap().into_iter().find(|e| e.body.starts_with("You took over")).unwrap().body;
+    serde_json::from_str(&told[told.find("\n\n{").unwrap()..]).unwrap()
+}
+
+/// 担当の質問も、待ちの一部になる。答えを、担当の終わりまで止めれば循環する。
+#[test]
+fn cycle_through_a_worker_is_found() {
+    let mut p = Place::new();
+    let me = p.parent.clone();
+    let (_, request) = p.ask(&me, "仕事");
+    let claim = p.begin(&me);
+    let d = p.employ(&claim, "worker_start", work()).unwrap();
+    p.store.finish(&claim, "").unwrap();
+    let running = p.run(&d);
+    p.finish(running, answer(WHICH));
+    assert!(p.store.cycles().unwrap().is_empty());
+    let question = p.told().last().unwrap().request_id.clone().unwrap();
+    let claim = p.begin(&me);
+    p.act(&claim, Op::Hold { request: question, on: request });
+    p.store.finish(&claim, "").unwrap();
+    let cycles = p.store.cycles().unwrap();
+    assert!(cycles.len() == 1 && cycles[0].requests.len() == 3, "{cycles:?}");
+}
+
+/// 失敗した担当は、親が続きを頼めば動く。本人が止めた担当には保存だけして、本人が再開した後に動かす。
+#[test]
+fn failed_worker_goes_on_but_a_stopped_one_waits_for_the_user() {
+    let mut p = Place::new();
+    let me = p.parent.clone();
+    p.ask(&me, "仕事");
+    let claim = p.begin(&me);
+    let first = p.employ(&claim, "worker_start", work()).unwrap();
+    let running = p.run(&first);
+    assert_eq!((p.finish(running, broken("provider_error")).state, p.agent_state(&first)), (DispatchState::Failed, AgentState::Failed));
+    let worker = first.worker.id.clone();
+    p.store.finish(&claim, "").unwrap();
+    p.store.take_in(&claim).unwrap();
+    p.act(&claim, Op::Request { to: worker.clone(), request: None, text: "もう一度".into(), corrects: None, tasks: vec![] });
+    let second = p.go_on().remove(0);
+    assert!(second.id != first.id && second.for_request.is_some());
+    let running = p.run(&second);
+    assert!(running.prompt.contains("もう一度"));
+
+    // 動いている途中に頼んだものは、次の入力になる
+    let send = crate::store::Send { to: worker.clone(), key: "busy".into(), text: "ついでに".into(), ..Default::default() };
+    assert_eq!(p.store.send(&Principal::Human, Channel::Cli, &send).unwrap().applies, Some(Applies::NextInput));
+    p.workers.stop(&mut p.store, &human(), &second.id).unwrap();
+    assert_eq!((p.finish(running, Response::default()).state, p.agent_state(&first)), (DispatchState::Cancelled, AgentState::Stopped));
+    p.store.take_in(&claim).unwrap();
+    let saved = p.step(&claim, "worker_send", json!({"worker_id": worker, "prompt": "続き"}), |p, parent, call| {
+        let (caller, order) = (agent(parent), order_of(&p.store, parent, call)?);
+        assert_eq!(code(p.reserve_as(&caller, &order)), STOPPED);
+        let saved = save(&mut p.store, &caller, &order)?;
+        assert_eq!(save(&mut p.store, &caller, &order)?["event_id"], saved["event_id"]); // 送り直しても1つ
+        Ok(saved)
+    });
+    let saved = saved.unwrap();
+    assert_eq!((saved["dispatch_id"].clone(), saved["state"].as_str(), saved["applies"].as_str()), (Value::Null, Some("saved"), Some("waiting_resume")));
+    assert!(p.go_on().is_empty() && p.store.active_dispatches().unwrap().is_empty());
+    p.store.resume(&Principal::Human, &worker).unwrap();
+    for text in ["ついでに", "続き"] {
+        let d = p.go_on().remove(0);
+        let running = p.run(&d);
+        assert!(running.prompt.contains(text), "{text}");
+        assert_eq!(p.finish(running, answer("done")).state, DispatchState::Succeeded);
+    }
+    assert_eq!(p.agent_state(&first), AgentState::Idle);
+}
+
+/// 親のツールからでも、Task の照合と worktree の決まりは同じ。Task のある edit は、質問への返事だけでは続かない。
+#[test]
+fn tools_keep_the_rules_of_edit() {
+    let mut p = Place::new();
+    let me = p.parent.clone();
+    p.ask(&me, "仕事");
+    let claim = p.begin(&me);
+    let edit = |p: &Place, more: Value| {
+        let report: Value = serde_json::from_str(&reading(p, "+0 seconds", json!({}))).unwrap();
+        let mut input = work();
+        input["mode"] = json!("edit");
+        input["task_next"] = json!([7]);
+        input["task_report"] = json!([report]);
+        more.as_object().unwrap().iter().for_each(|(k, v)| input[k] = v.clone());
+        input
+    };
+    let wrong = edit(&p, json!({"task_report": []}));
+    assert_eq!(code(p.employ(&claim, "worker_start", wrong)), "conflict");
+    fs::create_dir(p.root.join("nested/.git")).unwrap();
+    let wrong = edit(&p, json!({"cwd": "nested"}));
+    assert!(p.employ(&claim, "worker_start", wrong).unwrap_err().message.contains("worktree add"));
+    let right = edit(&p, json!({}));
+    let d = p.employ(&claim, "worker_start", right).unwrap();
+    let running = p.run(&d);
+    p.finish(running, answer(WHICH));
+    p.store.take_in(&claim).unwrap();
+    let asked = p.told().pop().unwrap();
+    assert!(asked.body.contains("Read the Task again"));
+    p.act(&claim, Op::Complete { request: asked.request_id.unwrap(), done: true, text: "左".into() });
+    assert!(p.go_on().is_empty());
+    let told = p.told().pop().unwrap();
+    assert!(told.kind == EventKind::Failed && told.body.contains("Read Task 7"), "{}", told.body);
+    p.store.take_in(&claim).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    let mut input = edit(&p, json!({}));
+    input["worker_id"] = json!(d.worker.id);
+    assert_eq!(p.employ(&claim, "worker_send", input).unwrap().tasks, [7]);
+
+    // 書く操作に承認が要る親は、read-only の担当だけを使える
+    let mut limited = p.store.agent(&me).unwrap();
+    limited.permissions = vec!["read".into(), "write:approval".into()];
+    let allowed = |mode: &str| crate::tools::worker(&limited, "worker_start", &json!({"mode": mode})).unwrap().is_ok();
+    assert!(allowed("read-only") && !allowed("edit") && !allowed("inspect") && !allowed("task"));
+    assert!(crate::tools::worker(&limited, "worktree_add", &json!({"name": "x"})).unwrap().is_err());
+}

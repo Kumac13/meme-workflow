@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use crate::model::ToolSpec;
 use crate::store::{Agent, Op, write_whole};
 use crate::types::{Role, digest};
+use crate::worker::MODES;
+use crate::worker::task::SHAPE;
 
 /// まだ無いファイルの版。
 const NEW: &str = "new";
@@ -81,6 +83,48 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
                 "version": text("The version read_file returned, or new for a file that does not exist yet"), "request_id": request}),
         ));
     }
+    if agent.role == Role::Parent && grant(agent, "read") != Grant::Denied {
+        let numbers = |description: &str| json!({"type": "array", "items": {"type": "integer"}, "description": description});
+        let mut work = json!({
+            "prompt": text("Everything the worker needs to know. It sees nothing of this conversation"),
+            "title": text("Short name of this piece of work"), "request_id": request,
+            "tasks": numbers("Related Task numbers"),
+            "task_next": numbers("Tasks that mode edit works on, each read again as next just before this call"),
+            "task_report": {"type": "array", "items": {"type": "object"}, "description": format!("What reading each task_next again showed, one for each: {SHAPE}")},
+        });
+        let sent = work.clone();
+        let modes: &[&str] = if grant(agent, "write") == Grant::Allowed { &MODES } else { &MODES[..1] };
+        work["cwd"] = text("Folder of the project to work in. Default: your working directory. Mode edit does not run in the main checkout of a git repository: pass the path worktree_add returned, also to workers that check the change");
+        work["mode"] = json!({"type": "string", "enum": modes, "description": "read-only (default); inspect also runs commands; edit changes files; task works on meme-gtd Tasks"});
+        work["provider"] = json!({"type": "string", "enum": ["claude", "codex"]});
+        work["model"] = text("Model of the provider");
+        out.push(tool(
+            "worker_start",
+            "Start a worker: a separate agent that does one piece of work in the background. Your request stays open until it ends. Its result, question or failure arrives later as an event, so end your turn instead of waiting.",
+            &["prompt"],
+            work,
+        ));
+        let mut sent = sent;
+        sent["worker_id"] = text("The worker");
+        out.push(tool(
+            "worker_send",
+            "Give a worker that is not running its next piece of work, or the answer to its question. It keeps its conversation, folder and mode.",
+            &["worker_id", "prompt"],
+            sent,
+        ));
+        let dispatch = json!({"dispatch_id": text("The dispatch_id returned when the work started")});
+        out.push(tool("worker_stop", "Ask a worker to stop. What it already did stays done. The end arrives later as an event.", &["dispatch_id"], dispatch.clone()));
+        out.push(tool("worker_result", "Read the state and result of one piece of work.", &["dispatch_id"], dispatch));
+        if grant(agent, "write") == Grant::Allowed {
+            out.push(tool(
+                "worktree_add",
+                "Make a git worktree with a new branch for workers that change files, and return its path. Make it only once files are to be changed. Each request has one: asking again returns the same one, and later fixes of the same change go there too. It starts from the commit the main checkout is on. Never remove it: it is put away with all its changes after every agent that used it was stopped, and comes back when one is resumed or a worker starts in it.",
+                &["name"],
+                json!({"name": text("Name of the branch and the folder, without /"), "request_id": request,
+                    "cwd": text("A folder of the project in the repository to change. Default: your working directory")}),
+            ));
+        }
+    }
     if agent.role == Role::Sub {
         // 担当は、任せた親とだけ話す
         out.retain(|t| !matches!(t.name.as_str(), "ask_agent" | "send_request" | "hold_request" | "cancel_request" | "list_agents"));
@@ -119,6 +163,25 @@ pub fn op(name: &str, input: &Value) -> Option<Result<Op, String>> {
         }))
     };
     parsed().transpose()
+}
+
+/// 担当のツールなら、この親が使ってよいか。中身は worker::Workers が確かめる。担当のツールでなければ None。
+/// 担当が書く操作には、1回ごとの承認を求められないので、書く権限に承認が要る親は read-only だけを使える。
+pub fn worker(agent: &Agent, name: &str, input: &Value) -> Option<Result<(), String>> {
+    if !matches!(name, "worker_start" | "worker_send" | "worker_stop" | "worker_result" | "worktree_add") {
+        return None;
+    }
+    if agent.role != Role::Parent || grant(agent, "read") == Grant::Denied {
+        return Some(Err("This agent cannot use workers".into()));
+    }
+    if name == "worktree_add" && grant(agent, "write") != Grant::Allowed {
+        return Some(Err("Making a worktree needs the write permission".into()));
+    }
+    let mode = input["mode"].as_str().filter(|m| !m.is_empty()).unwrap_or(MODES[0]);
+    if name == "worker_start" && mode != MODES[0] && grant(agent, "write") != Grant::Allowed {
+        return Some(Err(format!("Mode {mode} needs the write permission")));
+    }
+    Some(Ok(()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

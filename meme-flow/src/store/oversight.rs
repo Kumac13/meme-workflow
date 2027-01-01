@@ -397,19 +397,23 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     for request in waiting {
         flow::release(db, &request, now)?;
     }
-    if !moved.is_empty() {
+    let record = taken_over(db, from, to, &moved)?;
+    let holds = |key: &str| record[key].as_array().is_some_and(|list| !list.is_empty());
+    if !moved.is_empty() || holds("subs") || holds("worktrees") {
         // 製品の中でした作業は、CLI で meme-flow に送ったもののほかは記録に無い
         let outside: bool = db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM agents WHERE id IN {LINE} AND runner<>?2)"), [from, NATIVE], |r| r.get(0))?;
         let missing = if outside { " What was done inside Claude Code or Codex, such as editing files, is not in this record, so check the files." } else { "" };
+        let requests = if moved.is_empty() { "none".into() } else { moved.join(", ") };
         let text = format!(
-            "You took over these open requests from agent {from}: {}. The record below says what that agent had already done and what is still waiting. \
-             Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply.{missing}\n\n{:#}",
-            moved.join(", "),
-            taken_over(db, from, to, &moved)?
+            "You took over these open requests from agent {from}: {requests}. The record below says what that agent had already done and what is still waiting. \
+             Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply.{missing} \
+             The subs listed are yours now: their results and questions come to you, so do not start the same work again. \
+             worktree_add for the same request gives you the worktree listed for it.\n\n{record:#}"
         );
         let draft = Draft { to: Some(to), notice: TAKEN_OVER, ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
         let event = insert(db, &draft, now)?;
-        deliver(db, &event, to, to, true, now)?;
+        // 終わっていない依頼が無ければ、次に動くときに読めばよい
+        deliver(db, &event, to, to, !moved.is_empty(), now)?;
     }
     if matches!(exists(db, to)?, AgentState::Stopped | AgentState::Failed) {
         flow::tell_askers(db, to, &moved, &format!("It took the request over from agent {from}"), now)?;
@@ -497,8 +501,22 @@ fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Res
                     "agent_id": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "text": r.get::<_, String>(5)?}))
             },
         )?,
-        "subs": list("SELECT id,title,state FROM agents WHERE owner_id=? ORDER BY rowid", &[&to], |r| {
-            Ok(json!({"agent_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?}))
+        "subs": list(
+            "SELECT a.id,a.title,a.state,a.cwd,d.id,d.state FROM agents a
+             LEFT JOIN dispatches d ON d.rowid=(SELECT max(rowid) FROM dispatches WHERE worker_id=a.id) WHERE a.owner_id=? ORDER BY a.rowid",
+            &[&to],
+            |r| {
+                let mut sub = json!({"agent_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?, "cwd": r.get::<_, String>(3)?});
+                if let Some(dispatch) = r.get::<_, Option<String>>(4)? {
+                    sub["dispatch_id"] = json!(dispatch);
+                    sub["dispatch_state"] = json!(r.get::<_, String>(5)?);
+                }
+                Ok(sub)
+            },
+        )?,
+        "worktrees": list(&format!("SELECT path,branch,main,request_id FROM worktrees WHERE agent_id IN {LINE} ORDER BY rowid"), &[&to], |r| {
+            let branch: String = r.get(1)?;
+            Ok(json!({"path": r.get::<_, String>(0)?, "branch": branch.trim_start_matches("refs/heads/"), "main": r.get::<_, String>(2)?, "for_request": r.get::<_, String>(3)?}))
         })?,
     }))
 }
@@ -593,7 +611,7 @@ fn graph(db: &Connection) -> Result<HashMap<String, Node>> {
             EXISTS(SELECT 1 FROM questions q WHERE q.request_id=r.id AND q.answerer IS NULL AND q.state='open')
                 OR EXISTS(SELECT 1 FROM approvals p WHERE p.request_id=r.id AND p.state='requested'),
             EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
-                WHERE d.agent_id=r.agent_id AND d.presented_run IS NULL AND d.moved_at IS NULL AND e.kind<>'progress')
+                WHERE d.agent_id=r.agent_id AND d.presented_at IS NULL AND d.handled_at IS NULL AND d.moved_at IS NULL AND e.kind<>'progress')
          FROM requests r JOIN agents a ON r.agent_id=a.id WHERE r.state IN {OPEN}"
     ))?;
     for row in query.query_map([], |r| {

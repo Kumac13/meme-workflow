@@ -370,7 +370,7 @@ fn answerable(db: &Connection, me: &str, to_event: &str) -> Result<String> {
 fn sent(db: &Connection, id: &str, duplicate: bool) -> Result<Sent> {
     let event = event(db, id)?;
     let applies = match event.delivery.as_ref().filter(|d| d.presented_run.is_none() && d.handled_at.is_none()) {
-        Some(d) => Some(flow::applies(exists(db, &d.agent_id)?)),
+        Some(d) => Some(flow::applies(db, &d.agent_id, exists(db, &d.agent_id)?)?),
         None => None,
     };
     Ok(Sent { event, duplicate, applies })

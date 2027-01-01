@@ -5,6 +5,7 @@ use clap::builder::PossibleValue;
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use super::skills::GUIDES;
+use super::worker;
 use crate::external::Provider;
 
 /// 現行に合わせて、--help と、知らないコマンドのときに標準エラーへ出す。
@@ -35,7 +36,11 @@ pub const USAGE: &str = "Usage:
   meme-flow events wait --agent ID --after N --timeout SECONDS
   meme-flow session list --project NAME | show ID
   meme-flow session handoff --title TITLE --prompt-file FILE --request-id KEY
-  meme-flow worker ... | report ... | ask ...
+  meme-flow worker start --cwd FOLDER --request-id KEY --prompt-file FILE [--mode MODE]
+  meme-flow worker send WORKER_ID --request-id KEY --prompt-file FILE
+  meme-flow worker list | result ID | wait ID... --timeout SECONDS | stop ID
+  meme-flow report --file FILE | ask --file FILE
+                              used by delegated work to answer its parent
   meme-flow skills list | get NAME [--full | --reference GUIDE]
   meme-flow doctor
   meme-flow reload            restart the manager screen in place
@@ -68,12 +73,12 @@ pub enum Command {
     Events(Events),
     #[command(subcommand, about = "Agents seen as sessions of a project")]
     Session(Session),
-    /// Run delegated work
-    Worker(Rest),
+    #[command(subcommand, about = "Run delegated work")]
+    Worker(worker::Command),
     /// Report the result of delegated work
-    Report(Rest),
+    Report(worker::Say),
     /// Ask the parent from delegated work
-    Ask(Rest),
+    Ask(worker::Say),
     #[command(subcommand, about = "Guides for agents that use this command")]
     Skills(Skills),
     /// Show places, settings and things that need attention
@@ -84,14 +89,6 @@ pub enum Command {
     Ui,
     /// Fill the work area while no agent is shown
     Placeholder,
-}
-
-/// 担当の実行(worker.rs)が自分で読む引数。
-#[derive(Args)]
-#[command(disable_help_flag = true)]
-pub struct Rest {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub args: Vec<String>,
 }
 
 #[derive(Subcommand)]

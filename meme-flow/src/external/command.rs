@@ -6,6 +6,7 @@ use super::{Provider, product};
 use crate::config::{Paths, Project};
 use crate::store::write_whole;
 use crate::types::{Error, Result, digest};
+use crate::worker::{DISPATCH_ENV, TOKEN_ENV};
 
 /// 起動した製品と、その中のコマンドに渡す、エージェントの ID。
 pub const AGENT_ENV: &str = "MEME_FLOW_AGENT";
@@ -16,7 +17,7 @@ pub const RUN_ENV: &str = "MEME_FLOW_RUN";
 /// tmux サーバーの環境に残っていると、開いた製品がそれを引き継ぎ、どちらの記録でも取り違えられる。
 pub const OTHERS: [&str; 7] = [
     "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_DISPATCH", "MEME_WORKFLOW_TOKEN", "MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_GUARD",
-    "MEME_FLOW_DISPATCH", "MEME_FLOW_TOKEN",
+    DISPATCH_ENV, TOKEN_ENV,
 ];
 
 /// 何を起動するか。

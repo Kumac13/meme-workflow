@@ -10,7 +10,7 @@ const RETURNS: i64 = 2;
 pub(super) const OPEN: &str = "('accepted','working','waiting_reply')";
 const REUSED: &str = "This request ID was already used with different content";
 /// 依頼の連なりが深すぎるときのエラー。本人にも知らせる。
-const TOO_DEEP: &str = "too_deep";
+pub(super) const TOO_DEEP: &str = "too_deep";
 
 /// エージェントどうしの頼みごとの上限。
 #[derive(Clone, Copy)]
@@ -111,13 +111,13 @@ impl Op {
 }
 
 /// 開いている依頼。
-struct Work {
-    id: String,
-    event: String,
+pub(super) struct Work {
+    pub id: String,
+    pub event: String,
     agent: String,
     state: RequestState,
     returned: i64,
-    for_request: Option<String>,
+    pub for_request: Option<String>,
     from_agent: Option<String>,
 }
 
@@ -457,15 +457,7 @@ fn attempt(tx: &mut Transaction, claim: &Claim, request: Option<&str>, now: i64,
             drop(step);
             if e.code == TOO_DEEP {
                 let mine = own_request(tx, &claim.agent.id, request)?;
-                let key = format!("too_deep:{mine}");
-                let draft = Draft {
-                    request: Some(&mine),
-                    key: Some(&key),
-                    ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, &claim.agent.id, &e.message)
-                };
-                if accepted(tx, &Principal::Program, &key, "")?.is_none() {
-                    insert(tx, &draft, now)?;
-                }
+                tell_too_deep(tx, &claim.agent.id, &mine, e, now)?;
             }
         }
     }
@@ -479,7 +471,7 @@ fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, caps: Caps, now: 
         Op::Ask { to, request, step, text } => {
             let id = ask(db, claim, to.as_deref(), request.as_deref(), step, text, Some(key), caps, now)?;
             let when = match event(db, &id)?.delivery {
-                Some(d) if applies(exists(db, &d.agent_id)?) == Applies::WaitingResume => SAVED,
+                Some(d) if applies(db, &d.agent_id, exists(db, &d.agent_id)?)? == Applies::WaitingResume => SAVED,
                 _ => "The answer arrives later as an event.",
             };
             Ok(format!("Asked (event {id}). {when} Hold only the step that needs it."))
@@ -640,31 +632,55 @@ fn continues(db: &Connection, previous: Option<&str>, agent: &str) -> Result<(St
     })
 }
 
-fn new_request(db: &Connection, id: &str, agent: &str, event: &str, parent: Option<&str>, mine: Option<Mine>, now: i64) -> Result<()> {
+pub(super) fn new_request(db: &Connection, id: &str, agent: &str, event: &str, parent: Option<&str>, mine: Option<Mine>, now: i64) -> Result<()> {
     if let Some(mine) = &mine {
-        // 担当から任せた親への質問は、任された仕事の続きなので、深さに数えない
-        const FROM_SUB: &str = "(e.kind='question' AND (SELECT role FROM agents WHERE id=e.from_agent)='sub')";
-        let (depth, counted): (i64, bool) = db.query_row(
-            &format!(
-                "WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT r.for_request FROM requests r JOIN up ON r.id=up.id WHERE r.for_request IS NOT NULL)
-                 SELECT (SELECT count(*) FROM up JOIN requests r ON r.id=up.id JOIN events e ON r.event_id=e.id WHERE NOT {FROM_SUB}),
-                     (SELECT NOT {FROM_SUB} FROM events e WHERE e.id=?2)"
-            ),
-            [mine.request, event],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if counted && depth as usize > mine.caps.depth {
-            let text = format!(
-                "Not sent: requests made for other requests are already {} deep (limits.depth in config.json). Answer request {} with what you have, or say what is missing.",
-                mine.caps.depth, mine.request
-            );
-            return Err(Error::new(TOO_DEEP, text));
-        }
+        check_depth(db, mine, Some(event))?;
     }
     db.execute(
         "INSERT INTO requests(id,agent_id,event_id,parent_id,for_request,state,created_at,updated_at) VALUES(?,?,?,?,?,'accepted',?,?)",
         params![id, agent, event, parent, mine.map(|m| m.request), now, now],
     )?;
+    Ok(())
+}
+
+/// mine のためにさらに頼んでよい深さか。event は、頼むイベント。まだ書いていなければ None。
+/// 担当から任せた親への質問は、任された仕事の続きなので、深さに数えない。
+fn check_depth(db: &Connection, mine: &Mine, event: Option<&str>) -> Result<()> {
+    const FROM_SUB: &str = "(e.kind='question' AND (SELECT role FROM agents WHERE id=e.from_agent)='sub')";
+    let (depth, counted): (i64, bool) = db.query_row(
+        &format!(
+            "WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT r.for_request FROM requests r JOIN up ON r.id=up.id WHERE r.for_request IS NOT NULL)
+             SELECT (SELECT count(*) FROM up JOIN requests r ON r.id=up.id JOIN events e ON r.event_id=e.id WHERE NOT {FROM_SUB}),
+                 coalesce((SELECT NOT {FROM_SUB} FROM events e WHERE e.id=?2),1)"
+        ),
+        params![mine.request, event],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if counted && depth as usize > mine.caps.depth {
+        let text = format!(
+            "Not sent: requests made for other requests are already {} deep (limits.depth in config.json). Answer request {} with what you have, or say what is missing.",
+            mine.caps.depth, mine.request
+        );
+        return Err(Error::new(TOO_DEEP, text));
+    }
+    Ok(())
+}
+
+/// mine のためにさらに頼むと深すぎるなら、本人に1回だけ知らせて、そのエラーを返す。ほかのものを書く前に呼ぶ。
+pub(super) fn refuse_deep(db: &Connection, agent: &str, mine: &Mine, now: i64) -> Result<Option<Error>> {
+    match check_depth(db, mine, None) {
+        Ok(()) => Ok(None),
+        Err(e) if e.code == TOO_DEEP => tell_too_deep(db, agent, mine.request, &e, now).map(|()| Some(e)),
+        Err(e) => Err(e),
+    }
+}
+
+fn tell_too_deep(db: &Connection, agent: &str, mine: &str, e: &Error, now: i64) -> Result<()> {
+    let key = format!("too_deep:{mine}");
+    if accepted(db, &Principal::Program, &key, "")?.is_none() {
+        let draft = Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, agent, &e.message);
+        insert(db, &Draft { request: Some(mine), key: Some(&key), ..draft }, now)?;
+    }
     Ok(())
 }
 
@@ -760,10 +776,11 @@ fn answer(db: &Connection, claim: Option<&Claim>, one: &Work, state: RequestStat
 }
 
 /// 依頼を取り消し、引き受けたエージェントに知らせる。頼んだエージェントが別にいれば、tell のときはそちらにも知らせる。
-fn cancel(db: &Connection, draft: Draft, one: &Work, tell: bool, now: i64) -> Result<Sent> {
+pub(super) fn cancel(db: &Connection, draft: Draft, one: &Work, tell: bool, now: i64) -> Result<Sent> {
     let id = insert(db, &Draft { to: Some(&one.agent), about: &one.agent, request: Some(&one.id), ..draft }, now)?;
     db.execute("UPDATE questions SET state='cancelled' WHERE event_id=? AND state='open'", [&one.event])?;
     close(db, one, RequestState::Cancelled, Some(&id), now)?;
+    worker::stop_cancelled(db, &one.id)?;
     let applies = deliver(db, &id, &one.agent, &one.agent, true, now)?;
     if let (true, Some(asker)) = (tell, &one.from_agent) {
         let asker = resolve(db, asker)?;
@@ -781,13 +798,18 @@ fn cancel(db: &Connection, draft: Draft, one: &Work, tell: bool, now: i64) -> Re
 }
 
 /// 依頼を終わった状態にする。この依頼のための質問・承認・下請けも閉じ、これを待っていた依頼を動けるようにする。
-fn close(db: &Connection, one: &Work, state: RequestState, result: Option<&str>, now: i64) -> Result<()> {
+pub(super) fn close(db: &Connection, one: &Work, state: RequestState, result: Option<&str>, now: i64) -> Result<()> {
     db.execute("UPDATE requests SET state=?,result_event=?,updated_at=? WHERE id=?", params![state, result, now, one.id])?;
     db.execute("UPDATE approvals SET state='revoked' WHERE request_id=? AND state IN ('requested','active')", [&one.id])?;
     let children = ids(db, &format!("SELECT id FROM requests WHERE for_request=? AND state IN {OPEN}"), &one.id)?;
     for child in children {
         let text = "The request this was for has ended.";
-        cancel(db, Draft::new(&Principal::Program, Channel::Manager, EventKind::Cancel, "", text), &work(db, &child)?, false, now)?;
+        let child = work(db, &child)?;
+        // 外部の CLI の担当は、取り消されたとき以外は止めない。結果は、後から親に届く
+        if state != RequestState::Cancelled && worker::external(db, &child.agent)? {
+            continue;
+        }
+        cancel(db, Draft::new(&Principal::Program, Channel::Manager, EventKind::Cancel, "", text), &child, false, now)?;
     }
     db.execute("UPDATE questions SET state='cancelled' WHERE request_id=? AND state='open'", [&one.id])?;
     for waiter in ids(db, &format!("SELECT id FROM requests WHERE waits_on=? AND state IN {OPEN}"), &one.id)? {
@@ -829,7 +851,7 @@ fn work_row(r: &Row) -> rusqlite::Result<Work> {
 const WORK: &str = "SELECT r.id,r.event_id,r.agent_id,r.state,r.returned,r.for_request,e.from_agent FROM requests r JOIN events e ON r.event_id=e.id";
 
 /// 開いている依頼。
-fn work(db: &Connection, id: &str) -> Result<Work> {
+pub(super) fn work(db: &Connection, id: &str) -> Result<Work> {
     let found = db.query_row(&format!("{WORK} WHERE r.id=?"), [id], work_row).optional()?.ok_or_else(|| Error::not_found("Unknown request"))?;
     if found.state.finished() {
         return Err(Error::conflict(format!("This request is already {}", found.state)));
@@ -1003,7 +1025,7 @@ pub(super) fn premise_changed(db: &Connection, agent: &str) -> Result<bool> {
 }
 
 /// 同じ送り手・同じキーで受け付けたもの。内容が違えば競合。
-fn accepted(db: &Connection, by: &Principal, key: &str, digest: &str) -> Result<Option<Sent>> {
+pub(super) fn accepted(db: &Connection, by: &Principal, key: &str, digest: &str) -> Result<Option<Sent>> {
     let found: Option<(String, String)> = db
         .query_row("SELECT id,digest FROM events WHERE sender=? AND request_key=?", params![by.key(), key], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
@@ -1012,8 +1034,8 @@ fn accepted(db: &Connection, by: &Principal, key: &str, digest: &str) -> Result<
         Some((id, before)) if before == digest => {
             let event = event(db, &id)?;
             // もう入力に入れたものは、これから届くとは言わない
-            let applies = match event.delivery.as_ref().filter(|d| d.presented_run.is_none()) {
-                Some(d) => Some(applies(exists(db, &d.agent_id)?)),
+            let applies = match event.delivery.as_ref().filter(|d| d.presented_at.is_none()) {
+                Some(d) => Some(applies(db, &d.agent_id, exists(db, &d.agent_id)?)?),
                 None => None,
             };
             Ok(Some(Sent { event, duplicate: true, applies }))
@@ -1036,18 +1058,20 @@ pub(super) fn insert(db: &Connection, d: &Draft, now: i64) -> Result<String> {
     Ok(id)
 }
 
-pub(super) fn applies(state: AgentState) -> Applies {
-    match state {
+pub(super) fn applies(db: &Connection, agent: &str, state: AgentState) -> Result<Applies> {
+    Ok(match state {
+        // 外部の CLI の担当には、動いている途中で渡す方法が無い
+        AgentState::Running if worker::external(db, agent)? => Applies::NextInput,
         AgentState::Running => Applies::CurrentRun,
         AgentState::Idle | AgentState::Runnable => Applies::NextInput,
         AgentState::Stopped | AgentState::Failed | AgentState::Unknown => Applies::WaitingResume,
-    }
+    })
 }
 
 /// 宛先に届け、wake なら、動けるエージェントの実行を予約する。止めてあるものは、保存だけする。
 pub(super) fn deliver(db: &Connection, event: &str, agent: &str, original: &str, wake: bool, now: i64) -> Result<Applies> {
     let state = exists(db, agent)?;
-    let applies = applies(state);
+    let applies = applies(db, agent, state)?;
     let scheduled = (wake && applies != Applies::WaitingResume).then_some(now);
     db.execute("INSERT INTO deliveries(event_id,agent_id,original_agent,stored_at,scheduled_at) VALUES(?,?,?,?,?)", params![event, agent, original, now, scheduled])?;
     if wake && state == AgentState::Idle {
@@ -1073,11 +1097,12 @@ pub(super) fn tell_halted(db: &Connection, agent: &str, why: &str, now: i64) -> 
 }
 
 /// 止まっているエージェントが受け持つ依頼 requests を、頼んで待っているエージェントに知らせる。
+/// 外部の CLI の担当がいま進めている依頼は、その試行の終わりが親に伝わるので、ここでは知らせない。
 pub(super) fn tell_askers(db: &Connection, agent: &str, requests: &[String], why: &str, now: i64) -> Result<()> {
     let kind = halted(agent);
     for id in requests {
-        let one = work(db, id)?;
-        let Some(asker) = &one.from_agent else { continue };
+        let (one, active) = (work(db, id)?, worker::in_progress(db, id)?);
+        let Some(asker) = one.from_agent.as_ref().filter(|_| !active) else { continue };
         let asker = resolve(db, asker)?;
         if asker == agent {
             continue;

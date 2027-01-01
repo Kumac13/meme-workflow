@@ -54,7 +54,7 @@ fn only_for_the_current_project() {
     assert_eq!((broken.exit, broken.json()["error"]["code"].clone()), (1, json!("invalid_config")));
 }
 
-/// 手順の `meme-flow …` は、実在するコマンドと引数だけ。まだ使えないものは、そう書いた節にだけ出す。
+/// 手順の `meme-flow …` は、実在するコマンドと引数だけ。
 #[test]
 fn documents_use_real_commands() {
     let home = Home::new();
@@ -81,10 +81,6 @@ fn documents_use_real_commands() {
             assert!(!path.is_empty() && !command.has_subcommands(), "{name}: {line}");
             for option in words.filter(|w| w.starts_with("--") && *w != "--json") {
                 assert!(command.get_arguments().any(|a| a.get_long() == Some(&option[2..])), "{name}: {line}");
-            }
-            if ["worker", "report", "ask"].contains(&path[0]) {
-                let section = text[..at].rfind("\n## ").map_or("", |s| text[s + 1..].lines().next().unwrap());
-                assert_eq!(section, "## まだ使えないもの", "{name}: {line}");
             }
         }
     }

@@ -15,6 +15,7 @@ use crate::config::{Config, Paths, normalize};
 use crate::model::Connect;
 use crate::store::{Claim, Cycle, Limits, NewMaster, Store};
 use crate::types::{Error, Result, new_id};
+use crate::worker::Workers;
 use crate::{external, runtime, tools};
 
 /// 記録を見に行く間隔。見るのは DB だけで、モデルは動かさない。
@@ -149,13 +150,14 @@ struct Job {
 
 /// 管理プロセスの本体。止めるよう頼まれるか、quit が立つまで動く。
 pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()> {
+    let workers = Arc::new(Workers::new(paths)?);
     let Some(_lock) = acquire(paths)? else {
         return Err(Error::conflict("Another manager is running for this state directory"));
     };
     let mut store = Store::open(paths)?;
     let id = new_id();
     for (call, target, _) in store.start_manager(&id, std::process::id())? {
-        match tools::settle(&call.name, &call.input, &target) {
+        match workers.settle(&mut store, &call).or_else(|| tools::settle(&call.name, &call.input, &target)) {
             Some(result) => store.end_call(&call, result.as_deref().map_err(String::as_str))?,
             None => store.lose_call(&call)?,
         }
@@ -164,12 +166,16 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
     external::keep(paths.clone(), stopping.clone());
     let (mut jobs, mut ended): (Vec<Job>, Vec<Job>) = (vec![], vec![]);
     let mut watched: Option<Instant> = None;
+    let mut tending = tend(paths, &workers, &stopping);
     while !quit.load(Ordering::Relaxed) {
+        if tending.is_finished() {
+            tending = tend(paths, &workers, &stopping);
+        }
         let watch = watched.is_none_or(|t| t.elapsed() >= WATCH);
         if watch {
             watched = Some(Instant::now());
         }
-        match tick(paths, &mut store, &id, &connect, &stopping, &mut jobs, &mut ended, watch) {
+        match tick(paths, &mut store, &id, &connect, &workers, &stopping, &mut jobs, &mut ended, watch) {
             Ok(true) => {}
             Ok(false) => break,
             // 混雑で書けなかっただけなら、次の回でやり直す
@@ -180,13 +186,38 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
     }
     stopping.store(true, Ordering::Relaxed);
     let until = Instant::now() + GRACE;
-    while jobs.iter().any(|j| !j.thread.is_finished()) && Instant::now() < until {
+    while (!tending.is_finished() || jobs.iter().any(|j| !j.thread.is_finished())) && Instant::now() < until {
         thread::sleep(Duration::from_millis(20));
     }
     for job in ended.into_iter().chain(jobs.into_iter().filter(|j| j.thread.is_finished())) {
         store.recover_run(&job.claim, UNRECORDED)?;
     }
     store.stop_manager(&id)
+}
+
+/// 外部の CLI の担当を見る。終わりを拾い、届いたものがあれば続きを始め、使い終わった worktree を片付ける。モデルは呼ばない。
+/// 製品の CLI を調べる間、親の実行を待たせないように、別のスレッドで動かす。失敗しても次の回でやり直す。
+fn tend(paths: &Paths, workers: &Arc<Workers>, stopping: &Arc<AtomicBool>) -> JoinHandle<()> {
+    let (paths, workers, stopping) = (paths.clone(), workers.clone(), stopping.clone());
+    thread::spawn(move || {
+        let (mut store, mut said) = (None, String::new());
+        while !stopping.load(Ordering::Relaxed) {
+            let result = match &mut store {
+                Some(store) => workers.reconcile(store).and(workers.resume_pending(store)).and(workers.tidy(store)),
+                empty => Store::open(&paths).map(|opened| *empty = Some(opened)),
+            };
+            let error = result.err().map(|e| e.message).unwrap_or_default();
+            // 同じ失敗が続くときは、1回だけ書く
+            if error != said && !error.is_empty() {
+                eprintln!("meme-flow: workers: {error}");
+            }
+            said = error;
+            let next = Instant::now() + WATCH;
+            while Instant::now() < next && !stopping.load(Ordering::Relaxed) {
+                thread::sleep(TICK);
+            }
+        }
+    })
 }
 
 /// 終わった実行を片付け、循環待ちを確かめ、枠の中で次の実行を始める。止めるよう頼まれていれば false。
@@ -196,6 +227,7 @@ fn tick(
     store: &mut Store,
     id: &str,
     connect: &Arc<Connect>,
+    workers: &Arc<Workers>,
     stopping: &Arc<AtomicBool>,
     jobs: &mut Vec<Job>,
     ended: &mut Vec<Job>,
@@ -220,10 +252,10 @@ fn tick(
     // 止めた実行のスレッドも、終わるまでは枠に数える
     while jobs.len() < limits.running {
         let Some(claim) = store.claim_within(id, &limits)? else { break };
-        let (paths, connect, stopping, mine) = (paths.clone(), connect.clone(), stopping.clone(), claim.clone());
+        let (paths, connect, workers, stopping, mine) = (paths.clone(), connect.clone(), workers.clone(), stopping.clone(), claim.clone());
         let thread = thread::spawn(move || {
             // 設定は実行のたびに読む。書き換えは、次の実行から効く
-            let ended = Store::open(&paths).and_then(|mut s| runtime::run(&mut s, &Config::load(&paths), &*connect, &mine, &stopping));
+            let ended = Store::open(&paths).and_then(|mut s| runtime::run(&mut s, &Config::load(&paths), &*connect, &workers, &mine, &stopping));
             if let Err(e) = ended {
                 eprintln!("meme-flow: run {}: {e}", mine.run);
             }

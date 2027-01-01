@@ -21,6 +21,8 @@ mod flow;
 mod oversight;
 mod prefix;
 mod query;
+pub mod worker;
+pub mod worktree;
 
 pub use flow::{Exchange, NewSub, Op};
 pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
@@ -342,6 +344,7 @@ impl Store {
         if found > VERSION {
             return Err(Error::new("unsupported", "State was written by a newer meme-flow"));
         }
+        db.execute_batch(include_str!("worker/schema.sql"))?;
         Ok(Store { db, lock: Some(paths.lock()), caps: Caps::from(&crate::manager::limits(paths)) })
     }
 

@@ -10,6 +10,7 @@ use crate::model::{Connect, Failure, Input, Model, Output, Signal, Stop};
 use crate::store::{Begin, Call, Claim, Finish, Prefix, Store};
 use crate::tools;
 use crate::types::{Block, Error, Result, Role};
+use crate::worker::Workers;
 
 /// 1回の実行で推論する回数の上限。止まらない繰り返しに費用を使い続けないため。
 const MAX_TURNS: usize = 100;
@@ -30,8 +31,8 @@ pub enum End {
 }
 
 /// claim の実行を、終わりまで進める。結果は記録に残す。
-pub fn run(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim, stopping: &AtomicBool) -> Result<End> {
-    let end = match steps(store, config, connect, claim, stopping) {
+pub fn run(store: &mut Store, config: &Config, connect: &Connect, workers: &Workers, claim: &Claim, stopping: &AtomicBool) -> Result<End> {
+    let end = match steps(store, config, connect, workers, claim, stopping) {
         Ok(end) => end,
         Err(e) if e.code == "stale" => End::Replaced,
         Err(e) if e.retryable => End::Deferred(e.message),
@@ -50,7 +51,7 @@ pub fn run(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim,
     }
 }
 
-fn steps(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim, stopping: &AtomicBool) -> Result<End> {
+fn steps(store: &mut Store, config: &Config, connect: &Connect, workers: &Workers, claim: &Claim, stopping: &AtomicBool) -> Result<End> {
     let project = config.project(&claim.agent.project)?;
     let scope = project.scope();
     let system = system(project, claim)?;
@@ -115,7 +116,7 @@ fn steps(store: &mut Store, config: &Config, connect: &Connect, claim: &Claim, s
             if stopping.load(Ordering::Relaxed) {
                 return Ok(End::Interrupted);
             }
-            perform(store, claim, &scope, call)?;
+            perform(store, workers, claim, &scope, call)?;
         }
         store.save_results(claim)?;
         if stopping.load(Ordering::Relaxed) {
@@ -145,7 +146,25 @@ fn infer(store: &mut Store, model: &mut dyn Model, input: &Input, claim: &Claim,
 }
 
 /// ツールを1つ動かす。届いた入力で前提が変わっていれば、動かさずに保留する。
-fn perform(store: &mut Store, claim: &Claim, scope: &[PathBuf], call: &Call) -> Result<()> {
+fn perform(store: &mut Store, workers: &Workers, claim: &Claim, scope: &[PathBuf], call: &Call) -> Result<()> {
+    if let Some(allowed) = tools::worker(&claim.agent, &call.name, &call.input) {
+        if let Err(reason) = allowed {
+            return store.end_call(call, Err(&reason));
+        }
+        let target = ["worker_id", "dispatch_id", "name", "cwd"].iter().find_map(|key| call.input[*key].as_str()).unwrap_or_default();
+        if !store.begin_call(claim, call, target, "")? {
+            return Ok(());
+        }
+        let result = match workers.call(store, &claim.agent.id, call) {
+            Ok(out) => Some(Ok(out.to_string())),
+            // 予約した後で失敗したのなら、担当はもう動いているかもしれない
+            Err(e) => workers.settle(store, call).map(|found| found.or(Err(e.message))),
+        };
+        return match result {
+            Some(result) => store.end_call(call, result.as_deref().map_err(String::as_str)),
+            None => store.lose_call(call),
+        };
+    }
     if let Some(op) = tools::op(&call.name, &call.input) {
         return match op {
             Ok(op) => store.act(claim, call, &op).map(drop),

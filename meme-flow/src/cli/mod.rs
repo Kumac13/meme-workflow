@@ -6,6 +6,7 @@ mod control;
 mod screen;
 mod skills;
 mod view;
+mod worker;
 
 use std::ffi::OsString;
 use std::fs;
@@ -117,11 +118,14 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Agent(action) => agent(paths, action),
         Command::Events(action) => events(paths, &action),
         Command::Session(action) => session(paths, action),
-        // 担当の実行が src/cli/worker.rs に入ったら、引数をそのまま渡す
-        Command::Worker(rest) | Command::Report(rest) | Command::Ask(rest) => {
-            drop(rest);
-            Err(not_yet("Delegated work"))
+        Command::Worker(worker::Command::Supervise { dispatch_id }) => crate::worker::run::main(paths, &dispatch_id).map(|()| Out::Silent),
+        Command::Worker(action) => {
+            // 古い起動と、交代した後の親には、担当を動かさせない
+            let caller = if action.writes() { caller::writer(paths)? } else { caller::identify(paths) };
+            worker::handle(paths, caller.principal, action).map(Out::Data)
         }
+        Command::Report(said) => worker::handle_say(paths, false, &said).map(Out::Data),
+        Command::Ask(said) => worker::handle_say(paths, true, &said).map(Out::Data),
         Command::Skills(Skills::List) => Ok(Out::Data(skills::list())),
         Command::Skills(Skills::Get { name, full, reference, current_project }) => {
             let text = skills::get(paths, &name, full, reference.as_deref(), current_project)?;
@@ -132,11 +136,6 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Ui => screen::ui(paths).map(|()| Out::Silent),
         Command::Placeholder => screen::placeholder(paths).map(|()| Out::Silent),
     }
-}
-
-/// まだ無い操作。行ったようには見せない。
-fn not_yet(what: &str) -> Error {
-    Error::new("unsupported", format!("{what} is not supported in this build yet. Nothing was changed"))
 }
 
 /// 管理プロセスの状態。まだ一度も動いていなければ、ロックのファイルも作らない。

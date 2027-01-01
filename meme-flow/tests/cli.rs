@@ -11,7 +11,8 @@ use std::time::SystemTime;
 use common::Home;
 use meme_flow::config::{Config, Project};
 use meme_flow::store::Send;
-use meme_flow::types::{Channel, Principal};
+use meme_flow::store::worker::{Owner, Reservation};
+use meme_flow::types::{Channel, Principal, digest};
 use serde_json::{Value, json};
 
 /// demo に親を1つ作る。モデルの設定は無いので、実行すれば、つなぐ前に失敗する。
@@ -48,12 +49,14 @@ fn queries_change_nothing() {
     assert_eq!(refused(&home, &["agent", "show", "x"]), (1, "not_found".into()));
     assert_eq!(refused(&home, &["agent", "send", "--to", "x", "--request-id", "k", "--text", "t"]), (1, "not_found".into()));
     assert_eq!(refused(&home, &["events", "ack", "--agent", "x", "--through", "1"]), (1, "not_found".into()));
+    assert_eq!(refused(&home, &["worker", "result", "x"]), (1, "not_found".into()));
+    assert_eq!(refused(&home, &["report", "--file", "-"]), (2, "invalid".into()));
     assert!(!home.path().join("config").exists());
 
     let (home, id) = with_parent();
     data(&home, &["agent", "send", "--to", &id, "--request-id", "k", "--text", "t"], "");
     let before = fs::read(home.paths().db()).unwrap();
-    for args in [&["agent", "show", &id][..], &["events", "--agent", &id], &["session", "show", &id], &["session", "list", "--project", "demo"]] {
+    for args in [&["agent", "show", &id][..], &["events", "--agent", &id], &["session", "show", &id], &["session", "list", "--project", "demo"], &["worker", "list", "--project", "demo"]] {
         data(&home, args, "");
     }
     for args in queries {
@@ -202,6 +205,47 @@ fn meme_workflow_is_left_alone() {
     run(&["doctor"]);
     assert!(home.path().join(".local/state/meme-flow/flow.db").is_file());
     assert!(look() == before);
+}
+
+/// 予約の記録だけを作った担当を、入口から読み、報告する。始める・続ける・見届けるコマンドは、製品の起動に至るので動かさない。
+#[test]
+fn worker_commands_reach_the_records() {
+    let (home, parent) = with_parent();
+    let mut store = home.store();
+    let (project_id, demo) = (store.agent(&parent).unwrap().project_id, home.path().join("demo").to_string_lossy().into_owned());
+    let owner = Owner::Agent(parent.clone());
+    let reserve = |key: &str| {
+        let order = Reservation {
+            by: &Principal::Agent { id: parent.clone() }, sender: &format!("agent:{parent}"), owner: Some(&owner), project_id: &project_id, worker: None,
+            provider: "claude", model: "m", mode: "read-only", cwd: &demo, checkout: &demo, request_id: key, digest: key, prompt: "work", title: None,
+            for_id: None, pending: None, tasks: &[], readings: &[], issuer: None, limit: 5,
+        };
+        home.store().reserve(&order).unwrap().0.id
+    };
+    let (first, second) = (reserve("a"), reserve("b"));
+    let listed = data(&home, &["worker", "list", "--project", "demo"], "");
+    assert_eq!((listed["workers"].as_array().unwrap().len(), &listed["workers"][0]["state"]), (2, &json!("starting")));
+    assert_eq!(data(&home, &["worker", "wait", &first, &second, "--timeout", "0"], "")["waiting"], json!([first, second]));
+    // この呼び出しは program。親の ID を知っていても、その親にはならない
+    assert_eq!(refused(&home, &["worker", "stop", &first]), (1, "forbidden".into()));
+    assert_eq!(refused(&home, &["worker", "wait", &first, "--timeout", "0", "--parent-session", &parent]), (1, "forbidden".into()));
+    assert_eq!(data(&home, &["worker", "result", &first], "")["received_at"], json!(null));
+
+    // 担当の資格は、環境変数で渡したものだけ
+    assert!(store.claim_dispatch(&first, std::process::id(), &digest(b"secret")).unwrap().is_some());
+    fs::write(home.path().join("said"), "どちら?").unwrap();
+    let said = home.path().join("said").to_string_lossy().into_owned();
+    let run = |args: &[&str], token: &str| {
+        let out = home.command(args).env("MEME_FLOW_DISPATCH", &first).env("MEME_FLOW_TOKEN", token).stdin(Stdio::null()).output().unwrap();
+        (out.status.code(), serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    for verb in ["report", "ask"] {
+        assert_eq!(run(&[verb, "--file", &said, "--json"], "wrong").1["error"]["code"], "forbidden");
+        assert_eq!(run(&[verb, "--file", &said, "--json"], "secret"), (Some(0), json!({"v": 1, "ok": true, "data": {"dispatch_id": first, "recorded": true}})));
+    }
+    let heard = data(&home, &["events", "--agent", &parent], "");
+    let kinds: Vec<&str> = heard["events"].as_array().unwrap().iter().filter(|e| e["to_agent"] == json!(parent)).map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["progress", "question"], "{heard}");
 }
 
 /// 失敗しても、管理プロセスを残さない。

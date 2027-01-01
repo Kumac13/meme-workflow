@@ -16,6 +16,7 @@ use meme_flow::model::{Connect, Failure, Input, Model, OnSignal, Output, Stop};
 use meme_flow::runtime::{self, End};
 use meme_flow::store::{NewSub, Op, Send, Store};
 use meme_flow::types::*;
+use meme_flow::worker::Workers;
 use serde_json::{Value, json};
 use world::*;
 
@@ -109,7 +110,8 @@ fn manage(w: &World, connect: &Arc<Connect>, ready: impl Fn(&Store) -> bool) {
 
 fn run(w: &mut World, connect: &Arc<Connect>) -> End {
     let claim = w.store.claim("m0").unwrap().expect("nothing to run");
-    runtime::run(&mut w.store, &Config::load(&w.paths), &**connect, &claim, &AtomicBool::new(false)).unwrap()
+    let workers = Workers::new(&w.paths).unwrap();
+    runtime::run(&mut w.store, &Config::load(&w.paths), &**connect, &workers, &claim, &AtomicBool::new(false)).unwrap()
 }
 
 /// A と B が長い推論をしている間に、互いの質問と本人の訂正が届き、待機コマンドなしで次の操作に反映される。

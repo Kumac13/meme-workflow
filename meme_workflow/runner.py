@@ -29,9 +29,9 @@ def preamble(row, title):
     if row["task"] is not None:
         lines.append("- meme-gtd Task #%d。依頼と番号や対象が違えば進めず親に返す。" % row["task"]
                      + ("" if row["mode"] == "task" else
-                        "Task の照合・更新・再読は、親が行う。自分では操作・再委任しない。"))
+                        "Task の照合・更新は、親が行う。自分では操作・再委任しない。"))
         if row["mode"] == "edit":
-            lines.append("- next の再読は親が確認済み。Task 番号や内容を公開しない。")
+            lines.append("- next は親が確認済み。Task 番号や内容を公開しない。")
     if row["mode"] == "task":
         lines += [
             "- Task の担当。最初に `meme-workflow skills get orchestration --reference task` を読み、依頼された段階だけを行う。",
@@ -75,7 +75,7 @@ def preamble(row, title):
     if row["mode"] == "edit":
         evidence.append("変更の版(commit したなら SHA、していなければ元の commit と未 commit であること)、変更したファイルの一覧、足した・直した箇所そのもの(要点の抜粋)")
     if row["mode"] == "task":
-        evidence.append("Task の番号、前後の状態、呼び出したツール、再読した結果")
+        evidence.append("Task の番号、前後の状態、呼び出したツール、確かめた結果")
     if row["mode"] in ("inspect", "edit"):
         evidence.append("実行したコマンドと結果の要約行(テストは件数と OK / 失敗)")
     evidence.append("依頼のうちやらなかったこと・依頼から外れたこと、残っていること")

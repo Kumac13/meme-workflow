@@ -211,9 +211,9 @@ Task の読み書きは親が行う。`--mode task` の担当に頼む機能も�
 
 新しい Task は本人の明示依頼があるときだけ作る。話題の作成で Task は作らない。
 
-1. 親は [Task 手順](skill-guides/task.md) に従い、着手前に状態を読み、必要なときだけ next にして再読する。
+1. 親は [Task 手順](skill-guides/task.md) に従い、セッションで着手するときに1回だけ Task を読み、必要なときだけ next にして、更新の応答で確かめる。応答が失敗・途絶・読めないときだけ読み直す。
 2. 確認結果を同じ話題に記録し、Task 付き edit の開始・再開時には `--task-next` と `--task-report` を指定する。CLI は保存した記録を照合する。MCP の照会や記録の真正性の検証は行わない。Task なしの依頼や、ファイルを変えない担当にはどちらも不要。
-3. 新規・既存の各 PR の完全な URL を外部リンクと照合し、未登録分だけ追加して再読する。全 PR の merge と、必要な反映などが済んだら、全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、done を再読して記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
+3. 新規・既存の各 PR の完全な URL を外部リンクと照合し、未登録分だけ追加してリンクの一覧で確かめる。全 PR の merge と、必要な反映などが済んだら、Task を1回読み、全件の URL・対象版・head/base・MERGED・日時・リンクを確認したときだけ一度閉じ、応答で done を確かめて記録する。部分 merge や担当の終了だけでは閉じない。done 後に edit を続けない。
 
 Task 123 の例。CTX は話題 ID。REPORT は確認結果の JSON（例として `{"contextId":"話題ID","id":123,"phase":"start","before":"open","after":"next","confirmed":true}`）。値は実際に読んだものを使う。
 
@@ -227,12 +227,12 @@ meme-workflow worker start --context "$CTX" --cwd "$TREE" --mode edit --provider
 EOF
 ```
 
-記録の source には、呼んだ会話の ID が入る。`--speaker parent` の記録は、同じ会話から `worker start` / `worker send` を呼んだときだけ受け付ける。`--mode task` の担当に確認させたときは、`--speaker task-worker --source 試行のID` で記録する。
+記録の source には、呼んだ会話の ID が入る。`--speaker parent` の記録は、同じ会話から `worker start` / `worker send` を呼んだときだけ受け付ける。`--mode task` の担当に確認させたときは、`--speaker task-worker --source 試行のID` で記録する。この記録も、担当を頼んだ会話だけが使える。
 
-追加依頼や差し戻しでも毎回、Task を読み直し、上と同じ append で新しい entry_id を取得する。最初の記録は再利用できない。WORKER は上の worker_id、NEW_ENTRY は新しい entry_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
+追加依頼や差し戻し、同じ Task の別の話題の担当にも、同じ会話の間は同じ ENTRY を使う。別の Task の記録、next を確かめていない記録、後に完了や next 以外の状態が記録された Task の記録は断る。WORKER は上の worker_id。応答が途絶えた同一依頼の照会だけは元のキーと入力をそのまま使う。
 
 ```sh
-meme-workflow worker send "$WORKER" --task-next 123 --task-report "$NEW_ENTRY" \
+meme-workflow worker send "$WORKER" --task-next 123 --task-report "$ENTRY" \
   --request-id edit-02 --prompt-file - --json <<'EOF'
 先ほどの検証で残った指摘を修正して。
 EOF

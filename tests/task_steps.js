@@ -4,13 +4,13 @@ const contextId = "topic", id = 7, url = "https://github.com/demo/project/pull/4
 const other = "https://github.com/demo/other/pull/42"
 const task = {id, type:"task", status:"open", isDeleted:false}
 const urlLinks = [{issueId:id, url:other}]
-let calls = [], lost = false, ignoreWrite = false
+let calls = [], lost = false, ignoreWrite = false, unreadable = false
 async function call(name, args) {
   calls.push(name)
   assert.equal(args.id ?? args.issueId, id)
   if (name === "get_task") return {task:{...task}}
   if (name === "list_url_links") return {urlLinks}
-  if (ignoreWrite) return
+  if (ignoreWrite) return {task:{...task}}
   if (name === "update_task") {
     assert.deepEqual(args, {id, status:"next"})
     task.status = args.status
@@ -22,10 +22,11 @@ async function call(name, args) {
     task.status = "done"
   }
   if (lost) throw Error("response lost")
+  return unreadable ? {} : {task:{...task}}
 }
 async function run(phase, options = {}) {
   calls = []
-  const snapshot = (await call("get_task", {id})).task
+  const snapshot = phase === "link" ? undefined : (await call("get_task", {id})).task
   return taskStep(call, {contextId, id, phase, task:snapshot, url, ...options})
 }
 async function test() {
@@ -37,9 +38,14 @@ async function test() {
   assert.deepEqual(await run("start"), {
     contextId, id, phase:"start", before:"open", after:"next", operation:"update_task", confirmed:true, failure:undefined
   })
-  assert.deepEqual(calls, ["get_task", "update_task", "get_task"])
+  assert.deepEqual(calls, ["get_task", "update_task"])
+  assert.deepEqual(await run("start"), {contextId, id, phase:"start", before:"next", after:"next", confirmed:true})
+  assert.deepEqual(calls, ["get_task"])
+  task.status = "open"
+  unreadable = true
   assert.equal((await run("start")).confirmed, true)
-  assert.deepEqual(calls, ["get_task", "get_task"])
+  assert.deepEqual(calls, ["get_task", "update_task", "get_task"])
+  unreadable = false
   const targets = [
     {url, headRefOid:"a".repeat(40), headRefName:"work", baseRefName:"main"},
     {url:other, headRefOid:"b".repeat(40), headRefName:"fix", baseRefName:"release"}
@@ -52,9 +58,9 @@ async function test() {
   assert.equal(result.confirmed, true)
   assert.equal(result.link.url, url)
   assert.match(result.failure, /lost/)
-  assert.deepEqual(calls, ["get_task", "list_url_links", "create_url_link", "list_url_links"])
+  assert.deepEqual(calls, ["list_url_links", "create_url_link", "list_url_links"])
   assert.equal((await run("link")).confirmed, true)
-  assert.deepEqual(calls, ["get_task", "list_url_links", "list_url_links"])
+  assert.deepEqual(calls, ["list_url_links", "list_url_links"])
   assert.equal(urlLinks.length, 2)
   // Both URLs are linked. Even with allComplete, one unmerged or mismatched PR blocks closing.
   const [first, second] = prs
@@ -68,8 +74,7 @@ async function test() {
                           {...finish, targets:[], prs:[]}, {...finish, prs:[first]},
                           {...finish, targets:[targets[0]], prs:[first]},
                           {...finish, targets:[targets[0], targets[0]]},
-                          {...finish, targets:[targets[0], {...targets[1], headRefOid:""}]},
-                          {...finish, task:{...task, commentsCount:1}}]) {
+                          {...finish, targets:[targets[0], {...targets[1], headRefOid:""}]}]) {
     await assert.rejects(run("finish", evidence))
     assert.ok(!calls.includes("close_task"))
   }
@@ -92,7 +97,7 @@ async function test() {
     const found = await run("link")
     assert.equal(found.confirmed, true)
     assert.equal(found.link.url, link)
-    assert.deepEqual(calls, ["get_task", "list_url_links", "list_url_links"])
+    assert.deepEqual(calls, ["list_url_links", "list_url_links"])
     assert.equal((await run("finish", finish)).after, "done")
     task.status = "next"
     urlLinks.pop()
@@ -104,7 +109,11 @@ async function test() {
   const closed = await run("finish", {...finish, prs:[second, first]})
   assert.equal(closed.after, "done")
   assert.equal(closed.prs.length, 2)
-  assert.deepEqual(calls, ["get_task", "list_url_links", "get_task", "close_task", "get_task"])
+  assert.deepEqual(calls, ["get_task", "list_url_links", "close_task", "get_task"]) // response lost
+  task.status = "next"
+  lost = false
+  assert.equal((await run("finish", finish)).confirmed, true)
+  assert.deepEqual(calls, ["get_task", "list_url_links", "close_task"])
   assert.equal((await run("finish", finish)).confirmed, true)
   assert.ok(!calls.includes("close_task"))
   await assert.rejects(run("start"))

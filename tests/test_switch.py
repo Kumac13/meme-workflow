@@ -55,7 +55,7 @@ class Follow(unittest.TestCase):
         events = []
         self.replace(self.screen, "adopt_strays", side_effect=lambda ui: events.append("adopt"))
         self.slot.show.side_effect = lambda pane: events.append(pane)
-        self.press_only("G", WAIT)
+        self.press_only("G", "k", WAIT)
         self.assertEqual(events, ["adopt", "%3"])
 
 

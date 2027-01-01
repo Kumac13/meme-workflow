@@ -410,10 +410,61 @@ class Keys(Base):
         self.answer = 'Stopped "two/web"'                              # 待つ必要が無ければ、すぐ知らせが返る
         self.assertIn('Stopped "two/web"', self.press("y"))
         self.assertEqual(self.called(), [("stop", "two/web")])
-        for key in "efmo":
+        for key in "fmo":
             self.assertIn("Not available on a server", self.press(key))
-        self.assertIn("Select a project", self.press("n"))
         self.assertIn("(servers) has no settings", self.press("q", "e"))
+
+
+class Form(Keys):
+    """画面からの追加(n)と編集(e)。通しの流れは tests/e2e/flows/server_form.py。"""
+    test_keys = None
+
+    def fill(self, *values):
+        """欄を順に、消してから打つ。None なら触らない。最後の Enter で保存する。"""
+        return self.press(*(key for v in values for key in (*(() if v is None else ("\x15", *v)), "\n")))
+
+    def test_refused_input_changes_nothing(self):
+        """重なる名前は、書くと後のほうの登録が一覧から消える。worktree のフォルダは、書くと起動し直せなくなる。"""
+        tree, mark = self.home / "one/.claude/worktrees/fix", self.home / "one/.git/worktrees/fix"
+        for folder in (tree / "sub", mark):
+            folder.mkdir(parents=True)
+        (mark / "commondir").write_text("../..\n")
+        (tree / ".git").write_text("gitdir: %s\n" % mark)
+        raw = json.loads(self.config.read_text())
+        raw["projects"].append(dict(name="tree", root=str(tree)))      # Project のフォルダが worktree
+        self.config.write_text(json.dumps(raw))
+        text = self.config.read_text()
+        for keys, values, field, reason in (
+                (("G", "n"), ("api", "one", "true", ""), tui.S_NAME, 'a server named "one/api" already exists'),
+                (("G", "k", "e"), ("web", "two", None, None), tui.S_NAME, 'a server named "two/web" already exists'),
+                (("G", "n"), ("new", "one", "true", str(tree / "sub")), tui.S_FOLDER, data.server_refusal(str(tree / "sub"))),
+                (("G", "n"), ("new", "tree", "true", ""), tui.S_FOLDER, data.server_refusal(str(tree))),
+                (("G", "k", "e"), (None, None, None, str(tree)), tui.S_FOLDER, data.server_refusal(str(tree)))):
+            with self.subTest(keys=keys, values=values):
+                self.press(*keys)
+                shown = "".join(self.fill(*values).split())            # 幅で折り返す
+                self.assertTrue(reason)
+                self.assertIn("".join(reason.split()), shown)
+                self.assertEqual(self.screen.adder["field"], field)
+            self.press("\x1b")
+        self.assertEqual(self.config.read_text(), text)
+
+    def test_saving_unchanged_keeps_the_registration(self):
+        commands = [["env", "A=b c", "it's", '"q"', "日本語 の引数", "", "back\\slash", "$HOME", "*", "#x"],
+                    ["sh", "-c", "a && b | c > 'd e'; echo \"$X\""], ["sh", "-c", "one\ntwo\tthree"], ["&&"], ["a;b", "(c)"]]
+        for i, command in enumerate(commands):
+            self.cli("add", "s%d" % i, "--project", "two", "--", *command)
+        raw = json.loads(self.config.read_text())
+        raw["projects"][0]["servers"][0].update(cwd="sub", note="mine", port=3000)
+        raw["projects"][1]["servers"][0]["cwd"] = str(self.home / "one/sub") + "/"
+        self.config.write_text(json.dumps(raw))
+        self.press("G")
+        for _ in range(len(commands) + 2):
+            title = self.screen.current().server.title
+            self.press("e")
+            self.assertIn('Saved server "%s"' % title, self.fill(None, None, None, None))
+            self.assertEqual(json.loads(self.config.read_text()), raw, title)
+            self.press("k")
 
 
 if __name__ == "__main__":

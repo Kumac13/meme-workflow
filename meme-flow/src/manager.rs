@@ -16,7 +16,7 @@ use crate::model::Connect;
 use crate::store::{Claim, Cycle, Limits, NewMaster, Store};
 use crate::types::{Error, Result, new_id};
 use crate::worker::Workers;
-use crate::{runtime, tools};
+use crate::{external, runtime, tools};
 
 /// 記録を見に行く間隔。見るのは DB だけで、モデルは動かさない。
 const TICK: Duration = Duration::from_millis(100);
@@ -80,7 +80,7 @@ pub fn start(paths: &Paths, store: &Store) -> Result<(Status, bool)> {
     let log = OpenOptions::new().create(true).append(true).open(paths.log())?;
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["manager", "run"]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?);
+    command.envs(paths.env()?);
     // SAFETY: fork の後に呼んでよい setsid だけを使う。端末を閉じても止まらないようにする
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -118,9 +118,9 @@ pub fn stop(paths: &Paths, store: &mut Store) -> Result<(Status, bool)> {
     Err(Error { code: "busy", message: "The manager did not stop yet".into(), retryable: true })
 }
 
-/// 同時実行数と、依頼の連なりの深さの設定。config.json の limits と、Project ごとの max_running を読む。
+/// 同時実行数と、エージェントどうしの頼みごとの上限の設定。config.json の limits と、Project ごとの max_running を読む。
 ///
-/// {"limits": {"running": 4, "per_project": 2, "depth": 8}, "projects": [{"name": "demo", "max_running": 1}]}
+/// {"limits": {"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}, "projects": [{"name": "demo", "max_running": 1}]}
 pub fn limits(paths: &Paths) -> Limits {
     let raw: Value = fs::read_to_string(paths.config_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let count = |v: &Value| v.as_u64().filter(|n| *n > 0).map(|n| n as usize);
@@ -128,6 +128,7 @@ pub fn limits(paths: &Paths) -> Limits {
     out.running = count(&raw["limits"]["running"]).unwrap_or(out.running);
     out.per_project = count(&raw["limits"]["per_project"]).unwrap_or(out.per_project);
     out.depth = count(&raw["limits"]["depth"]).unwrap_or(out.depth);
+    out.exchanges = count(&raw["limits"]["exchanges"]).unwrap_or(out.exchanges);
     let own: Vec<(&str, usize)> =
         raw["projects"].as_array().into_iter().flatten().filter_map(|e| Some((e["root"].as_str()?, count(&e["max_running"])?))).collect();
     if !own.is_empty() {
@@ -162,6 +163,7 @@ pub fn run(paths: &Paths, connect: Arc<Connect>, quit: &AtomicBool) -> Result<()
         }
     }
     let stopping = Arc::new(AtomicBool::new(false));
+    external::keep(paths.clone(), stopping.clone());
     let (mut jobs, mut ended): (Vec<Job>, Vec<Job>) = (vec![], vec![]);
     let mut watched: Option<Instant> = None;
     let mut tending = tend(paths, &workers, &stopping);

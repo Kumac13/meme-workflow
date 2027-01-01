@@ -980,7 +980,8 @@ fn correction_while_running_keeps_the_request_open() {
     }
 }
 
-/// 担当に頼むことも、担当の質問も、依頼の連なりの深さに数える。超えれば何も始めず、本人に1回知らせる。
+/// 担当に頼むことは、依頼の連なりの深さに数える。超えれば何も始めず、本人に1回知らせる。
+/// 担当から任せた親への質問は、任された仕事の続きなので数えない。
 #[test]
 fn workers_count_toward_the_depth_limit() {
     let mut p = Place::new();
@@ -996,13 +997,9 @@ fn workers_count_toward_the_depth_limit() {
     let claim = p.begin(&me);
     let d = p.employ(&claim, "worker_start", work()).unwrap();
     let running = p.run(&d);
-    for _ in 0..2 {
-        assert_eq!(code(say(&mut p.store, &d.id, TOKEN, true, "which?")), "too_deep");
-    }
-    // 終わりの応答で聞いても、待たせずに失敗として返す。質問は読める
     let done = p.finish(running, answer(WHICH));
-    assert_eq!((done.state, done.error.as_deref(), done.question.as_deref()), (DispatchState::Failed, Some("too_deep"), Some("which?")));
-    assert_eq!((p.told().pop().unwrap().kind, warned(&p, &d.worker.id)), (EventKind::Failed, 1));
+    assert_eq!((done.state, done.error.as_deref()), (DispatchState::WaitingInput, None));
+    assert_eq!((p.told().pop().unwrap().kind, warned(&p, &d.worker.id)), (EventKind::Question, 0));
 
     // 別の親の依頼のために動く親は、もう担当に頼めない
     let other = p.another_parent().owner.unwrap().id().to_string();

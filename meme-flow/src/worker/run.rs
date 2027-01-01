@@ -180,8 +180,7 @@ pub(super) fn prepare(paths: &Paths, store: &Store, d: &Dispatch, provider: &Pro
     let models = Config::load(paths).models;
     let keys: Vec<&str> = models.values().filter_map(|m| if let Auth::Env(name) = &m.auth { Some(name.as_str()) } else { None }).collect();
     command.env_clear().envs(environment::passed(provider.name, &connection.wanted, &keys, std::env::vars_os()));
-    command.env(DISPATCH_ENV, &d.id).env(TOKEN_ENV, token).env("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?);
-    command.env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?).envs(&connection.env);
+    command.env(DISPATCH_ENV, &d.id).env(TOKEN_ENV, token).envs(paths.env()?).envs(&connection.env);
     // 依頼は引数に出さない。入出力をファイルにするので、見届けるプロセスが落ちても製品は止まらない
     command.stdin(File::open(&prompt)?).stdout(process::private(&folder.join("output.jsonl"))?).stderr(process::private(&folder.join("errors.log"))?);
     Ok(Some((command, events)))

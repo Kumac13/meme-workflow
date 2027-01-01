@@ -2,8 +2,11 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::SystemTime;
 
 use common::Home;
 use meme_flow::config::{Config, Project};
@@ -129,9 +132,80 @@ fn projects_and_parents() {
     data(&home, &["project", "clear", &id], "");
     assert_eq!(data(&home, &["session", "list", "--project", "other"], "")["sessions"], json!([]));
 
-    let opened = data(&home, &["parent", "open", "--project", "demo"], "");
+    let native = ["parent", "open", "--project", "demo", "--provider", "native"];
+    let opened = data(&home, &native, "");
     assert_eq!((&opened["id"], &opened["created"]), (&json!(id), &json!(false)));
-    assert_eq!(refused(&home, &["parent", "open", "--project", "demo", "--new"]), (1, "unavailable".into()));
+    assert_eq!(refused(&home, &[&native[..], &["--new"]].concat()), (1, "unavailable".into()));
+}
+
+/// 中のファイルとフォルダすべての、場所・中身・更新時刻。
+fn snapshot(folder: &Path, found: &mut BTreeMap<PathBuf, (Vec<u8>, SystemTime)>) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let body = if path.is_dir() { vec![] } else { fs::read(&path).unwrap() };
+        found.insert(path.clone(), (body, fs::metadata(&path).unwrap().modified().unwrap()));
+        if path.is_dir() {
+            snapshot(&path, found);
+        }
+    }
+}
+
+/// 同じ HOME に meme-workflow の記録と設定があり、その親や担当の中から動かしても、読み書きせず、その親を名乗らない。
+/// 置き場は、環境変数で替えずに既定のものを使う。
+#[test]
+fn meme_workflow_is_left_alone() {
+    let home = Home::new();
+    let demo = home.path().join("demo");
+    let root = demo.to_str().unwrap();
+    let theirs = [".local/state/meme-workflow", ".config/meme-workflow", ".claude", ".agents", ".codex", "Library"].map(|f| home.path().join(f));
+    for (folder, file, body) in [
+        (0, "workflow.db", "not a database"), (0, "checkouts/x.lock", ""), (0, "worktrees/id/state.json", "{}"), (0, "watch.lock", ""),
+        (1, "projects.json", r#"{"projects": [{"name": "theirs", "root": "~/other"}]}"#), (2, "skills/meme-workflow/SKILL.md", "theirs"),
+        (3, "skills/meme-workflow/SKILL.md", "theirs"), (4, "AGENTS.md", "theirs"), (5, "LaunchAgents/meme-workflow.server-autostart.plist", "theirs"),
+    ] {
+        let path = theirs[folder].join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let look = || {
+        let mut found = BTreeMap::new();
+        theirs.iter().for_each(|f| snapshot(f, &mut found));
+        found
+    };
+    let before = look();
+
+    let run = |args: &[&str]| -> Value {
+        let mut command = home.command(&[args, &["--json"]].concat());
+        command.env_remove("MEME_FLOW_STATE_DIR").env_remove("MEME_FLOW_CONFIG_DIR");
+        for name in ["MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_DISPATCH", "MEME_WORKFLOW_TOKEN"] {
+            command.env(name, "11111111-1111-4111-8111-111111111111");
+        }
+        command.env("MEME_WORKFLOW_STATE_DIR", &theirs[0]).env("MEME_WORKFLOW_CLAUDE_HOME", &theirs[2]);
+        let out = command.stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].clone()
+    };
+    assert_eq!(run(&["project", "list"])["projects"], json!([]), "登録も共有しない");
+    run(&["project", "add", root]);
+    let config = home.path().join(".config/meme-flow/config.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    raw["default_model"] = json!("main");
+    raw["models"] = json!({"main": {"kind": "anthropic", "model": "none", "auth": {"env": "NOT_SET"}}});
+    fs::write(&config, raw.to_string()).unwrap();
+
+    let parent = run(&["parent", "open", "--project", "demo", "--provider", "native"]);
+    let id = parent["id"].as_str().unwrap();
+    let sent = run(&["agent", "send", "--to", id, "--request-id", "k", "--text", "t"]);
+    assert_eq!(sent["origin"], "program");
+    let after = sent["seq"].to_string();
+    assert_eq!(run(&["manager", "start"])["started"], true);
+    let heard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&["events", "wait", "--agent", id, "--after", &after, "--timeout", "20"])));
+    assert_eq!(run(&["manager", "stop"])["stopped"], true);
+    assert_eq!(heard.unwrap()["events"][0]["kind"], "monitor");
+    run(&["agent", "stop", id]);
+    run(&["doctor"]);
+    assert!(home.path().join(".local/state/meme-flow/flow.db").is_file());
+    assert!(look() == before);
 }
 
 /// 予約の記録だけを作った担当を、入口から読み、報告する。始める・続ける・見届けるコマンドは、製品の起動に至るので動かさない。

@@ -4,7 +4,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde_json::{Value, json};
 
-use super::flow::{Mine, TOO_DEEP, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
+use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
 use super::{Draft, Event, Sent, Store, agent_id, deliver, event, event_row, exists, insert, render, set_state};
 use crate::types::*;
 use crate::worker::task::Reading;
@@ -287,7 +287,7 @@ impl Store {
     /// 試行を予約する。確かめと予約は、1つのトランザクションで行う。新しく作ったら true。
     /// keep が偽なら、予約できるかを試すだけで、予約は残さない。
     pub fn reserve(&mut self, r: &Reservation, keep: bool) -> Result<(Dispatch, bool)> {
-        let (now, deepest) = (now_ms(), self.depth);
+        let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
         if let Some(previous) = same_request(&tx, r.sender, r.request_id, r.digest)? {
             return Ok((previous, false));
@@ -337,7 +337,7 @@ impl Store {
         }
         let (for_event, mine) = origin.unzip();
         let mine = mine.flatten();
-        let mine = mine.as_deref().map(|request| Mine { request, deepest });
+        let mine = mine.as_deref().map(|request| Mine { request, caps });
         // 質問への答えは、新しい依頼を作らない
         let answers = r.worker.map(|id| open_question(&tx, id)).transpose()?.flatten().is_some();
         if let (Some(mine), Some(parent), None, false) = (&mine, parent, r.pending, answers)
@@ -470,14 +470,14 @@ impl Store {
     /// 手動で止められている担当への依頼を、保存だけする。本人が再開した後に、担当の入力になる。
     #[allow(clippy::too_many_arguments)]
     pub fn save_for_worker(&mut self, by: &Principal, worker: &str, key: &str, digest: &str, text: &str, tasks: &[i64], for_id: Option<&str>) -> Result<Sent> {
-        let (now, deepest) = (now_ms(), self.depth);
+        let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
         let key = saved_key(key);
         if let Some(sent) = accepted(&tx, by, &key, digest)? {
             return Ok(sent);
         }
         let mine = for_id.map(|id| origin(&tx, id, agent_id(by))).transpose()?.and_then(|(_, request)| request);
-        let mine = mine.as_deref().map(|request| Mine { request, deepest });
+        let mine = mine.as_deref().map(|request| Mine { request, caps });
         if let (Some(mine), Some(parent)) = (&mine, agent_id(by))
             && let Some(e) = refuse_deep(&tx, parent, mine, now)?
         {
@@ -535,7 +535,7 @@ impl Store {
 
     /// 担当からの報告か質問。実行中の試行の資格を持つものだけを受け付け、親への知らせにする。
     pub fn worker_says(&mut self, id: &str, token: &str, question: bool, body: &str) -> Result<()> {
-        let (now, deepest) = (now_ms(), self.depth);
+        let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
         let refused = || Error::forbidden("This report requires the active runner's credentials");
         let d = dispatch(&tx, id).map_err(|e| if e.code == "not_found" { refused() } else { e })?;
@@ -546,13 +546,9 @@ impl Store {
         let (field, before) = if question { ("question", &d.question) } else { ("report", &d.report) };
         // 同じ内容の送り直しは、1回だけ伝える
         if before.as_deref() != Some(body) {
-            if question && let Some(e) = too_deep_to_ask(&tx, &d, deepest, now)? {
-                tx.commit()?;
-                return Err(e);
-            }
             tx.execute(&format!("UPDATE dispatches SET {field}=? WHERE id=?"), params![body, id])?;
             if question {
-                ask(&tx, &d, body, deepest, now)?;
+                ask(&tx, &d, body, caps, now)?;
             } else if let Some(event) = tell(&tx, &d, EventKind::Progress, None, &format!("{}\n\n{body}", heading(&d, "reported")), false, now)? {
                 tx.execute("UPDATE dispatches SET report_event=? WHERE id=?", params![event, id])?;
             }
@@ -579,7 +575,7 @@ impl Store {
     /// 終わりを記録し、親に知らせる。pid は、この終わりを見たときの見届けるプロセス。
     /// すでに終わっているか、見届けるプロセスが替わっていれば、何もせずに false。
     pub fn end_dispatch(&mut self, id: &str, pid: Option<i64>, end: &Ending) -> Result<bool> {
-        let (now, deepest) = (now_ms(), self.depth);
+        let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
         let d = dispatch(&tx, id)?;
         if !d.state.active() || d.pid != pid {
@@ -597,10 +593,6 @@ impl Store {
         let (mut result, mut question) = (end.result.clone(), d.question.clone().or(end.question.clone()));
         // 止めるよう頼んだときには、もう終わりまで出力していた。止めたことは変わらないが、できたものは残す
         let finished = end.complete && error.is_none();
-        // 深すぎて届けられない質問は、答えを待たせず、失敗として親に返す。質問の文は試行に残る
-        if d.state != DispatchState::Stopping && question.is_some() && d.question_event.is_none() && too_deep_to_ask(&tx, &d, deepest, now)?.is_some() {
-            error = error.or(Some(TOO_DEEP.into()));
-        }
         let state = if d.state == DispatchState::Stopping {
             error = None;
             if !finished {
@@ -631,7 +623,7 @@ impl Store {
         }
         // 動いている間に、同じ依頼への訂正が届いていれば、この結果は前の前提で書かれている。依頼は開いたままにして、続きで終わらせる
         let more = state == DispatchState::Succeeded && unread(&tx, &d.worker.id, d.request.as_deref())?;
-        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more, deepest, now)?;
+        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more, caps, now)?;
         tx.execute("UPDATE dispatches SET end_event=? WHERE id=?", params![told, id])?;
         let request = match state {
             _ if more => None,
@@ -979,16 +971,8 @@ fn tell(db: &Connection, d: &Dispatch, kind: EventKind, reply_to: Option<&str>, 
     Ok(Some(id))
 }
 
-/// 担当が親に質問すると、依頼の連なりが深すぎるか。そうなら本人に1回知らせて、そのエラーを返す。
-fn too_deep_to_ask(db: &Connection, d: &Dispatch, deepest: usize, now: i64) -> Result<Option<Error>> {
-    match (&d.worker.owner, &d.request) {
-        (Some(Owner::Agent(_)), Some(request)) if work(db, request).is_ok() => refuse_deep(db, &d.worker.id, &Mine { request, deepest }, now),
-        _ => Ok(None),
-    }
-}
-
 /// 担当の質問を、親の側の依頼として届ける。親がその依頼に答えると、担当の続きの入力になる。前の質問は、新しいものに替える。
-fn ask(db: &Connection, d: &Dispatch, body: &str, deepest: usize, now: i64) -> Result<Option<String>> {
+fn ask(db: &Connection, d: &Dispatch, body: &str, caps: Caps, now: i64) -> Result<Option<String>> {
     let mut text = format!("{}\n\n{body}", heading(d, "asks"));
     if d.worker.mode == "edit" && !d.tasks.is_empty() {
         text += "\n\n[meme-flow] This worker edits files for a Task. Read the Task again, then answer with worker_send (worker send in the CLI) and task_next.";
@@ -1005,7 +989,7 @@ fn ask(db: &Connection, d: &Dispatch, body: &str, deepest: usize, now: i64) -> R
     }
     let theirs = new_id();
     let event = insert(db, &Draft { request: Some(&theirs), ..draft(d, &from, parent, EventKind::Question, Some(&mine.event), &text) }, now)?;
-    new_request(db, &theirs, parent, &event, None, Some(Mine { request: &mine.id, deepest }), now)?;
+    new_request(db, &theirs, parent, &event, None, Some(Mine { request: &mine.id, caps }), now)?;
     deliver(db, &event, parent, parent, true, now)?;
     db.execute(
         "INSERT INTO questions(event_id,request_id,asker,answerer,step,state) VALUES(?,?,?,?,'continue','open')",
@@ -1026,7 +1010,7 @@ fn tell_end(
     result: Option<&str>,
     question: Option<&str>,
     more: bool,
-    deepest: usize,
+    caps: Caps,
     now: i64,
 ) -> Result<Option<String>> {
     let head = heading(d, state.as_str());
@@ -1049,7 +1033,7 @@ fn tell_end(
         DispatchState::WaitingInput => match &d.question_event {
             // 質問は、もう届いている
             Some(event) => tell(db, d, EventKind::Monitor, Some(event), &format!("{head}\n\nIt ended with the question in event {event}."), false, now),
-            None => ask(db, d, question.unwrap_or_default(), deepest, now),
+            None => ask(db, d, question.unwrap_or_default(), caps, now),
         },
         DispatchState::Cancelled => {
             let made = result.or(question);

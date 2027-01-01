@@ -79,9 +79,11 @@ fn outputs() {
             if args.first().is_some_and(|a| elsewhere.contains_key(a)) {
                 continue;
             }
-            // 担当を始めるコマンドは、製品の起動に至るので動かさない。採ったのは引数で断られる形だけなので、そこだけを見る
-            if matches!(args[..], ["worker", "start" | "send", ..]) {
-                assert!(case["exit"] != 0 && meme_flow::cli::command().try_get_matches_from([&["meme-flow"], &args[..]].concat()).is_err(), "{args:?}");
+            // --json は、解析の前に取り除かれる
+            let words = ["meme-flow"].into_iter().chain(args.iter().copied().filter(|a| *a != "--json"));
+            let accepted = meme_flow::cli::command().try_get_matches_from(words).is_ok();
+            // 担当を始めるものと親を開くものは、製品の起動に至るので、引数で断られるときだけ動かす
+            if accepted && matches!(args[..], ["worker", "start" | "send", ..] | ["parent", "open", ..] | ["session", "handoff", ..]) {
                 continue;
             }
             if session.is_empty() && args.contains(&SID) {
@@ -163,12 +165,43 @@ fn arguments() {
     assert!(unlisted.is_empty() && stale.is_empty(), "not in differences.json: {unlisted:#?}\nno longer differs: {stale:#?}");
 }
 
-/// 持たせるかが決まっていないコマンドは、引数の誤りとして断る。できたようには見せない。
+/// 比較の表に、現行のコマンドが全部あり、対応の書き方が引数の定義と合う。作っている途中のものは、入ると起動に進みうるので、動かさない。
 #[test]
-fn undecided_commands_are_refused() {
+fn coverage_lists_every_command() {
+    let text = include_str!("../contract/coverage.md");
+    let rows: BTreeMap<&str, &str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `")?.split_once("` | "))
+        .map(|(name, rest)| (name, rest.split(" |").next().unwrap()))
+        .collect();
+    let arguments = load("cli-args.json");
+    // argparse を通さずに読む入口と、引数で動きが変わるものは、採った引数の表に無い
+    let apart = [
+        "(引数なし)", "-h", "ui", "placeholder", "list", "adopt", "adopt --dry", "path", "project add", "project assign", "project clear",
+        "events ack", "server start --all", "server autostart install", "server autostart remove",
+    ];
+    let expected: BTreeSet<&str> = arguments["data"].as_object().unwrap().keys().map(String::as_str).chain(apart).collect();
+    assert_eq!(rows.keys().copied().collect::<BTreeSet<_>>(), expected);
+    for (name, status) in rows.into_iter().filter(|(name, _)| !["(引数なし)", "-h"].contains(name)) {
+        let mut at = Some(meme_flow::cli::command());
+        for word in name.split(' ') {
+            // worker は、残りの引数をそのまま受け取る
+            at = at.and_then(|c| if c.has_subcommands() { c.find_subcommand(word).cloned() } else { Some(c) });
+        }
+        match status {
+            "同じ" | "違う" => assert!(at.is_some(), "{name}"),
+            "未対応" | "持たない" => assert!(at.is_none(), "{name}"),
+            other => panic!("{name}: {other}"),
+        }
+    }
+}
+
+/// 持たせないコマンドは、引数の誤りとして断る。できたようには見せない。
+#[test]
+fn dropped_commands_are_refused() {
     let home = Home::new();
     for (name, entry) in reasons(&load("differences.json"), "commands") {
-        if entry["undecided"] == true {
+        if entry["dropped"] == true {
             let done = home.run(&[name, "--json"], "");
             assert_eq!((done.exit, done.json()["ok"].clone()), (2, json!(false)), "{name}");
         }

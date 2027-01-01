@@ -75,6 +75,13 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// 担当を動かすか止める。
+    pub fn writes(&self) -> bool {
+        matches!(self, Command::Start { .. } | Command::Send { .. } | Command::Stop { .. })
+    }
+}
+
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("instructions").required(true).args(["prompt_file", "prompt"])))]
 pub struct Work {

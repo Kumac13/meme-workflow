@@ -709,6 +709,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-segmentation",
  "unicode-width",
  "ureq",
  "uuid",

@@ -8,17 +8,38 @@ use super::*;
 /// 答えないまま終わろうとした依頼を、差し戻す回数の上限。
 const RETURNS: i64 = 2;
 pub(super) const OPEN: &str = "('accepted','working','waiting_reply')";
-/// まだ読んでいなければ、いま書いた答えの前提が変わりうるもの。新しい依頼と、別のエージェントの質問は、前の答えを変えない。
-const OVERTAKES: &str = "e.kind NOT IN ('progress','request','question')";
 const REUSED: &str = "This request ID was already used with different content";
 /// 依頼の連なりが深すぎるときのエラー。本人にも知らせる。
 pub(super) const TOO_DEEP: &str = "too_deep";
 
-/// 頼む側の依頼と、そこから先に頼める深さの上限。
+/// エージェントどうしの頼みごとの上限。
+#[derive(Clone, Copy)]
+pub(super) struct Caps {
+    /// 依頼のために、さらに頼める深さ。超えたら送らない
+    depth: usize,
+    /// 1つの依頼のために、同じ相手へ送る回数。超えたら本人に知らせるだけで、止めない
+    exchanges: usize,
+}
+
+impl From<&Limits> for Caps {
+    fn from(limits: &Limits) -> Self {
+        Caps { depth: limits.depth, exchanges: limits.exchanges }
+    }
+}
+
+/// 頼む側の依頼。
 #[derive(Clone, Copy)]
 pub(super) struct Mine<'a> {
     pub request: &'a str,
-    pub deepest: usize,
+    pub caps: Caps,
+}
+
+/// 1つの依頼のために、あるエージェントへ送った依頼・質問・訂正の数。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Exchange {
+    /// いまの担い手。交代していれば、前の担い手へ送ったものも数える
+    pub agent_id: String,
+    pub count: usize,
 }
 
 /// 新しいイベントの中身。to が None のものは、本人(か、元の依頼を出したプログラム)に向けたもの。
@@ -36,11 +57,13 @@ pub(super) struct Draft<'a> {
     pub body: &'a str,
     pub key: Option<&'a str>,
     pub digest: &'a str,
+    /// meme-flow の知らせの種類
+    pub notice: &'a str,
 }
 
 impl<'a> Draft<'a> {
     pub fn new(from: &'a Principal, channel: Channel, kind: EventKind, about: &'a str, body: &'a str) -> Self {
-        Draft { from, run: None, channel, to: None, about, kind, request: None, reply_to: None, corrects: None, body, key: None, digest: "" }
+        Draft { from, run: None, channel, to: None, about, kind, request: None, reply_to: None, corrects: None, body, key: None, digest: "", notice: "" }
     }
 }
 
@@ -210,6 +233,14 @@ impl Store {
         };
         let id = insert(&tx, &draft, now)?;
         tx.execute("UPDATE approvals SET state=?,answer_event=? WHERE event_id=?", params![if granted { "active" } else { "refused" }, id, asked])?;
+        if !granted {
+            // 断りは、同じ依頼の同じ操作・対象の全体に効く。前に承認して、まだ使っていないものも無効にする
+            tx.execute(
+                "UPDATE approvals SET state='revoked' WHERE state='active' AND (agent_id,ifnull(request_id,''),action,target)=
+                     (SELECT agent_id,ifnull(request_id,''),action,target FROM approvals WHERE event_id=?)",
+                [asked],
+            )?;
+        }
         if let Some(request) = &request {
             release(&tx, request, now)?;
         }
@@ -221,23 +252,27 @@ impl Store {
 
     // ---------- 実行中のエージェントの操作 ----------
 
-    /// 記録の上だけで済むツールを行う。前提を変えうる入力が届いていれば、行わずに false を返す。
+    /// 記録の上だけで済むツールを行う。前提を変えうる入力が届いていれば、行わずに false を返す。依頼を終わらせる操作では、その依頼についての入力だけを見る。
     /// 開始・本体・結果は1つのトランザクションなので、途中で落ちても、二重にも結果不明にもならない。
     pub fn act(&mut self, claim: &Claim, call: &Call, op: &Op) -> Result<bool> {
-        let (now, deepest) = (now_ms(), self.depth);
+        let (now, caps) = (now_ms(), self.caps);
         let mut tx = self.tx()?;
         guard(&tx, claim)?;
         let planned: bool = tx.query_row("SELECT state='planned' FROM tool_calls WHERE seq=?", [call.seq], |r| r.get(0))?;
         if !planned {
             return Ok(true);
         }
-        if premise_changed(&tx, &claim.agent.id)? {
+        let held = match op {
+            Op::Complete { request, .. } => overtaken(&tx, &claim.agent.id, request)?,
+            _ => premise_changed(&tx, &claim.agent.id)?,
+        };
+        if held {
             hold_call(&tx, call)?;
             tx.commit()?;
             return Ok(false);
         }
         let key = format!("call:{}", call.seq);
-        let (state, result) = match attempt(&mut tx, claim, op.request(), now, |db| perform(db, claim, &key, op, deepest, now)) {
+        let (state, result) = match attempt(&mut tx, claim, op.request(), now, |db| perform(db, claim, &key, op, caps, now)) {
             Ok(text) => (CallState::Succeeded, text),
             // DB の問題は、操作の失敗として記録しない
             Err(e) if e.code == "unavailable" => return Err(e),
@@ -249,41 +284,22 @@ impl Store {
     }
 
     /// ツール呼び出しを通さずに操作する。外部の CLI で動く担当が使う。同じ key の操作は1回だけ行い、再送には前の結果を返す。
-    /// 依頼を終わらせる操作は、読んでいない訂正・取消・返事があれば拒む。
+    /// 依頼を終わらせる操作は、その依頼についての、読んでいない訂正・返事・結果があれば拒む。
     pub fn act_with_key(&mut self, claim: &Claim, key: &str, op: &Op) -> Result<String> {
-        if key.trim().is_empty() {
-            return Err(Error::invalid("Empty request ID"));
-        }
-        let (now, deepest) = (now_ms(), self.depth);
-        let digest = digest(json!(op).to_string().as_bytes());
+        let (now, caps) = (now_ms(), self.caps);
         let mut tx = self.tx()?;
         guard(&tx, claim)?;
-        let me = &claim.agent.id;
-        let done: Option<(String, String)> = tx
-            .query_row("SELECT digest,result FROM operations WHERE agent_id=? AND request_key=?", params![me, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        match done {
-            Some((before, result)) if before == digest => return Ok(result),
-            Some(_) => return Err(Error::conflict(REUSED)),
-            None => {}
-        }
-        if matches!(op, Op::Complete { .. }) && new_input(&tx, me, OVERTAKES)? {
-            return Err(Error::conflict("Not answered: new input arrived before this answer. Read it and decide again"));
-        }
-        let result = attempt(&mut tx, claim, op.request(), now, |db| perform(db, claim, key, op, deepest, now));
-        if let Ok(text) = &result {
-            tx.execute("INSERT INTO operations(agent_id,request_key,digest,result,created_at) VALUES(?,?,?,?,?)", params![me, key, digest, text, now])?;
-        }
+        let done = once(&mut tx, claim, key, &json!(op), caps, now, |_| Ok(op.clone()));
         tx.commit()?;
-        result
+        done.map(|(text, _)| text)
     }
 
     /// 本人(担当なら、任せた親)に質問する。止まるのは request の、この工程だけ。
     pub fn ask(&mut self, claim: &Claim, request: Option<&str>, step: &str, text: &str) -> Result<Event> {
-        let (now, deepest) = (now_ms(), self.depth);
+        let (now, caps) = (now_ms(), self.caps);
         let mut tx = self.tx()?;
         guard(&tx, claim)?;
-        let id = match attempt(&mut tx, claim, request, now, |db| ask(db, claim, None, request, step, text, None, deepest, now)) {
+        let id = match attempt(&mut tx, claim, request, now, |db| ask(db, claim, None, request, step, text, None, caps, now)) {
             Ok(id) => id,
             Err(e) => {
                 tx.commit()?;
@@ -305,10 +321,16 @@ impl Store {
         Ok(event)
     }
 
+    /// 依頼 request のために、どのエージェントへ何回送ったか。
+    pub fn exchanges(&self, request: &str) -> Result<Vec<Exchange>> {
+        exchanges(&self.db, request)
+    }
+
     /// 言い終えたので、休止に移る。新着の確認と休止への遷移は、1つのトランザクションで行う。
     ///
     /// 開いている依頼が本人の1件だけで、待っているものも無ければ、text をその答えにする。ほかのときは、text を途中の様子として残す。
-    /// 前提が変わりうるものが届いていれば、依頼が1件でも text は途中の様子にして、続けて処理する。
+    /// その依頼についての、まだ読んでいない返事・訂正・結果があれば、text は途中の様子にして、続けて処理する。別の依頼についてのものなら、答えにする。
+    /// 答えにしなかったときは、そのことを会話に残す。
     /// 答えていない依頼があれば差し戻し、それでも答えなければ、答えが無かったと送り主に知らせて終わらせる。
     pub fn finish(&mut self, claim: &Claim, text: &str) -> Result<Finish> {
         let now = now_ms();
@@ -316,21 +338,36 @@ impl Store {
         guard(&tx, claim)?;
         let me = claim.agent.id.as_str();
         let more = new_input(&tx, me, "e.kind<>'progress'")?;
-        // この文は、届いているものを読む前の前提で書かれている
-        let overtaken = new_input(&tx, me, OVERTAKES)?;
-        let mut result = None;
+        let (mut result, mut noted) = (None, false);
         if !text.trim().is_empty() {
             let open = started(&tx, me)?;
             let single = match open.as_slice() {
-                [one] if !overtaken && (one.from_agent.is_none() || claim.agent.role == Role::Sub) => (!blocked(&tx, &one.id)?).then_some(one),
+                [one] if one.from_agent.is_none() || claim.agent.role == Role::Sub => {
+                    (!blocked(&tx, &one.id)? && !overtaken(&tx, me, &one.id)?).then_some(one)
+                }
                 _ => None,
             };
             result = Some(match single {
                 Some(one) => answer(&tx, Some(claim), one, RequestState::Done, text, None, now)?,
-                None => note(&tx, claim, text, now)?,
+                None => {
+                    noted = true;
+                    note(&tx, claim, text, now)?
+                }
             });
         }
+        // モデルの側には、答えたつもりの文が残っている
+        let tell_noted = |db: &Connection| -> Result<()> {
+            let ids = started(db, me)?.into_iter().map(|w| w.id).collect::<Vec<_>>().join(", ");
+            if !noted || ids.is_empty() {
+                return Ok(());
+            }
+            let text = format!(
+                "[meme-flow] Your last text was kept only as a progress note. It did not answer anything, and these requests are still open: {ids}. If it was an answer, give that answer again in full, taking any new input into account."
+            );
+            append(db, claim, "user", &[Block::Text { text }], &[], now).map(drop)
+        };
         if more {
+            tell_noted(&tx)?;
             tx.commit()?;
             return Ok(Finish::MoreInput);
         }
@@ -362,6 +399,7 @@ impl Store {
             }
         }
         // 残っているのは、返事を待っている依頼だけ
+        tell_noted(&tx)?;
         tx.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE agent_id=? AND state='working'", params![now, me])?;
         tx.execute(
             &format!(
@@ -381,6 +419,34 @@ impl Store {
 
 // ---------- 操作の本体。どれも、呼ぶ側のトランザクションの中で動く ----------
 
+/// key の操作を1回だけ行う。再送なら、前の結果と真を返す。content は、同じ内容かを比べるもの。
+/// key の照合は、ほかのどの判定よりも先に行う。op を決めるのも、その後。
+/// 依頼を終わらせる操作は、その依頼についての、読んでいない訂正・返事・結果があれば拒む。
+/// 失敗でも、本人への知らせを残していることがあるので、呼ぶ側は確定する。
+pub(super) fn once(tx: &mut Transaction, claim: &Claim, key: &str, content: &Value, caps: Caps, now: i64, op: impl FnOnce(&Connection) -> Result<Op>) -> Result<(String, bool)> {
+    if key.trim().is_empty() {
+        return Err(Error::invalid("Empty request ID"));
+    }
+    let (me, digest) = (&claim.agent.id, digest(content.to_string().as_bytes()));
+    let done: Option<(String, String)> = tx
+        .query_row("SELECT digest,result FROM operations WHERE agent_id=? AND request_key=?", params![me, key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    match done {
+        Some((before, result)) if before == digest => return Ok((result, true)),
+        Some(_) => return Err(Error::conflict(REUSED)),
+        None => {}
+    }
+    let op = op(tx)?;
+    if let Op::Complete { request, .. } = &op
+        && overtaken(tx, me, request)?
+    {
+        return Err(Error::conflict("Not answered: new input about this request arrived before this answer. Read it and decide again"));
+    }
+    let text = attempt(tx, claim, op.request(), now, |db| perform(db, claim, key, &op, caps, now))?;
+    tx.execute("INSERT INTO operations(agent_id,request_key,digest,result,created_at) VALUES(?,?,?,?,?)", params![me, key, digest, text, now])?;
+    Ok((text, false))
+}
+
 /// 1つの操作を行う。できなければ、その操作の書き込みだけを戻す。深さの上限を超えたときは、本人に1回だけ知らせる。
 fn attempt(tx: &mut Transaction, claim: &Claim, request: Option<&str>, now: i64, work: impl FnOnce(&Connection) -> Result<String>) -> Result<String> {
     let step = tx.savepoint()?;
@@ -398,12 +464,12 @@ fn attempt(tx: &mut Transaction, claim: &Claim, request: Option<&str>, now: i64,
     result
 }
 
-fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, deepest: usize, now: i64) -> Result<String> {
+fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, caps: Caps, now: i64) -> Result<String> {
     const SAVED: &str = "It is saved, but that agent is stopped and will not read it until the user resumes it.";
     let from = Principal::Agent { id: claim.agent.id.clone() };
     match op {
         Op::Ask { to, request, step, text } => {
-            let id = ask(db, claim, to.as_deref(), request.as_deref(), step, text, Some(key), deepest, now)?;
+            let id = ask(db, claim, to.as_deref(), request.as_deref(), step, text, Some(key), caps, now)?;
             let when = match event(db, &id)?.delivery {
                 Some(d) if applies(db, &d.agent_id, exists(db, &d.agent_id)?)? == Applies::WaitingResume => SAVED,
                 _ => "The answer arrives later as an event.",
@@ -414,9 +480,14 @@ fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, deepest: usize, n
             check_text(key, text)?;
             let to = resolve(db, to)?;
             reachable(db, &claim.agent, &to)?;
-            let mine = own_request(db, &claim.agent.id, request.as_deref())?;
+            let mine = match own_request(db, &claim.agent.id, request.as_deref()) {
+                Ok(id) => Some(id),
+                // 製品の画面で本人に頼まれた仕事には、記録の依頼が無い
+                Err(e) if e.code == "not_found" && request.is_none() && claim.agent.role == Role::Parent && claim.agent.runner != NATIVE => None,
+                Err(e) => return Err(e),
+            };
             let draft = Draft { run: Some(&claim.run), key: Some(key), ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", text) };
-            let sent = deliver_request(db, draft, &to, corrects.as_deref(), tasks, Some(Mine { request: &mine, deepest }), now)?;
+            let sent = deliver_request(db, draft, &to, corrects.as_deref(), tasks, mine.as_deref().map(|request| Mine { request, caps }), now)?;
             let when = if sent.applies == Some(Applies::WaitingResume) { SAVED } else { "The answer arrives later as an event." };
             Ok(format!("Sent (event {}, request {}). {when}", sent.event.id, sent.event.request_id.unwrap_or_default()))
         }
@@ -487,7 +558,7 @@ fn perform(db: &Connection, claim: &Claim, key: &str, op: &Op, deepest: usize, n
             cancel(db, draft, &theirs, false, now)?;
             Ok("Cancelled. What was already done stays done.".into())
         }
-        Op::Delegate { request, sub } => delegate(db, claim, key, request.as_deref(), sub, deepest, now),
+        Op::Delegate { request, sub } => delegate(db, claim, key, request.as_deref(), sub, caps, now),
         Op::Agents => {
             let mut query = db.prepare(&format!("{AGENT} WHERE a.transferred_to IS NULL AND (a.role<>'sub' OR a.owner_id=?1) AND a.id<>?1 ORDER BY a.rowid"))?;
             let rows: Vec<Agent> = query.query_map([&claim.agent.id], agent_row)?.collect::<rusqlite::Result<_>>()?;
@@ -543,6 +614,9 @@ pub(super) fn deliver_request(db: &Connection, draft: Draft, to: &str, corrects:
         set_state(db, &agent, AgentState::Idle, "", now)?;
     }
     let applies = deliver(db, &id, &agent, to, true, now)?;
+    if let (Some(mine), Some(me)) = (&mine, agent_id(draft.from)) {
+        watch_exchanges(db, me, mine, &agent, now)?;
+    }
     Ok(Sent { event: event(db, &id)?, duplicate: false, applies: Some(applies) })
 }
 
@@ -560,7 +634,7 @@ fn continues(db: &Connection, previous: Option<&str>, agent: &str) -> Result<(St
 
 pub(super) fn new_request(db: &Connection, id: &str, agent: &str, event: &str, parent: Option<&str>, mine: Option<Mine>, now: i64) -> Result<()> {
     if let Some(mine) = &mine {
-        check_depth(db, mine)?;
+        check_depth(db, mine, Some(event))?;
     }
     db.execute(
         "INSERT INTO requests(id,agent_id,event_id,parent_id,for_request,state,created_at,updated_at) VALUES(?,?,?,?,?,'accepted',?,?)",
@@ -569,16 +643,23 @@ pub(super) fn new_request(db: &Connection, id: &str, agent: &str, event: &str, p
     Ok(())
 }
 
-fn check_depth(db: &Connection, mine: &Mine) -> Result<()> {
-    let depth: i64 = db.query_row(
-        "WITH RECURSIVE up(id) AS (SELECT ? UNION SELECT r.for_request FROM requests r JOIN up ON r.id=up.id WHERE r.for_request IS NOT NULL) SELECT count(*) FROM up",
-        [mine.request],
-        |r| r.get(0),
+/// mine のためにさらに頼んでよい深さか。event は、頼むイベント。まだ書いていなければ None。
+/// 担当から任せた親への質問は、任された仕事の続きなので、深さに数えない。
+fn check_depth(db: &Connection, mine: &Mine, event: Option<&str>) -> Result<()> {
+    const FROM_SUB: &str = "(e.kind='question' AND (SELECT role FROM agents WHERE id=e.from_agent)='sub')";
+    let (depth, counted): (i64, bool) = db.query_row(
+        &format!(
+            "WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT r.for_request FROM requests r JOIN up ON r.id=up.id WHERE r.for_request IS NOT NULL)
+             SELECT (SELECT count(*) FROM up JOIN requests r ON r.id=up.id JOIN events e ON r.event_id=e.id WHERE NOT {FROM_SUB}),
+                 coalesce((SELECT NOT {FROM_SUB} FROM events e WHERE e.id=?2),1)"
+        ),
+        params![mine.request, event],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if depth as usize > mine.deepest {
+    if counted && depth as usize > mine.caps.depth {
         let text = format!(
             "Not sent: requests made for other requests are already {} deep (limits.depth in config.json). Answer request {} with what you have, or say what is missing.",
-            mine.deepest, mine.request
+            mine.caps.depth, mine.request
         );
         return Err(Error::new(TOO_DEEP, text));
     }
@@ -587,7 +668,7 @@ fn check_depth(db: &Connection, mine: &Mine) -> Result<()> {
 
 /// mine のためにさらに頼むと深すぎるなら、本人に1回だけ知らせて、そのエラーを返す。ほかのものを書く前に呼ぶ。
 pub(super) fn refuse_deep(db: &Connection, agent: &str, mine: &Mine, now: i64) -> Result<Option<Error>> {
-    match check_depth(db, mine) {
+    match check_depth(db, mine, None) {
         Ok(()) => Ok(None),
         Err(e) if e.code == TOO_DEEP => tell_too_deep(db, agent, mine.request, &e, now).map(|()| Some(e)),
         Err(e) => Err(e),
@@ -604,7 +685,7 @@ fn tell_too_deep(db: &Connection, agent: &str, mine: &str, e: &Error, now: i64) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ask(db: &Connection, claim: &Claim, to: Option<&str>, request: Option<&str>, step: &str, text: &str, key: Option<&str>, deepest: usize, now: i64) -> Result<String> {
+fn ask(db: &Connection, claim: &Claim, to: Option<&str>, request: Option<&str>, step: &str, text: &str, key: Option<&str>, caps: Caps, now: i64) -> Result<String> {
     if text.trim().is_empty() || step.trim().is_empty() {
         return Err(Error::invalid("Give both the question and the step that needs the answer"));
     }
@@ -629,15 +710,17 @@ fn ask(db: &Connection, claim: &Claim, to: Option<&str>, request: Option<&str>, 
     }
     let id = insert(db, &draft, now)?;
     if let Some(to) = &to {
-        new_request(db, &theirs, to, &id, None, Some(Mine { request: &mine, deepest }), now)?;
+        let mine = Mine { request: &mine, caps };
+        new_request(db, &theirs, to, &id, None, Some(mine), now)?;
         deliver(db, &id, to, to, true, now)?;
+        watch_exchanges(db, &me.id, &mine, to, now)?;
     }
     db.execute("INSERT INTO questions(event_id,request_id,asker,answerer,step,state) VALUES(?,?,?,?,?,'open')", params![id, mine, me.id, to, step])?;
     db.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE id=?", params![now, mine])?;
     Ok(id)
 }
 
-fn delegate(db: &Connection, claim: &Claim, key: &str, request: Option<&str>, sub: &NewSub, deepest: usize, now: i64) -> Result<String> {
+fn delegate(db: &Connection, claim: &Claim, key: &str, request: Option<&str>, sub: &NewSub, caps: Caps, now: i64) -> Result<String> {
     let me = &claim.agent;
     if me.role != Role::Parent {
         return Err(Error::forbidden("Only a parent can delegate to a sub"));
@@ -658,7 +741,7 @@ fn delegate(db: &Connection, claim: &Claim, key: &str, request: Option<&str>, su
         params![id, me.project_id, me.id, sub.title, sub.runner, sub.model, sub.cwd, json!(sub.permissions).to_string(), now, now],
     )?;
     let draft = Draft { run: Some(&claim.run), key: Some(key), ..Draft::new(&from, Channel::Runtime, EventKind::Request, "", &sub.text) };
-    let sent = deliver_request(db, draft, &id, None, &sub.tasks, Some(Mine { request: &mine, deepest }), now)?;
+    let sent = deliver_request(db, draft, &id, None, &sub.tasks, Some(Mine { request: &mine, caps }), now)?;
     Ok(format!("Delegated to sub {} (request {}). The result arrives later as an event.", sent.event.to_agent.unwrap_or_default(), sent.event.request_id.unwrap_or_default()))
 }
 
@@ -732,7 +815,8 @@ pub(super) fn close(db: &Connection, one: &Work, state: RequestState, result: Op
     for waiter in ids(db, &format!("SELECT id FROM requests WHERE waits_on=? AND state IN {OPEN}"), &one.id)? {
         release(db, &waiter, now)?;
         let waiter = work(db, &waiter)?;
-        if waiter.agent != one.agent {
+        // 同じエージェントでも、ほかから取り消されたことは知らない
+        if waiter.agent != one.agent || state == RequestState::Cancelled {
             let text = format!("Request {}, which your request waited for, has ended ({state}).", one.id);
             let draft = Draft { to: Some(&waiter.agent), request: Some(&waiter.id), ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, &waiter.agent, &text) };
             let id = insert(db, &draft, now)?;
@@ -809,7 +893,7 @@ fn waiting_for_others(db: &Connection, request: &str) -> Result<bool> {
 }
 
 /// 待っているものがあり、いまは進められないか。
-fn blocked(db: &Connection, request: &str) -> Result<bool> {
+pub(super) fn blocked(db: &Connection, request: &str) -> Result<bool> {
     let held: bool = db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM requests r JOIN requests w ON r.waits_on=w.id WHERE r.id=? AND w.state IN {OPEN})"),
         [request],
@@ -827,7 +911,7 @@ pub(super) fn release(db: &Connection, request: &str, now: i64) -> Result<()> {
 }
 
 /// 話してよい相手か。担当は、任せた親とだけ話す。
-fn reachable(db: &Connection, me: &Agent, to: &str) -> Result<()> {
+pub(super) fn reachable(db: &Connection, me: &Agent, to: &str) -> Result<()> {
     if to == me.id {
         return Err(Error::invalid("An agent cannot send to itself"));
     }
@@ -879,6 +963,62 @@ pub(super) fn new_input(db: &Connection, agent: &str, condition: &str) -> Result
     )?)
 }
 
+/// 依頼 request に答える前に読むべきものが、まだ読まれずに届いているか。
+/// 頼んだ先の結果・質問への答え・承認・訂正は、待っている側の依頼に結んである。新しい依頼と質問は別の件なので、答えを変えない。
+/// どの依頼のものか分からなければ、読むまで答えない。
+fn overtaken(db: &Connection, agent: &str, request: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
+         WHERE d.agent_id=? AND d.presented_run IS NULL AND d.moved_at IS NULL
+         AND e.kind NOT IN ('progress','request','question') AND (e.request_id IS NULL OR e.request_id=?))",
+        [agent, request],
+        |r| r.get(0),
+    )?)
+}
+
+/// 依頼 request のために送った依頼・質問・訂正を、相手ごとに数える。
+fn exchanges(db: &Connection, request: &str) -> Result<Vec<Exchange>> {
+    let mut query = db.prepare(
+        "SELECT r.agent_id,count(*) FROM events e JOIN requests r ON e.request_id=r.id
+         WHERE r.for_request=? AND e.origin='agent' AND e.kind IN ('request','question','correction') GROUP BY r.agent_id ORDER BY min(e.seq)",
+    )?;
+    let rows: Vec<(String, i64)> = query.query_map([request], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out: Vec<Exchange> = vec![];
+    for (agent, count) in rows {
+        let (agent_id, count) = (resolve(db, &agent)?, count as usize);
+        match out.iter_mut().find(|x| x.agent_id == agent_id) {
+            Some(same) => same.count += count,
+            None => out.push(Exchange { agent_id, count }),
+        }
+    }
+    Ok(out)
+}
+
+/// 1つの依頼のために同じ相手へ送りすぎていれば、本人に1回知らせる。止めはしない。
+fn watch_exchanges(db: &Connection, me: &str, mine: &Mine, to: &str, now: i64) -> Result<()> {
+    let count = exchanges(db, mine.request)?.into_iter().find(|x| x.agent_id == to).map_or(0, |x| x.count);
+    if count <= mine.caps.exchanges {
+        return Ok(());
+    }
+    // 相手が交代していても、知らせるのは1回
+    let prefix = format!("exchanges:{}:", mine.request);
+    let told: bool = db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM events WHERE sender=?2 AND request_key IN (SELECT ?3||id FROM {LINE}))"),
+        params![to, Principal::Program.key(), prefix],
+        |r| r.get(0),
+    )?;
+    if told {
+        return Ok(());
+    }
+    let key = format!("{prefix}{to}");
+    let text = format!(
+        "Agent {me} has sent {count} requests, questions or corrections to agent {to} for request {} (limits.exchanges in config.json is {}). Nothing was stopped. Cancel the request or correct it if they are going in circles.",
+        mine.request, mine.caps.exchanges
+    );
+    let draft = Draft { request: Some(mine.request), key: Some(&key), ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, me, &text) };
+    insert(db, &draft, now).map(drop)
+}
+
 /// 実行していない操作の前提を変えうるものが届いているか。
 pub(super) fn premise_changed(db: &Connection, agent: &str) -> Result<bool> {
     new_input(db, agent, "e.kind IN ('correction','reply','completed','failed','cancel','approval') OR (e.kind='request' AND e.origin='human')")
@@ -907,18 +1047,18 @@ pub(super) fn accepted(db: &Connection, by: &Principal, key: &str, digest: &str)
 pub(super) fn insert(db: &Connection, d: &Draft, now: i64) -> Result<String> {
     let id = new_id();
     db.execute(
-        "INSERT INTO events(id,sender,origin,channel,from_agent,from_run,to_agent,about_agent,kind,request_id,reply_to,corrects,body,request_key,digest,created_at)
-         VALUES(:id,:sender,:origin,:channel,:from,:run,:to,:about,:kind,:request,:reply,:corrects,:body,:key,:digest,:now)",
+        "INSERT INTO events(id,sender,origin,channel,from_agent,from_run,to_agent,about_agent,kind,request_id,reply_to,corrects,body,request_key,digest,notice,created_at)
+         VALUES(:id,:sender,:origin,:channel,:from,:run,:to,:about,:kind,:request,:reply,:corrects,:body,:key,:digest,:notice,:now)",
         named_params! {
             ":id": id, ":sender": d.from.key(), ":origin": d.from.origin(), ":channel": d.channel, ":from": agent_id(d.from), ":run": d.run,
             ":to": d.to, ":about": d.about, ":kind": d.kind, ":request": d.request, ":reply": d.reply_to, ":corrects": d.corrects,
-            ":body": d.body, ":key": d.key, ":digest": d.digest, ":now": now,
+            ":body": d.body, ":key": d.key, ":digest": d.digest, ":notice": d.notice, ":now": now,
         },
     )?;
     Ok(id)
 }
 
-fn applies(db: &Connection, agent: &str, state: AgentState) -> Result<Applies> {
+pub(super) fn applies(db: &Connection, agent: &str, state: AgentState) -> Result<Applies> {
     Ok(match state {
         // 外部の CLI の担当には、動いている途中で渡す方法が無い
         AgentState::Running if worker::external(db, agent)? => Applies::NextInput,
@@ -948,15 +1088,25 @@ fn headline(text: &str) -> String {
 
 /// 止まるか失敗するエージェントに頼んで待っているエージェントに、そのことを知らせる。依頼は開いたまま残す。
 /// 止まる前に呼ぶ。もう止まっていれば、その停止は知らせてある。
-/// 外部の CLI の担当がいま進めている依頼は、その試行の終わりが親に伝わるので、ここでは知らせない。
 pub(super) fn tell_halted(db: &Connection, agent: &str, why: &str, now: i64) -> Result<()> {
     if matches!(exists(db, agent)?, AgentState::Stopped | AgentState::Failed) {
         return Ok(());
     }
-    for id in ids(db, &format!("SELECT id FROM requests WHERE agent_id=? AND state IN {OPEN} ORDER BY rowid"), agent)? {
-        let (one, active) = (work(db, &id)?, worker::in_progress(db, &id)?);
+    let open = ids(db, &format!("SELECT id FROM requests WHERE agent_id=? AND state IN {OPEN} ORDER BY rowid"), agent)?;
+    tell_askers(db, agent, &open, why, now)
+}
+
+/// 止まっているエージェントが受け持つ依頼 requests を、頼んで待っているエージェントに知らせる。
+/// 外部の CLI の担当がいま進めている依頼は、その試行の終わりが親に伝わるので、ここでは知らせない。
+pub(super) fn tell_askers(db: &Connection, agent: &str, requests: &[String], why: &str, now: i64) -> Result<()> {
+    let kind = halted(agent);
+    for id in requests {
+        let (one, active) = (work(db, id)?, worker::in_progress(db, id)?);
         let Some(asker) = one.from_agent.as_ref().filter(|_| !active) else { continue };
         let asker = resolve(db, asker)?;
+        if asker == agent {
+            continue;
+        }
         let text = format!(
             "Agent {agent} is not running, and request {} (event {}) that you sent to it stays open. {why}. It goes on when the user resumes that agent. Wait for it, or withdraw the question or cancel the request and go on without it.",
             one.id, one.event
@@ -964,10 +1114,36 @@ pub(super) fn tell_halted(db: &Connection, agent: &str, why: &str, now: i64) -> 
         let draft = Draft {
             to: Some(&asker),
             request: one.for_request.as_deref(),
+            notice: &kind,
             ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, &asker, &text)
         };
         let notice = insert(db, &draft, now)?;
         deliver(db, &notice, &asker, &asker, true, now)?;
+    }
+    Ok(())
+}
+
+fn halted(agent: &str) -> String {
+    format!("halted:{agent}")
+}
+
+/// agent が止まっているという知らせのうち、まだ読まれていないものを取り下げる。
+/// そのためだけに起こすことになっていたエージェントは、休止に戻す。
+pub(super) fn untell_halted(db: &Connection, agent: &str, now: i64) -> Result<()> {
+    const UNREAD: &str = "presented_run IS NULL AND moved_at IS NULL AND event_id IN (SELECT id FROM events WHERE notice=?)";
+    let kind = halted(agent);
+    let askers = ids(db, &format!("SELECT DISTINCT agent_id FROM deliveries WHERE {UNREAD}"), &kind)?;
+    db.execute(&format!("UPDATE deliveries SET moved_at=?2 WHERE {}", UNREAD.replace("?", "?1")), params![kind, now])?;
+    for asker in askers {
+        // 途中で終わった実行の続きを待っているものは、そのまま動かす
+        let rested: bool = db.query_row(
+            "SELECT coalesce((SELECT state='finished' FROM runs WHERE agent_id=? ORDER BY generation DESC LIMIT 1),1)",
+            [&asker],
+            |r| r.get(0),
+        )?;
+        if rested && exists(db, &asker)? == AgentState::Runnable && !unfinished(db, &asker)? {
+            set_state(db, &asker, AgentState::Idle, "", now)?;
+        }
     }
     Ok(())
 }

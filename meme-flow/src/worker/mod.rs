@@ -66,9 +66,6 @@ pub fn hint(error: &str) -> Option<&'static str> {
         "launch_failed" => {
             "担当の CLI を起動できなかった。CLI の場所と、config.json の worker.command_prefix を確かめる。Task の担当なら、meme-gtd の MCP の登録も確かめる。"
         }
-        "too_deep" => {
-            "依頼の連なりが深さの上限(config.json の limits.depth)に達したので、担当の質問を届けられなかった。worker result の question を読み、答えを添えて worker send で頼み直す。"
-        }
         "runner_lost" => "担当を見届けるプロセスが途中で消え、担当も結果を残さずに終わった。変更が途中で残っていないかを担当に確かめさせてから、同じ依頼を出し直す。",
         _ => return None,
     })
@@ -464,7 +461,7 @@ impl Workers {
         let log = process::private(&folder.join("supervisor.log"))?;
         let mut command = Command::new(&self.program);
         command.args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&self.paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&self.paths.config)?);
+        command.envs(self.paths.env()?);
         Ok(command)
     }
 

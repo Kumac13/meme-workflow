@@ -1,9 +1,13 @@
 //! 引数の形と、合わなかったときの文。文は、現行(Python の argparse)に合わせる。
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::builder::PossibleValue;
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
+use super::skills::GUIDES;
 use super::worker;
+use crate::external::Provider;
+use crate::store::NATIVE;
 
 /// 現行に合わせて、--help と、知らないコマンドのときに標準エラーへ出す。
 pub const USAGE: &str = "Usage:
@@ -20,7 +24,8 @@ pub const USAGE: &str = "Usage:
   meme-flow manager start | status | stop
                               the process that runs agents; without it, messages are only stored
   meme-flow master open
-  meme-flow parent open --project NAME [--new] [--model MODEL]
+  meme-flow parent open --project NAME [--provider claude|codex] [--new] [--model MODEL]
+                              open it in Claude Code (the default) or Codex, in tmux
   meme-flow agent list | show ID | stop ID | resume ID
   meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
   meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT
@@ -37,7 +42,7 @@ pub const USAGE: &str = "Usage:
   meme-flow worker list | result ID | wait ID... --timeout SECONDS | stop ID
   meme-flow report --file FILE | ask --file FILE
                               used by delegated work to answer its parent
-  meme-flow skills list | get NAME
+  meme-flow skills list | get NAME [--full | --reference GUIDE]
   meme-flow doctor
   meme-flow reload            restart the manager screen in place
 
@@ -143,10 +148,33 @@ pub enum Parent {
         /// Always make a new parent
         #[arg(long)]
         new: bool,
-        /// Name in models of config.json
+        /// The product to open it in, in tmux
+        #[arg(long, default_value = "claude")]
+        provider: Runs,
+        /// A model name of that product (default: the one it used last, or its own default)
         #[arg(long)]
         model: Option<String>,
     },
+}
+
+/// 新しい親を動かすもの。None は、管理プロセスが動かす親(native)。モデルの API を使うので、書いたときだけ作り、使い方には出さない。
+#[derive(Clone, Copy)]
+pub struct Runs(pub Option<Provider>);
+
+impl Runs {
+    pub fn as_str(self) -> &'static str {
+        self.0.map_or(NATIVE, Provider::as_str)
+    }
+}
+
+impl ValueEnum for Runs {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self(Some(Provider::Claude)), Self(Some(Provider::Codex)), Self(None)]
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        Some(PossibleValue::new(self.as_str()).hide(self.0.is_none()))
+    }
 }
 
 #[derive(Subcommand)]
@@ -168,6 +196,9 @@ pub enum Agent {
         /// The event this message corrects
         #[arg(long, value_name = "EVENT_ID")]
         corrects: Option<String>,
+        /// For a parent in a product: which of its own open requests this is for. Needed when it has more than one
+        #[arg(long = "for", value_name = "REQUEST_ID")]
+        for_request: Option<String>,
         #[command(flatten)]
         body: Body,
     },
@@ -191,6 +222,15 @@ pub enum Agent {
         request_id: String,
         #[command(flatten)]
         body: Body,
+    },
+    /// Take back a question this parent asked
+    Withdraw {
+        /// The event that asked it (questions in agent show)
+        #[arg(long, value_name = "EVENT_ID")]
+        question: String,
+        /// The same key with the same content is accepted only once
+        #[arg(long, value_name = "KEY")]
+        request_id: String,
     },
     /// Approve one operation an agent asked for. Only the user can, from a terminal
     Approve {
@@ -269,10 +309,13 @@ pub struct Handoff {
     /// Default: the project of the current directory
     #[arg(long)]
     pub project: Option<String>,
-    /// A folder of the project. Default: the current directory if it is one, else the main folder
+    /// Default: the current directory if it is in the project, else the main folder
     #[arg(long)]
     pub cwd: Option<String>,
-    /// Name in models of config.json
+    /// The product to open the new parent in. Default: the product this runs in, else claude
+    #[arg(long)]
+    pub provider: Option<Runs>,
+    /// A model name of that product
     #[arg(long)]
     pub model: Option<String>,
     /// The same ID never starts a second session
@@ -284,8 +327,17 @@ pub struct Handoff {
 pub enum Skills {
     List,
     Get {
-        #[arg(value_parser = ["operations"])]
+        #[arg(value_parser = ["operations", "orchestration"])]
         name: String,
+        /// Add every reference
+        #[arg(long)]
+        full: bool,
+        /// Only this reference
+        #[arg(long, value_parser = GUIDES.map(|(name, _)| name))]
+        reference: Option<String>,
+        /// Print nothing outside registered projects and in delegated work
+        #[arg(long)]
+        current_project: bool,
     },
 }
 

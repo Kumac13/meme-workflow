@@ -131,6 +131,12 @@ impl Store {
     /// 新しい親を作り、text を依頼として渡す。同じ key では1つしか作らない。
     /// source は引き継ぎ元。残っているものを後継の入力と記録に書くが、受け持ちは移さない(移すのは transfer)。
     pub fn handoff(&mut self, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
+        self.handoff_on(NATIVE, by, source, next, key, digest, text)
+    }
+
+    /// runner で動く親に引き継ぐ。製品の CLI なら、起動は呼ぶ側が行う。
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_on(&mut self, runner: &str, by: &Principal, source: Option<&str>, next: &Successor, key: &str, digest: &str, text: &str) -> Result<Handoff> {
         not_agent(by)?;
         check_text(key, text)?;
         let project = self.project_id(&next.project)?;
@@ -147,7 +153,7 @@ impl Store {
         tx.execute(
             "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
              VALUES(?1,?2,'parent',?3,?4,?5,?6,?7,'idle',?8,?8,?8)",
-            params![id, project, next.title, NATIVE, next.model, next.cwd.to_string_lossy(), json!(next.permissions).to_string(), now],
+            params![id, project, next.title, runner, next.model, next.cwd.to_string_lossy(), json!(next.permissions).to_string(), now],
         )?;
         let unfinished = match &source {
             None => json!({}),
@@ -310,20 +316,36 @@ impl Store {
         self.agent(to)
     }
 
-    /// 会話の写しから、新しい親を分岐する。終わっていない依頼・質問・担当は元に残し、写した側には引き取らせない。
-    pub fn fork(&mut self, by: &Principal, from: &str) -> Result<Agent> {
+    /// 親(from)を、同じ場所・権限・題で model を使う新しい親に交代する。引き継ぐものは transfer と同じ。
+    /// 作成と交代は1つのトランザクションなので、できなければ何も残らない。
+    pub fn replace_parent(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
         not_agent(by)?;
-        let (id, now) = (new_id(), now_ms());
+        let now = now_ms();
+        let tx = self.tx()?;
+        let old = agent(&tx, from)?;
+        if old.role != Role::Parent {
+            return Err(Error::invalid("This agent is not a parent"));
+        }
+        if old.transferred_to.is_some() {
+            return Err(Error::conflict("This agent was already transferred"));
+        }
+        let id = copy_parent(&tx, from, model, now)?;
+        hand_over(&tx, from, &id, now)?;
+        tx.commit()?;
+        self.agent(&id)
+    }
+
+    /// 会話の写しから、model を使う新しい親を分岐する。終わっていない依頼・質問・担当は元に残し、写した側には引き取らせない。
+    pub fn fork(&mut self, by: &Principal, from: &str, model: &str) -> Result<Agent> {
+        not_agent(by)?;
+        let now = now_ms();
         let tx = self.tx()?;
         let old = agent(&tx, from)?;
         if old.role != Role::Parent {
             return Err(Error::invalid("Only a parent can be forked"));
         }
-        tx.execute(
-            "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,forked_from,selected_at,created_at)
-             SELECT ?1,project_id,role,title,runner,model,cwd,permissions,'idle',?2,id,?2,?2 FROM agents WHERE id=?3",
-            params![id, now, from],
-        )?;
+        let id = copy_parent(&tx, from, model, now)?;
+        tx.execute("UPDATE agents SET forked_from=? WHERE id=?", params![from, id])?;
         // 結果の揃っていないツール呼び出しで終わる応答は、写さない
         tx.execute(
             "INSERT INTO messages(agent_id,run_id,role,blocks,events,created_at)
@@ -332,6 +354,7 @@ impl Store {
              ORDER BY seq",
             params![id, from],
         )?;
+        prefix::copy_prefix(&tx, from, &id)?;
         let run: Option<String> = tx.query_row("SELECT run_id FROM messages WHERE agent_id=? ORDER BY seq DESC LIMIT 1", [&id], |r| r.get(0)).optional()?;
         if let Some(run) = run {
             let text = format!("[meme-flow] You are agent {id}, forked from agent {from}. Everything above is history. Open requests, questions and subs above still belong to {from}; do not work on them.");
@@ -345,6 +368,22 @@ impl Store {
     }
 }
 
+/// 引き継ぎの記録の、知らせの種類。
+const TAKEN_OVER: &str = "taken_over";
+/// 引き継ぎの記録に入れる、済んだ操作の数の上限。
+const DONE: usize = 50;
+
+/// from と同じ Project・場所・権限・題で model を使う、休止している親を作る。
+fn copy_parent(db: &Connection, from: &str, model: &str, now: i64) -> Result<String> {
+    let id = new_id();
+    db.execute(
+        "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
+         SELECT ?1,project_id,role,title,runner,?2,cwd,permissions,'idle',?3,?3,?3 FROM agents WHERE id=?4",
+        params![id, model, now, from],
+    )?;
+    Ok(id)
+}
+
 /// from の受け持ちを、すべて to に移す。
 fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [from], |r| r.get(0))?;
@@ -354,6 +393,9 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     db.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, from])?;
     set_state(db, from, AgentState::Stopped, "", now)?;
     db.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![to, from])?;
+    // from はもう受け持たないので、止まっているという知らせは古い。前の引き継ぎの記録は、下で作り直すものに入る
+    flow::untell_halted(db, from, now)?;
+    db.execute("UPDATE deliveries SET moved_at=? WHERE agent_id=? AND moved_at IS NULL AND event_id IN (SELECT id FROM events WHERE notice=?)", params![now, from, TAKEN_OVER])?;
     // 終わっていない依頼に結んだものと、まだ読んでいないものを、新しい親の入力に入れ直す
     let moving = strings(
         db,
@@ -385,17 +427,23 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
     let record = taken_over(db, from, to, &moved)?;
     let holds = |key: &str| record[key].as_array().is_some_and(|list| !list.is_empty());
     if !moved.is_empty() || holds("subs") || holds("worktrees") {
+        // 製品の中でした作業は、CLI で meme-flow に送ったもののほかは記録に無い
+        let outside: bool = db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM agents WHERE id IN {LINE} AND runner<>?2)"), [from, NATIVE], |r| r.get(0))?;
+        let missing = if outside { " What was done inside Claude Code or Codex, such as editing files, is not in this record, so check the files." } else { "" };
         let requests = if moved.is_empty() { "none".into() } else { moved.join(", ") };
         let text = format!(
             "You took over these open requests from agent {from}: {requests}. The record below says what that agent had already done and what is still waiting. \
-             Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply. \
+             Do not repeat what is done, and check the target of every call whose result is unknown. Approvals it had asked for no longer apply.{missing} \
              The subs listed are yours now: their results and questions come to you, so do not start the same work again. \
              worktree_add for the same request gives you the worktree listed for it.\n\n{record:#}"
         );
-        let draft = Draft { to: Some(to), ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
+        let draft = Draft { to: Some(to), notice: TAKEN_OVER, ..Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, to, &text) };
         let event = insert(db, &draft, now)?;
         // 終わっていない依頼が無ければ、次に動くときに読めばよい
         deliver(db, &event, to, to, !moved.is_empty(), now)?;
+    }
+    if matches!(exists(db, to)?, AgentState::Stopped | AgentState::Failed) {
+        flow::tell_askers(db, to, &moved, &format!("It took the request over from agent {from}"), now)?;
     }
     let text = format!("Transferred to agent {to}");
     insert(db, &Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, from, &text), now)?;
@@ -404,18 +452,19 @@ fn hand_over(db: &Connection, from: &str, to: &str, now: i64) -> Result<()> {
 
 /// 交代した親に渡す記録。requests は移した依頼。前の親が書いた文ではなく、記録にある操作と待ちだけを入れる。
 /// 操作は、移した依頼のうち最も古いものを受けてからの、前の担い手すべてのもの。どの依頼のための操作かは、記録に無い。
+/// 結果の分からない操作と待ちは、全件入れる。済んだ操作は、対象ごとに最後の1件だけを、新しいものから DONE 件まで入れる。
 fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Result<Value> {
     let list = |sql: &str, params: &[&dyn rusqlite::ToSql], row: fn(&Row) -> rusqlite::Result<Value>| -> Result<Vec<Value>> {
         Ok(db.prepare(sql)?.query_map(params, row)?.collect::<rusqlite::Result<_>>()?)
     };
     let requests = json!(requests).to_string();
-    let calls = |state: &str| {
+    let since = format!(
+        "agent_id IN {LINE} AND state=?2 AND name NOT IN ('read_file','list_files','list_agents')
+         AND started_at>=(SELECT min(created_at) FROM requests WHERE id IN (SELECT value FROM json_each(?3)))"
+    );
+    let calls = |state: &str, only: &str| {
         list(
-            &format!(
-                "SELECT seq,agent_id,name,target,target_version,substr(result,1,300),input FROM tool_calls
-                 WHERE agent_id IN {LINE} AND state=?2 AND name NOT IN ('read_file','list_files','list_agents')
-                 AND started_at>=(SELECT min(created_at) FROM requests WHERE id IN (SELECT value FROM json_each(?3))) ORDER BY seq"
-            ),
+            &format!("SELECT seq,agent_id,name,target,target_version,substr(result,1,300),input FROM tool_calls WHERE {since} {only} ORDER BY seq"),
             &[&from, &state, &requests],
             |r| {
                 let input: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
@@ -432,9 +481,34 @@ fn taken_over(db: &Connection, from: &str, to: &str, requests: &[String]) -> Res
             },
         )
     };
+    // 質問や依頼のように対象の無い操作は、1件ずつ別のもの
+    let last = format!("AND seq IN (SELECT max(seq) FROM tool_calls WHERE {since} GROUP BY CASE target WHEN '' THEN seq ELSE target END ORDER BY 1 DESC LIMIT {DONE})");
+    let done = calls("succeeded", &last)?;
+    let all: i64 = db.query_row(&format!("SELECT count(*) FROM tool_calls WHERE {since}"), params![from, "succeeded", requests], |r| r.get(0))?;
+    // 製品の中の親が、CLI で行ったもの。送る・答える・取り消すなので、対象ごとにはまとめない
+    let acted = format!("FROM operations WHERE agent_id IN {LINE} AND created_at>=(SELECT min(created_at) FROM requests WHERE id IN (SELECT value FROM json_each(?2)))");
+    let operated: i64 = db.query_row(&format!("SELECT count(*) {acted}"), params![from, requests], |r| r.get(0))?;
+    let mut operations = list(
+        &format!("SELECT agent_id,request_key,substr(result,1,300) {acted} ORDER BY rowid DESC LIMIT {DONE}"),
+        &[&from, &requests],
+        |r| Ok(json!({"agent_id": r.get::<_, String>(0)?, "request_key": r.get::<_, String>(1)?, "result": r.get::<_, String>(2)?})),
+    )?;
+    operations.reverse();
     Ok(json!({
-        "done": calls("succeeded")?,
-        "result_unknown": calls("unknown")?,
+        "done": done,
+        "done_omitted": {
+            "count": all as usize - done.len(),
+            "note": format!(
+                "Only the last call for each target is listed, up to {DONE} calls. Read a target to see its current state. \
+                 The user can see recent calls with `meme-flow agent show AGENT_ID`, and every call is in the tool_calls table of flow.db."
+            ),
+        },
+        "result_unknown": calls("unknown", "")?,
+        "operations": operations,
+        "operations_omitted": {
+            "count": operated as usize - operations.len(),
+            "note": format!("Only the last {DONE} operations are listed. Every operation is in the operations table of flow.db."),
+        },
         "open_questions": list(
             "SELECT q.event_id,q.request_id,q.answerer,q.step,e.body FROM questions q JOIN events e ON q.event_id=e.id WHERE q.asker=? AND q.state='open' ORDER BY e.seq",
             &[&to],

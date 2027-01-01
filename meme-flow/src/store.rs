@@ -17,6 +17,7 @@ use crate::types::*;
 
 mod flow;
 mod oversight;
+mod query;
 
 pub use flow::{NewSub, Op};
 pub use oversight::{Cycle, NewMaster, Wait, WaitState};

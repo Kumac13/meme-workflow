@@ -1,0 +1,232 @@
+{
+ "about": "meme-flow と現行(meme-workflow)の、意図した違いと理由。tests/contract.rs が、ここに無い違いと、もう無い違いを失敗にする",
+ "commands": {
+  "adopt": {
+   "undecided": true,
+   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+  },
+  "context": {
+   "undecided": true,
+   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+  },
+  "path": {
+   "undecided": true,
+   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+  },
+  "note": {
+   "undecided": true,
+   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+  },
+  "server": {
+   "undecided": true,
+   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+  },
+  "simulator": {
+   "undecided": true,
+   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+  },
+  "worker": {
+   "reason": "src/cli/worker.rs で作っている。入ったら、ここから外して比べる"
+  },
+  "report": {
+   "reason": "src/cli/worker.rs で作っている。入ったら、ここから外して比べる"
+  },
+  "ask": {
+   "reason": "src/cli/worker.rs で作っている。入ったら、ここから外して比べる"
+  }
+ },
+ "arguments": {
+  "agent list": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "agent show": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "agent stop": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "agent resume": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "agent send": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "agent reply": "meme-flow で増えたコマンド。エージェントへの依頼・返事・訂正と、停止・再開",
+  "manager start": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
+  "manager status": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
+  "manager stop": "meme-flow で増えたコマンド。エージェントを動かす管理プロセス",
+  "manager run": "meme-flow で増えたコマンド。manager start が内部で使う。ヘルプには出さない",
+  "master open": "meme-flow で増えたコマンド。開く操作が記録の側にまだ無いので、unsupported を返す",
+  "events --agent": "話題(context)ではなく、エージェントごとに読む",
+  "events --context": "meme-flow に持たせるかを、本人がまだ決めていない",
+  "events --timeout": "events wait の待つ秒数",
+  "events action": "wait を足した。見るだけで、配送の条件ではない",
+  "parent open --context": "話題(context)を持たせるかを、本人がまだ決めていない",
+  "parent open --provider": "製品の CLI ではなく、config.json の models から --model で選ぶ",
+  "skills get --current-project": "委任の手順(orchestration)がまだ無いので、それだけに使う指定も無い",
+  "skills get --full": "references がまだ無い",
+  "skills get --reference": "references がまだ無い",
+  "skills get name": "操作の手順(operations)だけがある。委任の手順(orchestration)は無い",
+  "skills install": "meme-flow に持たせるかを、本人がまだ決めていない",
+  "list": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
+  "ui": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
+  "placeholder": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
+  "project add": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
+  "project assign": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
+  "project clear": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ"
+ },
+ "outputs": {
+  "cli-project 0: ": {
+   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
+   "now": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "meme-flow: The manager screen is not in this build yet\n"
+   }
+  },
+  "cli-project 15: project list --json": {
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、毎回の入力に入れる指示のファイル skills がある",
+   "now": {
+    "exit": 0,
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"projects\": [{\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\"}, {\"name\": \"other\", \"root\": \"<HOME>/other\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\"}], \"warnings\": []}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-project 16: project list": {
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、毎回の入力に入れる指示のファイル skills がある",
+   "now": {
+    "exit": 0,
+    "stdout": "{\n  \"projects\": [\n    {\n      \"name\": \"demo\",\n      \"root\": \"<HOME>/demo\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"skills\": [],\n      \"id\": \"<ID>\"\n    },\n    {\n      \"name\": \"other\",\n      \"root\": \"<HOME>/other\",\n      \"subdirs\": [],\n      \"default_model\": \"\",\n      \"description\": \"\",\n      \"skills\": [],\n      \"id\": \"<ID>\"\n    }\n  ],\n  \"warnings\": []\n}\n",
+    "stderr": ""
+   }
+  },
+  "cli-project 17: project show demo --json": {
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、毎回の入力に入れる指示のファイル skills がある",
+   "now": {
+    "exit": 0,
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\", \"reason\": \"name\"}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-project 21: project current --json": {
+   "reason": "設定に orchestrator と worker が無い(製品の CLI の選び方なので)。代わりに、毎回の入力に入れる指示のファイル skills がある",
+   "now": {
+    "exit": 0,
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"name\": \"demo\", \"root\": \"<HOME>/demo\", \"subdirs\": [], \"default_model\": \"\", \"description\": \"\", \"skills\": [], \"id\": \"<ID>\", \"reason\": \"cwd\"}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-project 26: list": {
+   "reason": "状態の名前が違う。meme-flow のエージェントはプロセスではないので ended が無く、stopped / runnable / running / idle / failed / unknown になる",
+   "now": {
+    "exit": 0,
+    "stdout": " demo\n other\n (other)\n   00000000  idle  [00000000-0000-4000-8000-000000000001]\n",
+    "stderr": ""
+   }
+  },
+  "cli-project 29: session handoff --title t --prompt p --request-id r --json": {
+   "reason": "引き継ぐ操作が記録の側にまだ無い。引数だけを確かめて unsupported を返す",
+   "now": {
+    "exit": 1,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unsupported\", \"message\": \"session handoff is not supported in this build yet. Nothing was changed\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-project 30: parent open --project demo --json": {
+   "reason": "製品の CLI を起動しないので、要るのは config.json のモデルの設定になる",
+   "now": {
+    "exit": 1,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 11: events --context {context} --json": {
+   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 12: events --context 00000000-0000-4000-8000-00000000dead --json": {
+   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 13: events --context {context} --after -1 --json": {
+   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 14: events ack --context {context} --through 9 --json": {
+   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-context 15: events ack --context {context} --json": {
+   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 17: skills list --json": {
+   "reason": "meme-flow の操作の手順だけがある。現行の委任の手順は meme-workflow のコマンドを使うので、そのまま載せない",
+   "now": {
+    "exit": 0,
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"skills\": {\"operations\": \"meme-flow\"}, \"references\": []}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 18: skills get missing --json": {
+   "reason": "meme-flow の操作の手順だけがある。現行の委任の手順は meme-workflow のコマンドを使うので、そのまま載せない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument name: invalid choice: 'missing' (choose from 'operations')\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 19: skills install --agent both --dry-run --json": {
+   "reason": "meme-flow に持たせるかを、本人がまだ決めていない",
+   "now": {
+    "exit": 2,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument action: invalid choice: 'install' (choose from 'list', 'get')\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 20: doctor --json": {
+   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の導入は無い。管理プロセス、モデルの設定、呼び出し元、結果の分からない操作を足した",
+   "now": {
+    "exit": 0,
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"default_model\": \"\", \"models\": {}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 21: reload --json": {
+   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
+   "now": {
+    "exit": 1,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unsupported\", \"message\": \"The manager screen is not in this build yet\", \"retryable\": false}}\n",
+    "stderr": ""
+   }
+  },
+  "cli-other 22: reload": {
+   "reason": "画面(src/tui)がまだ入っていない。入ったら比べ直す",
+   "now": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "meme-flow: The manager screen is not in this build yet\n"
+   }
+  }
+ },
+ "beyond_captures": [
+  "project add / assign / clear と list は、--json も受け付ける。現行は使い方を出して 2 で終わる",
+  "project add --help などは、標準出力にヘルプを出して 0 で終わる。現行は標準エラーに使い方を出して 2 で終わる(project --help は現行と同じ)",
+  "知らないコマンドに --json を付けると、JSON のエラーを返す。現行は使い方だけを標準エラーに出す",
+  "照会は記録を書き換えず、置き場も作らない。現行の project list は、Project の ID をその場で登録する。そのため、config.json に手で書いて一度も使っていない Project の id は null になる",
+  "project assign は、無い ID を not_found で断る。現行は、無いセッションにも Note を作る。変わるのは一覧での表示だけで、作業場所と権限は変わらない(現行と同じ)",
+  "引数の値の誤りと、待つ秒数・本文の誤りの code は、どれも invalid_input。現行は invalid も使う。終了値は同じ 2",
+  "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。pane、pid、provider_id は無い",
+  "parent open は、止めてある(stopped)親を開き直さず、新しい親を作る。続けるときは agent resume を使う"
+ ]
+}

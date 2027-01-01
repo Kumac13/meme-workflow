@@ -1,15 +1,15 @@
 //! 記録と状態遷移。モデルの応答は、試験が直接書き込む模擬のもの。
 
-mod common;
+mod world;
 
 use std::fs;
 
-use common::*;
 use meme_flow::config::Config;
 use meme_flow::store::{Begin, Finish, Limits, NewMaster, NewSub, Op, Send, WaitState};
 use meme_flow::types::*;
 use meme_flow::{manager, tools};
 use serde_json::json;
+use world::*;
 
 fn code<T: std::fmt::Debug>(result: Result<T>) -> &'static str {
     result.unwrap_err().code

@@ -248,7 +248,8 @@ class Guard(Original):
         for command in approved + main + ["git reset --hard 'HEAD~1'", "git stash drop 'stash@{0}'"]:
             self.assertTrue(parent_guard.plain(command) and parent_guard.decided(shlex.split(command), rules, "prompt"), command)
         for command in approved + ["git push -u origin x", "git commit -m 'a\n\n--force'", "git -C . commit -m x", "git restore --staged x",
-                                   'git checkout "$b"', "git fetch && git checkout new", "gh api -X DELETE repos/o/r/issues/comments/1", "git push --tags"]:
+                                   'git checkout "$b"', "git fetch && git checkout new", "gh api -X DELETE repos/o/r/issues/comments/1", "git push --tags",
+                                   "git write-tree", "gh run view 1", "gh run list"]:
             with self.subTest(command):
                 self.assertIsNone(self.codex(command))
         for command in ["gh pr merge 1", MERGE, "git push origin main", "git push --all origin", "git push origin x --force", "git push origin +x", "git push origin :x", "git push origin x:main", "git push --no-verify origin main",

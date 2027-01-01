@@ -26,7 +26,9 @@ prefix_rule(pattern=["gh", ["release", "issue", "label", "run", "cache", "secret
 # 親の判断で行う操作は、サンドボックスの外で、承認なしに動かす。
 prefix_rule(pattern=["meme-workflow"], decision="allow", justification="meme-workflow の操作")
 prefix_rule(pattern=["git", ["add", "commit", "fetch", "push", "rebase", "stash", "status", "diff", "log", "show"]], decision="allow", justification="元に戻せる git の操作")
+prefix_rule(pattern=["git", "write-tree"], decision="allow", justification="index からの tree の作成")
 prefix_rule(pattern=["git", "worktree", ["add", "list"]], decision="allow", justification="worktree の作成")
 prefix_rule(pattern=["git", "pull", "--ff-only"], decision="allow", justification="本体への取り込み")
 prefix_rule(pattern=["git", "restore", "--staged"], decision="allow", justification="add の取り消し")
 prefix_rule(pattern=["gh", "pr", ["create", "edit", "view", "list", "diff", "checks", "status"]], decision="allow", justification="PR の作成と確認")
+prefix_rule(pattern=["gh", "run", ["view", "list"]], decision="allow", justification="CI の結果の確認")

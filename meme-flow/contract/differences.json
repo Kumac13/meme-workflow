@@ -48,7 +48,8 @@
   "events --timeout": "events wait の待つ秒数",
   "events action": "wait を足した。見るだけで、配送の条件ではない",
   "parent open --context": "話題(context)は持たせないと、本人が決めた",
-  "skills install": "まだ無い。後で作る",
+  "skills install --codex-parent": "Codex の指示のファイルと承認の規則は書かない。案内は、会話が開いたときの hook で渡す",
+  "skills install --remove": "入れたものを外す",
   "worker start --context": "担当は話題(context)を持たない。Project は --cwd から決まる",
   "worker start --for": "親の、どの依頼かイベントのための作業かを結ぶ。依頼を取り消すと、そのための担当も止まる",
   "worker start --task": "照合の要らない、関連する Task の番号",
@@ -172,18 +173,18 @@
    }
   },
   "cli-other 19: skills install --agent both --dry-run --json": {
-   "reason": "まだ無い。後で作る",
+   "reason": "新着を親に渡す hook も入れるので、製品ごとに hooks の行がある",
    "now": {
-    "exit": 2,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument action: invalid choice: 'install' (choose from 'list', 'get')\", \"retryable\": false}}\n",
+    "exit": 0,
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"dry_run\": true, \"skills\": [{\"agent\": \"claude\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.claude/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.claude/skills/meme-flow-orchestration\", \"action\": \"create\"}, {\"agent\": \"claude\", \"skill\": \"hooks\", \"path\": \"<HOME>/.claude/settings.json\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow\", \"path\": \"<HOME>/.agents/skills/meme-flow\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"meme-flow-orchestration\", \"path\": \"<HOME>/.agents/skills/meme-flow-orchestration\", \"action\": \"create\"}, {\"agent\": \"codex\", \"skill\": \"hooks\", \"path\": \"<HOME>/.codex/hooks.json\", \"action\": \"create\", \"next\": \"Codex runs new or changed hooks only after you trust them: open Codex and use /hooks\"}]}}\n",
     "stderr": ""
    }
   },
   "cli-other 20: doctor --json": {
-   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の導入は無い。管理プロセス、モデルの設定、呼び出し元、結果の分からない操作を足した",
+   "reason": "見る対象が違う。製品の CLI と tmux は場所だけを見て、起動しない。skill の入口は見ない。管理プロセス、モデルの設定、呼び出し元、結果の分からない操作、hook が入っているか、開いている親に届けられるかを足した",
    "now": {
     "exit": 0,
-    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"default_model\": \"\", \"models\": {}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"agents\": [], \"unknown\": []}}\n",
+    "stdout": "{\"v\": 1, \"ok\": true, \"data\": {\"state_dir\": \"<HOME>/config/state\", \"config_file\": \"<HOME>/config/config.json\", \"log\": \"<HOME>/config/state/manager.log\", \"manager\": {\"state\": \"stopped\", \"pid\": null, \"started_at\": null}, \"caller\": {\"origin\": \"program\", \"reason\": \"standard error is not a terminal\"}, \"default_model\": \"\", \"models\": {}, \"warnings\": [], \"tmux\": {\"path\": null}, \"providers\": {\"claude\": {\"path\": null}, \"codex\": {\"path\": null}}, \"hooks\": {\"claude\": {\"path\": \"<HOME>/.claude/settings.json\", \"state\": \"missing\", \"next\": \"meme-flow skills install --agent claude\"}, \"codex\": {\"path\": \"<HOME>/.codex/hooks.json\", \"state\": \"missing\", \"next\": \"meme-flow skills install --agent codex\"}}, \"delivery\": [], \"agents\": [], \"unknown\": []}}\n",
     "stderr": ""
    }
   }
@@ -203,7 +204,7 @@
   "session list / show の項目は、エージェントの記録の形(runner、generation、waiting_for など)になる。製品で動く親のペインと会話の ID は、session の place と conversation_id に出す。meme-flow が開いていない製品の会話は出ない",
   "管理プロセスが動かす親は、止めてある(stopped)ものを parent open で開き直さず、新しい親を作る。続けるときは agent resume を使う。製品で動く親は、現行と同じく、終わっていても同じ会話を続ける",
   "parent open --provider は、製品がすぐ終わったら unavailable で失敗にする。現行は起動を見届けずに starting を返す",
-  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。導入の仕方を、本人がまだ決めていない",
+  "parent open --provider codex は、会話に入った meme-gtd の操作の自動承認を設定しない。Claude Code の親にも、操作を止める hook を付けない。skills install が入れるのは、新着を渡す hook だけ",
   "委任の手順(skills get orchestration)は、Note と話題(context)を使わず、依頼の原文・イベント・依頼ごとの完了で書く",
   "session handoff の指示は、ファイル(prompt_file)ではなく、後継の親に届いた依頼のイベント(event_id)に残る。pane は無く、製品のペインは session.place に出る。返る state はエージェントの状態になる",
   "session handoff --provider native で作る、管理プロセスが動かす親では、model を省いても選ばれたモデルの名前になり、--cwd は Project のフォルダの中だけを受け付ける",

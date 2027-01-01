@@ -112,7 +112,7 @@ fn line(env: &[(&str, String)], argv: &[String]) -> String {
 }
 
 /// sh と fish のどちらでも、同じ1つの語になる書き方。fish は '' の中の \ も読むので、外に出す。
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         return word.to_string();
@@ -137,7 +137,7 @@ fn through_shell(shell: &str, line: &str) -> Vec<String> {
 
 /// 起動時に渡す、親としての案内。名前に中身のハッシュを入れ、別の版が、開いている親のものを書き換えないようにする。
 fn guide(paths: &Paths) -> Result<PathBuf> {
-    let text = include_str!("guide.md").replace("{command}", &std::env::current_exe()?.to_string_lossy());
+    let text = guide_text()?;
     let folder = std::path::absolute(&paths.state)?.join("external");
     std::fs::create_dir_all(&folder)?;
     let path = folder.join(format!("guide-{}.md", &digest(text.as_bytes())[..16]));
@@ -145,6 +145,11 @@ fn guide(paths: &Paths) -> Result<PathBuf> {
         write_whole(&path, text.as_bytes())?;
     }
     Ok(path)
+}
+
+/// 案内の文。Codex には、会話が開いたときの hook で渡す。
+pub(super) fn guide_text() -> Result<String> {
+    Ok(include_str!("guide.md").replace("{command}", &std::env::current_exe()?.to_string_lossy()))
 }
 
 /// PATH の中の場所。見つけるだけで、動かさない。

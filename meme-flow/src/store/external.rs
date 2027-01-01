@@ -287,8 +287,8 @@ impl Store {
         let tx = self.tx()?;
         guard(&tx, claim)?;
         tx.execute(
-            "UPDATE deliveries SET presented_run=?1,presented_at=?2,received_at=?2,scheduled_at=coalesce(scheduled_at,?2)
-             WHERE agent_id=?3 AND moved_at IS NULL AND presented_run IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?4)",
+            "UPDATE deliveries SET presented_run=coalesce(presented_run,?1),presented_at=coalesce(presented_at,?2),received_at=?2,scheduled_at=coalesce(scheduled_at,?2)
+             WHERE agent_id=?3 AND moved_at IS NULL AND received_at IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?4)",
             params![claim.run, now, me, through],
         )?;
         tx.execute(
@@ -330,7 +330,7 @@ impl Store {
 }
 
 /// claim が、いま開いている起動か。製品が発言を待っている間も書けるので、エージェントの状態は見ない。
-fn guard(db: &Connection, claim: &Claim) -> Result<()> {
+pub(super) fn guard(db: &Connection, claim: &Claim) -> Result<()> {
     if let Some(next) = agent(db, &claim.agent.id)?.transferred_to {
         return Err(Error { message: format!("This parent was transferred to {next}. Nothing was changed"), ..Error::stale() });
     }
@@ -377,10 +377,10 @@ fn sent(db: &Connection, id: &str, duplicate: bool) -> Result<Sent> {
 }
 
 /// 終わっていない依頼に結んでいないものは、読んであれば処理済みにする。答えた依頼は、読んだ記録が無くても読んである。
-fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
+pub(super) fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
     db.execute(
-        "UPDATE deliveries SET presented_run=(SELECT run_id FROM external_sessions WHERE agent_id=?1),presented_at=?2,received_at=?2
-         WHERE agent_id=?1 AND moved_at IS NULL AND presented_run IS NULL AND event_id IN (
+        "UPDATE deliveries SET presented_run=coalesce(presented_run,(SELECT run_id FROM external_sessions WHERE agent_id=?1)),presented_at=coalesce(presented_at,?2),received_at=?2
+         WHERE agent_id=?1 AND moved_at IS NULL AND received_at IS NULL AND event_id IN (
             SELECT e.id FROM events e JOIN requests r ON r.id=e.request_id WHERE r.agent_id=?1 AND r.state IN ('done','failed') AND e.kind IN ('request','question','correction'))",
         params![me, now],
     )?;
@@ -388,7 +388,7 @@ fn settle(db: &Connection, me: &str, now: i64) -> Result<()> {
         &format!(
             // requests にも event_id がある
             "UPDATE deliveries SET handled_at=?2,outcome=coalesce((SELECT r.state FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=deliveries.event_id),'read')
-             WHERE agent_id=?1 AND moved_at IS NULL AND handled_at IS NULL AND presented_run IS NOT NULL
+             WHERE agent_id=?1 AND moved_at IS NULL AND handled_at IS NULL AND received_at IS NOT NULL
              AND NOT EXISTS(SELECT 1 FROM events e JOIN requests r ON r.id=e.request_id WHERE e.id=deliveries.event_id AND r.state IN {OPEN})"
         ),
         params![me, now],

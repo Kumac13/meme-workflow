@@ -1,11 +1,14 @@
 //! 製品の CLI(Claude Code、Codex)で動く親。起動して見届けるだけで、モデルの入力は作らず、画面にも何も打ち込まない。
 
 pub mod command;
+pub mod hook;
+mod inbox;
 pub mod locks;
 pub mod process;
 pub mod product;
 pub mod succeed;
 pub mod tmux;
+mod wake;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,7 +160,7 @@ pub fn observe(store: &Store) -> Result<HashMap<String, (External, Seen)>> {
 }
 
 /// 管理プロセスが動いている間、別のスレッドで、製品の親の状態を記録に写し続ける。tmux の返事が遅くても、ほかの処理は待たない。
-/// 開いている親が無ければ、tmux もプロセスも見ない。モデルも製品も動かさない。
+/// 開いている親が無ければ、tmux もプロセスも見ない。新着のある、待機中の Claude Code の親には、そのことを知らせる。
 pub fn keep(paths: Paths, stopping: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut store = None;
@@ -182,7 +185,11 @@ fn keep_once(paths: &Paths, kept: &mut Option<Store>) -> Result<()> {
         Some(store) => store,
         None => kept.insert(Store::open(paths)?),
     };
-    keep_up(store)
+    if watched(&store.externals()?) {
+        let seen = sync(store)?;
+        wake::round(paths, store, &seen)?;
+    }
+    Ok(())
 }
 
 /// 開いている製品の親の、いまの状態を記録に写す。
@@ -206,6 +213,23 @@ pub fn sync(store: &mut Store) -> Result<HashMap<String, (External, Seen)>> {
         *external = store.external(agent)?.unwrap_or_else(|| external.clone());
     }
     Ok(seen)
+}
+
+/// doctor に出す。開いている親ごとに、hook が動いたことがあるかと、待機中に知らせを送れるか。つながずに、受け口があるかだけを見る。
+pub fn delivery(store: &Store, sessions: &HashMap<String, (External, Seen)>) -> Result<Vec<serde_json::Value>> {
+    let open: Vec<&(External, Seen)> = sessions.values().filter(|(_, seen)| seen.status.open()).collect();
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
+    let (homes, processes, unreached) = (Homes::from_env(), Processes::read(), store.unreached()?);
+    let mut out = vec![];
+    for (e, _) in open {
+        let found = processes.as_ref().zip(e.pid).zip(e.conversation.as_deref()).is_some_and(|((all, root), c)| inbox::find(&homes, all, root, c).is_some_and(|i| i.path.is_some()));
+        let inbox = if e.provider == Provider::Codex { "next_input" } else if found { "available" } else { "missing" };
+        out.push(serde_json::json!({"id": e.agent, "provider": e.provider, "hooked": store.has_hooked(&e.agent)?, "inbox": inbox, "unreached": unreached.contains(&e.agent)}));
+    }
+    out.sort_by_key(|v| v["id"].to_string());
+    Ok(out)
 }
 
 /// 画面の右に出すペイン。製品で動く親でないか、ペインが無ければ None。

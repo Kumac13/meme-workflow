@@ -10,7 +10,7 @@
 ## Task を伴うとき
 
 Task の照合・更新・リンク・完了は、親が orchestration の「Task と着手・PR・完了の順序」に従って自分で行う。
-Task 付き edit の `worker start` と `worker send` では、その都度、親が再読した next を話題に記録し、`--task-next NUMBER --task-report ENTRY_ID` を指定する。CLI は、記録が最新で、source が呼んだ親のセッション ID であることも見る。実装の担当には、話題の番号と分担が自動で付く。完了後に edit を続けない。
+Task 付き edit の `worker start` と `worker send` では、着手のときに next を確かめた記録を `--task-next NUMBER --task-report ENTRY_ID` で指定する。同じ親セッション・同じ Task の間は、別の話題の担当にも同じ ENTRY_ID を使う。CLI は、別の Task・別の親セッションの記録と、後に完了が記録された Task の記録を断る。実装の担当には、話題の番号と分担が自動で付く。完了後に edit を続けない。
 
 ## PR
 

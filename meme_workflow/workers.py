@@ -70,7 +70,7 @@ def register(subparsers):
         p.add_argument("--task-next", type=int, metavar="NUMBER",
                        help="Task number for a linked edit")
         p.add_argument("--task-report", metavar="ENTRY_ID",
-                       help="fresh verification entry of next for --task-next")
+                       help="verification entry of next for --task-next; reusable for the same Task in the same parent session")
         add_text(p, "--prompt-file", "--prompt", "instructions")
         p.add_argument("--title", help="short name of this piece of work (default: first line of the prompt)")
         if action == "send":
@@ -310,7 +310,10 @@ def delegated():
 
 
 def check_task_report(db, context, task, entry_id, parent_session=None):
-    """Check a recorded Task readback by the parent or a Task worker, not live MCP state. Called under the reservation lock."""
+    """Check a recorded start of this Task by the parent or a Task worker, not live MCP state. Called under the reservation lock.
+
+    同じ親のセッションと Task の間は、同じ記録を何度でも、Task の別の話題にも使える。
+    """
     def read(row):
         try:
             value = json.loads(row["body"])
@@ -318,33 +321,43 @@ def check_task_report(db, context, task, entry_id, parent_session=None):
             return {}
         return value if isinstance(value, dict) else {}
 
-    # 親の記録には、Task の再読のほかに動作確認の結果なども入る
-    reports = (row for row in db.execute("""SELECT e.*, EXISTS(SELECT 1 FROM entries correction
-                            WHERE correction.supersedes=e.id) AS corrected
-                            FROM entries e WHERE context_id=? AND speaker IN ('parent','task-worker','task-child')
-                            ORDER BY seq DESC""", (context,)) if row["speaker"] != "parent" or "phase" in read(row))
-    latest = next(reports, None)
-    if not latest or latest["id"] != entry_id or latest["corrected"]:
-        raise Error("conflict", "Expected the latest Task report in this context")
-    if latest["speaker"] == "parent" and (not parent_session or latest["source"] != parent_session):
-        raise Error("conflict", "A parent's Task report must have the calling session as its source")
+    # 担当の記録の source は試行の ID。asker は、その試行を頼んだ親のセッション
+    entry = db.execute("""SELECT e.*, c.task, (SELECT parent_session FROM dispatches WHERE id=e.source) AS asker,
+                          EXISTS(SELECT 1 FROM entries correction WHERE correction.supersedes=e.id) AS corrected
+                          FROM entries e JOIN contexts c ON c.id=e.context_id
+                          WHERE e.id=? AND speaker IN ('parent','task-worker','task-child')""", (entry_id,)).fetchone()
+    if not entry or entry["corrected"] or entry["task"] != task:
+        raise Error("conflict", "Expected an uncorrected start report of this Task")
+    by_parent = entry["speaker"] == "parent"
+    owner = entry["source"] if by_parent else entry["asker"]
+    if (by_parent or owner) and (not parent_session or owner != parent_session):
+        raise Error("conflict", "The Task report must have the calling session as its source")
+    # どの親の記録か分からなければ、同じ話題で、別の親が edit に使っていないときだけ通す
+    if not owner and (entry["context_id"] != context or db.execute(
+            """SELECT 1 FROM dispatches d JOIN workers w ON w.id=d.worker_id WHERE d.context_id=? AND w.mode='edit'
+               AND d.history_seq>=? AND d.parent_session IS NOT ? LIMIT 1""",
+            (context, entry["seq"], parent_session)).fetchone()):
+        raise Error("conflict", "Cannot tell which session owns this Task report. Record the start in this session")
 
-    report = read(latest)
-    if (latest["kind"] != "verification" or not (latest["source"] or "").strip()
-            or report.get("contextId") != context or type(report.get("id")) is not int or report["id"] != task
+    report = read(entry)
+    if (entry["kind"] != "verification" or not (entry["source"] or "").strip()
+            or report.get("contextId") != entry["context_id"] or type(report.get("id")) is not int or report["id"] != task
             or report.get("phase") != "start" or report.get("confirmed") is not True
             or report.get("before") not in ("inbox", "open", "next", "waiting", "scheduled", "someday")
             or report.get("after") != "next"):
-        raise Error("invalid", "Expected a verification of next for this Task and context")
-    for row in reports:
-        previous = read(row)
-        if (not row["corrected"] and previous.get("id") == task
-                and previous.get("after") in ("done", "canceled")):
-            raise Error("conflict", "Task already ended in this context")
-    if db.execute("""SELECT 1 FROM dispatches d JOIN workers w ON w.id=d.worker_id
-                     WHERE d.context_id=? AND w.mode='edit' AND d.history_seq>=? LIMIT 1""",
-                  (context, latest["seq"])).fetchone():
-        raise Error("conflict", "Read the Task again and record next before each edit")
+        raise Error("invalid", "Expected a verification of next for this Task")
+    for row in db.execute("""SELECT e.* FROM entries e JOIN contexts c ON c.id=e.context_id
+                             WHERE c.task=? AND (e.seq>? OR e.context_id=?)
+                             AND speaker IN ('parent','task-worker','task-child')
+                             AND NOT EXISTS(SELECT 1 FROM entries correction WHERE correction.supersedes=e.id)""",
+                          (task, entry["seq"], context)):
+        other = read(row)
+        if other.get("id") != task:
+            continue
+        if other.get("after") in ("done", "canceled"):
+            raise Error("conflict", "Task already ended")
+        if row["seq"] > entry["seq"] and other.get("after") not in (None, "next"):
+            raise Error("conflict", "A later report shows this Task is not next. Record a new start")
 
 
 def reserve(db, args, prompt, parent_session=None):
@@ -391,7 +404,8 @@ def reserve(db, args, prompt, parent_session=None):
     if args.task_report is not None and args.task_next is None:
         raise Error("invalid", "--task-report requires --task-next")
     if mode == "edit" and task is not None and not args.task_report:
-        raise Error("invalid", "Read the Task to verify next, then pass --task-next NUMBER --task-report ENTRY_ID")
+        raise Error("invalid", "Pass --task-next NUMBER --task-report ENTRY_ID. If this session has no start report of the Task, "
+                    "verify next and record it first")
     from . import worktrees         # 消してある worktree なら、変更ごと戻してから使う
     worktrees.bring_back(db, path)
     cwd, checkout = check_directory(project, path)

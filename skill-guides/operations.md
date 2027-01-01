@@ -6,7 +6,7 @@
 - Claude Code は TUI の Project 行で p、または `parent open --project NAME --context ID` で開く。既存の親を残して追加するときだけ --new。Codex CLI を親にするときは --provider codex(Project の orchestrator の provider が codex なら省く)。Codex Desktop は開いている会話から直接 CLI を使う。キー送信や内部 DB 操作でチャットを切り替えない。
 - `session list --project NAME` と `session show ID` で親、担当、従来の対話セッションを区別する。表示上の所属変更で Project のアクセス範囲は広がらない。
 - 新しいセッションに作業を引き継ぐときは `session handoff`。書き方は `--reference delegation` の「引き継ぎ」。
-- `context list --project NAME` から話題を選ぶ。新規なら `context create --project NAME --title TEXT`。meme-gtd Task の対象が決まった場合だけ --task NUMBER を添える。親は orchestration の「Task と着手・PR・完了の順序」に従い、Task の照合・操作・再読を自分で行う。
+- `context list --project NAME` から話題を選ぶ。新規なら `context create --project NAME --title TEXT`。meme-gtd Task の対象が決まった場合だけ --task NUMBER を添える。親は orchestration の「Task と着手・PR・完了の順序」に従い、Task の照合・操作を自分で行う。
 - 自分の Note は `note show` で読み、`note write --file - <<'EOF'`(本文の全体。Codex の親は `--text '本文'`)と `note set --task N --status 段階 --worktree 名前` で書く。空の値は、その項目を空にする。conflict なら、読んだ後にユーザが書き換えている。`note show` で読み直し、その内容を残して書く。別のセッションの Note は `note show --session ID` で読めるが、書けない。担当は書けない。
 - `events --context ID` で未処理の報告を読み、`worker result DISPATCH_ID` で必要な試行を確認する。途中に保留があればそこを越えて既読にしない。
 - server(裏で動かしておく開発サーバーなど)は `server list` で確かめ、`server start|stop|restart PROJECT/NAME` で操作する。tmux を直接操作しない(ペインやセッションを閉じる、キーを送る、など)。対象は名前で指定し、tmux のセッション名や画面上の場所で決めない。起動した後は `server list` と `server logs PROJECT/NAME` で、動いているか、何を出したかを確かめる。登録は `server add NAME --project PROJECT [--cwd DIR] -- COMMAND...` で、登録しただけでは起動しない。worktree でサーバーを起動しない(確認用も、コマンドの直接実行も同じ)。サーバーを使う確認は本体の checkout で行う。`--cwd` に worktree を渡すと断られる。Mac の再起動の後は、`server autostart install` 済みなら、ログイン時に、止める前に動いていたものが起動する。結果は状態の保存先(`doctor` の `state_dir`)の `autostart.log` にある。手では `server start --all`。

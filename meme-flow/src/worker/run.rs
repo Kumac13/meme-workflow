@@ -157,7 +157,7 @@ fn work(paths: &Paths, store: &mut Store, d: &Dispatch, provider: &Provider, fol
 
 /// 起動するコマンドと、依頼と一緒に渡す届いていたものの ID。作業フォルダが頼まれたときと違えば None。
 fn prepare(paths: &Paths, store: &Store, d: &Dispatch, provider: &Provider, folder: &Path, token: &str) -> Result<Option<(Command, Vec<String>)>> {
-    let (project, settings) = project(paths, &store.project_root(&d.project_id)?)?;
+    let (project, settings) = project(paths, &store.project_root(&d.worker.project_id)?)?;
     let same = |(cwd, checkout): (std::path::PathBuf, std::path::PathBuf)| cwd == Path::new(&d.worker.cwd) && checkout == Path::new(&d.checkout);
     if !check_directory(&project, &d.worker.cwd).is_ok_and(same) {
         return Ok(None);

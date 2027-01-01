@@ -8,6 +8,7 @@ pub mod providers;
 pub mod run;
 #[cfg(test)]
 mod tests;
+pub mod task;
 mod text;
 
 use std::collections::HashMap;
@@ -24,10 +25,11 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Paths, Project, expand, normalize};
 use crate::store::Store;
-use crate::store::worker::{Dispatch, DispatchState, Ending, Reservation};
+use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Reservation};
 use crate::types::*;
 use process::Seen;
 use providers::{Probe, Provider};
+use task::Reading;
 
 pub const MODES: [&str; 4] = ["read-only", "inspect", "edit", "task"];
 /// 担当に渡す資格。report と ask は、この2つで試行を確かめる。
@@ -37,8 +39,15 @@ pub const TOKEN_ENV: &str = "MEME_FLOW_TOKEN";
 const PARENT_ONLY_MODELS: [&str; 2] = ["fable", "astra"];
 /// 1つの親が同時に動かせる担当の数。config.json の一番上の階層の worker.max_parallel で変えられる。
 const MAX_PARALLEL: i64 = 5;
-/// 見届けるプロセスが、起動してから試行を引き受けるまでに待つ秒数。
-const STARTING: i64 = 30;
+/// 待つ秒数。試験では短くする。
+struct Patience {
+    /// 見届けるプロセスが試行を引き受けるまで。過ぎたら、始まらなかったとみなす
+    starting: i64,
+    /// 確かめられない状態が続いて、親に知らせるまで
+    unknown: i64,
+}
+
+const PATIENCE: Patience = Patience { starting: 30, unknown: 15 };
 /// 呼んだ側の会話のもの。担当に渡すと、担当が親の会話の一部として動く。
 const NOT_INHERITED: [&str; 12] = [
     DISPATCH_ENV,
@@ -72,43 +81,59 @@ pub fn hint(error: &str) -> Option<&'static str> {
     })
 }
 
-/// 呼んだ主体と、その親の会話。
+/// 呼んだ主体と、その主体が誰の親として動くか。所有者の確認は、すべてここを通す。
 #[derive(Debug, Clone)]
 pub struct Caller {
-    pub principal: Principal,
-    pub session: Option<String>,
+    principal: Principal,
+    /// 分からなければ None。分からないものどうしは、同じ所有者とはみなさない
+    owner: Option<Owner>,
     /// 担当の中から呼ばれた
-    pub nested: bool,
+    nested: bool,
 }
 
 impl Caller {
-    /// 環境変数と --parent-session から決める。meme-flow の親は、常に自分の ID になる。
-    pub fn from_env(principal: Principal, explicit: Option<&str>) -> Result<Caller> {
+    /// principal は、入口が接続元で確かめたもの。meme-flow の親になるのは Principal::Agent だけ。
+    /// explicit(--parent-session)は、本人がどの親のために頼むかを選ぶもの。それ以外の主体では、自分と違えば断る。
+    pub fn from_env(store: &Store, principal: Principal, explicit: Option<&str>) -> Result<Caller> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        Self::new(principal, explicit, &var)
+        Self::new(store, principal, explicit, &var)
     }
 
-    fn new(principal: Principal, explicit: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<Caller> {
+    fn new(store: &Store, principal: Principal, explicit: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<Caller> {
         // Codex は、実行するコマンドに根元の会話といまの会話を渡す。違えば、製品のサブエージェントの中
         let (codex, thread) = (var("CODEX_SESSION_ID"), var("CODEX_THREAD_ID"));
         let nested = var(DISPATCH_ENV).is_some() || (codex.is_some() && thread.is_some() && codex != thread);
         let explicit = explicit.filter(|s| !s.is_empty());
         let valid = |s: &str| s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-        if let Principal::Agent { id } = &principal {
-            if explicit.is_some_and(|s| s != id) {
-                return Err(Error::forbidden("An agent can only act as itself"));
-            }
-            return Ok(Caller { session: Some(id.clone()), principal, nested });
-        }
         if explicit.is_some_and(|s| !valid(s)) {
             return Err(Error::new("invalid", "Invalid parent session ID"));
         }
-        let found = explicit.map(String::from).or_else(|| var("CLAUDE_CODE_SESSION_ID")).or(codex).or(thread);
-        Ok(Caller { principal, session: found.filter(|s| valid(s)), nested })
+        let owner = match &principal {
+            Principal::Human => match explicit {
+                Some(id) if store.is_parent(id)? => Some(Owner::Agent(id.into())),
+                explicit => explicit.map(|id| Owner::Session(id.into())),
+            },
+            Principal::Agent { id } => Some(Owner::Agent(id.clone())),
+            // 製品が渡す会話の ID。同じ利用者のプログラムなら書き換えられるので、外の会話どうしを分けるためにだけ使う
+            Principal::Program => var("CLAUDE_CODE_SESSION_ID").or(codex).or(thread).filter(|s| valid(s)).map(Owner::Session),
+        };
+        if explicit.is_some() && explicit != owner.as_ref().map(Owner::id) {
+            return Err(Error::forbidden("--parent-session must be the calling session. Only the user can name another one"));
+        }
+        Ok(Caller { principal, owner, nested })
     }
 
-    fn owns(&self, d: &Dispatch) -> bool {
-        !self.nested && (self.principal == Principal::Human || self.session == d.parent_session)
+    /// 依頼キーを分ける単位。外の会話は、会話ごとに分ける。
+    fn sender(&self) -> String {
+        match &self.owner {
+            Some(Owner::Session(id)) if self.principal == Principal::Program => format!("program:{id}"),
+            _ => self.principal.key(),
+        }
+    }
+
+    /// この親の担当か。
+    fn is_parent_of(&self, d: &Dispatch) -> bool {
+        !self.nested && self.principal != Principal::Human && self.owner.is_some() && self.owner == d.worker.owner
     }
 }
 
@@ -116,7 +141,7 @@ impl Caller {
 #[derive(Debug, Clone, Default)]
 pub struct Order {
     pub worker_id: Option<String>,
-    pub context: String,
+    /// 作業フォルダ。Project も、ここから決める
     pub cwd: String,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -124,8 +149,34 @@ pub struct Order {
     pub request_id: String,
     pub prompt: String,
     pub title: Option<String>,
-    pub task_next: Option<i64>,
-    pub task_report: Option<String>,
+    /// 親の、どのイベントか依頼のためか
+    pub for_id: Option<String>,
+    /// 関連する Task
+    pub tasks: Vec<i64>,
+    /// edit の前に next を確かめた Task と、その読み直した結果(task::SHAPE)
+    pub task_next: Vec<i64>,
+    pub task_report: Vec<String>,
+}
+
+impl Order {
+    /// 関連するすべての Task と、番号の合う照合。
+    fn checked_tasks(&self, mode: &str) -> Result<(Vec<i64>, Vec<Reading>)> {
+        let tasks = [&self.tasks[..], &self.task_next].concat();
+        if tasks.iter().any(|n| *n < 1) {
+            return Err(Error::new("invalid", "Expected positive task numbers"));
+        }
+        if !self.task_next.is_empty() && mode != "edit" {
+            return Err(Error::conflict("--task-next is for --mode edit. Use --task for related Tasks"));
+        }
+        let readings = self.task_report.iter().map(|text| Reading::parse(text)).collect::<Result<Vec<_>>>()?;
+        let (mut wanted, mut given) = (self.task_next.clone(), readings.iter().map(|r| r.task).collect::<Vec<_>>());
+        wanted.sort_unstable();
+        given.sort_unstable();
+        if wanted != given {
+            return Err(Error::conflict("Each --task-next needs one --task-report of the same Task"));
+        }
+        Ok((tasks, readings))
+    }
 }
 
 /// 担当の操作。CLI も、meme-flow の親のツールも、ここを使う。
@@ -134,11 +185,12 @@ pub struct Workers {
     probe: fn(&Provider) -> Probe,
     /// 見届けるプロセスの起動の仕方。後ろに worker supervise ID が付く
     program: Vec<OsString>,
+    patience: Patience,
 }
 
 impl Workers {
     pub fn new(paths: &Paths) -> Result<Workers> {
-        Ok(Workers { paths: paths.clone(), probe: Provider::probe, program: vec![std::env::current_exe()?.into()] })
+        Ok(Workers { paths: paths.clone(), probe: Provider::probe, program: vec![std::env::current_exe()?.into()], patience: PATIENCE })
     }
 
     /// 新しい担当か、同じ担当への続きを始める。同じキー・同じ内容なら、前に始めた試行を返す。
@@ -148,9 +200,7 @@ impl Workers {
             let failed = Ending { error: Some("launch_failed".into()), ..ending(&d, &Default::default(), None) };
             store.end_dispatch(&d.id, None, &failed)?;
         }
-        if !store.dispatch(&d.id)?.state.active() {
-            store.receive_dispatch(&d.id, caller.session.as_deref())?; // 起動の失敗などは、この応答で伝わる
-        }
+        self.receive(store, caller, &d.id)?; // 起動の失敗などは、この応答で伝わる
         let mut out = public(&store.dispatch(&d.id)?);
         // 途中の推論には割り込めない。依頼は、担当の次の入力になる
         out.insert("applies".into(), json!(Applies::NextInput));
@@ -169,29 +219,41 @@ impl Workers {
             return Err(invalid("Empty input"));
         }
         let worker = order.worker_id.as_deref().map(|id| store.worker(id)).transpose()?;
-        let (context, provider, model, mode, path) = match &worker {
-            Some(w) => (&w.context_id, Some(w.provider.as_str()), Some(w.model.as_str()), &w.mode, &w.cwd),
-            None => (&order.context, order.provider.as_deref(), order.model.as_deref(), &order.mode, &order.cwd),
+        let (provider, model, mode, path) = match &worker {
+            Some(w) => (Some(w.provider.as_str()), Some(w.model.as_str()), &w.mode, &w.cwd),
+            None => (order.provider.as_deref(), order.model.as_deref(), &order.mode, &order.cwd),
         };
-        let mut key = vec![json!(order.worker_id), json!(order.prompt), json!(provider), json!(model), json!(mode), json!(std::path::absolute(expand(path))?)];
-        key.extend(order.task_next.map(|n| json!(n)));
-        key.extend(order.task_report.as_ref().map(|r| json!(r)));
-        let digest = digest(Value::Array(key).to_string().as_bytes());
-        if let Some(previous) = store.same_request(context, &order.request_id, &digest)? {
+        let owner = match &worker {
+            None => caller.owner.as_ref(),
+            // 続きを頼めるのは、所有する親と本人だけ。本人が頼んでも、担当の親は替わらない
+            Some(w) => {
+                let allowed = match &caller.owner {
+                    None => caller.principal == Principal::Human,
+                    mine => *mine == w.owner,
+                };
+                if !allowed {
+                    return Err(Error::forbidden("Only the parent of this worker, or the user, can continue it"));
+                }
+                w.owner.as_ref()
+            }
+        };
+        let key = json!([
+            order.worker_id, order.prompt, provider, model, mode, std::path::absolute(expand(path))?, owner.map(Owner::id),
+            order.for_id, order.tasks, order.task_next, order.task_report,
+        ]);
+        let (sender, digest) = (caller.sender(), digest(key.to_string().as_bytes()));
+        if let Some(previous) = store.same_request(&sender, &order.request_id, &digest)? {
             return Ok((previous, false));
         }
 
-        let context = store.context(context)?;
-        let (project, settings) = self.project(store, &context.project_id)?;
-        if order.task_next.is_some() && (mode != "edit" || order.task_next != context.task) {
-            return Err(Error::conflict("--task-next must match the edit context's Task"));
-        }
-        if order.task_report.is_some() && order.task_next.is_none() {
-            return Err(invalid("--task-report requires --task-next"));
-        }
-        if mode == "edit" && context.task.is_some() && order.task_report.is_none() {
-            return Err(invalid("Read the Task to verify next, then pass --task-next NUMBER --task-report ENTRY_ID"));
-        }
+        let (tasks, readings) = order.checked_tasks(mode)?;
+        let (project, settings) = match &worker {
+            Some(w) => project(&self.paths, &store.project_root(&w.project_id)?)?,
+            None => {
+                let outside = || invalid("Working directory outside every project or missing");
+                project(&self.paths, &Config::load(&self.paths).project_at(&normalize(path)).ok_or_else(outside)?.root.to_string_lossy())?
+            }
+        };
         let (cwd, checkout) = check_directory(&project, path)?;
         if mode == "edit" {
             check_editable(&checkout)?;
@@ -224,9 +286,12 @@ impl Workers {
             return Err(Error::new("unsupported", "CLI does not advertise required execution or permission flags"));
         }
         self.reconcile(store)?;
+        let project_id = store.project_id(&project)?;
         store.reserve(&Reservation {
             by: &caller.principal,
-            context: &context,
+            sender: &sender,
+            owner,
+            project_id: &project_id,
             worker: order.worker_id.as_deref(),
             provider: name,
             model,
@@ -237,8 +302,11 @@ impl Workers {
             digest: &digest,
             prompt: &order.prompt,
             title: text::headline(order.title.as_deref(), &order.prompt).as_deref(),
-            parent_session: caller.session.as_deref(),
-            task_report: order.task_report.as_deref(),
+            for_id: order.for_id.as_deref(),
+            tasks: &tasks,
+            readings: &readings,
+            // 会話の分からないプログラムは、誰が読み直したかも分からない
+            issuer: (caller.principal == Principal::Human || caller.owner.is_some()).then_some(sender.as_str()),
             limit: settings.max_parallel,
         })
     }
@@ -253,8 +321,8 @@ impl Workers {
         command.args(args).args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
         command.env("MEME_FLOW_STATE_DIR", std::path::absolute(&self.paths.state)?).env("MEME_FLOW_CONFIG_DIR", std::path::absolute(&self.paths.config)?);
         for name in NOT_INHERITED {
-        command.env_remove(name);
-    }
+            command.env_remove(name);
+        }
         // SAFETY: fork の後に呼んでよい setsid だけを使う
         unsafe {
             command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -268,15 +336,17 @@ impl Workers {
         folder(&self.paths, dispatch)
     }
 
-    fn project(&self, store: &Store, project_id: &str) -> Result<(Project, Settings)> {
-        project(&self.paths, &store.project_root(project_id)?)
-    }
-
-    /// 話題の担当。担当ごとに、最後の試行と、それまでの試行を返す。
-    pub fn list(&self, store: &mut Store, context: &str) -> Result<Value> {
-        store.context(context)?;
+    /// 担当の一覧。Project の名前か、親の ID で絞る。どちらも無ければ、呼んだ親の担当。
+    /// 担当ごとに、最後の試行と、それまでの試行を返す。
+    pub fn list(&self, store: &mut Store, caller: &Caller, project: Option<&str>, parent: Option<&str>) -> Result<Value> {
+        let project = project.map(|name| store.project_id(Config::load(&self.paths).project(name)?)).transpose()?;
+        let own = caller.owner.as_ref().filter(|_| project.is_none()).map(Owner::id);
+        let parent = parent.or(own);
+        if project.is_none() && parent.is_none() {
+            return Err(Error::new("invalid", "Give --project or --parent-session"));
+        }
         self.reconcile(store)?;
-        let all = store.dispatches(context)?;
+        let all = store.dispatches(project.as_deref(), parent)?;
         let last: HashMap<&str, &str> = all.iter().map(|d| (d.worker.id.as_str(), d.id.as_str())).collect();
         let workers = all.iter().filter(|d| last[d.worker.id.as_str()] == d.id).map(|d| {
             let mut out = public(d);
@@ -290,7 +360,7 @@ impl Workers {
         Ok(json!({"workers": workers.collect::<Vec<_>>()}))
     }
 
-    /// 1つの試行の結果。古い試行も読める。頼んだ親が読めば、受領を記録する。
+    /// 1つの試行の結果。古い試行も、ほかの親の担当も読める。受領になるのは、所有する親が読んだときだけ。
     pub fn result(&self, store: &mut Store, caller: &Caller, dispatch: &str) -> Result<Value> {
         store.dispatch(dispatch)?;
         self.reconcile(store)?;
@@ -306,15 +376,15 @@ impl Workers {
     }
 
     fn receive(&self, store: &mut Store, caller: &Caller, dispatch: &str) -> Result<()> {
-        if caller.nested { Ok(()) } else { store.receive_dispatch(dispatch, caller.session.as_deref()) }
+        if caller.is_parent_of(&store.dispatch(dispatch)?) { store.receive_dispatch(dispatch) } else { Ok(()) }
     }
 
     /// どれかが終わるまで待つ。events なら、親に届いたものがあるときも返る。
     pub fn wait(&self, store: &mut Store, caller: &Caller, dispatches: &[String], timeout: f64, events: bool) -> Result<Value> {
         let limit = Duration::try_from_secs_f64(timeout).map_err(|_| Error::new("invalid", "Expected finite non-negative timeout"))?;
-        let parent = match &caller.session {
-            Some(session) if events && !caller.nested && store.is_parent(session)? => Some(session.as_str()),
-            _ if events => return Err(Error::new("invalid", "--include-events needs a meme-flow parent as --parent-session")),
+        let parent = match &caller.principal {
+            Principal::Agent { id } if events && !caller.nested => Some(id.as_str()),
+            _ if events => return Err(Error::new("invalid", "--include-events works only when a meme-flow parent runs it")),
             _ => None,
         };
         let mut ids: Vec<&String> = vec![];
@@ -366,8 +436,9 @@ impl Workers {
     /// 止めるよう頼む。返るのは頼んだ時点の状態で、終わったことは ended_at に別に残る。
     pub fn stop(&self, store: &mut Store, caller: &Caller, dispatch: &str) -> Result<Value> {
         let d = store.dispatch(dispatch)?;
-        if !caller.owns(&d) {
-            return Err(Error::forbidden("Only the parent that started this attempt, or the user, can stop it"));
+        let human = caller.principal == Principal::Human && !caller.nested;
+        if !human && !caller.is_parent_of(&d) {
+            return Err(Error::forbidden("Only the parent of this worker, or the user, can stop it"));
         }
         let watched = d.pid.is_none() || process::holder(&self.folder(&d.id).join("lock")) == Seen::Alive;
         if d.state == DispatchState::Unknown || (matches!(d.state, DispatchState::Starting | DispatchState::Running) && !watched) {
@@ -383,14 +454,14 @@ impl Workers {
             let folder = self.folder(&d.id);
             let lost = |error: &str| Ending { error: Some(error.into()), ..ending(&d, &Default::default(), None) };
             if d.pid.is_none() {
-                if age > STARTING {
+                if age >= self.patience.starting {
                     store.end_dispatch(&d.id, None, &lost("runner_lost"))?;
                 }
                 continue;
             }
             match process::holder(&folder.join("lock")) {
-                Seen::Alive => store.observe_dispatch(&d, true)?,
-                Seen::Unclear => store.observe_dispatch(&d, false)?,
+                Seen::Alive => store.observe_dispatch(&d, true, self.patience.unknown)?,
+                Seen::Unclear => store.observe_dispatch(&d, false, self.patience.unknown)?,
                 Seen::Gone => match run::recover(&folder, &d) {
                     Some((response, code)) => {
                         // 読んでいる間に届いた報告も入れる
@@ -400,7 +471,7 @@ impl Workers {
                         }
                     }
                     // 製品はまだ動いている。終わるまで、場所の予約を残す
-                    None => store.observe_dispatch(&d, false)?,
+                    None => store.observe_dispatch(&d, false, self.patience.unknown)?,
                 },
             }
         }
@@ -427,13 +498,17 @@ pub fn applies(state: DispatchState, resumable: bool) -> Applies {
     }
 }
 
-/// 現行と同じ形。pane は使わないので、いつも null。終わりの7つは meme-flow で足したもの。
+/// 現行の形から、話題のもの(context_id と history_seq)を除いた形。pane は使わないので、いつも null。
+/// parent_agent から後ろは meme-flow で足したもの。
 fn public(d: &Dispatch) -> Map<String, Value> {
+    let owner = d.worker.owner.as_ref();
+    let agent = owner.filter(|o| matches!(o, Owner::Agent(_)));
     let out = json!({
-        "dispatch_id": d.id, "worker_id": d.worker.id, "context_id": d.worker.context_id, "provider": d.worker.provider,
+        "dispatch_id": d.id, "worker_id": d.worker.id, "project_id": d.worker.project_id, "provider": d.worker.provider,
         "provider_id": d.worker.provider_id, "state": d.state.as_str(), "mode": d.worker.mode, "cwd": d.worker.cwd, "model": d.worker.model,
-        "history_seq": d.history_seq, "pane": null, "pid": d.pid, "error": d.error, "parent_session": d.parent_session, "title": d.title,
-        "created_at": d.created_at, "updated_at": d.updated_at, "parent_agent": d.parent_agent, "stop_requested_at": d.stop_requested_at,
+        "pane": null, "pid": d.pid, "error": d.error, "parent_session": owner.map(Owner::id), "title": d.title,
+        "created_at": d.created_at, "updated_at": d.updated_at, "parent_agent": agent.map(Owner::id), "tasks": d.tasks,
+        "for_event": d.for_event, "for_request": d.for_request, "stop_requested_at": d.stop_requested_at,
         "ended_at": d.ended_at, "received_at": d.received_at, "applies": applies(d.state, d.worker.provider_id.is_some()),
     });
     let Value::Object(mut out) = out else { return Map::new() };

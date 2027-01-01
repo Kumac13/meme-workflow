@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Draft, Event, Store, accepted, agent_id, deliver, event, event_row, insert, render, set_state};
 use crate::types::*;
+use crate::worker::task::Reading;
 
 /// 終わっていない試行の状態。
 const ACTIVE: &str = "('starting','running','stopping','unknown')";
@@ -71,18 +72,29 @@ impl DispatchState {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Context {
-    pub id: String,
-    pub project_id: String,
-    pub title: String,
-    pub task: Option<i64>,
+/// 担当を所有する親。2つは確かめ方が違うので、ID が同じでも別のものとして扱う。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Owner {
+    /// meme-flow の親。知らせの宛先にもなる
+    Agent(String),
+    /// meme-flow の外の会話(Claude Code など)
+    Session(String),
+}
+
+impl Owner {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Agent(id) | Self::Session(id) => id,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Worker {
     pub id: String,
-    pub context_id: String,
+    pub project_id: String,
+    /// 分からなければ None
+    pub owner: Option<Owner>,
     pub cwd: String,
     pub provider: String,
     pub provider_id: Option<String>,
@@ -95,13 +107,12 @@ pub struct Worker {
 pub struct Dispatch {
     pub id: String,
     pub worker: Worker,
-    pub project_id: String,
-    pub topic: String,
-    pub task: Option<i64>,
-    pub digest: String,
+    pub tasks: Vec<i64>,
+    pub for_event: Option<String>,
+    pub for_request: Option<String>,
+    digest: String,
     pub prompt: String,
     pub title: Option<String>,
-    pub history_seq: i64,
     pub checkout: String,
     pub state: DispatchState,
     pub pid: Option<i64>,
@@ -111,8 +122,6 @@ pub struct Dispatch {
     pub result: Option<String>,
     pub error: Option<String>,
     pub exit_code: Option<i64>,
-    pub parent_session: Option<String>,
-    pub parent_agent: Option<String>,
     request_event: Option<String>,
     report_event: Option<String>,
     question_event: Option<String>,
@@ -124,13 +133,19 @@ pub struct Dispatch {
     pub updated_at: String,
 }
 
-const DISPATCH: &str = "SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model,c.task,c.title AS topic
-    FROM dispatches d JOIN workers w ON w.id=d.worker_id JOIN contexts c ON c.id=d.context_id";
+// 親が引き継がれると agents.owner_id が変わるので、試行には写さず、いつもここから読む
+const WORKER: &str = "SELECT w.*, w.id AS worker_id, a.owner_id AS parent_agent FROM workers w LEFT JOIN agents a ON a.id=w.id";
+const DISPATCH: &str = "SELECT d.*, w.project_id,w.cwd,w.provider,w.provider_id,w.mode,w.model,w.parent_session, a.owner_id AS parent_agent,
+    (SELECT json_group_array(task) FROM (SELECT task FROM dispatch_tasks WHERE dispatch_id=d.id ORDER BY task)) AS tasks
+    FROM dispatches d JOIN workers w ON w.id=d.worker_id LEFT JOIN agents a ON a.id=w.id";
 
-fn worker_row(r: &Row, id: &str) -> rusqlite::Result<Worker> {
+fn worker_row(r: &Row) -> rusqlite::Result<Worker> {
+    let agent = r.get::<_, Option<String>>("parent_agent")?.map(Owner::Agent);
+    let session = r.get::<_, Option<String>>("parent_session")?.map(Owner::Session);
     Ok(Worker {
-        id: r.get(id)?,
-        context_id: r.get("context_id")?,
+        id: r.get("worker_id")?,
+        project_id: r.get("project_id")?,
+        owner: agent.or(session),
         cwd: r.get("cwd")?,
         provider: r.get("provider")?,
         provider_id: r.get("provider_id")?,
@@ -140,16 +155,16 @@ fn worker_row(r: &Row, id: &str) -> rusqlite::Result<Worker> {
 }
 
 fn dispatch_row(r: &Row) -> rusqlite::Result<Dispatch> {
+    let tasks: String = r.get("tasks")?;
     Ok(Dispatch {
         id: r.get("id")?,
-        worker: worker_row(r, "worker_id")?,
-        project_id: r.get("project_id")?,
-        topic: r.get("topic")?,
-        task: r.get("task")?,
+        worker: worker_row(r)?,
+        tasks: serde_json::from_str(&tasks).unwrap_or_default(),
+        for_event: r.get("for_event")?,
+        for_request: r.get("for_request")?,
         digest: r.get("digest")?,
         prompt: r.get("prompt")?,
         title: r.get("title")?,
-        history_seq: r.get("history_seq")?,
         checkout: r.get("checkout")?,
         state: r.get("state")?,
         pid: r.get("pid")?,
@@ -159,8 +174,6 @@ fn dispatch_row(r: &Row) -> rusqlite::Result<Dispatch> {
         result: r.get("result")?,
         error: r.get("error")?,
         exit_code: r.get("exit_code")?,
-        parent_session: r.get("parent_session")?,
-        parent_agent: r.get("parent_agent")?,
         request_event: r.get("request_event")?,
         report_event: r.get("report_event")?,
         question_event: r.get("question_event")?,
@@ -176,7 +189,11 @@ fn dispatch_row(r: &Row) -> rusqlite::Result<Dispatch> {
 /// 試行を始める予約。確かめ終わった値だけを入れる。
 pub struct Reservation<'a> {
     pub by: &'a Principal,
-    pub context: &'a Context,
+    /// 依頼キーを分ける送り手
+    pub sender: &'a str,
+    /// 担当を所有する親
+    pub owner: Option<&'a Owner>,
+    pub project_id: &'a str,
     /// 続きを頼む担当。None なら新しく作る
     pub worker: Option<&'a str>,
     pub provider: &'a str,
@@ -188,9 +205,12 @@ pub struct Reservation<'a> {
     pub digest: &'a str,
     pub prompt: &'a str,
     pub title: Option<&'a str>,
-    pub parent_session: Option<&'a str>,
-    /// Task の照合の記録
-    pub task_report: Option<&'a str>,
+    /// 親の、どのイベントか依頼のためか
+    pub for_id: Option<&'a str>,
+    pub tasks: &'a [i64],
+    /// Task を読み直した結果と、それを出した送り手(接続元が分からなければ None)
+    pub readings: &'a [Reading],
+    pub issuer: Option<&'a str>,
     /// 1つの親が同時に動かせる数
     pub limit: i64,
 }
@@ -215,29 +235,23 @@ fn dispatch(db: &Connection, id: &str) -> Result<Dispatch> {
     db.query_row(&format!("{DISPATCH} WHERE d.id=?"), [id], dispatch_row).optional()?.ok_or_else(|| Error::not_found("Unknown dispatch"))
 }
 
-/// 同じ依頼キーで受け付けた試行。内容が違えば競合。
-fn same_request(db: &Connection, context: &str, request_id: &str, digest: &str) -> Result<Option<Dispatch>> {
-    let sql = format!("{DISPATCH} WHERE d.context_id=? AND d.request_id=?");
-    match db.query_row(&sql, [context, request_id], dispatch_row).optional()? {
+/// 同じ送り手から、同じ依頼キーで受け付けた試行。内容が違えば競合。
+fn same_request(db: &Connection, sender: &str, request_id: &str, digest: &str) -> Result<Option<Dispatch>> {
+    let sql = format!("{DISPATCH} WHERE d.sender=? AND d.request_id=?");
+    match db.query_row(&sql, [sender, request_id], dispatch_row).optional()? {
         Some(d) if d.digest != digest => Err(Error::conflict("Request ID already used with different input")),
         found => Ok(found),
     }
 }
 
 impl Store {
-    pub fn context(&self, id: &str) -> Result<Context> {
-        let row = |r: &Row| Ok(Context { id: r.get(0)?, project_id: r.get(1)?, title: r.get(2)?, task: r.get(3)? });
-        let found = self.db.query_row("SELECT id,project_id,title,task FROM contexts WHERE id=?", [id], row).optional()?;
-        found.ok_or_else(|| Error::not_found("Unknown context"))
-    }
-
     pub fn project_root(&self, project_id: &str) -> Result<String> {
         let found = self.db.query_row("SELECT root FROM projects WHERE id=?", [project_id], |r| r.get(0)).optional()?;
         found.ok_or_else(|| Error::not_found("Project is no longer configured"))
     }
 
     pub fn worker(&self, id: &str) -> Result<Worker> {
-        let found = self.db.query_row("SELECT * FROM workers WHERE id=?", [id], |r| worker_row(r, "id")).optional()?;
+        let found = self.db.query_row(&format!("{WORKER} WHERE w.id=?"), [id], worker_row).optional()?;
         found.ok_or_else(|| Error::not_found("Unknown worker"))
     }
 
@@ -245,14 +259,15 @@ impl Store {
         dispatch(&self.db, id)
     }
 
-    pub fn same_request(&self, context: &str, request_id: &str, digest: &str) -> Result<Option<Dispatch>> {
-        same_request(&self.db, context, request_id, digest)
+    pub fn same_request(&self, sender: &str, request_id: &str, digest: &str) -> Result<Option<Dispatch>> {
+        same_request(&self.db, sender, request_id, digest)
     }
 
-    /// 話題の試行。古い順。
-    pub fn dispatches(&self, context: &str) -> Result<Vec<Dispatch>> {
-        let mut query = self.db.prepare_cached(&format!("{DISPATCH} WHERE d.context_id=? ORDER BY d.rowid"))?;
-        Ok(query.query_map([context], dispatch_row)?.collect::<rusqlite::Result<_>>()?)
+    /// Project か親(meme-flow の親か、外の会話の ID)で絞った試行。古い順。
+    pub fn dispatches(&self, project_id: Option<&str>, parent: Option<&str>) -> Result<Vec<Dispatch>> {
+        let sql = format!("{DISPATCH} WHERE (?1 IS NULL OR w.project_id=?1) AND (?2 IS NULL OR ?2 IN (a.owner_id,w.parent_session)) ORDER BY d.rowid");
+        let mut query = self.db.prepare_cached(&sql)?;
+        Ok(query.query_map([project_id, parent], dispatch_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 終わっていない試行と、作られてからの秒数。
@@ -266,14 +281,22 @@ impl Store {
     pub fn reserve(&mut self, r: &Reservation) -> Result<(Dispatch, bool)> {
         let now = now_ms();
         let tx = self.tx()?;
-        if let Some(previous) = same_request(&tx, &r.context.id, r.request_id, r.digest)? {
+        if let Some(previous) = same_request(&tx, r.sender, r.request_id, r.digest)? {
             return Ok((previous, false));
         }
-        if let Some(entry) = r.task_report {
-            check_task_report(&tx, r.context, entry, r.parent_session)?;
+        let parent = match r.owner {
+            Some(Owner::Agent(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        if let Some(parent) = parent
+            && !is_parent(&tx, parent)?
+        {
+            return Err(Error::forbidden("Only a parent can have workers"));
         }
+        let origin = r.for_id.map(|id| origin(&tx, id, parent)).transpose()?;
+        let checks = check_tasks(&tx, r, now)?;
         let taken = |sql: &str, value: &str| -> Result<i64> {
-            let sql = format!("SELECT count(*) FROM dispatches d JOIN workers w ON w.id=d.worker_id WHERE d.state IN {ACTIVE} AND {sql}");
+            let sql = format!("SELECT count(*) FROM dispatches d JOIN workers w ON w.id=d.worker_id LEFT JOIN agents a ON a.id=w.id WHERE d.state IN {ACTIVE} AND {sql}");
             Ok(tx.query_row(&sql, [value], |r| r.get(0))?)
         };
         if let Some(worker) = r.worker {
@@ -288,35 +311,52 @@ impl Store {
             return Err(Error { retryable: true, ..Error::conflict("Checkout already has an editor") });
         }
         // 親が分からない起動は、どの親の数にも入れられないので止めない
-        if let Some(parent) = r.parent_session
-            && taken("d.parent_session=?", parent)? >= r.limit
-        {
+        let active = match r.owner {
+            Some(Owner::Agent(id)) => taken("a.owner_id=?", id)?,
+            Some(Owner::Session(id)) => taken("w.parent_session=?", id)?,
+            None => 0,
+        };
+        if active >= r.limit {
             return Err(busy("Parent session parallel limit reached"));
         }
         let worker = match r.worker {
             Some(id) => id.to_string(),
             None => {
                 let id = new_id();
+                let session = match r.owner {
+                    Some(Owner::Session(id)) => Some(id),
+                    _ => None,
+                };
                 tx.execute(
-                    "INSERT INTO workers(id,context_id,project_id,cwd,provider,model,mode) VALUES(?,?,?,?,?,?,?)",
-                    params![id, r.context.id, r.context.project_id, r.cwd, r.provider, r.model, r.mode],
+                    "INSERT INTO workers(id,project_id,parent_session,cwd,provider,model,mode) VALUES(?,?,?,?,?,?,?)",
+                    params![id, r.project_id, session, r.cwd, r.provider, r.model, r.mode],
                 )?;
+                if let Some(parent) = parent {
+                    create_agent(&tx, r, &id, parent, now)?;
+                }
                 id
             }
         };
-        let parent: Option<String> = tx.query_row("SELECT id FROM agents WHERE id=? AND role<>'sub'", [r.parent_session], |r| r.get(0)).optional()?;
-        let asked = match &parent {
-            Some(parent) => Some(request(&tx, r, &worker, parent, now)?),
-            None => None,
-        };
+        let asked = parent.map(|_| request(&tx, r, &worker, now)).transpose()?;
         let id = new_id();
+        let (for_event, for_request) = origin.unzip();
         tx.execute(
-            "INSERT INTO dispatches(id,worker_id,context_id,request_id,digest,prompt,title,checkout,parent_session,parent_agent,request_event,state,history_seq)
-             VALUES(:id,:worker,:context,:key,:digest,:prompt,:title,:checkout,:session,:parent,:event,'starting',
-                    (SELECT coalesce(max(seq),0) FROM entries WHERE context_id=:context))",
-            named_params! {":id": id, ":worker": worker, ":context": r.context.id, ":key": r.request_id, ":digest": r.digest, ":prompt": r.prompt,
-                ":title": r.title, ":checkout": r.checkout, ":session": r.parent_session, ":parent": parent, ":event": asked},
+            "INSERT INTO dispatches(id,worker_id,sender,request_id,digest,prompt,title,checkout,for_event,for_request,request_event,state)
+             VALUES(:id,:worker,:sender,:key,:digest,:prompt,:title,:checkout,:for_event,:for_request,:event,'starting')",
+            named_params! {":id": id, ":worker": worker, ":sender": r.sender, ":key": r.request_id, ":digest": r.digest, ":prompt": r.prompt,
+                ":title": r.title, ":checkout": r.checkout, ":for_event": for_event, ":for_request": for_request.flatten(), ":event": asked},
         )?;
+        for (task, reading) in &checks {
+            let (issuer, used) = (r.issuer.filter(|_| reading.is_some()), reading.as_ref().map(|_| now));
+            let (reading, read_at) = reading.as_ref().map(|(reading, at)| (*reading, *at)).unzip();
+            tx.execute(
+                "INSERT INTO dispatch_tasks(dispatch_id,task,issuer,state_before,read_at,version,used_at) VALUES(?,?,?,?,?,?,?)",
+                params![id, task, issuer, reading.map(|r| &r.before), read_at, reading.and_then(|r| r.version.as_ref()), used],
+            )?;
+            if let Some(event) = &asked {
+                tx.execute("INSERT INTO event_tasks VALUES(?,?)", params![event, task])?;
+            }
+        }
         sync_agent(&tx, &worker, DispatchState::Starting, "", now)?;
         let made = dispatch(&tx, &id)?;
         tx.commit()?;
@@ -476,8 +516,8 @@ impl Store {
         Ok(true)
     }
 
-    /// 見届けるプロセスを、確かめられなくなったか、また確かめられた。
-    pub fn observe_dispatch(&mut self, seen: &Dispatch, known: bool) -> Result<()> {
+    /// 見届けるプロセスを、確かめられなくなったか、また確かめられた。lasting 秒続けて確かめられなければ、親に知らせる。
+    pub fn observe_dispatch(&mut self, seen: &Dispatch, known: bool, lasting: i64) -> Result<()> {
         let state = if known { DispatchState::Running } else { DispatchState::Unknown };
         let now = now_ms();
         let tx = self.tx()?;
@@ -494,33 +534,32 @@ impl Store {
             sync_agent(&tx, &d.worker.id, d.state, "", now)?;
         }
         // 一時的に確かめられないだけのことがある。続いたときだけ、1回伝える
-        let lasting = "SELECT state='unknown' AND updated_at<=datetime('now','-15 seconds') FROM dispatches WHERE id=?";
-        if tx.query_row(lasting, [&d.id], |r| r.get(0))?
-            && let Some(parent) = &d.parent_agent
+        let sql = "SELECT state='unknown' AND strftime('%s','now')-strftime('%s',updated_at)>=? FROM dispatches WHERE id=?";
+        if tx.query_row(sql, params![lasting, d.id], |r| r.get(0))?
+            && let Some(Owner::Agent(parent)) = &d.worker.owner
         {
             let (from, key) = (Principal::Agent { id: d.worker.id.clone() }, format!("unknown:{}", d.id));
             if accepted(&tx, &from, &key, "")?.is_none() {
                 let body = format!("{}\n\nIt may still be working. Do not start the same work again until it ends.", heading(&d, "cannot be observed"));
-                let id = insert(&tx, &Draft { key: Some(&key), ..draft(&d, &from, parent, EventKind::Monitor, d.request_event.as_deref(), None, &body) }, now)?;
+                let id = insert(&tx, &Draft { key: Some(&key), ..draft(&d, &from, parent, EventKind::Monitor, d.request_event.as_deref(), &body) }, now)?;
                 deliver(&tx, &id, parent, now)?;
             }
         }
         Ok(tx.commit()?)
     }
 
-    /// 親が、終わった試行を自分で読んだ。別の親が読んでも記録しない。
-    pub fn receive_dispatch(&mut self, id: &str, session: Option<&str>) -> Result<()> {
-        self.db.execute(
-            &format!("UPDATE dispatches SET received_at=CURRENT_TIMESTAMP WHERE id=? AND parent_session=? AND received_at IS NULL AND state NOT IN {ACTIVE}"),
-            params![id, session],
-        )?;
+    /// 所有する親が、終わった試行を自分で読んだ。読んだのが誰かは、呼ぶ側が確かめる。
+    pub fn receive_dispatch(&mut self, id: &str) -> Result<()> {
+        let sql = format!("UPDATE dispatches SET received_at=CURRENT_TIMESTAMP WHERE id=? AND received_at IS NULL AND state NOT IN {ACTIVE}");
+        self.db.execute(&sql, [id])?;
         Ok(())
     }
 
     /// 終わりの知らせを、親が処理し終えた時刻。受領(received_at)とは別に進む。
     pub fn end_handled_at(&self, d: &Dispatch) -> Result<Option<i64>> {
         let sql = "SELECT handled_at FROM deliveries WHERE event_id=? AND agent_id=?";
-        Ok(self.db.query_row(sql, params![d.end_event, d.parent_agent], |r| r.get(0)).optional()?.flatten())
+        let parent = d.worker.owner.as_ref().map(Owner::id);
+        Ok(self.db.query_row(sql, params![d.end_event, parent], |r| r.get(0)).optional()?.flatten())
     }
 
     pub fn artifacts(&self, dispatch: &str) -> Result<Value> {
@@ -546,12 +585,72 @@ impl Store {
 
     /// meme-flow の親か。
     pub fn is_parent(&self, id: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND role<>'sub')", [id], |r| r.get(0))?)
+        is_parent(&self.db, id)
     }
 }
 
-/// 親から担当への依頼を、イベントと依頼の記録にする。担当のエージェントが無ければ作る。
-fn request(db: &Connection, r: &Reservation, worker: &str, parent: &str, now: i64) -> Result<String> {
+fn is_parent(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND role<>'sub')", [id], |r| r.get(0))?)
+}
+
+/// 依頼の元。イベントか依頼の ID から、親のイベントと、それが属する親の依頼を決める。
+fn origin(db: &Connection, id: &str, parent: Option<&str>) -> Result<(String, Option<String>)> {
+    let Some(parent) = parent else {
+        return Err(Error::new("invalid", "--for needs a meme-flow parent"));
+    };
+    let found = db.query_row(
+        "SELECT e.id,(SELECT id FROM requests r WHERE r.agent_id=?2 AND (r.id=e.request_id OR r.event_id=e.id) ORDER BY r.rowid DESC LIMIT 1)
+         FROM events e WHERE e.id=coalesce((SELECT event_id FROM requests WHERE id=?1 AND agent_id=?2),?1) AND ?2 IN (e.to_agent,e.from_agent,e.about_agent)",
+        [id, parent],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    );
+    found.optional()?.ok_or_else(|| Error::not_found("Unknown event or request of this parent"))
+}
+
+/// 読み直した結果と、読んだ時刻(ミリ秒)。
+type Check<'a> = (&'a Reading, i64);
+
+/// 関連する Task と、その照合。続きの試行は、前の試行の Task を引き継ぐ。edit では、すべての Task に新しい照合が要る。
+/// いまの Task の状態は見ない。親が読み直したという記録だけを確かめる。
+fn check_tasks<'a>(db: &Connection, r: &Reservation<'a>, now: i64) -> Result<Vec<(i64, Option<Check<'a>>)>> {
+    let mut tasks: Vec<i64> = r.tasks.to_vec();
+    if let Some(worker) = r.worker {
+        let sql = "SELECT task FROM dispatch_tasks WHERE dispatch_id=(SELECT id FROM dispatches WHERE worker_id=? ORDER BY rowid DESC LIMIT 1)";
+        tasks.extend(db.prepare(sql)?.query_map([worker], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    tasks.sort_unstable();
+    tasks.dedup();
+    if r.mode != "edit" {
+        return Ok(tasks.into_iter().map(|task| (task, None)).collect());
+    }
+    let mut checks = vec![];
+    for task in tasks {
+        let reading = r.readings.iter().find(|reading| reading.task == task);
+        let missing = || Error::new("invalid", format!("Read Task {task} to verify next, then pass --task-next {task} --task-report JSON"));
+        let reading = reading.ok_or_else(missing)?;
+        if r.issuer.is_none() {
+            return Err(Error::forbidden("Cannot tell who read the Task. Run this from a parent that can be identified"));
+        }
+        // ユリウス日をミリ秒に直す
+        let sql = "SELECT CAST(round((julianday(?)-2440587.5)*86400000) AS INTEGER)";
+        let read_at: Option<i64> = db.query_row(sql, [&reading.read_at], |r| r.get(0))?;
+        let read_at = read_at.ok_or_else(|| Error::new("invalid", "read_at of --task-report is not a date and time"))?;
+        // 進んだ時刻を受け付けると、後の照合がすべて古いものになる
+        if read_at > now + 60_000 {
+            return Err(Error::new("invalid", "read_at of --task-report is in the future. Write it in UTC, or with its offset"));
+        }
+        // 前の edit に使った照合と、それより前に読んだものは、誰のものでも使えない
+        let last: Option<i64> = db.query_row("SELECT max(used_at) FROM dispatch_tasks WHERE task=?", [task], |r| r.get(0))?;
+        if last.is_some_and(|last| read_at <= last) {
+            return Err(Error::conflict(format!("Read Task {task} again and record next before each edit")));
+        }
+        checks.push((task, Some((reading, read_at))));
+    }
+    Ok(checks)
+}
+
+/// 担当のエージェントとしての行。meme-flow の親が所有する担当にだけある。
+fn create_agent(db: &Connection, r: &Reservation, worker: &str, parent: &str, now: i64) -> Result<()> {
     let permissions = match r.mode {
         "edit" => json!(["read", "write", "shell"]),
         "inspect" => json!(["read", "shell"]),
@@ -559,10 +658,15 @@ fn request(db: &Connection, r: &Reservation, worker: &str, parent: &str, now: i6
         _ => json!(["read"]),
     };
     db.execute(
-        "INSERT OR IGNORE INTO agents(id,project_id,role,owner_id,title,runner,model,cwd,permissions,state,state_since,created_at)
+        "INSERT INTO agents(id,project_id,role,owner_id,title,runner,model,cwd,permissions,state,state_since,created_at)
          VALUES(?,?,'sub',?,?,?,?,?,?,'running',?,?)",
-        params![worker, r.context.project_id, parent, r.title.unwrap_or_default(), r.provider, r.model, r.cwd, permissions.to_string(), now, now],
+        params![worker, r.project_id, parent, r.title.unwrap_or_default(), r.provider, r.model, r.cwd, permissions.to_string(), now, now],
     )?;
+    Ok(())
+}
+
+/// 担当への依頼を、イベントと依頼の記録にする。
+fn request(db: &Connection, r: &Reservation, worker: &str, now: i64) -> Result<String> {
     // 質問で止まっていた担当への続きは、その質問への答えになる
     let asked: Option<String> =
         db.query_row("SELECT event_id FROM questions WHERE asker=? AND state='open' ORDER BY rowid DESC LIMIT 1", [worker], |r| r.get(0)).optional()?;
@@ -587,9 +691,6 @@ fn request(db: &Connection, r: &Reservation, worker: &str, parent: &str, now: i6
         params![request, worker, id, now, now],
     )?;
     db.execute("INSERT INTO deliveries(event_id,agent_id,original_agent,stored_at,scheduled_at) VALUES(?,?,?,?,?)", params![id, worker, worker, now, now])?;
-    if let Some(task) = r.context.task {
-        db.execute("INSERT INTO event_tasks VALUES(?,?)", params![id, task])?;
-    }
     db.execute("UPDATE questions SET state='answered',answer_event=? WHERE asker=? AND state='open'", params![id, worker])?;
     Ok(id)
 }
@@ -603,11 +704,11 @@ fn sync_agent(db: &Connection, worker: &str, state: DispatchState, failure: &str
 }
 
 fn heading(d: &Dispatch, what: &str) -> String {
-    format!("[dispatch {}] {} {what}", d.id, d.title.as_deref().unwrap_or(&d.topic))
+    format!("[dispatch {}] {} {what}", d.id, d.title.as_deref().unwrap_or("(untitled)"))
 }
 
-/// 担当から親への知らせ。依頼は、試行の依頼に結ぶ。
-fn draft<'a>(d: &'a Dispatch, from: &'a Principal, parent: &'a str, kind: EventKind, reply_to: Option<&'a str>, request: Option<&'a str>, body: &'a str) -> Draft<'a> {
+/// 担当から親への知らせ。reply_to で試行の依頼に、request で、それを頼んだ元の親の依頼に結ぶ。
+fn draft<'a>(d: &'a Dispatch, from: &'a Principal, parent: &'a str, kind: EventKind, reply_to: Option<&'a str>, body: &'a str) -> Draft<'a> {
     Draft {
         from,
         run: None,
@@ -615,7 +716,7 @@ fn draft<'a>(d: &'a Dispatch, from: &'a Principal, parent: &'a str, kind: EventK
         to: Some(parent),
         about: &d.worker.id,
         kind,
-        request,
+        request: d.for_request.as_deref(),
         reply_to,
         corrects: None,
         body,
@@ -626,10 +727,9 @@ fn draft<'a>(d: &'a Dispatch, from: &'a Principal, parent: &'a str, kind: EventK
 
 /// 親に知らせる。meme-flow の親がいなければ、何もしない(試行の記録には残っている)。
 fn tell(db: &Connection, d: &Dispatch, kind: EventKind, reply_to: Option<&str>, body: &str, now: i64) -> Result<Option<String>> {
-    let Some(parent) = &d.parent_agent else { return Ok(None) };
-    let request: Option<String> = db.query_row("SELECT id FROM requests WHERE event_id=?", [&d.request_event], |r| r.get(0)).optional()?;
+    let Some(Owner::Agent(parent)) = &d.worker.owner else { return Ok(None) };
     let from = Principal::Agent { id: d.worker.id.clone() };
-    let id = insert(db, &draft(d, &from, parent, kind, reply_to, request.as_deref(), body), now)?;
+    let id = insert(db, &draft(d, &from, parent, kind, reply_to, body), now)?;
     deliver(db, &id, parent, now)?;
     Ok(Some(id))
 }
@@ -641,7 +741,7 @@ fn ask(db: &Connection, d: &Dispatch, body: &str, now: i64) -> Result<Option<Str
     db.execute("UPDATE questions SET state='cancelled' WHERE asker=? AND state='open'", [&d.worker.id])?;
     db.execute(
         "INSERT INTO questions(event_id,request_id,asker,answerer,step,state) SELECT ?,id,?,?,'continue','open' FROM requests WHERE event_id=?",
-        params![event, d.worker.id, d.parent_agent, d.request_event],
+        params![event, d.worker.id, d.worker.owner.as_ref().map(Owner::id), d.request_event],
     )?;
     db.execute("UPDATE requests SET state='waiting_reply',updated_at=? WHERE event_id=?", params![now, d.request_event])?;
     db.execute("UPDATE dispatches SET question_event=? WHERE id=?", params![event, d.id])?;
@@ -674,59 +774,4 @@ fn tell_end(db: &Connection, d: &Dispatch, state: DispatchState, error: Option<&
             tell(db, d, EventKind::Failed, asked, format!("{head}: {error}\n\n{hint}").trim_end(), now)
         }
     }
-}
-
-/// Task の照合の記録を確かめる。いまの Task の状態ではなく、親が再読して残した記録を見る。
-fn check_task_report(db: &Connection, context: &Context, entry: &str, session: Option<&str>) -> Result<()> {
-    struct Entry {
-        seq: i64,
-        id: String,
-        speaker: String,
-        kind: String,
-        source: String,
-        body: Value,
-        corrected: bool,
-    }
-    let entries: Vec<Entry> = {
-        let mut query = db.prepare(
-            "SELECT seq,id,speaker,kind,coalesce(source,''),body,EXISTS(SELECT 1 FROM entries c WHERE c.supersedes=e.id)
-             FROM entries e WHERE context_id=? AND speaker IN ('parent','task-worker','task-child') ORDER BY seq DESC",
-        )?;
-        let row = |r: &Row| {
-            let body: String = r.get(5)?;
-            let body = serde_json::from_str::<Value>(&body).ok().filter(Value::is_object).unwrap_or_default();
-            Ok(Entry { seq: r.get(0)?, id: r.get(1)?, speaker: r.get(2)?, kind: r.get(3)?, source: r.get(4)?, body, corrected: r.get(6)? })
-        };
-        query.query_map([&context.id], row)?.collect::<rusqlite::Result<_>>()?
-    };
-    // 親の記録には、Task の再読のほかに動作確認の結果なども入る
-    let mut reports = entries.iter().filter(|e| e.speaker != "parent" || e.body.get("phase").is_some());
-    let latest = reports.next().filter(|e| e.id == entry && !e.corrected);
-    let latest = latest.ok_or_else(|| Error::conflict("Expected the latest Task report in this context"))?;
-    if latest.speaker == "parent" && session != Some(&latest.source) {
-        return Err(Error::conflict("A parent's Task report must have the calling session as its source"));
-    }
-    let body = &latest.body;
-    let before = ["inbox", "open", "next", "waiting", "scheduled", "someday"];
-    if latest.kind != "verification"
-        || latest.source.trim().is_empty()
-        || body["contextId"] != context.id.as_str()
-        || body["id"].as_i64() != context.task
-        || body["phase"] != "start"
-        || body["confirmed"] != true
-        || !body["before"].as_str().is_some_and(|s| before.contains(&s))
-        || body["after"] != "next"
-    {
-        return Err(Error::new("invalid", "Expected a verification of next for this Task and context"));
-    }
-    let ended = |e: &Entry| !e.corrected && e.body["id"].as_i64() == context.task && (e.body["after"] == "done" || e.body["after"] == "canceled");
-    if reports.any(ended) {
-        return Err(Error::conflict("Task already ended in this context"));
-    }
-    let used: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM dispatches d JOIN workers w ON w.id=d.worker_id WHERE d.context_id=? AND w.mode='edit' AND d.history_seq>=?)",
-        params![context.id, latest.seq],
-        |r| r.get(0),
-    )?;
-    if used { Err(Error::conflict("Read the Task again and record next before each edit")) } else { Ok(()) }
 }

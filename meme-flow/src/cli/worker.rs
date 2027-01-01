@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::config::Paths;
 use crate::store::Store;
 use crate::types::{Error, Principal, Result};
+use crate::worker::task::SHAPE;
 use crate::worker::{Caller, DISPATCH_ENV, MODES, Order, TOKEN_ENV, Workers, run, say};
 
 #[derive(Debug, Subcommand)]
@@ -17,8 +18,7 @@ pub enum Command {
     Start {
         #[command(flatten)]
         work: Work,
-        #[arg(long)]
-        context: String,
+        /// Working directory. It also decides the project
         #[arg(long)]
         cwd: String,
         #[arg(long)]
@@ -41,9 +41,12 @@ pub enum Command {
         #[arg(long)]
         parent_session: Option<String>,
     },
+    /// Workers of a project, of a parent, or of both (default: of the calling parent)
     List {
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
         #[arg(long)]
-        context: String,
+        parent_session: Option<String>,
     },
     Result {
         dispatch_id: String,
@@ -77,12 +80,18 @@ pub enum Command {
 pub struct Work {
     #[arg(long)]
     request_id: String,
-    /// Task number for a linked edit
+    /// Request or event of the parent that this work is for
+    #[arg(long = "for", value_name = "ID")]
+    for_id: Option<String>,
+    /// Related Task. Can be repeated
     #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
-    task_next: Option<i64>,
-    /// Fresh verification entry of next for --task-next
-    #[arg(long, value_name = "ENTRY_ID")]
-    task_report: Option<String>,
+    task: Vec<i64>,
+    /// Task that --mode edit works on, read again as next. Can be repeated
+    #[arg(long, value_name = "NUMBER", allow_negative_numbers = true)]
+    task_next: Vec<i64>,
+    /// What reading the --task-next Task again showed. One for each
+    #[arg(long, value_name = "JSON", long_help = format!("What reading the --task-next Task again showed. One for each: {SHAPE}"))]
+    task_report: Vec<String>,
     /// Instructions; - reads standard input
     #[arg(long)]
     prompt_file: Option<String>,
@@ -100,7 +109,16 @@ impl Work {
             Some(text) => text,
             None => read_text(self.prompt_file.as_deref().unwrap_or("-"))?,
         };
-        Ok(Order { request_id: self.request_id, prompt, title: self.title, task_next: self.task_next, task_report: self.task_report, ..Order::default() })
+        Ok(Order {
+            request_id: self.request_id,
+            prompt,
+            title: self.title,
+            for_id: self.for_id,
+            tasks: self.task,
+            task_next: self.task_next,
+            task_report: self.task_report,
+            ..Order::default()
+        })
     }
 }
 
@@ -124,22 +142,33 @@ pub fn handle(paths: &Paths, principal: Principal, command: Command) -> Result<V
     }
     let (workers, mut store) = (Workers::new(paths)?, Store::open(paths)?);
     let store = &mut store;
-    let caller = |session: Option<String>| Caller::from_env(principal, session.as_deref());
+    let caller = |store: &Store, session: Option<String>| Caller::from_env(store, principal, session.as_deref());
     match command {
-        Command::Start { work, context, cwd, model, provider, mode, parent_session } => {
-            let caller = caller(parent_session)?;
-            workers.start(store, &caller, &Order { context, cwd, model, provider, mode, ..work.order()? })
+        Command::Start { work, cwd, model, provider, mode, parent_session } => {
+            let caller = caller(store, parent_session)?;
+            workers.start(store, &caller, &Order { cwd, model, provider, mode, ..work.order()? })
         }
         Command::Send { work, worker_id, parent_session } => {
-            let caller = caller(parent_session)?;
+            let caller = caller(store, parent_session)?;
             workers.start(store, &caller, &Order { worker_id: Some(worker_id), ..work.order()? })
         }
-        Command::List { context } => workers.list(store, &context),
-        Command::Result { dispatch_id, parent_session } => workers.result(store, &caller(parent_session)?, &dispatch_id),
-        Command::Wait { dispatch_id, timeout, parent_session, include_events } => {
-            workers.wait(store, &caller(parent_session)?, &dispatch_id, timeout, include_events)
+        // ここの --parent-session は、絞り込むだけ。だれの担当の一覧も見られる
+        Command::List { project, parent_session } => {
+            let caller = caller(store, None)?;
+            workers.list(store, &caller, project.as_deref(), parent_session.as_deref())
         }
-        Command::Stop { dispatch_id } => workers.stop(store, &caller(None)?, &dispatch_id),
+        Command::Result { dispatch_id, parent_session } => {
+            let caller = caller(store, parent_session)?;
+            workers.result(store, &caller, &dispatch_id)
+        }
+        Command::Wait { dispatch_id, timeout, parent_session, include_events } => {
+            let caller = caller(store, parent_session)?;
+            workers.wait(store, &caller, &dispatch_id, timeout, include_events)
+        }
+        Command::Stop { dispatch_id } => {
+            let caller = caller(store, None)?;
+            workers.stop(store, &caller, &dispatch_id)
+        }
         Command::Supervise { .. } => Ok(Value::Null),
     }
 }
@@ -167,15 +196,18 @@ mod tests {
     }
 
     #[test]
-    fn arguments_match_the_current_command() {
+    fn arguments_match_the_current_command_without_topics() {
         use clap::error::ErrorKind::*;
-        let start = ["start", "--request-id", "r", "--context", "c", "--cwd", "/"];
+        let start = ["start", "--request-id", "r", "--cwd", "/"];
         let with = |more: &[&'static str]| parse(&[&start[..], more].concat());
         let Ok(Command::Start { mode, provider: None, .. }) = with(&["--prompt", "p"]) else { panic!() };
         assert_eq!(mode, "read-only");
         assert_eq!(with(&[]).unwrap_err(), MissingRequiredArgument);
         assert_eq!(with(&["--prompt", "p", "--prompt-file", "-"]).unwrap_err(), ArgumentConflict);
         assert_eq!(with(&["--prompt", "p", "--mode", "all"]).unwrap_err(), InvalidValue);
+        assert_eq!(with(&["--prompt", "p", "--context", "c"]).unwrap_err(), UnknownArgument);
+        let Ok(Command::Start { work, .. }) = with(&["--prompt", "p", "--task", "1", "--task", "2", "--task-next", "3", "--for", "e"]) else { panic!() };
+        assert_eq!((work.task, work.task_next, work.for_id.as_deref()), (vec![1, 2], vec![3], Some("e")));
         let Ok(Command::Wait { dispatch_id, timeout, include_events: false, .. }) = parse(&["wait", "a", "b", "--timeout", "-1"]) else { panic!() };
         assert_eq!((dispatch_id.len(), timeout), (2, -1.0));
         assert_eq!(parse(&["wait", "a"]).unwrap_err(), MissingRequiredArgument);

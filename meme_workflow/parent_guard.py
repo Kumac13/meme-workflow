@@ -1875,13 +1875,35 @@ def settings(script=__file__):
                                       "hooks": [hook]}]}}
 
 
-def worker_settings(script=__file__):
+def worker_settings(script=__file__, monitor=False, bash_guard=True):
     """Claude の担当に --settings で渡す設定。"""
     hook = {"type": "command", "command": sys.executable, "args": ["-I", str(Path(script).resolve()), "--worker"], "timeout": 10}
-    return {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}
+    hooks = {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]} if bash_guard else {}
+    settings = {"hooks": hooks}
+    if monitor:
+        hooks["PostToolBatch"] = [{"hooks": [dict(hook, args=[*hook["args"][:-1], "--worker-context"])]}]
+        settings["bashOutputMaxChars"] = 12000
+    return settings
+
+
+def worker_context():
+    """Read the runner's signal after a whole tool batch, without granting tools or permission."""
+    while sys.stdin.buffer.read(65536):
+        pass
+    path = os.getenv("MEME_WORKFLOW_CONTEXT_STATUS")
+    try:
+        if not path or Path(path).read_text(encoding="utf-8").strip() != "checkpoint":
+            return
+    except OSError:
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext":
+          "meme-workflow が交代を要求しました。完了の報告や質問があれば優先してください。残件があれば"
+          "完了済みの操作と結果を Note に含め、依頼にある worker_yield を最終応答にしてください。"}}, ensure_ascii=False))
 
 
 def main(argv=()):
+    if argv[:1] == ["--worker-context"]:
+        return worker_context()
     if argv[:1] == ["--codex"]:
         decision, reason = codex(sys.stdin.read(), argv[1] if argv[1:] else RULES)
     elif argv[:1] == ["--worker"]:

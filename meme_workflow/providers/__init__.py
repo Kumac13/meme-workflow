@@ -43,6 +43,9 @@ def failure(message):
 
 class Response:
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.conversation = None
         self.text = None
         self.error = None

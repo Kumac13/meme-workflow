@@ -94,8 +94,10 @@ def connect(mode, cwd, folder):
     return args, env
 
 
-def command(mode, model, connection=()):
+def command(mode, model, connection=(), monitor=False, folder=None):
     args = ["codex", "exec", "--json", "--config", 'approval_policy="never"']
+    if monitor:
+        args.extend(["--config", "tool_output_token_limit=3500"])
     if mode == "task":
         args.extend([*_NO_PLUGINS, *connection, "--ignore-user-config", "--ignore-rules", *_TASK_ACCESS])
     elif mode == "read-only":

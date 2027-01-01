@@ -982,18 +982,18 @@ def parent_settings() -> Path:
     return keep_settings("parent", parent_guard.settings)
 
 
-def worker_settings() -> Path:
+def worker_settings(monitor=False, bash_guard=True, folder=None) -> Path:
     """Claude の担当に渡す設定のファイル。"""
     from . import parent_guard
-    return keep_settings("worker", parent_guard.worker_settings)
+    return keep_settings("worker", lambda script: parent_guard.worker_settings(script, monitor, bash_guard), folder)
 
 
-def keep_settings(role, settings) -> Path:
+def keep_settings(role, settings, folder=None) -> Path:
     """hook の写しを置き、settings(写しのパス) を書いたファイルを返す。"""
     from . import parent_guard, store
 
     def keep(name, content):
-        path = store.state_dir() / (name % hashlib.sha256(content).hexdigest()[:12])
+        path = (Path(folder) if folder is not None else store.state_dir()) / (name % hashlib.sha256(content).hexdigest()[:12])
         if not path.is_file() or path.read_bytes() != content:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             draft = path.with_name("%s.%d" % (path.name, os.getpid()))

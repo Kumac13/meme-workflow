@@ -75,6 +75,17 @@ def body_of(text):
     return "", text
 
 
+def worker_path(dispatch):
+    return data.notes_dir() / "workers" / (dispatch + ".md")
+
+
+def save_worker(dispatch, cwd, body):
+    """Only the dispatch runner writes this Note. Session Notes have their own directory and state."""
+    path = worker_path(dispatch)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    replace(path, data.note_with_cwd("---\n---\n\n" + body, cwd).encode("utf-8"), 0o600)
+
+
 def untouched(text):
     """雛形のまま、誰も何も書いていない。項目か本文に1行でも足されていれば偽。"""
     (head, body), (empty_head, empty_body) = body_of(text), body_of(data.NOTE_TEMPLATE)

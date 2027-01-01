@@ -35,6 +35,11 @@ CREATE INDEX IF NOT EXISTS pending ON dispatches(state);
 CREATE TABLE IF NOT EXISTS artifacts(
     dispatch_id TEXT NOT NULL REFERENCES dispatches, ref TEXT NOT NULL, version TEXT);
 """
+ROTATIONS = """CREATE TABLE IF NOT EXISTS worker_rotations(
+    dispatch_id TEXT NOT NULL REFERENCES dispatches, number INTEGER NOT NULL,
+    previous_id TEXT NOT NULL, provider_id TEXT, reason TEXT NOT NULL,
+    observed INTEGER NOT NULL, threshold INTEGER NOT NULL,
+    PRIMARY KEY(dispatch_id,number))"""
 ACTIVE = ("starting", "running", "stopping", "unknown")
 # 作業は fable や astra にさせない(親のためのモデル)。名前にこれを含むモデルの Worker は起動しない
 PARENT_ONLY_MODELS = ("fable", "astra")
@@ -155,18 +160,38 @@ def attempt(db, dispatch):
     return row
 
 
-def identify(db, row, conversation):
-    """新しい試行に会話 ID を記録する。同じ担当が使った ID の再利用は拒む。"""
-    return db.execute("""UPDATE dispatches SET conversation_id=? WHERE id=? AND conversation_id=''
-                         AND NOT EXISTS(SELECT 1 FROM dispatches WHERE worker_id=? AND conversation_id=?)
-                         AND NOT EXISTS(SELECT 1 FROM workers WHERE id=? AND provider_id=?)""",
-                      (conversation, row["id"], row["worker_id"], conversation,
-                       row["worker_id"], conversation)).rowcount == 1
+def identify(db, row, conversation, rotation=0):
+    """新しい会話だけを受け付け、交代前の ID も記録に残す。"""
+    expected = ""
+    if rotation:
+        previous = db.execute("""SELECT previous_id FROM worker_rotations
+                                 WHERE dispatch_id=? AND number=? AND provider_id IS NULL""",
+                              (row["id"], rotation)).fetchone()
+        if previous is None:
+            return False
+        expected = previous[0]
+    changed = db.execute("""UPDATE dispatches SET conversation_id=? WHERE id=? AND conversation_id=?
+                          AND NOT EXISTS(SELECT 1 FROM dispatches WHERE conversation_id=?)
+                          AND NOT EXISTS(SELECT 1 FROM workers WHERE provider_id=?)
+                          AND NOT EXISTS(SELECT 1 FROM worker_rotations WHERE previous_id=?)
+                          AND NOT EXISTS(SELECT 1 FROM parents WHERE provider_id=?)""",
+                         (conversation, row["id"], expected, *([conversation] * 4))).rowcount
+    if changed and rotation:
+        db.execute("UPDATE worker_rotations SET provider_id=? WHERE dispatch_id=? AND number=?",
+                   (conversation, row["id"], rotation))
+    return bool(changed)
 
 
 def conversation_ids(db):
     return {r[0] for r in db.execute("""SELECT provider_id FROM workers WHERE provider_id IS NOT NULL
-                                       UNION SELECT conversation_id FROM dispatches WHERE conversation_id<>''""")}
+                                       UNION SELECT conversation_id FROM dispatches WHERE conversation_id<>''
+                                       UNION SELECT previous_id FROM worker_rotations""")}
+
+
+def rotation_summary(db, dispatch):
+    rotations = [dict(r) for r in db.execute("""SELECT number,previous_id,provider_id,reason,observed,threshold
+                                             FROM worker_rotations WHERE dispatch_id=? ORDER BY number""", (dispatch,))]
+    return dict(rotation_count=sum(r["provider_id"] is not None for r in rotations), rotations=rotations)
 
 
 def public(row):
@@ -558,9 +583,10 @@ def handle(args):
             others = {"waiting": [row["id"] for row in rows if row is not done]} if len(rows) > 1 else {}
             if done:
                 received(db, done, parent)
-                return dict(public(done), timed_out=False, **others, **conflicts_for(db, parent))
+                return dict(public(done), timed_out=False, **others, **rotation_summary(db, done["id"]),
+                            **conflicts_for(db, parent))
             if time.monotonic() >= until:
-                return dict(public(rows[0]), timed_out=True, **others)
+                return dict(public(rows[0]), timed_out=True, **others, **rotation_summary(db, rows[0]["id"]))
             if time.monotonic() >= check:
                 for project in {row["project_id"] for row in rows}:
                     reconcile(db, project)
@@ -571,7 +597,11 @@ def handle(args):
     received(db, row, parent)
     artifacts = db.execute("SELECT ref,version FROM artifacts WHERE dispatch_id=?", (dispatch,))
     result = dict(public(row), result=row["result"], question=row["question"],
-                  exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], **conflicts_for(db, parent))
+                  exit_code=row["exit_code"], artifacts=[dict(r) for r in artifacts], **rotation_summary(db, dispatch),
+                  **conflicts_for(db, parent))
+    from . import note
+    if note.worker_path(dispatch).is_file():
+        result["note_path"] = str(note.worker_path(dispatch))
     if args.include_prompt:
         result["prompt"] = row["prompt"]
     return result

@@ -69,12 +69,39 @@ pub struct Waiting {
     pub told: bool,
 }
 
-fn schema(db: &Connection) -> Result<()> {
-    Ok(db.execute_batch(include_str!("../external/push.sql"))?)
+/// 表を、最初に使うときに作る。
+pub(super) fn prepare(db: &Connection) -> Result<()> {
+    if !has_push(db)? {
+        db.execute_batch(include_str!("../external/push.sql"))?;
+    }
+    Ok(())
 }
 
 fn has_push(db: &Connection) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='external_partial')", [], |r| r.get(0))?)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='external_unproven')", [], |r| r.get(0))?)
+}
+
+/// まだ受け取っていないものを、`events` で全文出す。この起動の hook が全文を見せたものは、そのままにする。
+pub(super) fn shown_whole(db: &Connection, claim: &Claim) -> Result<()> {
+    db.execute(
+        "INSERT INTO external_unproven(event_id,agent_id,whole) SELECT d.event_id,d.agent_id,1 FROM deliveries d
+         WHERE d.agent_id=?1 AND d.moved_at IS NULL AND d.received_at IS NULL
+         AND (d.presented_run IS NOT ?2 OR EXISTS(SELECT 1 FROM external_unproven u WHERE u.event_id=d.event_id AND u.agent_id=?1))
+         ON CONFLICT DO UPDATE SET whole=1",
+        params![claim.agent.id, claim.run],
+    )?;
+    Ok(())
+}
+
+/// 依頼 request のもので、途中までしか見せていないものがあるか。
+pub(super) fn cut_short(db: &Connection, me: &str, request: &str) -> Result<bool> {
+    Ok(has_push(db)?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM external_unproven u JOIN events e ON e.id=u.event_id JOIN deliveries d ON d.event_id=u.event_id AND d.agent_id=u.agent_id
+             WHERE u.agent_id=? AND u.whole=0 AND d.moved_at IS NULL AND d.received_at IS NULL AND e.request_id=?)",
+            [me, request],
+            |r| r.get(0),
+        )?)
 }
 
 impl Store {
@@ -103,9 +130,7 @@ impl Store {
 
     /// hook が動いた。前に見せたものの受領を残し、新着のうち入るだけを提示済みにして返す。判定と記録は1つのトランザクションで行う。
     pub fn hooked(&mut self, claim: &Claim, hook: &Hook) -> Result<Shown> {
-        if !has_push(&self.db)? {
-            schema(&self.db)?;
-        }
+        prepare(&self.db)?;
         let (now, me) = (now_ms(), claim.agent.id.as_str());
         if hook.moment == Moment::Working && self.quiet(claim)? {
             return Ok(Shown::default()); // 書き込みのロックを取らずに済ませる
@@ -120,7 +145,7 @@ impl Store {
         if hook.read_before {
             tx.execute(
                 "UPDATE deliveries SET received_at=?1 WHERE agent_id=?2 AND moved_at IS NULL AND received_at IS NULL AND presented_run=?3
-                 AND event_id NOT IN (SELECT event_id FROM external_partial WHERE agent_id=?2)",
+                 AND event_id NOT IN (SELECT event_id FROM external_unproven WHERE agent_id=?2)",
                 params![now, me, claim.run],
             )?;
             settle(&tx, me, now)?;
@@ -275,7 +300,9 @@ fn present(db: &Connection, claim: &Claim, hook: &Hook, now: i64) -> Result<Show
                 break;
             }
             text = cut(e, me, hook);
-            db.execute("INSERT OR IGNORE INTO external_partial VALUES(?,?)", params![e.id, me])?;
+            db.execute("INSERT INTO external_unproven VALUES(?,?,0) ON CONFLICT DO UPDATE SET whole=0", params![e.id, me])?;
+        } else {
+            db.execute("DELETE FROM external_unproven WHERE event_id=? AND agent_id=?", params![e.id, me])?;
         }
         used += size;
         shown.texts.push(text);
@@ -294,7 +321,7 @@ fn present(db: &Connection, claim: &Claim, hook: &Hook, now: i64) -> Result<Show
 
 /// 本文を入る所で切り、全文の読み方を、終わりの印の後に付ける。
 fn cut(e: &Event, me: &str, hook: &Hook) -> String {
-    let how = format!("\n(長いので、イベント {} は途中までしか見せていない。全文は `meme-flow events --agent {me} --after {} --json` の先頭のイベントで読み、読んだら `meme-flow events ack --agent {me} --through {}` を行う)", e.id, e.seq - 1, e.seq);
+    let how = format!("\n(長いので、イベント {} は途中までしか見せていない。全文は `meme-flow events --agent {me} --after {} --json` にある同じ ID のイベントで読み、読んだら `meme-flow events ack --agent {me} --through {}` を行う)", e.id, e.seq - 1, e.seq);
     let mut short = e.clone();
     short.body = String::new();
     let mut left = hook.room.saturating_sub((hook.size)(&render(&short, me)) + (hook.size)(&how));

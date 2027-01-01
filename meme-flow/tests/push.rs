@@ -139,7 +139,43 @@ fn codex_is_told_who_speaks() {
     assert_eq!(desk.progress(&first), (true, true));
 }
 
-/// 入りきらないものは、切って読み方を添える。見せなかったものは、提示済みにしない。切ったものは、自分で読むまで受領にしない。
+/// 同じ時点の hook が2つ動いても、見せるのは1回。
+#[test]
+fn the_same_moment_shows_once() {
+    let mut desk = Desk::new();
+    let a = desk.open(Provider::Claude, "a", Some("a"));
+    for event in ["UserPromptSubmit", "PostToolBatch", "Stop"] {
+        desk.say("a", "頼む", None);
+        let both: Vec<_> = std::thread::scope(|s| {
+            let (home, a) = (&desk.home, &a);
+            let input = json!({"session_id": "a", "hook_event_name": event}).to_string();
+            let call = move || respond(&home.paths(), Provider::Claude, "a", &a.run, &input).unwrap();
+            [s.spawn(call.clone()), s.spawn(call)].map(|t| t.join().unwrap()).into_iter().flatten().collect()
+        });
+        assert_eq!(both.len(), 1, "{event}");
+    }
+}
+
+/// 読んだと言っても、受領になるのは見せたものだけ。hook が見せたものも、`events` で出したものも数える。
+#[test]
+fn only_what_was_shown_is_received() {
+    let mut desk = Desk::new();
+    let a = desk.open(Provider::Claude, "a", Some("a"));
+    let by_hook = desk.say("a", "hook で見せる", None);
+    desk.claude(&a, "UserPromptSubmit").unwrap();
+    let by_command = desk.say("a", "events で出す", None);
+    desk.store.external_read(&a, i64::MAX).unwrap();
+    assert_eq!((desk.progress(&by_hook), desk.progress(&by_command)), ((true, true), (false, false)));
+
+    assert!(desk.store.external_show(&a, 0).unwrap().iter().any(|e| e.id == by_command));
+    // 出したコマンドのすぐ後の hook は、モデルが読む前に動く
+    assert_eq!(desk.claude(&a, "PostToolBatch"), None);
+    assert_eq!(desk.progress(&by_command), (true, false));
+    desk.store.external_read(&a, i64::MAX).unwrap();
+    assert_eq!(desk.progress(&by_command), (true, true));
+}
+
+/// 入りきらないものは、切って読み方を添える。見せなかったものは、提示済みにしない。切ったものは、`events` で全文を出すまで受領にせず、答えにもしない。
 #[test]
 fn long_events_are_cut() {
     let mut desk = Desk::new();
@@ -152,8 +188,17 @@ fn long_events_are_cut() {
     assert!(desk.claude(&a, "PostToolBatch").unwrap().contains(&next));
     assert_eq!(desk.claude(&a, "PostToolBatch"), None);
     assert_eq!((desk.progress(&long), desk.progress(&next)), ((true, false), (true, true)));
+    desk.store.external_read(&a, i64::MAX).unwrap();
+    let reply = Act::Reply { to_event: &long, text: "済み" };
+    assert_eq!(desk.store.act_external(&a, "r", &reply).unwrap_err().code, "conflict");
+    assert_eq!(desk.progress(&long), (true, false));
+    // 読んだ位置が先に進んでいても、全文が出る
+    assert!(desk.store.external_show(&a, i64::MAX).unwrap().iter().any(|e| e.id == long && e.body.chars().count() == 20_000));
+    assert_eq!(desk.claude(&a, "PostToolBatch"), None);
+    assert_eq!(desk.progress(&long), (true, false));
     desk.store.external_read(&a, seq).unwrap();
     assert_eq!(desk.progress(&long), (true, true));
+    desk.store.act_external(&a, "r", &reply).unwrap();
 }
 
 /// 前の起動に見せたきりのものは、開き直した後にもう一度見せる。古い起動・別の会話・中の別のエージェントには、何も出さず、何も変えない。

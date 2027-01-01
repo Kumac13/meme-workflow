@@ -151,13 +151,15 @@ Claude Code(`--provider` を省いたとき)か Codex を、tmux のセッショ
 
 ### 製品の親に新着を渡す
 
+Claude Code には、親を開くときと続けるときに、hook を起動の引数(`--settings`)で渡す。利用者の設定は変えず、そこにある hook も動く。Codex には引数で渡せないので、先に入れる。
+
 ```sh
-meme-flow skills install --agent both --dry-run
-meme-flow skills install --agent both
+meme-flow skills install --agent codex --dry-run
+meme-flow skills install --agent codex
 meme-flow doctor
 ```
 
-hook を Claude Code の `settings.json` と Codex の `hooks.json` に、skill の入口を製品の skill の置き場に入れる。ほかの設定と hook は変えない。`--remove` で外す。設定が JSON として読めなければ、直さずに `conflict` にする。hook は meme-flow が開いた親の中だけで働き、ほかの会話では何も起動しない。Codex は、入れた後に本人が `/hooks` で信頼するまで hook を動かさない。入れる前から開いていた親は、開き直す。
+`skills install` は、hook を Codex の `hooks.json`(`--agent claude` では Claude Code の `settings.json`)に、skill の入口を製品の skill の置き場に入れる。Claude Code では、引数で渡すものと同じ hook なので、両方あっても1回だけ動く。ほかの設定と hook は変えない。`--remove` で外す。設定が JSON として読めなければ、直さずに `conflict` にする。hook は meme-flow が開いた親の中だけで働き、ほかの会話では何も起動しない。Codex は、入れた後に本人が `/hooks` で信頼するまで hook を動かさない。入れる前から開いていた親は、開き直す。
 
 | 親の状態 | Claude Code | Codex |
 | --- | --- | --- |
@@ -170,7 +172,8 @@ hook を Claude Code の `settings.json` と Codex の `hooks.json` に、skill 
 - 知らせが届いたことは、始まった発言の hook で確かめる。確かめられなければ、1分後と5分後に送り直し、それでも届かなければ本人に知らせてやめる。承認待ち・動作中・確かめられない会話と、hook がまだ動いていない会話には送らない
 - 同時に動かす数(`limits` の `running` と `per_project`)は、管理プロセスが動かした発言で数える。本人が始めた発言と、開いているだけの会話は数えない
 - 長いものは切って、全文の読み方を添える。入りきらなかったものは、次の区切りで渡す
-- `doctor` の `hooks` に、hook が入っているか、`delivery` に、開いている親ごとに、hook が動いたか(`hooked`)と受け口があるか(`inbox`)が出る
+- 途中までしか渡していないものは、親が `events` で全文を出して `events ack` するまで `received` にならず、その依頼に答えると `conflict` になる
+- `doctor` の `hooks` に、hook が入っているか(`at_launch` は、入れていないが、開くときに渡す。`disabled` は、利用者の設定の `disableAllHooks` で止まっている)、`delivery` に、開いている親ごとに、hook が動いたか(`hooked`)と受け口があるか(`inbox`)が出る
 
 `session.status` は、`starting`、`idle`、`busy`、`approval`(画面で人の承認か返事を待っている)、`ended`(終わった)、`gone`(見届ける前にペインが消えた)、`unknown`(確かめられない。終わったとは限らない)。製品が自分で書く記録とペインの題から読むので、製品の版が変わると `unknown` になることがある。管理プロセスが動いている間は、開いている製品の親の状態を3秒ごとに記録へ写す。製品もモデルも動かさない。
 
@@ -247,7 +250,7 @@ tmux の中で、引数を付けずに `meme-flow` を動かすと、専用の�
 | --- | --- |
 | `stored` | 保存済み。まだ読まれていない |
 | `presented` | 実行 `run_id` の入力に入れた |
-| `received` | それを読んだモデルの答えが返った。製品で動く親では、渡した後に次の hook が動いたか、その親が答えたか `events ack` した(Codex のツールの後の hook だけでは、読んだと言えないので含めない) |
+| `received` | それを読んだモデルの答えが返った。製品で動く親では、hook で渡した後に次の hook が動いたか、その親が答えたか、見せたものを `events ack` した(Codex のツールの後の hook だけでは、読んだと言えないので含めない) |
 | `handled` | 処理を終えた |
 
 | `waiting_for` | 進むために要ること |
@@ -265,7 +268,7 @@ tmux の中で、引数を付けずに `meme-flow` を動かすと、専用の�
 
 エージェントの `state` は、管理プロセスが居ない間は、実行中のままの記録を `unknown` と出す。管理プロセスを起動すれば続きから動く。
 
-`events wait` は見ているだけで、待っていなくても配送は進む。`events ack` は、自分が読んだ位置だけを進める。照会のコマンドは、記録を書き換えない。
+`events wait` は見ているだけで、待っていなくても配送は進む。`events ack` は、自分が読んだ位置だけを進める。照会のコマンドは、記録を書き換えない。ただし、製品の中の親が自分の分を `events` で読んだときは、見せたことを残す。
 
 ### 誰が送ったか
 

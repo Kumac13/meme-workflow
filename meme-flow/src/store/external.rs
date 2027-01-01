@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::flow::{self, OPEN, Op};
-use super::{AGENT, Agent, Claim, Sent, Store, agent, agent_row, event, exists, not_agent, unfinished};
+use super::{AGENT, Agent, Claim, Event, Sent, Store, agent, agent_row, event, exists, not_agent, push, unfinished};
 use crate::config::Project;
 use crate::external::command::Start;
 use crate::external::tmux::Place;
@@ -280,20 +280,47 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// 製品の中の親が、自分に届いたものを seq まで読んだ。入力に入れて、受け取ったことになる。
+    /// 製品の中の親に見せるもの。after より後のイベントと、番号に関わらず、まだ受け取っていない配送。
+    /// 引き継いだものは、読んだ位置より前にある。見せたことは、ここで残す。
+    pub fn external_show(&mut self, claim: &Claim, after: i64) -> Result<Vec<Event>> {
+        const UNREAD: &str = "agent_id=? AND moved_at IS NULL AND received_at IS NULL";
+        let (now, me) = (now_ms(), &claim.agent.id);
+        push::prepare(&self.db)?;
+        let tx = self.tx()?;
+        guard(&tx, claim)?;
+        let unread = flow::ids(&tx, &format!("SELECT event_id FROM deliveries WHERE {UNREAD}"), me)?;
+        push::shown_whole(&tx, claim)?;
+        tx.execute(
+            &format!("UPDATE deliveries SET presented_run=?,presented_at=?,scheduled_at=coalesce(scheduled_at,?) WHERE {UNREAD}"),
+            params![claim.run, now, now, me],
+        )?;
+        tx.commit()?;
+        let mut found = self.events(me, after)?;
+        for id in unread {
+            if !found.iter().any(|e| e.id == id) {
+                found.push(self.event(&id)?);
+            }
+        }
+        found.sort_by_key(|e| e.seq);
+        Ok(found)
+    }
+
+    /// 製品の中の親が、見せたものを seq まで読んだ。まだ見せていないものと、途中までしか見せていないものは、番号が前でも、受け取ったことにしない。
     /// 読んだだけでは、依頼は終わらない。終わっていない依頼に結んでいないものだけが、読めば終わる。
     pub fn external_read(&mut self, claim: &Claim, through: i64) -> Result<()> {
         let (now, me) = (now_ms(), &claim.agent.id);
+        push::prepare(&self.db)?;
         let tx = self.tx()?;
         guard(&tx, claim)?;
         tx.execute(
-            "UPDATE deliveries SET presented_run=coalesce(presented_run,?1),presented_at=coalesce(presented_at,?2),received_at=?2,scheduled_at=coalesce(scheduled_at,?2)
-             WHERE agent_id=?3 AND moved_at IS NULL AND received_at IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?4)",
-            params![claim.run, now, me, through],
+            "UPDATE deliveries SET received_at=?1
+             WHERE agent_id=?2 AND moved_at IS NULL AND presented_run IS NOT NULL AND received_at IS NULL AND event_id IN (SELECT id FROM events WHERE seq<=?3)
+             AND event_id NOT IN (SELECT event_id FROM external_unproven WHERE agent_id=?2 AND whole=0)",
+            params![now, me, through],
         )?;
         tx.execute(
             "UPDATE requests SET state='working',updated_at=?1 WHERE agent_id=?2 AND state='accepted' AND id IN (
-                SELECT e.request_id FROM events e JOIN deliveries d ON d.event_id=e.id WHERE d.agent_id=?2 AND d.moved_at IS NULL AND d.presented_run IS NOT NULL)",
+                SELECT e.request_id FROM events e JOIN deliveries d ON d.event_id=e.id WHERE d.agent_id=?2 AND d.moved_at IS NULL AND d.received_at IS NOT NULL)",
             params![now, me],
         )?;
         settle(&tx, me, now)?;
@@ -311,7 +338,13 @@ impl Store {
                 Act::Send { to, for_request, corrects, text } => {
                     Op::Request { to: to.to_string(), request: for_request.map(String::from), text: text.to_string(), corrects: corrects.map(String::from), tasks: vec![] }
                 }
-                Act::Reply { to_event, text } => Op::Complete { request: answerable(db, me, to_event)?, done: true, text: text.to_string() },
+                Act::Reply { to_event, text } => {
+                    let request = answerable(db, me, to_event)?;
+                    if push::cut_short(db, me, &request)? {
+                        return Err(Error::conflict("Not answered: input about this request was shown only in part. Read all of it with meme-flow events, and decide again"));
+                    }
+                    Op::Complete { request, done: true, text: text.to_string() }
+                }
                 Act::Cancel { request, text } => Op::Cancel { request: request.to_string(), text: text.to_string() },
                 Act::Withdraw { question } => Op::Withdraw { question: question.to_string() },
             })

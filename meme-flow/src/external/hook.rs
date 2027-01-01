@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::command::{AGENT_ENV, RUN_ENV, guide_text};
+use super::command::{AGENT_ENV, PROGRAM_ENV, RUN_ENV, guide_text};
 use super::{Observer, Provider};
 use crate::config::Paths;
 use crate::store::push::{Hook, Moment, Shown};
@@ -17,6 +17,30 @@ use crate::types::Result;
 
 /// 1回に見せるイベントの長さ。製品の上限(Claude Code は1万字、Codex は約2,500トークン)から、前置きの分を引いてある。
 const ROOM: [usize; 2] = [8_500, 6_000];
+
+/// 自分の hook の行の初め。meme-flow が開いた会話の外では、何も起動しない。
+pub const MARK: &str = "[ -z \"$MEME_FLOW_AGENT\" ] || ";
+
+/// hook が動く時点。
+pub fn events(provider: Provider) -> [&'static str; 4] {
+    match provider {
+        Provider::Claude => ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop"],
+        Provider::Codex => ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"],
+    }
+}
+
+/// 設定に書く hook の1つ。起動の引数と設定のファイルの両方にあっても、Claude Code が1つと見て1回だけ動かすよう、同じ中身にする。
+/// 実行ファイルの場所は、親を開いたものを環境変数で受け取る。無くなっていても、製品の仕事を止めない。
+pub fn group(provider: Provider) -> Value {
+    let command = format!("{MARK}[ ! -x \"${PROGRAM_ENV}\" ] || \"${PROGRAM_ENV}\" hook {}", provider.as_str());
+    json!({"hooks": [{"type": "command", "command": command, "timeout": 15}]})
+}
+
+/// Claude Code の起動の引数で渡す設定。利用者の設定の hook に足される。
+pub fn settings() -> String {
+    let hooks: serde_json::Map<String, Value> = events(Provider::Claude).iter().map(|e| (e.to_string(), json!([group(Provider::Claude)]))).collect();
+    json!({"hooks": hooks}).to_string()
+}
 
 /// 製品が渡すもののうち、使うものだけ。ツールの入出力は読まない。
 #[derive(Deserialize)]

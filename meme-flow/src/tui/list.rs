@@ -39,6 +39,8 @@ pub struct Records {
     pub products: HashMap<String, Product>,
     /// 一覧での所属を変えたエージェントの ID → Project の名前
     pub moved: BTreeMap<String, String>,
+    /// 画面を開いたフォルダ
+    pub from: Option<String>,
     pub at: i64,
 }
 

@@ -126,7 +126,7 @@ meme-flow skills get orchestration --reference delegation
 
 ### 画面
 
-tmux の中で、引数を付けずに `meme-flow` を動かすと、専用のセッションに一覧(左)と会話(右)を開く。キーは meme-workflow と同じで、左の下に出る。できないときは、理由を出す。`meme-flow reload` は、開いている画面をいまの版で起動し直す。
+引数を付けずに `meme-flow` を動かすと、専用の tmux セッションに一覧(左)と会話(右)を開く。tmux の中からでも外からでもよい。外から開いたときは、`q` で元のシェルに戻り、もう一度打つと同じ画面に戻る。管理プロセスが止まっていれば起動する。Project が1つも無ければ、`N` の欄に、打ったときのフォルダが入る。キーは meme-workflow と同じで、左の下に出る。できないときは、理由を出す。`meme-flow reload` は、開いている画面をいまの版で起動し直す。
 
 - `n`: 始めるもの(Claude Code・Codex・管理プロセスが動かす native)を選んで、新しい親を開く。フォルダが2つ以上あれば、場所も選ぶ。Enter は Claude Code
 - `p`: 選んでいる親を開く。Project の行では、最後に開いた Claude Code の親を開く。無ければ作る

@@ -10,9 +10,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use ratatui::crossterm::terminal;
 use serde_json::{Value, json};
 
+use crate::cli::MARKS;
 use crate::config::{Paths, short_path};
+use crate::external::process::Processes;
+use crate::external::tmux::SOCKET_ENV;
 use crate::store::write_whole;
 use crate::types::{Error, Result, digest};
 
@@ -193,9 +197,25 @@ macro_rules! step {
     ($($arg:expr),+ $(,)?) => { vec![$($arg.to_string()),+] };
 }
 
-/// この端末の tmux(環境変数 TMUX)。
-#[derive(Clone, Copy)]
-pub struct Tmux;
+/// 画面を置く tmux サーバー。既定は、この端末が居るもの(環境変数 TMUX)。
+#[derive(Clone, Copy, Default)]
+pub struct Tmux {
+    /// tmux の外の端末から使う。ふだん `tmux` と打って使うサーバーに置く
+    outside: bool,
+}
+
+/// 画面を開いたフォルダ。Project が1つも無いとき、登録する場所の候補にする。
+fn from_file(paths: &Paths) -> PathBuf {
+    paths.state.join("tui-from")
+}
+
+pub fn read_from(paths: &Paths) -> Option<String> {
+    fs::read_to_string(from_file(paths)).ok().filter(|f| Path::new(f).is_dir())
+}
+
+pub fn write_from(paths: &Paths, folder: &Path) -> Result<()> {
+    Ok(write_whole(&from_file(paths), folder.to_string_lossy().as_bytes())?)
+}
 
 fn unavailable(what: &str) -> Error {
     Error::unavailable(what.to_string())
@@ -207,9 +227,31 @@ pub fn list_width(window: usize) -> usize {
 }
 
 impl Tmux {
+    /// いまの端末から見た tmux。TMUX があっても、そのサーバーから始まった端末でなければ、外とみなす。
+    /// tmux の中から開いたエディタなどの端末は、TMUX だけを引き継いでいて、画面を切り替えても本人には見えない。
+    pub fn here() -> Tmux {
+        let Some(given) = std::env::var("TMUX").ok().filter(|t| !t.is_empty()) else { return Tmux { outside: true } };
+        let server = given.split(',').nth(1).and_then(|pid| pid.parse().ok());
+        Tmux { outside: server.zip(Processes::read()).is_some_and(|(server, all)| !all.inside(std::process::id(), server)) }
+    }
+
+    pub fn outside(&self) -> bool {
+        self.outside
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new("tmux");
         command.arg("-u").stdin(Stdio::null());
+        if self.outside {
+            command.env_remove("TMUX").env_remove("TMUX_PANE");
+            if let Some(name) = std::env::var(SOCKET_ENV).ok().filter(|n| !n.is_empty()) {
+                command.args(["-L", &name]);
+            }
+            // ここでサーバーが始まると、環境変数が後から開くペインに残る
+            for name in MARKS {
+                command.env_remove(name);
+            }
+        }
         command
     }
 
@@ -397,10 +439,14 @@ impl Tmux {
     }
 
     /// 借りているペインを戻してから、前のセッションか、target のペインへ移る。
+    /// tmux の外から開いたときは、前のセッションが無い。端末を切り離して、元のシェルに戻す。
     pub fn leave(&self, target: Option<&str>) -> Result<()> {
         self.restore()?;
-        let args = target.map_or(vec!["switch-client", "-l"], |t| vec!["switch-client", "-t", t]);
-        self.run(&args).map(drop).ok_or_else(|| unavailable("Could not switch"))
+        let done = match target {
+            Some(target) => self.run(&["switch-client", "-t", target]),
+            None => self.run(&["switch-client", "-l"]).or_else(|| self.run(&["detach-client"])),
+        };
+        done.map(drop).ok_or_else(|| unavailable("Could not switch"))
     }
 
     /// 右の会話の画面へ、代わりにキーを打つ。借りたペイン(ほかのプログラム)には打たない。
@@ -482,17 +528,21 @@ impl Tmux {
     fn same_state(&self, paths: &Paths) -> Result<()> {
         let (open, mine) = (self.option("@mf_state"), std::path::absolute(&paths.state)?);
         if Path::new(&open) != mine {
-            return Err(Error::conflict(format!("The {SESSION} session is open for another state directory: {open}")));
+            return Err(Error::conflict(format!("The {SESSION} session is open for another state directory. Open that one with: MEME_FLOW_STATE_DIR={open} meme-flow")));
         }
         Ok(())
     }
 
     fn build(&self, paths: &Paths, exe: &Path, name: &str) -> Result<()> {
-        let failed = || unavailable("Could not open a tmux window");
+        let failed = || unavailable("Could not open a tmux window. Check that tmux starts by itself, then run meme-flow again");
         // 端末に映す前から、いまの端末の大きさで描いておく
-        let size = self.run(&["display-message", "-p", "#{client_width} #{client_height}"]).unwrap_or_default();
-        let size: Vec<usize> = size.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-        let (w, h) = if let [w, h] = size[..] { (w, h) } else { (200, 50) };
+        let size = if self.outside {
+            terminal::size().ok().map(|(w, h)| (w.into(), h.into()))
+        } else {
+            let size = self.run(&["display-message", "-p", "#{client_width} #{client_height}"]).unwrap_or_default();
+            size.trim().split_once(' ').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        };
+        let (w, h): (usize, usize) = size.unwrap_or((200, 50));
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         // 中のプログラムが最初に読む設定より先に窓が要るので、置き場だけのペインで始め、後から起動する
         let ui = self.run(&["new-session", "-d", "-x", &w.to_string(), "-y", &h.to_string(), "-s", name, "-c", &home, "-P", "-F", "#{pane_id}", "exec cat"]).ok_or_else(failed)?;
@@ -563,15 +613,20 @@ impl Tmux {
     }
 
     pub fn reload(&self, paths: &Paths, exe: &Path) -> Result<()> {
-        let lay = self.read().filter(Layout::open).ok_or_else(|| Error::not_found("No manager. Run meme-flow inside tmux to open it."))?;
+        let lay = self.read().filter(Layout::open).ok_or_else(|| Error::not_found("No manager. Run meme-flow to open it."))?;
         self.same_state(paths)?;
         if lay.pane(&lay.ui).is_none() || lay.pane(&lay.slot).is_none() || self.option("@mf_layout") != LAYOUT {
-            return Err(Error::new("busy", "The manager has another layout. Run meme-flow inside tmux to rebuild it."));
+            return Err(Error::new("busy", "The manager has another layout. Run meme-flow to rebuild it."));
         }
         self.respawn(paths, exe, &lay)
     }
 
-    pub fn switch(&self) -> Result<()> {
+    /// いまの端末に、専用のセッションを映す。外からなら、切り離されるまで戻らない。
+    pub fn enter(&self) -> Result<()> {
+        if self.outside {
+            let done = self.command().stdin(Stdio::inherit()).args(["attach-session", "-t", &format!("={SESSION}")]).status();
+            return if done.is_ok_and(|s| s.success()) { Ok(()) } else { Err(unavailable("The screen was closed by tmux. Run meme-flow again to open it")) };
+        }
         self.run(&["switch-client", "-t", &format!("={SESSION}")]).map(drop).ok_or_else(|| unavailable("Could not switch to the meme-flow session"))
     }
 
@@ -725,7 +780,7 @@ mod tests {
     fn the_user_stays_in_the_pane_beside_the_session() {
         let pane = |id: &str, owner: &str, active| Pane { id: id.into(), session: SESSION.into(), owner: owner.into(), active, ..Pane::default() };
         let lay = Layout { panes: vec![pane("%1", "", false), pane("%2", "", false), pane("%3", "a", true)], ui: "%1".into(), slot: "%2".into(), asked: false };
-        let steps = |agent: &str| Tmux.focus_steps(&lay, "%2", &Target { agent: agent.into(), pane: String::new() }, Focus::Keep);
+        let steps = |agent: &str| Tmux::default().focus_steps(&lay, "%2", &Target { agent: agent.into(), pane: String::new() }, Focus::Keep);
         assert!(steps("a").is_empty());
         assert_eq!(steps("b"), [step!["select-pane", "-t", "%2"]]);
     }

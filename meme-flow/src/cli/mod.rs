@@ -31,8 +31,8 @@ use crate::store::external::Act;
 use crate::store::{Agent as Found, Claim, Send, Store};
 use crate::types::*;
 
-/// 新しい親ができること。作業場所は Project のフォルダに限られる(tools::check)。
-pub const PARENT_PERMISSIONS: [&str; 2] = ["read", "write"];
+/// 製品を指定しないときに、親を開く製品。現行と同じ。
+const DEFAULT: Provider = Provider::Claude;
 const POLL: Duration = Duration::from_millis(100);
 
 /// コマンドの結果。
@@ -350,37 +350,12 @@ fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool,
     let project = config.project(name)?;
     let by = caller::writer(paths)?.principal;
     let mut store = Store::open(paths)?;
-    if let Some(provider) = provider {
-        let ask = Open { project, provider, which: if new { Which::New } else { Which::Last }, model: asked };
-        let opened = open_session(paths, &mut store, &by, &ask)?;
-        let look = look(paths, &store)?;
-        let mut value = view::agent(&opened.agent, &look)?;
-        value["created"] = opened.created.into();
-        value["launched"] = opened.launched.into();
-        value["manager"] = look.manager.state.into();
-        return Ok(Out::Data(value));
-    }
-    // 製品で動く親は、製品を指定したときだけ選ぶ
-    let last = if new { None } else { store.last_parent_on(&project.root, "native")? };
-    let (agent, created) = match last {
-        Some(last) => {
-            if let Some(asked) = asked.filter(|m| *m != last.model) {
-                return Err(Error::conflict(format!("The last parent uses the model \"{}\", not \"{asked}\". Use --new to open another", last.model)));
-            }
-            store.select(&last.id)?;
-            (store.agent(&last.id)?, false)
-        }
-        None => {
-            if !project.root.is_dir() {
-                return Err(Error::unavailable(format!("Project root is missing: {}", project.root.display())));
-            }
-            let model = config.choose_model(project, asked)?;
-            (store.create_parent(&by, project, &model, &project.root, &PARENT_PERMISSIONS)?, true)
-        }
-    };
+    let ask = Open { project, provider: provider.unwrap_or(DEFAULT), which: if new { Which::New } else { Which::Last }, model: asked };
+    let opened = open_session(paths, &mut store, &by, &ask)?;
     let look = look(paths, &store)?;
-    let mut value = view::agent(&agent, &look)?;
-    value["created"] = created.into();
+    let mut value = view::agent(&opened.agent, &look)?;
+    value["created"] = opened.created.into();
+    value["launched"] = opened.launched.into();
     value["manager"] = look.manager.state.into();
     Ok(Out::Data(value))
 }

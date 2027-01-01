@@ -23,10 +23,10 @@
 | `project list` | 違う | 照会なので、ID をその場で登録しない。設定の項目は `orchestrator` と `worker` が無く、`skills` がある |
 | `project show` | 違う | `project list` と同じ |
 | `project current` | 違う | 設定の項目は `project list` と同じ。親の中では、meme-flow が開いた製品の画面の中と確かめられたときだけ `reason` が `parent` になる |
-| `parent open` | 違う | **要判断**: 製品を省いたときに、どれで開くか。現行は Claude Code で、meme-flow は管理プロセスが動かす親。本人に判断してもらう。製品がすぐ終われば失敗にする。`--context` は持たない |
+| `parent open` | 違う | 製品を省くと、現行と同じく Claude Code で開く。製品がすぐ終われば失敗にする。製品の中の親からは開けない。`--context` は持たない |
 | `session list` | 違う | 項目がエージェントの記録の形になる。製品のペインと会話の ID は `session` の中に出る |
 | `session show` | 違う | `session list` と同じ。依頼・質問・承認・実行の履歴も出る |
-| `session handoff` | 違う | 指示は依頼のイベントとして残る。`--provider` を足した。省くと、製品の中からは現行と同じく同じ製品。**要判断**: 端末から製品を省いたとき。現行は Claude Code で、meme-flow は管理プロセスが動かす親。本人に判断してもらう。起動に失敗しても依頼を残し、同じ `--request-id` でやり直せる |
+| `session handoff` | 違う | 指示は依頼のイベントとして残る。`--provider` を足した。省くと、現行と同じく、製品の中からは同じ製品、端末からは Claude Code。起動に失敗しても依頼を残し、同じ `--request-id` でやり直せる |
 | `worker start` | 未対応 | 担当の実行の担当(src/worker) |
 | `worker list` | 未対応 | 担当の実行の担当(src/worker) |
 | `worker result` | 未対応 | 担当の実行の担当(src/worker) |
@@ -36,7 +36,7 @@
 | `report` | 未対応 | 担当の実行の担当(src/worker) |
 | `ask` | 未対応 | 担当の実行の担当(src/worker) |
 | `events` | 違う | 話題(context)ではなく、エージェントごとに読む(`--agent`)。`wait` を足した。`--context` は持たない |
-| `events ack` | 違う | `--through` で読んだ位置を進めるのは同じ。`--context` の代わりに `--agent` を指定する。製品の中の親が自分の分を ack すると、届いた依頼を受け取ったことにもなる |
+| `events ack` | 違う | `--through` で読んだ位置を進めるのは同じ。`--context` の代わりに `--agent` を指定する。製品の中の親が自分の分を ack すると、`events` で出した依頼を受け取ったことにもなる |
 | `skills list` | 同じ | 参照文書の名前も同じ |
 | `skills get` | 違う | 引数と出し方は同じ。中身は、話題と Note ではなく、依頼とイベントで書いた meme-flow の手順 |
 | `skills install` | 未対応 | 作る。中身は、新着の届け方が決まってから |

@@ -23,10 +23,10 @@ pub const USAGE: &str = "Usage:
                               the process that runs agents; without it, messages are only stored
   meme-flow master open
   meme-flow parent open --project NAME [--provider claude|codex] [--new] [--model MODEL]
-                              --provider opens it in the CLI of that product, in tmux
+                              opens Claude Code or Codex in tmux (claude by default)
   meme-flow agent list | show ID | stop ID | resume ID
   meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
-  meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT
+  meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT [--failed]
   meme-flow agent cancel --request REQUEST_ID --request-id KEY --text REASON
   meme-flow agent approve --in-reply-to EVENT_ID --request-id KEY [--refuse]
                               agent show lists what waits for an approval
@@ -150,10 +150,10 @@ pub enum Parent {
         /// Always make a new parent
         #[arg(long)]
         new: bool,
-        /// Open it in the CLI of this product, in tmux. Without it, the manager runs the parent
+        /// The product whose CLI runs it, in tmux. Default: claude
         #[arg(long)]
         provider: Option<Provider>,
-        /// Name in models of config.json. With --provider, a model name of that product
+        /// A model name of that product. Default: the one used before, else the setting of the product
         #[arg(long)]
         model: Option<String>,
     },
@@ -304,13 +304,13 @@ pub struct Handoff {
     /// Default: the project of the current directory
     #[arg(long)]
     pub project: Option<String>,
-    /// Default: the current directory if it is in the project, else the main folder. Without a product, it must be in the project
+    /// Default: the current directory if it is in the project, else the main folder
     #[arg(long)]
     pub cwd: Option<String>,
-    /// Open the new parent in the CLI of this product. Default: the product this runs in, else the manager runs the parent
+    /// The product whose CLI runs the new parent. Default: the product this runs in, else claude
     #[arg(long)]
     pub provider: Option<Provider>,
-    /// Name in models of config.json. In a product, a model name of that product
+    /// A model name of that product
     #[arg(long)]
     pub model: Option<String>,
     /// The same ID never starts a second session

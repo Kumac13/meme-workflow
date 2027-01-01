@@ -1,5 +1,5 @@
 //! 製品の CLI で開く親の、記録と、中からの操作。起動したという記録だけを作り、製品もその代わりも動かさない。
-//! 起動に進むコマンド(parent open --provider、製品の親の session handoff と agent resume)と external::open は、ここでは呼ばない。
+//! 起動に進むコマンド(parent open、session handoff、製品の親の agent resume)と external::open は、ここでは呼ばない。
 
 mod common;
 

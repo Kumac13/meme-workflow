@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::args::{Body, Handoff};
-use super::{Out, PARENT_PERMISSIONS, here, look, no_project, open_session, product, read_body, view};
+use super::{DEFAULT, Out, here, look, no_project, open_session, product, read_body, view};
 use crate::config::{self, Config, Paths};
 use crate::external::command::available;
 use crate::external::{Open, Provider, Which};
-use crate::store::{Agent, NATIVE, NewMaster, Store, Successor};
+use crate::store::{Agent, NewMaster, Store, Successor};
 use crate::types::*;
 
 /// 記録の上で開くだけで、モデルは動かさない。動くのは、依頼か循環待ちの知らせが届いたとき。
@@ -37,7 +37,7 @@ pub fn open_master(paths: &Paths, by: &Principal) -> Result<Out> {
 }
 
 /// 新しい親を作って、指示を依頼として渡す。引き継ぎ元の依頼・質問・担当は、元が受け持ったままにする。
-/// 製品の CLI で開くなら、そこまで行う。開けなければ、依頼を渡したまま失敗にし、同じ KEY でやり直せるようにする。
+/// 製品の CLI で開くところまで行う。開けなければ、依頼を渡したまま失敗にし、同じ KEY でやり直せるようにする。
 pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
     // エージェントの中から呼ばれたものは、引き継ぎ元として残す。本人の依頼にはしない
     let (by, source) = match by {
@@ -62,11 +62,8 @@ pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
             let source_agent = source.as_deref().map(|id| before.agent(id)).transpose()?;
             let here = std::env::current_dir()?;
             let (provider, next) = successor(&Config::load(paths), source_agent.as_ref(), here, title, asked, &args)?;
-            if let Some(provider) = provider {
-                available(provider)?;
-            }
-            let runner = provider.map_or(NATIVE, Provider::as_str);
-            Store::open(paths)?.handoff_on(runner, &by, source.as_deref(), &next, &args.request_id, &digest, &text)?
+            available(provider)?;
+            Store::open(paths)?.handoff_on(provider.as_str(),&by, source.as_deref(), &next, &args.request_id, &digest, &text)?
         }
     };
     let agent = Store::open_to_read(paths)?.agent(&done.agent_id)?;
@@ -88,8 +85,8 @@ pub fn handoff(paths: &Paths, by: Principal, args: Handoff) -> Result<Out> {
 }
 
 /// 後継をどの製品で、どこで始めるか。決めるだけで、何も作らず、製品も探さない。here は、呼んだ場所。
-fn successor(config: &Config, source: Option<&Agent>, here: PathBuf, title: &str, asked: Option<PathBuf>, args: &Handoff) -> Result<(Option<Provider>, Successor)> {
-    let provider = args.provider.or(source.and_then(product));
+fn successor(config: &Config, source: Option<&Agent>, here: PathBuf, title: &str, asked: Option<PathBuf>, args: &Handoff) -> Result<(Provider, Successor)> {
+    let provider = args.provider.or(source.and_then(product)).unwrap_or(DEFAULT);
     let from = source.map_or(here, |agent| PathBuf::from(&agent.cwd));
     let from = from.canonicalize().unwrap_or(from);
     let project = match (&args.project, source) {
@@ -101,19 +98,13 @@ fn successor(config: &Config, source: Option<&Agent>, here: PathBuf, title: &str
     let cwd = match asked {
         Some(cwd) if !cwd.is_dir() => return Err(Error::invalid(format!("Directory not found: {}", cwd.display()))),
         // 製品には Project のフォルダも渡すので、現行と同じく、worktree など外のフォルダでも始められる
-        Some(cwd) if !inside(&cwd) && provider.is_none() => {
-            return Err(Error::invalid(format!("{} is outside the project \"{}\", where a parent cannot work", cwd.display(), project.name)));
-        }
         Some(cwd) => cwd,
         None if from.is_dir() && inside(&from) => from,
         None => project.root.clone(),
     };
     // 製品の権限は、製品の側で決まる
-    let (model, permissions) = match provider {
-        Some(_) => (args.model.clone().unwrap_or_default(), vec![]),
-        None => (config.choose_model(project, args.model.as_deref())?, PARENT_PERMISSIONS.map(String::from).to_vec()),
-    };
-    Ok((provider, Successor { title: title.into(), project: project.clone(), model, cwd, permissions }))
+    let model = args.model.clone().unwrap_or_default();
+    Ok((provider, Successor { title: title.into(), project: project.clone(), model, cwd, permissions: vec![] }))
 }
 
 /// 引き継いだ親を、製品の CLI で開く。もう始まっているものと、本人が止めたものには、何もしない。
@@ -189,7 +180,7 @@ mod tests {
             let args = Handoff { title: "t".into(), prompt, project: project.map(String::from), cwd: None, provider, model: None, request_id: "r".into() };
             successor(&config, source, root.join(here), "t", cwd.map(|c| root.join(c)), &args)
         };
-        let place = |(provider, next): (Option<Provider>, Successor)| (provider, next.project.name, next.cwd.strip_prefix(&root).unwrap().to_string_lossy().into_owned());
+        let place = |(provider, next): (Provider, Successor)| (Some(provider), next.project.name, next.cwd.strip_prefix(&root).unwrap().to_string_lossy().into_owned());
         let expect = |provider, project: &str, cwd: &str| (provider, project.to_string(), cwd.to_string());
         let codex = Some(Provider::Codex);
 
@@ -197,6 +188,8 @@ mod tests {
         // いまの場所が別の Project なら、渡す先のメインのフォルダで始める
         assert_eq!(place(plan(None, "demo", Some("other"), None, codex).unwrap()), expect(codex, "other", "other"));
         assert_eq!(place(plan(None, "demo", Some("demo"), Some("other"), codex).unwrap()), expect(codex, "demo", "other"));
+        // 端末から製品を省けば、現行と同じく Claude Code
+        assert_eq!(place(plan(None, "demo", None, None, None).unwrap()), expect(Some(Provider::Claude), "demo", "demo"));
         assert_eq!(plan(None, "", None, None, codex).err().unwrap().code, "not_found");
         assert_eq!(plan(None, "demo", None, Some("missing"), codex).err().unwrap().code, "invalid_input");
 

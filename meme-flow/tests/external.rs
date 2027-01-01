@@ -225,7 +225,7 @@ fn old_launches_and_predecessors_cannot_write() {
 fn the_same_rules_apply_inside_a_product() {
     let home = Home::new();
     std::fs::create_dir_all(home.paths().config).unwrap();
-    std::fs::write(home.paths().config_file(), json!({"limits": {"depth": 1}}).to_string()).unwrap();
+    std::fs::write(home.paths().config_file(), json!({"limits": {"depth": 1, "exchanges": 1}}).to_string()).unwrap();
     let (mut store, project) = (home.store(), project(&home));
     store.start_manager("m", 1).unwrap();
     let claim = launch(&mut store, &project, &new_id());
@@ -265,6 +265,21 @@ fn the_same_rules_apply_inside_a_product() {
     let (sent, text) = store.act_external(&claim, "3", &deeper).unwrap();
     assert_eq!(sent.applies, Some(Applies::WaitingResume));
     assert!(text.contains("will not read it until the user resumes it"), "{text}");
+
+    // 別の依頼の訂正は、答えを妨げない。その依頼の訂正なら、読むまで答えにしない
+    let ((one, _), (two, second)) = (ask(&mut store, &me, "一つ"), ask(&mut store, &me, "二つ"));
+    store.external_read(&claim, ALL).unwrap();
+    let fix = Send { to: me.clone(), key: new_id(), text: "青で".into(), corrects: Some(two.clone()), tasks: vec![] };
+    store.send(&Principal::Human, Channel::Cli, &fix).unwrap();
+    act(&mut store, &claim, "4", &Act::Reply { to_event: &one, text: "一つの答え" }).unwrap();
+    assert_eq!(code(act(&mut store, &claim, "5", &Act::Reply { to_event: &two, text: "二つの答え" })), "conflict");
+
+    // 同じ相手へ何度も送れば、本人に1回だけ知らせる
+    for (n, times) in [0, 1, 1].into_iter().enumerate() {
+        act(&mut store, &claim, &format!("again{n}"), &Act::Send { to: &third, for_request: Some(&second), corrects: None, text: "調べて" }).unwrap();
+        let heard = store.events(&me, 0).unwrap();
+        assert_eq!(heard.iter().filter(|e| e.to_agent.is_none() && e.body.contains("limits.exchanges")).count(), times);
+    }
 }
 
 /// 製品が終わるか、本人が止めたら、頼んで待っているエージェントに1回だけ知らせる。依頼は開いたまま残る。
@@ -293,6 +308,21 @@ fn askers_are_told_when_a_product_ends() {
         assert!(told[n].body.contains(why) && told[n].body.contains(&product), "{}", told[n].body);
         assert_eq!(store.requests(&product).unwrap()[0].state, RequestState::Accepted);
     }
+
+    // 読む前に開き直していれば、終わったとは伝えず、起こしもしない
+    let product = record(&mut store, &project);
+    seen(&mut store, &product, Status::Idle);
+    store.act_with_key(&run, &product, &Op::Request { to: product.clone(), request: None, text: "頼む".into(), corrects: None, tasks: vec![] }).unwrap();
+    store.take_in(&run).unwrap();
+    store.receive(&run).unwrap();
+    store.finish(&run, "").unwrap();
+    assert_eq!(store.agent(&native).unwrap().state, AgentState::Idle);
+    seen(&mut store, &product, Status::Ended);
+    assert_eq!(store.agent(&native).unwrap().state, AgentState::Runnable);
+    launch(&mut store, &project, &product);
+    seen(&mut store, &product, Status::Idle);
+    assert_eq!(store.agent(&native).unwrap().state, AgentState::Idle);
+    assert!(store.claim("m").unwrap().is_none());
 }
 
 /// 交代した後の親は、済んだ操作・質問・頼んだ依頼・担当を、届いたイベントで読める。native と製品のどちらからでも、動かす側は混ざらない。
@@ -331,13 +361,19 @@ fn successors_read_what_was_done() {
     assert_eq!(store.claim("m").unwrap().unwrap().agent.id, helper);
     assert!(store.claim("m").unwrap().is_none());
 
-    // 製品の中でしたことは、CLI で行ったものだけが記録にある
+    // 製品の中でしたことは、CLI で行ったものだけが記録にある。多ければ、新しいものだけを渡し、省いた数を添える
+    for n in 0..50 {
+        act(&mut store, &claim, &format!("n{n}"), &Act::Send { to: &helper, for_request: None, corrects: None, text: "途中" }).unwrap();
+    }
     act(&mut store, &claim, "more", &Act::Send { to: &helper, for_request: None, corrects: None, text: "続き" }).unwrap();
     let heir = parent(&mut store);
     store.transfer(&Principal::Human, &product, &heir).unwrap();
     let (event, left) = record_of(&store, &heir);
     assert!(event.body.contains("is not in this record"));
-    let last = left["operations"].as_array().unwrap().last().unwrap();
+    let operations = left["operations"].as_array().unwrap();
+    // 省いたのは、native の2件と、製品の最初の1件
+    assert_eq!((operations.len(), &operations[0]["request_key"], &left["operations_omitted"]["count"]), (50, &json!("n1"), &json!(3)));
+    let last = operations.last().unwrap();
     assert_eq!((&last["agent_id"], &last["request_key"]), (&json!(product), &json!("more")));
     assert_eq!(left["done"][0]["target"], "/done.txt");
     assert_eq!(store.claim("m").unwrap().unwrap().agent.id, heir);

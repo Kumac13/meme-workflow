@@ -272,6 +272,9 @@ impl Store {
         };
         if seen.status.open() {
             tx.execute("UPDATE deliveries SET scheduled_at=? WHERE agent_id=? AND scheduled_at IS NULL AND moved_at IS NULL", params![now, id])?;
+            if matches!(exists(&tx, id)?, AgentState::Stopped | AgentState::Failed) {
+                flow::untell_halted(&tx, id, now)?; // 開き直した
+            }
         }
         tx.execute("UPDATE agents SET state=?1,state_since=?2,failure='' WHERE id=?3 AND state<>?1", params![state, now, id])?;
         Ok(tx.commit()?)
@@ -300,10 +303,10 @@ impl Store {
     /// 製品の中の親の操作を、起動 claim のものとして行う。同じ key の同じ操作は1回だけ行い、2回目からは前の結果を返す。
     /// 決まりは、管理プロセスが動かすエージェントの操作と同じ。返すのは、結果のイベントと、操作の結果の文。
     pub fn act_external(&mut self, claim: &Claim, key: &str, act: &Act) -> Result<(Sent, String)> {
-        let (now, deepest, me) = (now_ms(), self.depth, claim.agent.id.as_str());
+        let (now, caps, me) = (now_ms(), self.caps, claim.agent.id.as_str());
         let mut tx = self.tx()?;
         guard(&tx, claim)?;
-        let done = flow::once(&mut tx, claim, key, &json!(act), deepest, now, |db| {
+        let done = flow::once(&mut tx, claim, key, &json!(act), caps, now, |db| {
             Ok(match act {
                 Act::Send { to, for_request, corrects, text } => {
                     Op::Request { to: to.to_string(), request: for_request.map(String::from), text: text.to_string(), corrects: corrects.map(String::from), tasks: vec![] }

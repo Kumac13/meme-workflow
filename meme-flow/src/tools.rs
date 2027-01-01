@@ -16,9 +16,9 @@ const MAX_BYTES: u64 = 256 * 1024;
 pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
     let text = |description: &str| json!({"type": "string", "description": description});
     let request = text("Your open request this belongs to. May be omitted only when you have exactly one");
-    let tool = |name, description, required: &[&str], properties: Value| ToolSpec {
-        name,
-        description,
+    let tool = |name: &str, description: &str, required: &[&str], properties: Value| ToolSpec {
+        name: name.into(),
+        description: description.into(),
         schema: json!({"type": "object", "required": required, "properties": properties}),
     };
     let mut out = vec![
@@ -83,7 +83,7 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
     }
     if agent.role == Role::Sub {
         // 担当は、任せた親とだけ話す
-        out.retain(|t| !matches!(t.name, "ask_agent" | "send_request" | "hold_request" | "cancel_request" | "list_agents"));
+        out.retain(|t| !matches!(t.name.as_str(), "ask_agent" | "send_request" | "hold_request" | "cancel_request" | "list_agents"));
     }
     out
 }

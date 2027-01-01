@@ -317,6 +317,84 @@ fn approval_is_needed_before_writing() {
     assert_eq!(w.request_state(&a, &request_of(&sent)), RequestState::Done);
 }
 
+/// 送られたものをそのまま残し、思考の付いた答えを返すモデル。
+struct Thinking(Arc<Mutex<Vec<Input>>>);
+
+impl Model for Thinking {
+    fn infer(&mut self, input: &Input, _: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(input.clone());
+        Ok(Output { blocks: vec![thought(seen.len()), say("答え")], stop: Stop::End, input_tokens: 1, output_tokens: 1 })
+    }
+}
+
+fn thought(n: usize) -> Block {
+    Block::Opaque { provider: "anthropic".into(), value: json!({"type": "thinking", "thinking": "", "signature": n.to_string()}) }
+}
+
+/// 前の思考を送り返せるように、分岐しても、モデルや指示が変わっても、前に送った指示・ツール・会話を変えない。変わったことは後ろに足す。
+#[test]
+fn what_was_sent_stays_the_same() {
+    let mut w = World::new();
+    let skill = w.demo().join("skill.md");
+    w.configure(|config| {
+        config["projects"][0]["skills"] = json!(["skill.md"]);
+        config["models"]["another"] = config["models"]["scripted"].clone();
+    });
+    let inputs = Arc::new(Mutex::new(vec![]));
+    let seen = inputs.clone();
+    let connect: Arc<Connect> = Arc::new(move |_: &_| Ok(Box::new(Thinking(seen.clone())) as Box<dyn Model>));
+    let go = |w: &mut World| -> Input {
+        assert_eq!(run(w, &connect), End::Idle);
+        inputs.lock().unwrap().last().unwrap().clone()
+    };
+    let next = |w: &mut World, agent: &str| {
+        w.say(agent, "続き");
+        go(w)
+    };
+    let last = |input: &Input| format!("{:?}", input.messages.last().unwrap());
+    let db = rusqlite::Connection::open(w.paths.db()).unwrap();
+
+    fs::write(&skill, "色は青").unwrap();
+    let a = w.parent();
+    let first = next(&mut w, &a);
+    assert!(first.system.contains("色は青") && !last(&first).contains("instructions have changed"));
+
+    // 別のモデルの分岐
+    let f = w.store.fork(&Principal::Human, &a).unwrap().id;
+    db.execute("UPDATE agents SET model='another' WHERE id=?", [&f]).unwrap();
+    fs::write(&skill, "色は赤").unwrap();
+    let forked = next(&mut w, &f);
+    assert_eq!((&forked.system, &forked.tools), (&first.system, &first.tools));
+    assert_eq!(forked.messages[0], first.messages[0]);
+    assert_eq!(forked.messages[1].blocks, [thought(1), say("答え")]);
+    let told = last(&forked);
+    assert!(told.contains(&format!("agent: {f}")) && told.contains("色は赤") && !told.contains("You are a parent agent"), "{told}");
+
+    // 同じことは2度伝えない。無くなった指示は、無くなったと伝える
+    let again = next(&mut w, &f);
+    assert!(again.messages.starts_with(&forked.messages) && !last(&again).contains("instructions have changed"));
+    w.configure(|config| config["projects"][0]["skills"] = json!([]));
+    let gone = next(&mut w, &f);
+    assert_eq!(gone.system, first.system);
+    assert!(last(&gone).contains("no longer apply: # Skill: skill.md."), "{}", last(&gone));
+
+    // ツールが変わっていれば、ツールの結果を返し終えてから、思考を全部除いて替える
+    db.execute("UPDATE prefixes SET tools='[]' WHERE agent_id=?", [&f]).unwrap();
+    w.say(&f, "読む");
+    let claim = w.begin(&f);
+    let started = w.plan(&claim, "list_files", json!({}));
+    w.store.end_call(&started, Ok("")).unwrap();
+    w.store.save_results(&claim).unwrap();
+    w.store.interrupt(&claim).unwrap();
+    let thoughts = |input: &Input| input.messages.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::Opaque { .. })).count();
+    let halfway = go(&mut w);
+    assert_eq!((halfway.tools.len(), thoughts(&halfway)), (0, 4));
+    let replaced = next(&mut w, &f);
+    assert_eq!((&replaced.tools, thoughts(&replaced)), (&first.tools, 0));
+    assert_eq!(thoughts(&next(&mut w, &f)), 1);
+}
+
 /// 一時的な失敗は、間を置いて自動で続ける。
 #[test]
 fn temporary_failure_is_retried() {

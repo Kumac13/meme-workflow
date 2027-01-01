@@ -43,6 +43,7 @@ CREATE TABLE events(
     request_id TEXT REFERENCES requests DEFERRABLE INITIALLY DEFERRED,   -- 受け取る側の依頼
     reply_to TEXT REFERENCES events(id), corrects TEXT REFERENCES events(id),
     body TEXT NOT NULL, body_ref TEXT, request_key TEXT, digest TEXT NOT NULL, created_at INTEGER NOT NULL,
+    notice TEXT NOT NULL DEFAULT '',                 -- meme-flow の知らせの種類。古くなったものを、読まれる前に取り下げるために使う
     UNIQUE(sender,request_key));
 CREATE INDEX history ON events(about_agent,seq);
 CREATE TABLE event_tasks(event_id TEXT NOT NULL REFERENCES events(id), task INTEGER NOT NULL, PRIMARY KEY(event_id,task));
@@ -55,7 +56,7 @@ CREATE TABLE deliveries(
     presented_run TEXT REFERENCES runs, presented_at INTEGER,   -- 入力に入れた
     received_at INTEGER,                                        -- それを読んだモデルの答えが返った
     handled_at INTEGER, outcome TEXT,                           -- 依頼の終わり方。依頼の無いものは read
-    moved_at INTEGER,                                           -- 別のエージェントへ引き継いだ。この行はもう使わない
+    moved_at INTEGER,                                           -- 別のエージェントへ引き継いだか、古くなって取り下げた。この行はもう使わない
     PRIMARY KEY(event_id,agent_id));
 -- 有効な配送は、1つのイベントに1つ
 CREATE UNIQUE INDEX one_delivery ON deliveries(event_id) WHERE moved_at IS NULL;
@@ -96,6 +97,10 @@ CREATE TABLE messages(
     role TEXT NOT NULL CHECK(role IN ('user','assistant')), blocks TEXT NOT NULL, events TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL);
 CREATE INDEX conversation ON messages(agent_id,seq);
+-- 会話の前に送っている指示とツール。会話が続く間は変えない
+CREATE TABLE prefixes(
+    agent_id TEXT PRIMARY KEY REFERENCES agents, system TEXT NOT NULL, tools TEXT NOT NULL,
+    told TEXT NOT NULL);                             -- 最後に伝えた指示の部分。JSON の並び
 
 CREATE TABLE tool_calls(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs, agent_id TEXT NOT NULL REFERENCES agents,

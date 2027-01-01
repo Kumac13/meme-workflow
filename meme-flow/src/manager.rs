@@ -117,9 +117,9 @@ pub fn stop(paths: &Paths, store: &mut Store) -> Result<(Status, bool)> {
     Err(Error { code: "busy", message: "The manager did not stop yet".into(), retryable: true })
 }
 
-/// 同時実行数と、依頼の連なりの深さの設定。config.json の limits と、Project ごとの max_running を読む。
+/// 同時実行数と、エージェントどうしの頼みごとの上限の設定。config.json の limits と、Project ごとの max_running を読む。
 ///
-/// {"limits": {"running": 4, "per_project": 2, "depth": 8}, "projects": [{"name": "demo", "max_running": 1}]}
+/// {"limits": {"running": 4, "per_project": 2, "depth": 8, "exchanges": 10}, "projects": [{"name": "demo", "max_running": 1}]}
 pub fn limits(paths: &Paths) -> Limits {
     let raw: Value = fs::read_to_string(paths.config_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let count = |v: &Value| v.as_u64().filter(|n| *n > 0).map(|n| n as usize);
@@ -127,6 +127,7 @@ pub fn limits(paths: &Paths) -> Limits {
     out.running = count(&raw["limits"]["running"]).unwrap_or(out.running);
     out.per_project = count(&raw["limits"]["per_project"]).unwrap_or(out.per_project);
     out.depth = count(&raw["limits"]["depth"]).unwrap_or(out.depth);
+    out.exchanges = count(&raw["limits"]["exchanges"]).unwrap_or(out.exchanges);
     let own: Vec<(&str, usize)> =
         raw["projects"].as_array().into_iter().flatten().filter_map(|e| Some((e["root"].as_str()?, count(&e["max_running"])?))).collect();
     if !own.is_empty() {

@@ -12,6 +12,8 @@ use crate::worker::task::{Completion, Reading};
 /// 終わっていない試行の状態。
 const ACTIVE: &str = "('starting','running','stopping','unknown')";
 pub(crate) const INPUTS_CHANGED: &str = "worker_inputs_changed";
+const UNLAUNCHED: &str = "state='failed' AND error='launch_failed' AND exit_code IS NULL";
+const LAUNCH_RETRY: &str = "launch-retry:";
 
 /// 試行の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +208,8 @@ pub enum ParentRun {
 pub struct Reservation<'a> {
     pub by: &'a Principal,
     pub parent_run: Option<&'a ParentRun>,
+    /// CLI が製品のペインで確かめた会話
+    pub task_conversation: Option<&'a str>,
     /// 依頼キーを分ける送り手
     pub sender: &'a str,
     /// 担当を所有する親
@@ -337,7 +341,8 @@ impl Store {
             if taken("d.worker_id=?", worker)? > 0 {
                 return Err(busy("Worker is running"));
             }
-            if tx.query_row("SELECT provider_id IS NULL FROM workers WHERE id=?", [worker], |r| r.get(0))? {
+            let missing_id: bool = tx.query_row("SELECT provider_id IS NULL FROM workers WHERE id=?", [worker], |r| r.get(0))?;
+            if missing_id && !(r.request_id.starts_with(LAUNCH_RETRY) && unlaunched(&tx, worker, r.pending)?) {
                 return Err(Error::new("resume_failed", "Missing conversation ID. See worker list and worker result for handoff"));
             }
         }
@@ -461,8 +466,17 @@ impl Store {
         let runnable = super::strings(&tx, "SELECT a.id FROM agents a JOIN workers w ON w.id=a.id WHERE a.state='runnable' ORDER BY a.state_since,a.rowid", [])?;
         let mut out = vec![];
         for id in runnable {
-            let sql = format!("SELECT e.request_id,e.id,e.body {UNREAD} ORDER BY e.seq LIMIT 1");
-            let row = |r: &Row| Ok(Pending { worker: id.clone(), request: r.get(0)?, event: r.get(1)?, text: r.get(2)? });
+            // 起動失敗後は、同じ依頼の最新の訂正をキーにして、一度だけ続きを予約する。
+            let sql = format!("WITH pending AS (
+                SELECT r.id AS request,e.id AS event,e.body,e.kind,e.seq,coalesce((
+                    SELECT {UNLAUNCHED} FROM dispatches WHERE request=r.id AND worker_id=?1 ORDER BY rowid DESC LIMIT 1
+                ),false) AS unlaunched {UNREAD}
+            ) SELECT request,event,body,CASE WHEN unlaunched THEN '{LAUNCH_RETRY}' ELSE 'pending:' END || event AS key
+            FROM pending p WHERE NOT unlaunched OR (kind='correction'
+                AND seq=(SELECT max(seq) FROM pending WHERE request=p.request AND kind='correction')
+                AND NOT EXISTS(SELECT 1 FROM dispatches WHERE request=p.request AND sender='program' AND request_id='{LAUNCH_RETRY}' || p.event))
+            ORDER BY seq LIMIT 1");
+            let row = |r: &Row| Ok(Pending { worker: id.clone(), request: r.get(0)?, event: r.get(1)?, text: r.get(2)?, key: r.get(3)? });
             match tx.query_row(&sql, [&id], row).optional()? {
                 Some(found) => out.push(found),
                 None => set_state(&tx, &id, AgentState::Idle, "", now)?,
@@ -689,10 +703,13 @@ impl Store {
         }
         // 動いている間に、同じ依頼への訂正が届いていれば、この結果は前の前提で書かれている。依頼は開いたままにして、続きで終わらせる
         let more = state == DispatchState::Succeeded && unread(&tx, &d.worker.id, d.request.as_deref())?;
-        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more, caps, now)?;
+        // 起動できなかったと確定していれば、未提示に戻った訂正を同じ依頼に残す。
+        let correction_waits = state == DispatchState::Failed && error.as_deref() == Some("launch_failed") && end.code.is_none()
+            && tx.query_row(&format!("SELECT EXISTS(SELECT 1 {UNREAD} AND r.id=?2 AND e.kind='correction')"), params![d.worker.id, d.request], |r| r.get::<_, bool>(0))?;
+        let told = tell_end(&tx, &d, state, error.as_deref(), result.as_deref(), question.as_deref(), more || correction_waits, caps, now)?;
         tx.execute("UPDATE dispatches SET end_event=? WHERE id=?", params![told, id])?;
         let request = match state {
-            _ if more => None,
+            _ if more || correction_waits => None,
             DispatchState::Succeeded => Some(RequestState::Done),
             DispatchState::WaitingInput => None,
             DispatchState::Cancelled => Some(RequestState::Cancelled),
@@ -779,6 +796,30 @@ impl Store {
     /// meme-flow の親か。
     pub fn is_parent(&self, id: &str) -> Result<bool> {
         is_parent(&self.db, id)
+    }
+
+    pub(crate) fn issue_task_start(&mut self, owner: &Owner, task: i64, claim: Option<&Claim>, conversation: Option<&str>) -> Result<String> {
+        let tx = self.tx()?;
+        if let Some(claim) = claim {
+            if claim.agent.runner == NATIVE { guard(&tx, claim)?; } else { super::external::guard(&tx, claim)?; }
+        }
+        if let Some((claim, seen)) = claim.zip(conversation) {
+            let changed = tx.execute(
+                "UPDATE external_sessions AS x SET conversation_id=?2
+                 WHERE x.agent_id=?1 AND (x.conversation_id IS NULL OR x.conversation_id=?2)
+                   AND NOT EXISTS(SELECT 1 FROM external_sessions o WHERE o.agent_id<>?1 AND o.provider=x.provider AND o.conversation_id=?2)",
+                params![claim.agent.id, seen],
+            )?;
+            if changed == 0 {
+                return Err(Error::stale());
+            }
+        }
+        let issuer = task_issuer(&tx, owner, conversation)?
+            .ok_or_else(|| Error::forbidden("Cannot tell which parent session will read the Task"))?;
+        let ticket = new_id();
+        tx.execute("INSERT INTO task_start_tickets(ticket,task,issuer,issued_at) VALUES(?,?,?,?)", params![ticket, task, issuer, now_ms()])?;
+        tx.commit()?;
+        Ok(ticket)
     }
 
     /// 予約と同じ DB に、確認された最新の完了時刻を残す。
@@ -912,20 +953,29 @@ struct Check {
     version: Option<String>,
 }
 
-fn task_issuer(owner: &Owner) -> String {
-    match owner {
-        Owner::Agent(id) => Principal::Agent { id: id.clone() }.key(),
-        Owner::Session(id) => format!("{}:{id}", Principal::Program.key()),
+fn task_issuer(db: &Connection, owner: &Owner, seen: Option<&str>) -> Result<Option<String>> {
+    let Owner::Agent(id) = owner else {
+        return Ok(Some(format!("{}:{}", Principal::Program.key(), owner.id())));
+    };
+    let runner: String = db.query_row("SELECT runner FROM agents WHERE id=?", [id], |r| r.get(0))?;
+    let agent = Principal::Agent { id: id.clone() }.key();
+    if runner == NATIVE {
+        return Ok(Some(agent));
     }
+    let conversation: Option<String> = db.query_row(
+        "SELECT conversation_id FROM external_sessions WHERE agent_id=?", [id], |r| r.get(0),
+    ).optional()?.flatten();
+    Ok(conversation.filter(|id| seen.is_none_or(|value| value == id)).map(|id| format!("{agent}:{id}")))
 }
 
 /// 予約から起動までの間に、Task の完了が確認されたり、親が替わったりしていないか。
 fn expired_launch_evidence(db: &Connection, dispatch: &Dispatch) -> Result<bool> {
-    let issuer = dispatch.worker.owner.as_ref().map(task_issuer);
+    let issuer = dispatch.worker.owner.as_ref().map(|owner| task_issuer(db, owner, None)).transpose()?.flatten();
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM dispatch_launches l JOIN dispatch_tasks t ON t.dispatch_id=l.dispatch_id
          LEFT JOIN task_completions c ON c.task=t.task WHERE l.dispatch_id=?1
-           AND (?2 IS NULL OR t.issuer IS NOT ?2 OR t.read_at IS NULL OR t.read_at<=c.observed_at))",
+           AND (?2 IS NULL OR t.issuer IS NOT ?2 OR t.read_at<=c.observed_at
+                OR NOT EXISTS(SELECT 1 FROM task_start_tickets s WHERE (s.task,s.issuer,s.read_at)=(t.task,t.issuer,t.read_at))))",
         params![dispatch.id, issuer],
         |r| r.get(0),
     )?)
@@ -970,18 +1020,36 @@ fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, O
     }
     // 本人が頼んだ続きも、担当を所有する親のセッションに属する。
     let owner = r.owner.ok_or_else(|| Error::forbidden("Cannot tell which parent session read the Task"))?;
-    let issuer = task_issuer(owner);
+    let issuer = task_issuer(db, owner, r.task_conversation)?.ok_or_else(|| Error::forbidden("Cannot tell which parent session read the Task"))?;
+    let transferred_at: Option<i64> = match owner {
+        Owner::Agent(id) => db.query_row("SELECT max(state_since) FROM agents WHERE transferred_to=?", [id], |r| r.get(0))?,
+        Owner::Session(_) => None,
+    };
     let mut checks = vec![];
     for task in tasks {
         let reading = r.readings.iter().find(|reading| reading.task == task);
         let read_at = reading.map(|reading| read_time(db, &reading.read_at, now)).transpose()?;
         let completed: Option<i64> = db.query_row("SELECT observed_at FROM task_completions WHERE task=?", [task], |r| r.get(0)).optional()?;
+        if let (Some(reading), Some(at)) = (reading, read_at) {
+            let issued: Option<(i64, Option<i64>)> = db.query_row(
+                "SELECT issued_at,read_at FROM task_start_tickets WHERE ticket=? AND task=? AND issuer=?",
+                params![reading.ticket, task, issuer], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            if !issued.is_some_and(|(issued, previous)| issued <= at && transferred_at.is_none_or(|last| issued > last)
+                && previous.is_none_or(|previous| previous == at))
+            {
+                return Err(Error::conflict(format!("This reading of Task {task} is not from this session. Get a ticket before reading it")));
+            }
+            db.execute("UPDATE task_start_tickets SET read_at=? WHERE ticket=? AND read_at IS NULL", params![at, reading.ticket])?;
+        }
         let used = db
             .query_row(
-                "SELECT issuer,state_before,read_at,used_at,version FROM dispatch_tasks
-                 WHERE task=?1 AND issuer=?2 AND read_at=coalesce(?3,read_at) AND (?4 IS NULL OR read_at>?4)
-                 ORDER BY read_at DESC,rowid DESC LIMIT 1",
-                params![task, issuer, read_at, completed],
+                "SELECT t.issuer,t.state_before,t.read_at,t.used_at,t.version FROM dispatch_tasks t
+                 WHERE t.task=?1 AND t.issuer=?2 AND t.read_at=coalesce(?3,t.read_at) AND (?4 IS NULL OR t.read_at>?4)
+                   AND EXISTS(SELECT 1 FROM task_start_tickets s WHERE (s.task,s.issuer,s.read_at)=(t.task,t.issuer,t.read_at)
+                              AND (?5 IS NULL OR s.issued_at>?5) AND (?6 IS NULL OR s.ticket=?6))
+                 ORDER BY t.read_at DESC,t.rowid DESC LIMIT 1",
+                params![task, issuer, read_at, completed, transferred_at, reading.map(|r| &r.ticket)],
                 |r| Ok(Check { issuer: r.get(0)?, before: r.get(1)?, read_at: r.get(2)?, used_at: r.get(3)?, version: r.get(4)? }),
             )
             .optional()?;
@@ -993,21 +1061,8 @@ fn check_tasks(db: &Connection, r: &Reservation, now: i64) -> Result<Vec<(i64, O
             return Err(Error::conflict(format!("Task {task} was confirmed done. A reading from before or at completion cannot be used for edit")));
         }
         let (Some(reading), Some(read_at)) = (reading, read_at) else {
-            return Err(Error::new("invalid", format!("Read Task {task} once in this session, then pass --task-next {task} --task-report JSON")));
+            return Err(Error::new("invalid", format!("Run worker task-start --task {task}, read the Task in this session, then pass --task-next {task} --task-report JSON")));
         };
-        // 自分が始まるか、受け持ちを引き継ぐ前に読んだものは、自分の照合ではない
-        let since: Option<i64> = match owner {
-            Owner::Agent(id) => db.query_row(
-                "SELECT max(max(a.created_at,coalesce((SELECT max(o.state_since) FROM agents o WHERE o.transferred_to=a.id),0))) FROM agents a WHERE a.id=?",
-                [id],
-                |r| r.get(0),
-            )?,
-            Owner::Session(_) => None,
-        };
-        let others: Option<i64> = db.query_row("SELECT max(used_at) FROM dispatch_tasks WHERE task=? AND issuer<>?", params![task, issuer], |r| r.get(0))?;
-        if since.max(others).is_some_and(|last| read_at <= last) {
-            return Err(Error::conflict(format!("This reading of Task {task} is not from this session. Read it in this session and record it")));
-        }
         checks.push((task, Some(Check { issuer: issuer.clone(), before: reading.before.clone(), read_at, used_at: now, version: reading.version.clone() })));
     }
     Ok(checks)
@@ -1105,6 +1160,11 @@ fn unread(db: &Connection, worker: &str, request: Option<&str>) -> Result<bool> 
     Ok(db.query_row(&format!("SELECT EXISTS(SELECT 1 {UNREAD} AND (?2 IS NULL OR r.id=?2))"), params![worker, request], |r| r.get(0))?)
 }
 
+fn unlaunched(db: &Connection, worker: &str, request: Option<&str>) -> Result<bool> {
+    let sql = format!("SELECT {UNLAUNCHED} FROM dispatches WHERE worker_id=? AND request=? ORDER BY rowid DESC LIMIT 1");
+    Ok(db.query_row(&sql, params![worker, request], |r| r.get(0)).optional()?.unwrap_or(false))
+}
+
 /// 試行の状態を、担当のエージェントとしての状態に写す。本人が止めたものは、本人が再開するまで変えない。
 fn sync_agent(db: &Connection, worker: &str, state: DispatchState, failure: &str, now: i64) -> Result<()> {
     let before: Option<AgentState> = db.query_row("SELECT state FROM agents WHERE id=?", [worker], |r| r.get(0)).optional()?;
@@ -1143,6 +1203,7 @@ pub struct Pending {
     pub request: String,
     pub event: String,
     pub text: String,
+    pub key: String,
 }
 
 /// 手動で止めた担当に続きを頼んだときの、エラーの種類。
@@ -1204,7 +1265,7 @@ fn ask(db: &Connection, d: &Dispatch, body: &str, caps: Caps, now: i64) -> Resul
     Ok(Some(event))
 }
 
-/// 終わりを親に伝える。more なら、同じ依頼の続きがあるので、途中の様子として届ける。
+/// 終わりを親に伝える。more なら、同じ依頼に未提示の入力が残っている。
 #[allow(clippy::too_many_arguments)]
 fn tell_end(
     db: &Connection,
@@ -1255,7 +1316,8 @@ fn tell_end(
         _ => {
             let error = error.unwrap_or_default();
             let hint = crate::worker::hint(error).unwrap_or_default();
-            tell(db, d, EventKind::Failed, None, format!("{head}: {error}\n\n{hint}").trim_end(), true, now)
+            let note = if more { "\n\nThe request stays open with its unread correction." } else { "" };
+            tell(db, d, EventKind::Failed, None, format!("{head}: {error}\n\n{hint}{note}").trim_end(), true, now)
         }
     }
 }

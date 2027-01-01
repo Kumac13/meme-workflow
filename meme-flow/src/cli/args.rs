@@ -7,6 +7,7 @@ use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use super::skills::GUIDES;
 use super::worker;
 use crate::external::Provider;
+use crate::types::WriteOutcome;
 
 /// 現行に合わせて、--help と、知らないコマンドのときに標準エラーへ出す。
 pub const USAGE: &str = "Usage:
@@ -46,6 +47,8 @@ pub const USAGE: &str = "Usage:
   meme-flow skills install --agent claude|codex|both [--dry-run] [--remove]
                               put the skill entries into the product, or take them out
   meme-flow doctor
+  meme-flow write-recovery show SEQ
+  meme-flow write-recovery record SEQ --run-id ID --target PATH --version VERSION --outcome applied|not-applied --evidence TEXT
   meme-flow reload            restart the manager screen in place
 
 Use --json for machine-readable output, and --help after a command for its options.
@@ -86,12 +89,43 @@ pub enum Command {
     Skills(Skills),
     /// Show places, settings and things that need attention
     Doctor,
+    #[command(subcommand, about = "Inspect an unknown write and record the outcome verified by the user")]
+    WriteRecovery(WriteRecovery),
     /// Restart the manager screen in place
     Reload,
     /// Draw the manager screen in this terminal
     Ui,
     /// Fill the work area while no agent is shown
     Placeholder,
+}
+
+#[derive(Subcommand)]
+pub enum WriteRecovery {
+    /// Show the recorded write and the current target version
+    Show { seq: i64 },
+    /// Record independent evidence that the original write took effect or never took effect
+    Record {
+        seq: i64,
+        #[arg(long)]
+        run_id: String,
+        /// Exact target path reported by show
+        #[arg(long)]
+        target: String,
+        /// Current version reported by show
+        #[arg(long)]
+        version: String,
+        /// Use applied or not-applied for the original write
+        #[arg(long, value_parser = parse_write_outcome)]
+        outcome: WriteOutcome,
+        /// Evidence verified by the user
+        #[arg(long)]
+        evidence: String,
+    },
+}
+
+fn parse_write_outcome(text: &str) -> std::result::Result<WriteOutcome, &'static str> {
+    [WriteOutcome::Applied, WriteOutcome::NotApplied].into_iter()
+        .find(|outcome| outcome.as_str() == text).ok_or("expected applied or not-applied")
 }
 
 #[derive(Subcommand)]

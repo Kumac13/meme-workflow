@@ -124,6 +124,12 @@ pub fn specs(agent: &Agent) -> Vec<ToolSpec> {
         out.push(tool("worker_stop", "Ask a worker to stop. What it already did stays done. The end arrives later as an event.", &["dispatch_id"], dispatch.clone()));
         out.push(tool("worker_result", "Read the state and result of one piece of work.", &["dispatch_id"], dispatch));
         out.push(tool(
+            "worker_task_start",
+            "Before reading a Task for edit, get the ticket for this Task in the calling parent session. Include it as ticket in the start report.",
+            &["task"],
+            json!({"task": {"type": "integer", "minimum": 1}}),
+        ));
+        out.push(tool(
             "worker_task_finished",
             "Record that the Task service confirmed done and invalidate earlier start readings for the Task.",
             &["task_report"],
@@ -189,7 +195,7 @@ pub fn op(name: &str, input: &Value) -> Option<Result<Op, String>> {
 /// 担当のツールなら、この親が使ってよいか。中身は worker::Workers が確かめる。担当のツールでなければ None。
 /// 担当が書く操作には、1回ごとの承認を求められないので、書く権限に承認が要る親は read-only だけを使える。
 pub fn worker(agent: &Agent, name: &str, input: &Value) -> Option<Result<(), String>> {
-    if !matches!(name, "worker_start" | "worker_send" | "worker_stop" | "worker_result" | "worker_task_finished" | "worktree_add") {
+    if !matches!(name, "worker_start" | "worker_send" | "worker_stop" | "worker_result" | "worker_task_start" | "worker_task_finished" | "worktree_add") {
         return None;
     }
     if agent.role != Role::Parent || grant(agent, "read") == Grant::Denied {
@@ -283,6 +289,22 @@ fn version_of(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// 記録した対象が、別の場所へのリンクなどに差し替わっていないときだけ版を読む。
+pub(crate) fn recovery_version(target: &str) -> std::io::Result<String> {
+    let path = Path::new(target);
+    let bad_target = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "The recorded write target changed location or type");
+    let parent = path.parent().ok_or_else(bad_target)?;
+    if parent.canonicalize()? != parent {
+        return Err(bad_target());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => version_of(path),
+        Ok(_) => Err(bad_target()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NEW.into()),
+        Err(e) => Err(e),
+    }
+}
+
 /// 書き込みは、呼び出し側が Store で対象を確保してから実行し、結果の記録まで確保を保つ。
 pub fn run(checked: &Checked) -> Result<String, String> {
     let path = &checked.target;
@@ -324,7 +346,7 @@ pub fn settle(name: &str, input: &Value, target: &str) -> Option<Result<String, 
         "write_file" => {
             let wanted = digest(input["content"].as_str()?.as_bytes());
             // 前の版のままでも、書いた後に誰かが戻したのかもしれないので、書いていないとは決めない
-            (version_of(Path::new(target)).ok()? == wanted).then(|| Ok(format!("Written. version: {wanted}")))
+            (recovery_version(target).ok()? == wanted).then(|| Ok(format!("Written. version: {wanted}")))
         }
         _ => None,
     }

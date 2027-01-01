@@ -694,6 +694,7 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
                     CallState::Failed => "失敗  ",
                     CallState::Held => "保留  ",
                     CallState::Unknown => "結果不明  ",
+                    CallState::Reconciled => "本人が照合  ",
                     CallState::Started => "実行中  ",
                     CallState::Planned | CallState::Succeeded => "",
                 };

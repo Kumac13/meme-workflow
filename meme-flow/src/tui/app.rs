@@ -68,7 +68,7 @@ pub enum Do {
     /// 右に出して、中へ入る
     Enter(Target),
     Restore,
-    Leave(Option<String>),
+    Leave(Option<Target>),
     FocusList,
     Fit,
     Kill(Vec<String>),
@@ -809,7 +809,7 @@ impl App {
                 self.ask = Some(Ask::Close { key: row.key.clone(), title: row.title.clone() });
             }
             (KeyCode::Char('o'), _) => match &row.pane {
-                Some(pane) => self.todo.push(Do::Leave(Some(pane.clone()))),
+                Some(_) => self.todo.push(Do::Leave(Some(self.target()))),
                 None => self.message = "This session is not in a tmux pane".into(),
             },
             (KeyCode::Char('e' | 'r' | 'm' | 'f' | 'R'), None) => self.message = "Not an agent session".into(),

@@ -646,6 +646,86 @@ fn correction_revokes_approvals_for_only_its_request() {
     assert_eq!(write_approved(&mut w, &run, &other, "v1", "中身"), Begin::Started);
 }
 
+/// 版4の移行と再オープンで、訂正前の失効と訂正後・別件の承認を維持する。
+#[test]
+fn legacy_database_revokes_approvals_older_than_their_correction() {
+    let mut w = World::new();
+    let a = w.parent_in("demo", &["write:approval"]);
+    let first = w.say(&a, "ファイルを書いて");
+    let request = request_of(&first);
+    let other = request_of(&w.say(&a, "別件でファイルを書いて"));
+    let stale_only = w.say(&a, "もう一件ファイルを書いて");
+    let stale_request = request_of(&stale_only);
+    let run = w.begin(&a);
+    let ask = |w: &mut World, request: &str, version: &str| {
+        assert_eq!(write_approved(w, &run, request, version, "中身"), Begin::NotApproved);
+        w.store.open_approvals(&a).unwrap().into_iter().find(|p| p.request_id.as_deref() == Some(request)).unwrap().event_id
+    };
+    let answer = |w: &mut World, event: &str| {
+        let key = w.key();
+        w.store.approve(&Principal::Human, Channel::Tui, event, &key, true)
+    };
+    let old_grant = ask(&mut w, &request, "v1");
+    answer(&mut w, &old_grant).unwrap();
+    w.store.take_in(&run).unwrap();
+    let old_pending = ask(&mut w, &request, "v2");
+    let other_grant = ask(&mut w, &other, "v1");
+    answer(&mut w, &other_grant).unwrap();
+    w.store.take_in(&run).unwrap();
+    let other_pending = ask(&mut w, &other, "v2");
+    let stale_pending = ask(&mut w, &stale_request, "v1");
+
+    w.correct(&a, &first.event.id, "手順を変更して");
+    w.correct(&a, &stale_only.event.id, "編集は保留して");
+    w.store.take_in(&run).unwrap();
+    let new_grant = ask(&mut w, &request, "v3");
+    answer(&mut w, &new_grant).unwrap();
+    w.store.take_in(&run).unwrap();
+    let new_pending = ask(&mut w, &request, "v4");
+
+    // 版4で訂正が残っていても失効していなかった行を再現する。
+    let db = rusqlite::Connection::open(w.paths.db()).unwrap();
+    db.pragma_update(None, "user_version", 4).unwrap();
+    db.execute("UPDATE approvals SET state='active' WHERE event_id=?", [&old_grant]).unwrap();
+    db.execute("UPDATE approvals SET state='requested' WHERE event_id IN (?,?)", [&old_pending, &stale_pending]).unwrap();
+    db.execute("UPDATE requests SET state='waiting_reply' WHERE id=?", [&stale_request]).unwrap();
+    let refused = Store::open_to_read(&w.paths).err().unwrap();
+    assert_eq!(refused.code, "unsupported");
+    assert!(refused.message.contains("Run manager start to update it"), "{refused}");
+    assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert_eq!(w.store.approval(&old_grant).unwrap().unwrap().state, "active");
+    drop(db);
+
+    // 最初に移行し、その後2回開き直す。毎回、読み取り専用でも同じ状態を確認する。
+    for _ in 0..3 {
+        drop(w.store);
+        w.store = Store::open(&w.paths).unwrap();
+        let read = Store::open_to_read(&w.paths).unwrap();
+        for (id, expected) in [
+            (&old_grant, "revoked"), (&old_pending, "revoked"), (&stale_pending, "revoked"),
+            (&new_grant, "active"), (&new_pending, "requested"),
+            (&other_grant, "active"), (&other_pending, "requested"),
+        ] {
+            assert_eq!(read.approval(id).unwrap().unwrap().state, expected, "{id}");
+        }
+    }
+
+    assert_eq!(code(answer(&mut w, &old_pending)), "conflict");
+    assert_eq!(w.request_state(&a, &stale_request), RequestState::Working);
+    assert_eq!(w.request_state(&a, &request), RequestState::WaitingReply);
+    answer(&mut w, &new_pending).unwrap();
+    answer(&mut w, &other_pending).unwrap();
+    w.store.take_in(&run).unwrap();
+    assert_eq!(write_approved(&mut w, &run, &request, "v1", "中身"), Begin::NotApproved);
+    for id in [&old_grant, &old_pending, &stale_pending] {
+        assert_eq!(w.store.approval(id).unwrap().unwrap().state, "revoked");
+    }
+    assert_eq!(write_approved(&mut w, &run, &request, "v3", "中身"), Begin::Started);
+    assert_eq!(write_approved(&mut w, &run, &request, "v4", "中身"), Begin::Started);
+    assert_eq!(write_approved(&mut w, &run, &other, "v1", "中身"), Begin::Started);
+    assert_eq!(write_approved(&mut w, &run, &other, "v2", "中身"), Begin::Started);
+}
+
 /// N5・X3。断られた操作は、その依頼への本人の訂正か返信があるまで、版や中身を変えても求め直せない。親が交代しても同じ。
 #[test]
 fn refused_operation_needs_the_user_to_speak_again() {

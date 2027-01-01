@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS dispatch_tasks(
     PRIMARY KEY(dispatch_id,task));
 CREATE INDEX IF NOT EXISTS task_checks ON dispatch_tasks(task,used_at);
 
+-- Task を読む前に、その親のセッションに発行する。最初に受け付けた照合の時刻を残す。
+CREATE TABLE IF NOT EXISTS task_start_tickets(
+    ticket TEXT PRIMARY KEY, task INTEGER NOT NULL, issuer TEXT NOT NULL,
+    issued_at INTEGER NOT NULL, read_at INTEGER);
+CREATE INDEX IF NOT EXISTS task_start_readings ON task_start_tickets(task,issuer,read_at);
+
 -- 親が Task の done を最後に確認した時刻(ミリ秒)。以前の照合は、別の親も使えない。
 CREATE TABLE IF NOT EXISTS task_completions(task INTEGER PRIMARY KEY, observed_at INTEGER NOT NULL);
 

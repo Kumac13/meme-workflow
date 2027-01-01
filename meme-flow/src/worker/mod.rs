@@ -139,6 +139,22 @@ impl Caller {
     }
 }
 
+/// 読む前に、実際の接続元にだけ、その Task の照合用の値を発行する。
+pub fn task_start(store: &mut Store, caller: &Caller, task: i64, claim: Option<&Claim>, conversation: Option<&str>) -> Result<Value> {
+    if task < 1 {
+        return Err(Error::invalid("Expected a positive Task number"));
+    }
+    let owner = caller.owner.as_ref().filter(|_| !caller.nested && caller.principal != Principal::Human)
+        .ok_or_else(|| Error::forbidden("Run worker task-start from the parent session that will read the Task"))?;
+    if let Owner::Agent(id) = owner
+        && !store.is_parent(id)?
+    {
+        return Err(Error::forbidden("Only a parent can issue a Task start ticket"));
+    }
+    let ticket = store.issue_task_start(owner, task, claim, conversation)?;
+    Ok(json!({"task": task, "ticket": ticket}))
+}
+
 /// 親または本人が、外部の Task で done を確かめた結果を受け取る。
 pub fn task_finished(store: &mut Store, caller: &Caller, report: &str) -> Result<Value> {
     if caller.nested || (caller.owner.is_none() && caller.principal != Principal::Human) {
@@ -149,6 +165,10 @@ pub fn task_finished(store: &mut Store, caller: &Caller, report: &str) -> Result
     {
         return Err(Error::forbidden("Only a parent can report Task completion"));
     }
+    record_task_finished(store, report)
+}
+
+fn record_task_finished(store: &mut Store, report: &str) -> Result<Value> {
     let completion = Completion::parse(report)?;
     store.record_task_completion(&completion)?;
     Ok(json!({"task": completion.task, "recorded": true}))
@@ -175,6 +195,8 @@ pub struct Order {
     /// edit の前に確かめた Task と、その結果(task::SHAPE)
     pub task_next: Vec<i64>,
     pub task_report: Vec<String>,
+    /// 製品の中から CLI を呼んだとき、実際に開いている会話
+    pub(crate) task_conversation: Option<String>,
     /// 担当に届いているもので続けるとき、その依頼。Workers::resume_pending だけが使う
     pub(crate) pending: Option<String>,
     /// 親が頼むとき、予約の時点でも有効でなければならない実行
@@ -314,6 +336,10 @@ impl Workers {
                 let order = order_of(store, claim, call)?;
                 self.start(store, &caller, &order)
             }
+            "worker_task_start" => {
+                let task = call.input["task"].as_i64().ok_or_else(|| Error::invalid("Expected a positive Task number"))?;
+                task_start(store, &caller, task, Some(claim), None)
+            }
             "worker_task_finished" => task_finished(store, &caller, &call.input["task_report"].to_string()),
             "worktree_add" => self.call_tree(store, parent, call),
             "worker_stop" => self.stop(store, &caller, &needed(call, "dispatch_id")?),
@@ -343,22 +369,25 @@ impl Workers {
                 Some(if asked { Ok(Value::Object(public(&d)).to_string()) } else { Err("Not stopped: the run stopped before asking".into()) })
             }
             "worker_result" => Some(Err("Not finished: the run stopped. Reading changes nothing, so it can be done again".into())),
-            "worker_task_finished" => Some(Err("Task completion was not confirmed as recorded. Submit the same task_report again".into())),
+            "worker_task_start" => Some(Err("Get a new ticket with worker_task_start before reading the Task".into())),
+            // 実行開始済みの呼び出しに done の観測が残っている。再読せず、同じ観測を記録する。
+            "worker_task_finished" => Some(record_task_finished(store, &call.input["task_report"].to_string())
+                .map(|out| out.to_string()).map_err(|e| format!("{}. Submit the same task_report again if it was confirmed", e.message))),
             _ => None,
         }
     }
 
     fn reserve(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
-        self.reserve_with_probe(store, caller, order, |plan| usable(plan, order.worker_id.is_some()))
+        self.reserve_with_probe(store, caller, order, usable)
     }
 
-    fn reserve_with_probe(&self, store: &mut Store, caller: &Caller, order: &Order, probe: impl FnOnce(&Plan) -> Result<()>) -> Result<(Dispatch, bool)> {
+    fn reserve_with_probe(&self, store: &mut Store, caller: &Caller, order: &Order, probe: impl FnOnce(&Plan, bool) -> Result<()>) -> Result<(Dispatch, bool)> {
         match self.plan(store, caller, order)? {
             Planned::Before(d) => Ok((*d, false)),
             Planned::New(plan) => {
                 // 製品を動かして確かめるのは、空きがあるときだけ。空きを待つ間、管理プロセスは毎秒ここを通る
-                self.book(store, caller, order, &plan, false)?;
-                probe(&plan)?;
+                let (booked, _) = self.book(store, caller, order, &plan, false)?;
+                probe(&plan, booked.worker.provider_id.is_some())?;
                 self.book(store, caller, order, &plan, true)
             }
         }
@@ -475,6 +504,7 @@ impl Workers {
         let reservation = Reservation {
             by: &caller.principal,
             parent_run: order.parent_run.as_ref(),
+            task_conversation: order.task_conversation.as_deref(),
             sender: &plan.sender,
             owner: plan.owner.as_ref(),
             project_id: &project_id,
@@ -721,7 +751,7 @@ fn continuation(store: &Store, p: &Pending) -> Result<(Caller, Order)> {
     let caller = Caller { principal: Principal::Program, owner: store.worker(&p.worker)?.owner, nested: false };
     let order = Order {
         worker_id: Some(p.worker.clone()),
-        request_id: format!("pending:{}", p.event),
+        request_id: p.key.clone(),
         prompt: text::GO_ON.into(),
         title: text::headline(None, &p.text),
         pending: Some(p.request.clone()),

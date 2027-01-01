@@ -415,6 +415,49 @@ fn product_conversation_mismatch_blocks_pane_actions() {
 }
 
 #[test]
+fn stale_product_row_cannot_enter_a_different_registered_conversation() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut desk = Desk::new();
+        for (agent, thread, pane) in [("a1", "a-thread", "%7"), ("b1", "b-thread", "%8")] {
+            let start = external::command::Start {
+                run: format!("run-{agent}"), cwd: desk.project.root.clone(), prompt: None, provider,
+                conversation: Some(thread.into()), resume: false, model: String::new(), agent: agent.into(),
+            };
+            let place = Place { socket: "s".into(), pane: pane.into() };
+            desk.store.reserve_external(&Principal::Human, &Reserve { project: &desk.project, start: &start, before: None, last: false }).unwrap();
+            desk.store.launched(agent, &start.run, &place, None, "").unwrap();
+        }
+        let store = Store::open_to_read(&desk.paths).unwrap();
+        let observe = |agent: &str, active: &str| {
+            let record = store.external(agent)?.unwrap();
+            let place = Place { socket: "s".into(), pane: "%7".into() };
+            let seen = external::Seen { status: Status::Approval, conversation: Some(active.into()), place: Some(place), exit: None };
+            Ok(Some((record, seen)))
+        };
+        let mut app = with_product(open(provider, Some("a-thread")), true);
+        app.key(key("Enter"));
+        let actions = std::mem::take(&mut app.todo);
+        let target = actions.iter().find_map(|action| match action {
+            Do::Enter(target) | Do::Codex { target, refused: None, .. } => Some(target),
+            _ => None,
+        }).unwrap();
+        assert_eq!((target.agent.as_str(), target.pane.as_str()), ("a1", "%7"));
+        assert!(super::with_current_pane(target, |id| observe(id, "a-thread"), || "s".into(), || Ok(true)).unwrap());
+
+        // 一覧を更新する前に、A のペインで B が開かれ、利用者は入室を待ってキーを打った。
+        app.key(key("x"));
+        app.key(key("y"));
+        let result = super::with_current_pane(target, |id| observe(id, "b-thread"), || "s".into(), || {
+            panic!("a mismatched pane must not be written to, moved, or focused")
+        });
+        app.on_done(Did::Entered(result.map_err(|e| e.message)));
+        assert_eq!((app.level, app.message.as_str()), (Level::Sessions, external::DIFFERENT_CONVERSATION));
+        assert!(app.ask.is_none());
+        assert!(!app.todo.iter().any(|d| matches!(d, Do::Select(_) | Do::Type(_) | Do::Stop { .. } | Do::Enter(_) | Do::Codex { .. })));
+    }
+}
+
+#[test]
 fn a_product_is_entered_closed_and_resumed() {
     let closed = |provider, conversation| Product { closed: true, place: None, waiting: vec!["resume"], ..open(provider, conversation) };
     for name in ["Enter", "i", "p"] {

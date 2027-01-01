@@ -230,7 +230,7 @@ fn worker_commands_reach_the_records() {
         let order = Reservation {
             by: &Principal::Agent { id: parent.clone() }, sender: &format!("agent:{parent}"), owner: Some(&owner), project_id: &project_id, worker: None,
             provider: "claude", model: "m", mode: "read-only", cwd: &demo, checkout: &demo, request_id: key, digest: key, prompt: "work", title: None,
-            for_id: None, pending: None, tasks: &[], readings: &[], parent_run: None, limit: 5,
+            for_id: None, pending: None, tasks: &[], readings: &[], parent_run: None, task_conversation: None, limit: 5,
         };
         home.store().reserve(&order, true).unwrap().0.id
     };

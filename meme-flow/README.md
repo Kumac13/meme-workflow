@@ -211,7 +211,7 @@ Claude Code の親には、開くときに案内を起動の引数で渡す。Co
 
 - 続きの頼み・停止・受領ができるのは、始めた親だけ。一覧と結果は誰でも読める
 - `--mode edit` は、git の本体の checkout では断る
-- Task のある `edit` には、始める前に確かめた結果(`--task-report`)が要る。同じ親のセッション・同じ Task の間は使い回せ、続きでは省ける。親が done を確認して `worker task-finished --task-report JSON` で記録すると、確認時刻以前の照合は失効する。記録の形は `meme-flow skills get orchestration --reference task`
+- Task のある `edit` では、親が `worker task-start --task 番号` で ticket を発行してから Task を読み、照合と ticket を `--task-report` に渡す。同じ親のセッション・同じ Task の間は使い回せ、続きでは省ける。done を観測したら直ちに `worker task-finished --task-report JSON` で記録し、`recorded: true` を確かめる。確認時刻以前の着手の照合は失効する。記録の形は `meme-flow skills get orchestration --reference task`
 - config.json の `worker` に、既定の `provider` と `model`、親ごとの同時に動かす数 `max_parallel`、CLI の前に付けるコマンド `command_prefix` を書ける。`max_parallel` のほかは Project ごとにも書ける
 
 ### 担当の worktree
@@ -302,6 +302,12 @@ CLI の形は、meme-workflow の出力を採った `contract/*.json` と比べ�
 meme-flow に持たせないもの: 話題(`context`、`--context`)、Note(`note`、`path`)、`server`、`simulator`、`adopt`。まだ決めていないもの: meme-workflow の設定の読み取り。
 
 モデルの API は呼ばない。native の親と Master は、meme-flow が次の入力とツールの実行を決める(`src/runtime.rs`)。推論だけを `src/model.rs` の `Model` に任せ、接続は `connect` が `kind` で選ぶ。
+
+### 結果が不明な書き込みの照合
+
+`doctor` の `unknown` に出た書き込みは、結果を照合するまで同じ対象への書き込みを保留する。`meme-flow write-recovery show SEQ` で、対象パス、実行 ID、書き込み前の版、予定した版、現在版を確かめられる。
+
+本人が履歴やバックアップなどから元の操作の結果を確認できたら、端末から `meme-flow write-recovery record SEQ --run-id ID --target 'TARGET_PATH' --version CURRENT_VERSION --outcome applied --evidence '確認した事実と根拠'` で記録する。`--target` には `show` に出たパスをそのまま指定する。元の操作が書き込まなかったと確認できた場合は `--outcome not-applied` を使う。現在版が元の版と一致することだけでは結果を判定できないので、根拠が得られるまで保留する。記録後は `agent show` の操作履歴に `reconciled` と根拠が残る。
 
 ### native の推論
 

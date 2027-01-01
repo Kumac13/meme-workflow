@@ -226,6 +226,14 @@ pub fn observe(store: &Store) -> Result<HashMap<String, (External, Seen)>> {
     Ok(look_at(&mut Observer::new(), all))
 }
 
+/// 画面を操作する直前に、対象の親だけを読み直す。
+pub(crate) fn observe_one(store: &Store, agent: &str) -> Result<Option<(External, Seen)>> {
+    Ok(store.external(agent)?.map(|record| {
+        let seen = Observer::new().look(&record);
+        (record, seen)
+    }))
+}
+
 fn look_at(observer: &mut Observer, all: Vec<External>) -> HashMap<String, (External, Seen)> {
     let look = |e: External| {
         let seen = observer.look(&e);

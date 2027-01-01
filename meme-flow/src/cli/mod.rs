@@ -21,7 +21,7 @@ use clap::error::ErrorKind;
 use serde_json::{Value, json};
 
 pub use args::command;
-use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Runner, Session, Skills, USAGE};
+use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Runner, Session, Skills, USAGE, WriteRecovery};
 pub(crate) use caller::{MARKS, tool};
 pub(crate) use view::{Look, Sessions};
 #[cfg(test)]
@@ -33,7 +33,7 @@ use crate::external::{self, Open, Opened, Provider, Which};
 use crate::manager::{self, Status};
 use crate::model;
 use crate::store::external::Act;
-use crate::store::{Agent as Found, Claim, NATIVE, NewMaster, Send, Sent, Store};
+use crate::store::{Agent as Found, Claim, NATIVE, NewMaster, Send, Sent, Store, WriteConfirmation};
 use crate::types::*;
 
 /// 製品を指定しないときに、親を開く製品。現行と同じ。Master は new_master で決める。
@@ -147,10 +147,26 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
             Ok(Out::Data(install::install(&agents, remove, dry_run)?))
         }
         Command::Doctor => doctor(paths),
+        Command::WriteRecovery(action) => write_recovery(paths, action),
         Command::Reload => screen::reload(paths).map(|()| Out::Silent),
         Command::Ui => screen::ui(paths).map(|()| Out::Silent),
         Command::Placeholder => screen::placeholder(paths).map(|()| Out::Silent),
     }
+}
+
+fn write_recovery(paths: &Paths, action: WriteRecovery) -> Result<Out> {
+    let by = caller::writer(paths)?.principal;
+    if by != Principal::Human {
+        return Err(Error::forbidden("Only the user can reconcile an unknown write from a terminal"));
+    }
+    let result = match action {
+        WriteRecovery::Show { seq } => Store::open_to_read(paths)?.show_unknown_write(&by, seq)?,
+        WriteRecovery::Record { seq, run_id, target, version, outcome, evidence } => {
+            let fact = WriteConfirmation { run_id: &run_id, target: &target, current_version: &version, outcome, evidence: &evidence };
+            Store::open(paths)?.record_write_confirmation(&by, seq, fact)?
+        }
+    };
+    Ok(Out::Data(result))
 }
 
 /// 管理プロセスの状態。まだ一度も動いていなければ、ロックのファイルも作らない。

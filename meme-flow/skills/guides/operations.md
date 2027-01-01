@@ -83,7 +83,7 @@ meme-flow worker stop DISPATCH_ID --json
 ```
 
 - `--mode` は `read-only`、`inspect`(コマンドも動かす)、`edit`(ファイルを変える)、`task`(meme-gtd の Task を読み書きする)。`edit` は git の本体の checkout では断るので、worktree を `--cwd` に渡す
-- Task のある `edit` には、Task の番号を `--task-next`、着手のときに確かめた結果の JSON を `--task-report` で渡す。同じ親・同じ Task の間は同じ JSON を使い、`worker send` では省ける。別の親が使ったもの、親が始まるか受け持ちを引き継ぐ前に読んだもの、終わった Task のものは断られる。JSON の形と、next にする手順は `--reference task`
+- Task のある `edit` では、親が読む前に `worker task-start --task 番号` で ticket を発行する。番号を `--task-next`、照合と ticket の JSON を `--task-report` に渡す。同じ親のセッション・同じ Task の間は同じ JSON を使い、`worker send` では省ける。別のセッション、引き継ぎ前、または完了確認以前の照合は断られる。JSON の形と、next にする手順は `--reference task`
 - `worker wait` の `timed_out` は失敗ではなく、担当は動き続けている。同じ仕事を別の KEY で始めない
 - `unknown` は、動いているか確かめられない状態。確かめられるまで、同じ場所で編集する担当は始まらない
 - `worker send` は、担当が終わってから頼む。動いている間は `busy` になる

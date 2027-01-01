@@ -34,6 +34,7 @@ use crate::external::command::which;
 use crate::external::product::Homes;
 use crate::external::{self, Open, Opened, Provider, Which, locks, succeed};
 use crate::manager;
+use crate::store::external::External;
 use crate::store::view::Seen;
 use crate::store::{Agent, NewMaster, Send, Sent, Store};
 use crate::types::{Applies, Channel, Error, Principal, Result, Role, now_ms};
@@ -501,19 +502,47 @@ fn look(tmux: &Tmux, turn: &AtomicU64, out: &Sender<Msg>) {
     }
 }
 
+/// 古い一覧から頼まれても、いま同じ親の会話があるペインだけを動かす。
+fn with_current_pane<T>(
+    target: &Target,
+    observe: impl FnOnce(&str) -> Result<Option<(External, external::Seen)>>,
+    socket: impl FnOnce() -> String,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !target.agent.is_empty() && !target.pane.is_empty() {
+        let missing = || Error::unavailable("This session is not in a tmux pane");
+        let socket = socket();
+        let (record, seen) = observe(&target.agent)?.ok_or_else(missing)?;
+        if !seen.place.as_ref().is_some_and(|place| place.pane == target.pane && place.socket == socket) {
+            return Err(missing());
+        }
+        if seen.different_conversation(&record) {
+            return Err(Error::conflict(external::DIFFERENT_CONVERSATION));
+        }
+        if record.conversation.is_some() && seen.conversation.is_none() && seen.status != external::Status::Ended {
+            return Err(Error::unavailable("Could not verify which conversation is open in this pane"));
+        }
+    }
+    action()
+}
+
 /// 右のペインを動かす操作。頼まれた順に行う。
 fn move_panes(paths: &Paths, tmux: &Tmux, turn: &AtomicU64, out: &Sender<Msg>, jobs: &Receiver<Do>) {
+    let observe = |agent: &str| external::observe_one(&Store::open_to_read(paths)?, agent);
+    let socket = || tmux.socket();
+    let show = |target: &Target, focus| with_current_pane(target, observe, socket, || tmux.show(paths, target, focus));
     for job in jobs.iter() {
         let before = turn.load(Ordering::Relaxed);
         let said = |result: Result<()>| result.err().map(|e| Did::Said(e.message));
         let did = match job {
-            Do::Show(target) => Some(match tmux.show(paths, &target, Focus::Keep) {
+            Do::Show(target) => Some(match show(&target, Focus::Keep) {
                 Ok(inside) => Did::Shown { inside, turn: before },
                 Err(e) => Did::Said(e.message),
             }),
-            Do::Enter(target) => Some(Did::Entered(tmux.show(paths, &target, Focus::Enter).map_err(|e| e.message))),
+            Do::Enter(target) => Some(Did::Entered(show(&target, Focus::Enter).map_err(|e| e.message))),
             Do::Restore => said(tmux.restore()),
-            Do::Leave(to) => said(tmux.leave(to.as_deref())),
+            Do::Leave(Some(target)) => said(with_current_pane(&target, observe, socket, || tmux.leave(Some(&target.pane)))),
+            Do::Leave(None) => said(tmux.leave(None)),
             Do::FocusList => {
                 tmux.focus_list();
                 None
@@ -538,11 +567,11 @@ fn move_panes(paths: &Paths, tmux: &Tmux, turn: &AtomicU64, out: &Sender<Msg>, j
                 tmux.notify(&text);
                 None
             }
-            Do::Codex { conversation, target, refused } => Some(Did::Entered(match refused {
-                _ if locks::in_desktop(&Homes::from_env().codex, &conversation) => Err(if open_desktop(&conversation) { "" } else { "Could not open the session" }.into()),
-                Some(why) => Err(why),
-                None => tmux.show(paths, &target, Focus::Enter).map_err(|e| e.message),
-            })),
+            Do::Codex { conversation, target, refused } => Some(Did::Entered(with_current_pane(&target, observe, socket, || match refused {
+                _ if locks::in_desktop(&Homes::from_env().codex, &conversation) => Err(Error::unavailable(if open_desktop(&conversation) { "" } else { "Could not open the session" })),
+                Some(why) => Err(Error::unavailable(why)),
+                None => tmux.show(paths, &target, Focus::Enter),
+            }).map_err(|e| e.message))),
             Do::Type(keys) => {
                 tmux.type_keys(&keys.iter().filter_map(key_name).collect::<Vec<_>>());
                 None

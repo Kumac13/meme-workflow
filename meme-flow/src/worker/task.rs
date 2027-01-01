@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::types::{Error, Result};
 
 /// 渡す形。プロンプトの説明、エラー、ヘルプで同じものを見せる。
-pub const SHAPE: &str = r#"{"id":NUMBER,"phase":"start","before":"STATE","after":"STATE","confirmed":true,"read_at":"2027-01-01T00:00:00Z"}"#;
+pub const SHAPE: &str = r#"{"id":NUMBER,"phase":"start","before":"STATE","after":"STATE","confirmed":true,"read_at":"2027-01-01T00:00:00Z","ticket":"TICKET"}"#;
 pub const FINISH_SHAPE: &str = r#"{"id":NUMBER,"phase":"finish","before":"STATE","after":"done","confirmed":true,"read_at":"2027-01-01T00:00:00Z"}"#;
 /// 終わっていない状態。どの状態にしてから始めるかは、Task の手順で決める。
 const OPEN: [&str; 6] = ["inbox", "open", "next", "waiting", "scheduled", "someday"];
@@ -18,6 +18,8 @@ pub struct Reading {
     pub before: String,
     /// 読んだ時刻。時差の無い文は UTC とみなす
     pub read_at: String,
+    /// 同じ親のセッションで読む前に発行された値
+    pub ticket: String,
     /// Task の版。分かるときだけ
     pub version: Option<String>,
 }
@@ -34,7 +36,8 @@ impl Reading {
             Some(Value::String(version)) => Some(version),
             Some(other) => Some(other.to_string()),
         };
-        Ok(Reading { task: given.id, before: given.before, read_at: given.read_at, version })
+        let ticket = given.ticket.filter(|s| !s.is_empty()).ok_or_else(|| wrong("needs the ticket from worker task-start before reading the Task", SHAPE))?;
+        Ok(Reading { task: given.id, before: given.before, read_at: given.read_at, ticket, version })
     }
 }
 
@@ -63,6 +66,7 @@ struct Given {
     confirmed: bool,
     read_at: String,
     version: Option<Value>,
+    ticket: Option<String>,
 }
 
 impl Given {

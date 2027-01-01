@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::process;
+use super::{process, worktree};
 
 pub(super) struct Sandbox {
     profile: String,
@@ -28,11 +28,25 @@ impl Sandbox {
             parameters: Vec::new(),
         };
         let mut roots = BTreeSet::new();
+        let mut gitfiles = BTreeSet::new();
         // checkout の外から調べる場合も、登録した Project の本体を保護する。
         for path in [project, checkout] {
             let path = path.canonicalize()?;
-            let root = path.ancestors().filter(|p| p.join(".git").exists()).last().unwrap_or(&path);
-            roots.insert(root.to_path_buf());
+            let mut outermost = path.as_path();
+            for root in path.ancestors() {
+                let git = root.join(".git");
+                if git.exists() {
+                    outermost = root;
+                    if git.is_file() {
+                        gitfiles.insert(root.to_path_buf());
+                    }
+                }
+            }
+            roots.insert(outermost.to_path_buf());
+        }
+        // 外にあるリンク worktree からは、親フォルダをたどっても本体に届かない。
+        for root in gitfiles {
+            roots.insert(worktree::main_checkout(&root)?);
         }
         let mut ancestors = BTreeSet::new();
         for root in &roots {
@@ -89,13 +103,57 @@ mod tests {
         let checkout = temp.join("other checkout");
         fs::create_dir(&project).unwrap();
         fs::create_dir(&checkout).unwrap();
-        let file = project.join("original");
+        let sandbox = Sandbox::for_worker("claude", "inspect", &project, &checkout).unwrap().unwrap();
+        assert_write_guard(&sandbox, &temp, &project, &checkout);
+    }
+
+    #[test]
+    fn inspect_launch_protects_main_when_project_is_an_external_linked_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = temp.path().canonicalize().unwrap();
+        let main = temp.join("main ' checkout");
+        let linked = temp.join("external worktree");
+        fs::create_dir(&main).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&main)
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "--quiet", "--template="]);
+        git(&["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "first"]);
+        git(&["worktree", "add", "--quiet", "--detach", linked.to_str().unwrap()]);
+
+        let sandbox = Sandbox::for_worker("claude", "inspect", &linked, &linked).unwrap().unwrap();
+        // sandbox を適用できない環境でも、両方が書き込み禁止に含まれることを確かめる。
+        for path in [&linked, &main] {
+            assert!(
+                sandbox.parameters.iter().enumerate().any(|(index, parameter)| {
+                    let name = format!("PATH{index}");
+                    let mut expected = OsString::from(format!("{name}="));
+                    expected.push(path);
+                    parameter == &expected && sandbox.profile.contains(&format!("(deny file-write* file-link (subpath (param \"{name}\")))"))
+                }),
+                "Missing sandbox rule for {}", path.display(),
+            );
+        }
+        assert_write_guard(&sandbox, &temp, &main, &linked);
+    }
+
+    fn assert_write_guard(sandbox: &Sandbox, temp: &Path, protected: &Path, checkout: &Path) {
+        let file = protected.join("original");
         fs::write(&file, "original").unwrap();
         let alias = temp.join("alias");
         symlink(&file, &alias).unwrap();
         let scratch = temp.join("scratch");
 
-        let sandbox = Sandbox::for_worker("claude", "inspect", &project, &checkout).unwrap().unwrap();
         let ready = sandbox.check();
         let script = r#"
             printf 'started\n'
@@ -111,7 +169,7 @@ mod tests {
                 .command("/bin/sh")
                 .args(["-c", script, "sh"])
                 .args([&file, &alias, &checkout.join("new"), &scratch])
-                .current_dir(&checkout)
+                .current_dir(checkout)
                 .env_clear(),
             Duration::from_secs(5),
         )

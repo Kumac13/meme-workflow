@@ -566,6 +566,18 @@ fn reading(p: &Place, offset: &str, change: Value) -> String {
     body.to_string()
 }
 
+fn start_ticket(p: &mut Place, caller: &Caller, offset: &str) -> Value {
+    let result = task_start(&mut p.store, caller, 7, None, None).unwrap();
+    // 過去の照合を作る試験では、発行時刻も同じだけ戻す。
+    if offset != "+0 seconds" {
+        p.db.execute(
+            "UPDATE task_start_tickets SET issued_at=issued_at+1000*CAST(? AS INTEGER) WHERE ticket=?",
+            [offset, result["ticket"].as_str().unwrap()],
+        ).unwrap();
+    }
+    result["ticket"].clone()
+}
+
 /// 同じ親・同じ Task の間は、1回の照合を使い回せる。別の Task、別の親、完了後の照合は使えない。
 #[test]
 fn linked_edit_needs_one_check_by_its_parent() {
@@ -573,18 +585,24 @@ fn linked_edit_needs_one_check_by_its_parent() {
     let (event, _) = p.ask(&p.parent.clone(), "仕事");
     let base = Order { mode: "edit".into(), for_id: Some(event), ..p.order("t") };
     let with = |number, report: &str| Order { task_next: vec![number], task_report: vec![report.into()], ..base.clone() };
+    let parent = p.caller();
+    let ticket = start_ticket(&mut p, &parent, "+0 seconds");
     assert_eq!(code(p.reserve(&Order { tasks: vec![7], ..base.clone() })), "invalid"); // 照合が無い
-    for wrong in [json!({"confirmed": false}), json!({"after": "done"}), json!({"phase": "end"}), json!({"before": "done"}), json!({"read_at": "now"})] {
+    assert_eq!(code(p.reserve(&with(7, &reading(&p, "+0 seconds", json!({}))))), "invalid");
+    for mut wrong in [json!({"confirmed": false}), json!({"after": "done"}), json!({"phase": "end"}), json!({"before": "done"}), json!({"read_at": "now"})] {
+        wrong["ticket"] = ticket.clone();
         let report = reading(&p, "+0 seconds", wrong.clone());
         assert_eq!(code(p.reserve(&with(7, &report))), "invalid", "{wrong}");
     }
-    let ahead = reading(&p, "+30 seconds", json!({}));
+    let ahead = reading(&p, "+30 seconds", json!({"ticket": ticket}));
     assert!(p.reserve(&with(7, &ahead)).unwrap_err().message.contains("in the future"));
-    let early = reading(&p, "-1 hours", json!({}));
+    let early = reading(&p, "-1 hours", json!({"ticket": ticket}));
     assert!(p.reserve(&with(7, &early)).unwrap_err().message.contains("not from this session")); // この親が始まる前
     thread::sleep(Duration::from_millis(5));
-    let report = reading(&p, "+0 seconds", json!({"issuer": "human", "version": 3}));
+    let report = reading(&p, "+0 seconds", json!({"issuer": "human", "version": 3, "ticket": ticket}));
     assert_eq!(code(p.reserve(&with(8, &report))), "conflict"); // 番号が違う
+    let other_task = reading(&p, "+0 seconds", json!({"id": 8, "ticket": ticket}));
+    assert_eq!(code(p.reserve(&with(8, &other_task))), "conflict"); // ticket は別の Task に使えない
     assert_eq!(code(p.reserve(&Order { mode: "read-only".into(), ..with(7, &report) })), "conflict");
     assert_eq!(code(p.reserve(&Order { task_next: vec![], ..with(7, &report) })), "conflict");
     assert_eq!(code(p.reserve(&Order { tasks: vec![9], ..with(7, &report) })), "invalid"); // 9 の照合が無い
@@ -592,6 +610,11 @@ fn linked_edit_needs_one_check_by_its_parent() {
     let left: i64 = p.db.query_row("SELECT (SELECT count(*) FROM dispatches)+(SELECT count(*) FROM dispatch_tasks)", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0); // 断ったものは、何も残さない
 
+    let other = p.another_parent();
+    let new = other.owner.as_ref().unwrap().id().to_string();
+    let (theirs, _) = p.ask(&new, "別の仕事");
+    let used = Order { request_id: "theirs".into(), for_id: Some(theirs), ..with(7, &report) };
+    assert_eq!(code(p.reserve_as(&other, &used)), "conflict"); // 持ち主が一度も使っていない段階でも渡せない
     let (d, _) = p.reserve(&with(7, &report)).unwrap();
     assert_eq!((d.tasks.clone(), p.reserve(&with(7, &report)).unwrap().0.id), (vec![7], d.id.clone()));
     p.end(&d);
@@ -612,20 +635,18 @@ fn linked_edit_needs_one_check_by_its_parent() {
     assert_eq!(kept, (4, 1, format!("agent:{}", p.parent), "open".into(), "3".into()));
 
     // 別の親には使えない。受け持ちを引き継いだ親も、自分で読む
-    let other = p.another_parent();
-    let new = other.owner.as_ref().unwrap().id().to_string();
-    let (theirs, _) = p.ask(&new, "別の仕事");
-    let used = Order { request_id: "theirs".into(), for_id: Some(theirs), ..with(7, &report) };
     assert_eq!(code(p.reserve_as(&other, &used)), "conflict");
     thread::sleep(Duration::from_millis(5));
-    let unused = reading(&p, "+0 seconds", json!({}));
+    let ticket = start_ticket(&mut p, &other, "+0 seconds");
+    let unused = reading(&p, "+0 seconds", json!({"ticket": ticket}));
     thread::sleep(Duration::from_millis(5));
     p.store.transfer(&Principal::Human, &p.parent.clone(), &new).unwrap();
     let taken = |report: &str| Order { for_id: None, task_next: vec![7], task_report: vec![report.into()], ..again("taken") };
     assert_eq!(code(p.reserve_as(&other, &Order { for_id: None, ..again("taken") })), "invalid");
     assert!(p.reserve_as(&other, &taken(&unused)).unwrap_err().message.contains("not from this session"));
     thread::sleep(Duration::from_millis(5));
-    let own = reading(&p, "+0 seconds", json!({}));
+    let ticket = start_ticket(&mut p, &other, "+0 seconds");
+    let own = reading(&p, "+0 seconds", json!({"ticket": ticket}));
     assert!(p.reserve_as(&other, &taken(&own)).unwrap().1);
 }
 
@@ -638,12 +659,16 @@ fn linked_edit_rejects_readings_at_or_before_task_completion() {
     let start = |key: &str, report: String| Order {
         request_id: key.into(), task_next: vec![7], task_report: vec![report], ..base.clone()
     };
-    let old = reading(&p, "-4 seconds", json!({"version": 1}));
-    let unused = reading(&p, "-3 seconds", json!({}));
+    let ticket = start_ticket(&mut p, &owner, "-10 seconds");
+    let old = reading(&p, "-4 seconds", json!({"version": 1, "ticket": ticket}));
+    let ticket = start_ticket(&mut p, &owner, "-10 seconds");
+    let unused = reading(&p, "-3 seconds", json!({"ticket": ticket}));
     let observed = reading(&p, "-2 seconds", json!({"phase": "finish", "before": "next", "after": "done"}));
     let observed: Value = serde_json::from_str(&observed).unwrap();
-    let same_time = reading(&p, "+0 seconds", json!({"read_at": observed["read_at"]}));
+    let ticket = start_ticket(&mut p, &owner, "-10 seconds");
+    let same_time = reading(&p, "+0 seconds", json!({"read_at": observed["read_at"], "ticket": ticket}));
     let first = start("first", old.clone());
+    assert_eq!(code(p.reserve_as(&peer, &start("peer-first", old.clone()))), "conflict");
     let (d, _) = p.reserve_as(&owner, &first).unwrap();
     p.end(&d);
     let follow = |key: &str| Order { worker_id: Some(d.worker.id.clone()), request_id: key.into(), ..base.clone() };
@@ -683,11 +708,81 @@ fn linked_edit_rejects_readings_at_or_before_task_completion() {
     let (previous, new) = p.reserve_as(&owner, &first).unwrap();
     assert_eq!((previous.id, new), (d.id.clone(), false));
     // 既に開き直された Task なら、新しい照合から再開できる。完了記録の再送は同じ観測を残す。
-    let fresh = reading(&p, "+0 seconds", json!({"version": 2}));
+    let ticket = start_ticket(&mut p, &owner, "+0 seconds");
+    let fresh = reading(&p, "+0 seconds", json!({"version": 2, "ticket": ticket}));
     assert_eq!(code(task_finished(&mut p.store, &owner, &report)), "ok");
     let (reopened, _) = p.reserve_as(&owner, &start("fresh", fresh)).unwrap();
     p.end(&reopened);
     assert!(p.reserve_as(&owner, &follow("after-reopen")).unwrap().1);
+}
+
+#[test]
+fn linked_edit_uses_the_managed_parents_current_conversation() {
+    use crate::external::{Provider, Seen, Status, command::Start, tmux::Place as Pane};
+    use crate::store::external::Reserve;
+
+    let mut p = Place::new();
+    let owner = agent("product");
+    let project = Config::load(&p.workers.paths).projects.remove(0);
+    let launch = Start { agent: "product".into(), run: new_id(), cwd: p.root.clone(), provider: Provider::Codex,
+        conversation: None, resume: false, model: String::new(), prompt: None };
+    p.store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &launch, before: None, last: false }).unwrap();
+    p.store.launched("product", &launch.run, &Pane { socket: "unused".into(), pane: "%1".into() }, Some(20), "then").unwrap();
+    let claim = p.store.external_claim("product", &launch.run).unwrap();
+    let ticket = task_start(&mut p.store, &owner, 7, Some(&claim), Some("first")).unwrap()["ticket"].clone();
+    let before = p.store.external("product").unwrap().unwrap();
+    assert_eq!(before.conversation.as_deref(), Some("first"));
+    let report = reading(&p, "+0 seconds", json!({"ticket": ticket}));
+    let old = Order { mode: "edit".into(), task_next: vec![7], task_report: vec![report],
+        task_conversation: Some("first".into()), ..p.order("first") };
+    let (reserved, _) = p.reserve_as(&owner, &old).unwrap();
+    p.store.observed("product", &before, &Seen { status: Status::Idle, conversation: Some("second".into()), exit: None, place: None }).unwrap();
+    let wrong = Order { request_id: "other".into(), task_conversation: Some("second".into()), ..old.clone() };
+    assert_eq!(code(p.reserve_as(&owner, &wrong)), "conflict");
+    assert!(p.store.begin_dispatch_launch(&reserved.id).unwrap());
+    assert!(run::take(&mut p.store, &reserved.id, TOKEN).unwrap().is_none());
+    assert_eq!(p.state(&reserved).1.as_deref(), Some("task_evidence_expired"));
+    let ticket = task_start(&mut p.store, &owner, 7, Some(&claim), Some("second")).unwrap()["ticket"].clone();
+    let fresh = Order { task_report: vec![reading(&p, "+0 seconds", json!({"ticket": ticket}))], ..wrong };
+    assert!(p.reserve_as(&owner, &fresh).unwrap().1);
+}
+
+#[test]
+fn linked_edit_requires_a_new_reading_after_upgrading_legacy_evidence() {
+    let mut p = Place::new();
+    let owner = program(Some("abcdef12"));
+    let ticket = start_ticket(&mut p, &owner, "+0 seconds");
+    let order = Order { mode: "edit".into(), task_next: vec![7],
+        task_report: vec![reading(&p, "+0 seconds", json!({"ticket": ticket}))], ..p.order("old") };
+    let (old, _) = p.reserve_as(&owner, &order).unwrap();
+    p.db.execute("DROP TABLE task_start_tickets", []).unwrap();
+    p.store = Store::open(&p.workers.paths).unwrap();
+    assert_eq!(p.store.dispatch(&old.id).unwrap().tasks, vec![7]);
+    assert_eq!(code(p.reserve_as(&owner, &Order { request_id: "replay".into(), ..order.clone() })), "conflict");
+    assert!(p.store.begin_dispatch_launch(&old.id).unwrap());
+    assert!(run::take(&mut p.store, &old.id, TOKEN).unwrap().is_none());
+    let ticket = start_ticket(&mut p, &owner, "+0 seconds");
+    let fresh = Order { request_id: "fresh".into(), task_report: vec![reading(&p, "+0 seconds", json!({"ticket": ticket}))], ..order };
+    assert!(p.reserve_as(&owner, &fresh).unwrap().1);
+}
+
+#[test]
+fn task_completion_is_recovered_from_started_native_call() {
+    let mut p = Place::new();
+    let parent = p.parent.clone();
+    p.ask(&parent, "完了を記録");
+    let claim = p.begin(&parent);
+    let report: Value = serde_json::from_str(&reading(&p, "+0 seconds", json!({"phase": "finish", "after": "done"}))).unwrap();
+    let call = p.plan(&claim, "worker_task_finished", json!({"task_report": report}));
+    assert!(p.store.begin_call(&claim, &call, "", "").unwrap());
+    let count = || p.db.query_row("SELECT count(*) FROM task_completions", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count(), 0);
+    let cut = p.store.start_manager("m1", 1).unwrap();
+    assert_eq!(cut.len(), 1);
+    let recovered = p.workers.settle(&mut p.store, &cut[0].0).unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&recovered).unwrap(), json!({"task": 7, "recorded": true}));
+    p.store.end_call(&call, Ok(&recovered)).unwrap();
+    assert_eq!(count(), 1);
 }
 
 #[test]
@@ -811,6 +906,75 @@ fn input_is_recorded_before_the_launch() {
 }
 
 #[test]
+fn correction_survives_a_failed_product_launch() {
+    for outcome in ["launch_failed", "runner_lost"] {
+        let mut p = Place::new();
+        let parent = p.parent.clone();
+        p.ask(&parent, "最初の依頼");
+        let claim = p.begin(&parent);
+        let d = p.employ(&claim, work()).unwrap();
+        let request_of = |p: &Place, d: &Dispatch| -> String {
+            p.db.query_row("SELECT request FROM dispatches WHERE id=?", [&d.id], |row| row.get(0)).unwrap()
+        };
+        let request = request_of(&p, &d);
+        for text in ["青に訂正", "緑に訂正"] {
+            p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: text.into(), corrects: d.request_event.clone(), tasks: vec![] });
+        }
+        p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "別件の入力".into(), corrects: None, tasks: vec![] });
+
+        let fail = |p: &mut Place, d: &Dispatch| {
+            let d = run::take(&mut p.store, &d.id, TOKEN).unwrap().unwrap();
+            let (_, inputs) = p.prepare(&d).unwrap();
+            if outcome == "launch_failed" {
+                assert_eq!(code(run::begin(&mut p.store, &d, &inputs, || Err::<(), _>(Error::unavailable("no CLI")))), "unavailable");
+            } else {
+                run::begin(&mut p.store, &d, &inputs, || Ok(())).unwrap();
+                p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "起動後の訂正".into(), corrects: d.request_event.clone(), tasks: vec![] });
+                assert_eq!(p.store.worker_inputs(&d).unwrap().len(), 1);
+            }
+            let response = Response { error: Some(outcome.into()), ..Response::default() };
+            run::conclude(&mut p.store, &d, &p.workers.folder(&d.id), &response, None).unwrap();
+        };
+        fail(&mut p, &d);
+        assert_eq!(p.told().last().unwrap().kind, EventKind::Failed);
+        if outcome == "runner_lost" {
+            assert_eq!(p.request_state(&d.worker.id, &request), RequestState::Failed);
+            assert!(p.go_on().iter().all(|next| request_of(&p, next) != request));
+            continue;
+        }
+
+        assert_eq!(p.request_state(&d.worker.id, &request), RequestState::Working);
+        p.store = Store::open(&p.workers.paths).unwrap();
+        let pending = p.store.pending_workers().unwrap().pop().expect("the correction should start a continuation");
+        let (caller, order) = continuation(&p.store, &pending).unwrap();
+        let (retry, created) = p.workers.reserve_with_probe(&mut p.store, &caller, &order, |_, resumes| {
+            assert!(!resumes, "a worker without a provider conversation must start a new one");
+            Ok(())
+        }).unwrap();
+        assert!(created);
+        assert_eq!(request_of(&p, &retry), request);
+        let (_, inputs) = p.prepare(&retry).unwrap();
+        let prompt = fs::read_to_string(p.workers.folder(&retry.id).join("prompt.txt")).unwrap();
+        assert_eq!(inputs.len(), 3);
+        assert!(prompt.contains(&d.prompt) && prompt.contains("青に訂正") && prompt.contains("緑に訂正"));
+        assert!(!prompt.contains("別件の入力"));
+
+        fail(&mut p, &retry);
+        assert!(p.go_on().is_empty());
+        assert!(p.go_on().is_empty());
+        assert_eq!(p.request_state(&d.worker.id, &request), RequestState::Working);
+        p.store.take_in(&claim).unwrap();
+        p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "白に訂正".into(), corrects: d.request_event.clone(), tasks: vec![] });
+        let next = p.go_on().pop().expect("a new correction should start a continuation");
+        assert_eq!(request_of(&p, &next), request);
+        let running = p.run(&next);
+        assert!(running.prompt.contains("緑に訂正") && running.prompt.contains("白に訂正"));
+        assert_eq!(p.finish(running, answer("done")).state, DispatchState::Succeeded);
+        assert_eq!(p.request_state(&d.worker.id, &request), RequestState::Done);
+    }
+}
+
+#[test]
 fn worker_launch_rechecks_corrections_after_preparation() {
     for same_request in [true, false] {
         let mut p = Place::new();
@@ -853,8 +1017,10 @@ fn worker_launch_rechecks_stop_cancel_and_task_evidence() {
         let owner = if change == "task complete" {
             order.mode = "edit".into();
             order.task_next = vec![7];
-            order.task_report = vec![reading(&p, "-2 seconds", json!({}))];
-            program(Some("abcdef12"))
+            let owner = program(Some("abcdef12"));
+            let ticket = start_ticket(&mut p, &owner, "-10 seconds");
+            order.task_report = vec![reading(&p, "-2 seconds", json!({"ticket": ticket}))];
+            owner
         } else {
             p.caller()
         };
@@ -1100,8 +1266,9 @@ fn launch_recovery_manager_starts_only_unattempted_reservations() {
 fn launch_recovery_rejects_edit_evidence_expired_after_reservation() {
     let mut p = Place::new();
     let owner = program(Some("abcdef12"));
+    let ticket = start_ticket(&mut p, &owner, "-10 seconds");
     let order = Order {
-        mode: "edit".into(), task_next: vec![7], task_report: vec![reading(&p, "-2 seconds", json!({}))], ..p.order("edit")
+        mode: "edit".into(), task_next: vec![7], task_report: vec![reading(&p, "-2 seconds", json!({"ticket": ticket}))], ..p.order("edit")
     };
     let (d, _) = p.reserve_as(&owner, &order).unwrap();
     let completion = reading(&p, "-1 seconds", json!({"phase": "finish", "after": "done"}));
@@ -1112,7 +1279,8 @@ fn launch_recovery_rejects_edit_evidence_expired_after_reservation() {
     let ended = p.store.dispatch(&d.id).unwrap();
     assert_eq!((ended.state, ended.error.as_deref(), ended.pid), (DispatchState::Failed, Some("task_evidence_expired"), None));
 
-    let fresh = Order { request_id: "fresh".into(), task_report: vec![reading(&p, "+0 seconds", json!({}))], ..order };
+    let ticket = start_ticket(&mut p, &owner, "+0 seconds");
+    let fresh = Order { request_id: "fresh".into(), task_report: vec![reading(&p, "+0 seconds", json!({"ticket": ticket}))], ..order };
     let (reserved, _) = p.reserve_as(&owner, &fresh).unwrap();
     assert!(p.store.begin_dispatch_launch(&reserved.id).unwrap());
     assert!(run::take(&mut p.store, &reserved.id, TOKEN).unwrap().is_some());
@@ -1327,8 +1495,9 @@ fn product_worker_cli_rechecks_corrections_after_probe() {
         };
         let before = p.store.dispatches(None, Some(parent)).unwrap().len();
         let mut probed = false;
-        let reserved = p.workers.reserve_with_probe(&mut p.store, &caller, &order, |_| {
+        let reserved = p.workers.reserve_with_probe(&mut p.store, &caller, &order, |_, resumes| {
             probed = true;
+            assert_eq!(resumes, subcommand == "send");
             if !matches!(change, "shown_before" | "ack_before") { correct(&mut incoming); }
             Ok(())
         });
@@ -1676,8 +1845,10 @@ fn parents_keep_the_rules_of_edit() {
     let me = p.parent.clone();
     p.ask(&me, "仕事");
     let claim = p.begin(&me);
+    let start = p.plan(&claim, "worker_task_start", json!({"task": 7}));
+    let ticket = p.workers.call(&mut p.store, &claim, &start).unwrap()["ticket"].clone();
     let edit = |p: &Place, more: Value| {
-        let report: Value = serde_json::from_str(&reading(p, "+0 seconds", json!({}))).unwrap();
+        let report: Value = serde_json::from_str(&reading(p, "+0 seconds", json!({"ticket": ticket}))).unwrap();
         let mut input = work();
         input["mode"] = json!("edit");
         input["task_next"] = json!([7]);

@@ -8,7 +8,10 @@
 //!
 //! git を動かす間は、worktree ごとのロックを子のプロセスにも持たせる。ロックを取れれば、途中で落ちた処理も、その git も、もういない。
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Permissions};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -273,6 +276,16 @@ fn finish(command: &mut Command) -> Result<Output> {
 
 fn git(folder: &Path, lock: Option<&File>, args: &[&str]) -> Result<Output> {
     finish(command(folder, lock)?.args(["-c", "core.hooksPath=/dev/null"]).args(args))
+}
+
+/// 先頭の worktree は本体。パスの改行や引用符もそのまま読める形式で取得する。
+pub(super) fn main_checkout(folder: &Path) -> io::Result<PathBuf> {
+    let out = git(folder, None, &["worktree", "list", "--porcelain", "-z"]).map_err(|error| io::Error::other(error.message))?;
+    let main = out.stdout.split(|&byte| byte == 0).next().and_then(|entry| entry.strip_prefix(b"worktree "));
+    match main.filter(|path| out.status.success() && !path.is_empty()) {
+        Some(path) => Path::new(OsStr::from_bytes(path)).canonicalize(),
+        None => Err(io::Error::other(format!("Cannot locate the main worktree for {}", folder.display()))),
+    }
 }
 
 fn output(out: &Output, what: &[&str]) -> Result<String> {

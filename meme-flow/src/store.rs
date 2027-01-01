@@ -21,6 +21,7 @@ mod flow;
 mod oversight;
 mod prefix;
 mod query;
+mod recovery;
 pub mod view;
 pub mod worker;
 pub mod worktree;
@@ -28,10 +29,11 @@ pub mod worktree;
 pub use flow::{Exchange, NewSub, Op};
 pub use oversight::{Cycle, Handoff, NewMaster, Successor, Wait, WaitState};
 pub use prefix::Prefix;
+pub use recovery::WriteConfirmation;
 
 use flow::{Caps, Draft, OPEN, deliver, fail_sub, insert, new_input, own_request, premise_changed, tell_halted, untell_halted};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 /// "mflw"。ほかのプログラムの DB を開かない
 const APPLICATION: i64 = 0x6d66_6c77;
 /// 管理プロセスの中で動くもの。ほかの runner は、外部の CLI で動く担当
@@ -339,9 +341,6 @@ impl Store {
                 done => break done?,
             }
         };
-        if db.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))? != APPLICATION {
-            return Err(Error::new("unsupported", "This is not a meme-flow database"));
-        }
         if found > VERSION {
             return Err(Error::new("unsupported", "State was written by a newer meme-flow. Update meme-flow, or use another folder with MEME_FLOW_STATE_DIR"));
         }
@@ -1005,6 +1004,9 @@ fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
         }
         tx.commit()?;
     }
+    if db.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))? != APPLICATION {
+        return Err(Error::new("unsupported", "This is not a meme-flow database"));
+    }
     if (1..VERSION).contains(&version(db)?) {
         // 前の版の管理プロセスが使っている表を、動いている間に変えない。直し終わるまで、新しいものも始めさせない
         let Some(_lock) = crate::manager::acquire(paths)? else {
@@ -1020,8 +1022,11 @@ fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
         if old < 3 {
             forget_push(&tx)?;
         }
-        if old < VERSION {
+        if old < 4 {
             tx.execute_batch(RUNTIME)?;
+        }
+        if old < 5 {
+            revoke_legacy_approvals(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         tx.commit()?;
@@ -1032,6 +1037,23 @@ fn prepare(db: &mut Connection, paths: &Paths) -> Result<i64> {
 /// 版3までには無い、native の実行が使う所。schema.sql と同じ形にする。
 const RUNTIME: &str = "ALTER TABLE runs ADD COLUMN partial TEXT NOT NULL DEFAULT '';
     CREATE TABLE prefixes(agent_id TEXT PRIMARY KEY REFERENCES agents, system TEXT NOT NULL, tools TEXT NOT NULL, told TEXT NOT NULL);";
+
+/// 版4までに残った、同じ依頼の訂正より前に求めた承認を取り消す。
+fn revoke_legacy_approvals(db: &Connection) -> Result<()> {
+    let mut query = db.prepare(
+        "WITH corrections AS (SELECT request_id,max(seq) AS seq FROM events WHERE kind='correction' GROUP BY request_id)
+         UPDATE approvals SET state='revoked' WHERE state IN ('requested','active') AND EXISTS (
+             SELECT 1 FROM corrections c JOIN events asked ON asked.id=approvals.event_id
+             WHERE c.request_id=approvals.request_id AND c.seq>asked.seq
+         ) RETURNING request_id",
+    )?;
+    let affected = query.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let now = now_ms();
+    for request in affected {
+        flow::release(db, &request, now)?;
+    }
+    Ok(())
+}
 
 /// 版1の DB を版2にする。その時の接続で動いていた native の親は止める。続きは、本人が再開したときに始まる。版2に無い所を除き、依頼の無い仕事でも worktree を記録できるようにする。
 fn upgrade(db: &Connection) -> Result<()> {
@@ -1186,18 +1208,18 @@ fn hold_blocked_write(db: &Connection, call: &Call, target: &str, version: &str)
     if call.name != "write_file" {
         return Ok(false);
     }
-    let previous: Option<CallState> = db.query_row(
-        "SELECT state FROM tool_calls WHERE name='write_file' AND target=? AND state IN ('started','unknown')
-         ORDER BY state='unknown' DESC LIMIT 1",
+    let previous: Option<(i64, CallState)> = db.query_row(
+        "SELECT seq,state FROM tool_calls WHERE name='write_file' AND target=? AND state IN ('started','unknown')
+         ORDER BY state='unknown' DESC,seq LIMIT 1",
         [target],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let reason = match previous {
-        Some(CallState::Unknown) => "Not executed: a previous write to this file has an unknown result and must be reconciled before writing again.",
-        Some(CallState::Started) => "Not executed: another write to this file is in progress. Read it again after that write finishes.",
+        Some((seq, CallState::Unknown)) => format!("Not executed: write #{seq} has an unknown result and must be reconciled before writing again. See `meme-flow write-recovery show {seq}`."),
+        Some((_, CallState::Started)) => "Not executed: another write to this file is in progress. Read it again after that write finishes.".into(),
         _ => return Ok(false),
     };
-    hold_target_call(db, call, target, version, reason)?;
+    hold_target_call(db, call, target, version, &reason)?;
     Ok(true)
 }
 

@@ -22,6 +22,7 @@ pub struct Caller {
     pub reason: String,
     /// 製品の中の親なら、いまの起動として書く権利
     pub claim: Option<Claim>,
+    pub conversation: Option<String>,
     refused: Option<Refusal>,
 }
 
@@ -34,7 +35,7 @@ enum Refusal {
 
 impl Caller {
     fn new(principal: Principal, reason: impl Into<String>) -> Caller {
-        Caller { principal, reason: reason.into(), claim: None, refused: None }
+        Caller { principal, reason: reason.into(), claim: None, conversation: None, refused: None }
     }
 
     pub fn check_events(&self) -> Result<()> {
@@ -103,10 +104,11 @@ fn unknown_agent() -> Caller {
 }
 
 fn in_session(store: &Store, session: &External, given: Option<String>, inside: bool, observe: impl FnOnce() -> Option<String>) -> Caller {
+    let conversation = inside.then(observe).flatten();
     if inside {
-        let checked = match observe() {
-            Some(active) if session.conversation.as_ref() == Some(&active) => Ok(()),
-            Some(active) if session.conversation.is_none() => store.another_parent_has(session, &active).and_then(|other| {
+        let checked = match conversation.as_ref() {
+            Some(active) if session.conversation.as_ref() == Some(active) => Ok(()),
+            Some(active) if session.conversation.is_none() => store.another_parent_has(session, active).and_then(|other| {
                 if other { Err(Error::conflict(external::DIFFERENT_CONVERSATION)) } else { Ok(()) }
             }),
             Some(_) => Err(Error::conflict(external::DIFFERENT_CONVERSATION)),
@@ -120,7 +122,7 @@ fn in_session(store: &Store, session: &External, given: Option<String>, inside: 
     let Some(run) = given.as_ref().or(session.run.as_ref().filter(|_| inside)) else { return unknown_agent() };
     match store.external_claim(id, run) {
         Err(e) => refused(e, Refusal::Write),
-        Ok(claim) if inside => Caller { claim: Some(claim), ..Caller::new(Principal::Agent { id: id.clone() }, format!("started inside agent {id}")) },
+        Ok(claim) if inside => Caller { claim: Some(claim), conversation, ..Caller::new(Principal::Agent { id: id.clone() }, format!("started inside agent {id}")) },
         Ok(_) => unknown_agent(),
     }
 }

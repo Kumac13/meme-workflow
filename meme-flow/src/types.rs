@@ -176,6 +176,13 @@ names!(CallState {
     Held = "held",
     /// 始めた後に落ちて、結果が分からない。自動では再実行しない
     Unknown = "unknown",
+    /// 本人が確認した事実を記録した
+    Reconciled = "reconciled",
+});
+
+names!(WriteOutcome {
+    Applied = "applied",
+    NotApplied = "not-applied",
 });
 
 names!(

@@ -2,28 +2,22 @@
  "about": "meme-flow と現行(meme-workflow)の、意図した違いと理由。tests/contract.rs が、ここに無い違いと、もう無い違いを失敗にする",
  "commands": {
   "adopt": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "reason": "meme-flow には持たせない(本人が決めた)。引数の誤りとして断る"
   },
   "context": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "reason": "meme-flow には持たせない(本人が決めた)。引数の誤りとして断る"
   },
   "path": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "reason": "meme-flow には持たせない(本人が決めた)。引数の誤りとして断る"
   },
   "note": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "reason": "meme-flow には持たせない(本人が決めた)。引数の誤りとして断る"
   },
   "server": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "reason": "meme-flow には持たせない(本人が決めた)。引数の誤りとして断る"
   },
   "simulator": {
-   "undecided": true,
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない"
+   "reason": "meme-flow には持たせない(本人が決めた)。引数の誤りとして断る"
   },
   "worker": {
    "reason": "src/cli/worker.rs で作っている。入ったら、ここから外して比べる"
@@ -52,17 +46,20 @@
   "manager run": "meme-flow で増えたコマンド。manager start が内部で使う。ヘルプには出さない",
   "master open": "meme-flow で増えたコマンド。親どうしの調整をする Master を開く",
   "events --agent": "話題(context)ではなく、エージェントごとに読む",
-  "events --context": "meme-flow に持たせるかを、本人がまだ決めていない",
+  "events --context": "話題(context)は、meme-flow に持たせない(本人が決めた)",
   "events --timeout": "events wait の待つ秒数",
   "events action": "wait を足した。見るだけで、配送の条件ではない",
-  "parent open --context": "話題(context)を持たせるかを、本人がまだ決めていない",
-  "skills install": "meme-flow に持たせるかを、本人がまだ決めていない",
+  "parent open --context": "話題(context)は、meme-flow に持たせない(本人が決めた)",
   "list": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
   "ui": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
   "placeholder": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
   "project add": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
   "project assign": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
-  "project clear": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ"
+  "project clear": "現行にもある。現行は argparse を通さずに読むので、採った引数の表に無いだけ",
+  "skills install --agent": "作ることは決まっていて、まだ無い。引数の形は、中身と一緒に決める",
+  "skills install --codex-parent": "作ることは決まっていて、まだ無い。引数の形は、中身と一緒に決める",
+  "skills install --dry-run": "作ることは決まっていて、まだ無い。引数の形は、中身と一緒に決める",
+  "skills install args": "作ることは決まっていて、まだ無い。引数の形は、中身と一緒に決める"
  },
  "outputs": {
   "cli-project 0: ": {
@@ -113,24 +110,8 @@
     "stderr": ""
    }
   },
-  "cli-project 29: session handoff --title t --prompt p --request-id r --json": {
-   "reason": "製品の CLI も tmux も起動しないので、要るのは config.json のモデルの設定になる",
-   "now": {
-    "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
-  "cli-project 30: parent open --project demo --json": {
-   "reason": "--provider を省くと、製品の CLI ではなく管理プロセスが動かす親になり、config.json のモデルの設定が要る。--provider を付ければ現行と同じく製品を探す",
-   "now": {
-    "exit": 1,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unavailable\", \"message\": \"No model is configured. Set default_model and models in config.json\", \"retryable\": false}}\n",
-    "stderr": ""
-   }
-  },
   "cli-context 11: events --context {context} --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は、meme-flow に持たせない(本人が決めた)。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -138,7 +119,7 @@
    }
   },
   "cli-context 12: events --context 00000000-0000-4000-8000-00000000dead --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は、meme-flow に持たせない(本人が決めた)。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -146,7 +127,7 @@
    }
   },
   "cli-context 13: events --context {context} --after -1 --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は、meme-flow に持たせない(本人が決めた)。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -154,7 +135,7 @@
    }
   },
   "cli-context 14: events ack --context {context} --through 9 --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は、meme-flow に持たせない(本人が決めた)。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -162,7 +143,7 @@
    }
   },
   "cli-context 15: events ack --context {context} --json": {
-   "reason": "話題(context)ではなくエージェントごとに読む。events の --context を持たせるかは、本人がまだ決めていない",
+   "reason": "話題(context)は、meme-flow に持たせない(本人が決めた)。エージェントごとに読む",
    "now": {
     "exit": 2,
     "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"unrecognized arguments: --context\", \"retryable\": false}}\n",
@@ -170,10 +151,10 @@
    }
   },
   "cli-other 19: skills install --agent both --dry-run --json": {
-   "reason": "meme-flow に持たせるかを、本人がまだ決めていない",
+   "reason": "作ることは決まっていて、まだ無い",
    "now": {
-    "exit": 2,
-    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"invalid_input\", \"message\": \"argument action: invalid choice: 'install' (choose from 'list', 'get')\", \"retryable\": false}}\n",
+    "exit": 1,
+    "stdout": "{\"v\": 1, \"ok\": false, \"error\": {\"code\": \"unsupported\", \"message\": \"Installing skills is not supported in this build yet. Nothing was changed\", \"retryable\": false}}\n",
     "stderr": ""
    }
   },

@@ -364,11 +364,11 @@ pub fn stop(store: &mut Store, by: &Principal, id: &str) -> Result<()> {
     store.observed(id, &external, &Seen { status: Status::Ended, ..seen })
 }
 
-/// このプロセスが、製品で動く親の中から動かされたものか。渡した ID と、プロセスのつながりの両方で確かめる。
-pub fn calling(store: &Store, id: &str, processes: &Processes) -> bool {
+/// pid のプロセスが、製品で動く親の中から動かされたものか。渡した ID と、プロセスのつながりの両方で確かめる。
+pub fn calling(store: &Store, id: &str, processes: &Processes, pid: u32) -> bool {
     let Ok(Some(e)) = store.external(id) else { return false };
     let Some(root) = e.pid.filter(|_| !e.pid_started.is_empty()) else { return false };
-    processes.get(root).is_some_and(|p| p.started == e.pid_started) && processes.inside(std::process::id(), root)
+    processes.get(root).is_some_and(|p| p.started == e.pid_started) && processes.inside(pid, root)
 }
 
 /// 起動はせず、決めた値と、見えたものからの判定だけを確かめる。tmux も、利用者の製品の記録も見ない。
@@ -461,5 +461,23 @@ mod tests {
         let over = [Status::Ended, Status::Gone].map(|status| External { status, ..old.clone() });
         assert!(!watched(&[]) && !watched(&over));
         assert!(watched(&[over[0].clone(), External { status: Status::Unknown, ..old.clone() }]));
+    }
+
+    /// 渡された ID だけでは、中とは決めない。記録したプロセスの子孫で、番号が使い回されていないときだけ。プロセスの一覧は、作った文から読む。
+    #[test]
+    fn only_descendants_of_the_recorded_process_are_inside() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = Project { name: "demo".into(), root: root.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let mut store = Store::open(&Paths { state: root.join("state"), config: root.join("config") }).unwrap();
+        let start = plan(&Open { project: &project, provider: Provider::Codex, which: Which::New, model: None }, &homes(&root), None, None, false);
+        store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
+        store.launched(&start.agent, &start.run, &Place { socket: "s".into(), pane: "%1".into() }, Some(20), "Thu Dec 31 10:00:00 2026").unwrap();
+        let listed = |day: &str| Processes::listed(&["20 1", "21 20", "22 21", "30 1"].map(|p| format!("{p} {day} 10:00:00 2026 x")).join("\n"));
+        let inside = |all: &Processes, pid| calling(&store, &start.agent, all, pid);
+        let now = listed("Thu Dec 31");
+        assert_eq!([20, 22, 30, 99].map(|pid| inside(&now, pid)), [true, true, false, false]);
+        assert!(!inside(&listed("Fri Jan 1"), 22), "the number was used again");
+        assert!(!calling(&store, "other", &now, 22));
     }
 }

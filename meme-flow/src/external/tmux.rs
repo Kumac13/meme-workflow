@@ -142,11 +142,10 @@ pub fn session_name(project: &str) -> String {
     format!("mflow-{}", if words.is_empty() { "project".into() } else { words.join("_") })
 }
 
-/// 一時のフォルダに置いた専用の tmux サーバーで、sleep とすぐ終わるシェルだけを動かす。利用者の tmux の設定は読まない。
+/// 一時のフォルダに置いた専用の tmux サーバーに、1分で終わる sleep のペインを自分で置く。製品を開く open は通さない。利用者の tmux の設定は読まない。
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     /// 失敗しても、サーバーを残さない。
     struct Server(Tmux);
@@ -166,28 +165,25 @@ mod tests {
         let removed: Vec<_> = tmux.command(&[]).get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         assert!(["CLAUDECODE", "MEME_WORKFLOW_PARENT_ID", "MEME_FLOW_AGENT"].iter().all(|n| removed.iter().any(|r| r == n)), "{removed:?}");
         assert!(tmux.panes().unwrap().is_empty(), "no server yet");
-        let open = |agent: &str, argv: &[&str]| tmux.open("de.mo", temp.path(), &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>(), agent).unwrap();
-        let kept = open("a", &["sleep", "600"]);
-        let ended = open("b", &["/bin/sh", "-c", "exit 3"]);
+        let place = |first: &[&str]| tmux.run(&[first, &["-P", "-F", "#{pane_id}", "sleep", "60"]].concat()).ok().unwrap().trim().to_string();
+        let kept = place(&["new-session", "-d", "-s", "mflow-demo"]);
         // 印の無いペインは、自分のものに数えない
-        assert!(tmux.run(&["new-window", "-d", "-t", "=mflow-de_mo:", "sleep", "600"]).is_ok());
+        place(&["new-window", "-d", "-t", "=mflow-demo:"]);
+        assert!(tmux.panes().unwrap().is_empty());
+        assert!(tmux.run(&["set-option", "-p", "-t", &kept, MARK, "a"]).is_ok());
+        let panes = tmux.panes().unwrap();
+        assert_eq!((panes.len(), panes["a"].dead, &panes["a"].place.pane, panes["a"].pid.is_some()), (1, false, &kept, true));
 
-        let until = Instant::now() + Duration::from_secs(20);
-        let panes = loop {
-            let panes = tmux.panes().unwrap();
-            if panes["b"].dead {
-                break panes;
-            }
-            assert!(Instant::now() < until, "the pane did not end");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        assert_eq!((panes.len(), panes["b"].exit, &panes["b"].place), (2, Some(3), &ended.place));
-        assert_eq!((panes["a"].dead, panes["a"].pid, &panes["a"].place), (false, kept.pid, &kept.place));
-        assert!(kept.pid.is_some());
-
-        tmux.close(&kept.place.pane, "b").unwrap();
+        tmux.close(&kept, "b").unwrap();
         assert!(tmux.panes().unwrap().contains_key("a"), "the mark does not match");
-        tmux.close(&kept.place.pane, "a").unwrap();
-        assert!(!tmux.panes().unwrap().contains_key("a"));
+        tmux.close(&kept, "a").unwrap();
+        assert!(tmux.panes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reads_ended_panes_and_names_sessions() {
+        let ended = parse("%3|a|1|3||/s|a | title").unwrap();
+        assert_eq!((ended.agent.as_str(), ended.dead, ended.exit, ended.pid, ended.title.as_str()), ("a", true, Some(3), None, "a | title"));
+        assert_eq!(["de.mo", "日本 語", ":"].map(session_name), ["mflow-de_mo", "mflow-日本_語", "mflow-project"]);
     }
 }

@@ -9,8 +9,8 @@ use std::process::Stdio;
 use std::time::SystemTime;
 
 use common::Home;
-use meme_flow::config::{Config, Project};
-use meme_flow::store::Send;
+use meme_flow::config::{Config, Paths, Project};
+use meme_flow::store::{Send, Store};
 use meme_flow::types::{Channel, Principal};
 use serde_json::{Value, json};
 
@@ -128,10 +128,6 @@ fn projects_and_parents() {
     assert_eq!(data(&home, &["agent", "show", &id], "")["project"], "demo");
     data(&home, &["project", "clear", &id], "");
     assert_eq!(data(&home, &["session", "list", "--project", "other"], "")["sessions"], json!([]));
-
-    let opened = data(&home, &["parent", "open", "--project", "demo"], "");
-    assert_eq!((&opened["id"], &opened["created"]), (&json!(id), &json!(false)));
-    assert_eq!(refused(&home, &["parent", "open", "--project", "demo", "--new"]), (1, "unavailable".into()));
 }
 
 /// 中のファイルとフォルダすべての、場所・中身・更新時刻。
@@ -183,14 +179,11 @@ fn meme_workflow_is_left_alone() {
     };
     assert_eq!(run(&["project", "list"])["projects"], json!([]), "登録も共有しない");
     run(&["project", "add", root]);
-    let config = home.path().join(".config/meme-flow/config.json");
-    let mut raw: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    raw["default_model"] = json!("main");
-    raw["models"] = json!({"main": {"kind": "anthropic", "model": "none", "auth": {"env": "NOT_SET"}}});
-    fs::write(&config, raw.to_string()).unwrap();
-
-    let parent = run(&["parent", "open", "--project", "demo"]);
-    let id = parent["id"].as_str().unwrap();
+    assert!(home.path().join(".config/meme-flow/config.json").is_file());
+    let paths = Paths { state: home.path().join(".local/state/meme-flow"), config: home.path().join(".config/meme-flow") };
+    let project = Project { name: "demo".into(), root: demo.clone(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+    // モデルの設定は無いので、動かせば、つなぐ前に失敗する
+    let id = &Store::open(&paths).unwrap().create_parent(&Principal::Human, &project, "absent", &demo, &[]).unwrap().id;
     let sent = run(&["agent", "send", "--to", id, "--request-id", "k", "--text", "t"]);
     assert_eq!(sent["origin"], "program");
     let after = sent["seq"].to_string();

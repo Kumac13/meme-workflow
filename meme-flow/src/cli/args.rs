@@ -86,7 +86,7 @@ pub enum Command {
     Placeholder,
 }
 
-/// 担当の実行(worker.rs)が自分で読む引数。
+/// まだ無いものと、担当の実行(worker.rs)が、自分で読む引数。
 #[derive(Args)]
 #[command(disable_help_flag = true)]
 pub struct Rest {
@@ -331,6 +331,8 @@ pub enum Skills {
         #[arg(long)]
         current_project: bool,
     },
+    /// Put the guides where the products read them
+    Install(Rest),
 }
 
 /// 引数の形。現行との比較にも使う。

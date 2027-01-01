@@ -23,7 +23,12 @@ impl Processes {
         // 時刻は、呼んだ場所の言語と時間帯によらない形で出す
         ps.args(["-axo", "pid=,ppid=,lstart=,command="]).env("LC_ALL", "C").env("TZ", "UTC");
         let (ok, out, _) = output(ps)?;
-        ok.then(|| Processes(out.lines().filter_map(parse).collect()))
+        ok.then(|| Processes::listed(&out))
+    }
+
+    /// ps の出力から。
+    pub(super) fn listed(out: &str) -> Processes {
+        Processes(out.lines().filter_map(parse).collect())
     }
 
     pub fn get(&self, pid: u32) -> Option<&Process> {

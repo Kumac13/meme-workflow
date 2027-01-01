@@ -73,7 +73,7 @@ fn agent(paths: &Paths, id: String) -> Caller {
     let unknown = || program(format!("{AGENT_ENV} is set, but it could not be confirmed that this runs inside that agent"), None);
     let Ok(store) = Store::open_to_read(paths) else { return unknown() };
     let Ok(Some(session)) = store.external(&id) else { return unknown() };
-    let inside = Processes::read().is_some_and(|all| external::calling(&store, &id, &all));
+    let inside = Processes::read().is_some_and(|all| external::calling(&store, &id, &all, std::process::id()));
     let given = set(RUN_ENV);
     let Some(run) = given.or(session.run.filter(|_| inside)) else { return unknown() };
     match store.external_claim(&id, &run) {

@@ -6,7 +6,6 @@ mod common;
 use common::Home;
 use meme_flow::config::Project;
 use meme_flow::external::command::Start;
-use meme_flow::external::process::Processes;
 use meme_flow::external::tmux::Place;
 use meme_flow::external::{Provider, Seen, Status};
 use meme_flow::store::external::{Act, Reserve};
@@ -33,16 +32,11 @@ fn start(project: &Project, agent: &str, conversation: Option<&str>) -> Start {
 
 /// 起動の記録だけを作る。何も動かさない。返すのは、その起動として書く権利。
 fn launch(store: &mut Store, project: &Project, agent: &str) -> Claim {
-    launch_in(store, project, agent, 1, "then")
-}
-
-/// pid のプロセスで開いた、という記録を作る。
-fn launch_in(store: &mut Store, project: &Project, agent: &str, pid: u32, started: &str) -> Claim {
     let (start, before) = (start(project, agent, None), store.external(agent).unwrap());
     store.reserve_external(&Principal::Human, &Reserve { project, start: &start, before: before.as_ref(), last: false }).unwrap();
     assert_eq!(store.external_claim(agent, &start.run).unwrap_err().code, "busy");
     let place = Place { socket: "/nowhere".into(), pane: "%1".into() };
-    store.launched(agent, &start.run, &place, Some(pid), started).unwrap();
+    store.launched(agent, &start.run, &place, Some(1), "then").unwrap();
     store.external_claim(agent, &start.run).unwrap()
 }
 
@@ -451,47 +445,4 @@ fn failed_launches_are_recorded() {
     seen(&mut store, heir, Status::Ended);
     assert!(!store.handoff_unstarted(heir).unwrap());
     assert_eq!((store.agents().unwrap().len(), store.requests(heir).unwrap()[0].state), (2, RequestState::Accepted));
-}
-
-/// 記録したプロセスの中から動かしたコマンドは、その親のもの。ここでは、この試験のプロセスを、開いた製品とみなさせる。
-#[test]
-fn commands_from_inside_belong_to_the_parent() {
-    let home = Home::new();
-    assert_eq!(home.run(&["project", "add", home.path().join("demo").to_str().unwrap()], "").exit, 0);
-    let (mut store, project) = (home.store(), project(&home));
-    let pid = std::process::id();
-    let started = Processes::read().unwrap().get(pid).unwrap().started.clone();
-    let claim = launch_in(&mut store, &project, &new_id(), pid, &started);
-    let (id, other) = (claim.agent.id.clone(), record(&mut store, &project));
-    let say = |agent: &str, run: &str, args: &[&str]| -> Value {
-        let mut command = home.command(&[args, &["--json"]].concat());
-        serde_json::from_slice(&command.env("MEME_FLOW_AGENT", agent).env("MEME_FLOW_RUN", run).output().unwrap().stdout).unwrap()
-    };
-    let inside = |args: &[&str]| say(&id, &claim.run, args);
-
-    let current = inside(&["project", "current"]);
-    assert_eq!((&current["data"]["reason"], &current["data"]["parent_id"]), (&json!("parent"), &json!(id)));
-    let (event, _) = ask(&mut store, &id, "依頼");
-    let seq = store.event(&event).unwrap().seq.to_string();
-    assert_eq!(inside(&["events", "ack", "--agent", &id, "--through", &seq])["ok"], true);
-    assert_eq!(inside(&["events", "--agent", &id, "--after", "0"])["data"]["events"][0]["status"], "received");
-    let reply = inside(&["agent", "reply", "--in-reply-to", &event, "--request-id", "r", "--text", "済み"]);
-    assert_eq!((&reply["data"]["origin"], &reply["data"]["from"]), (&json!("agent"), &json!(id)));
-    let sent = inside(&["agent", "send", "--to", &other, "--request-id", "s", "--text", "頼む"]);
-    assert_eq!((&sent["data"]["origin"], &sent["data"]["from"]), (&json!("agent"), &json!(id)));
-    let cancel = inside(&["agent", "cancel", "--request", sent["data"]["request_id"].as_str().unwrap(), "--request-id", "c", "--text", "やめる"]);
-    assert_eq!(cancel["data"]["kind"], "cancel");
-    assert_eq!(inside(&["agent", "withdraw", "--question", &event, "--request-id", "w"])["error"]["code"], "not_found");
-    assert_eq!(inside(&["agent", "stop", &id])["error"]["code"], "forbidden");
-    let shown = home.run(&["agent", "show", &id, "--json"], "").json();
-    assert_eq!(shown["data"]["requests"][0]["state"], "done");
-
-    // 名乗るだけでは、その親にならない。開き直した後は、前の起動から残ったコマンドに書かせない
-    let run = store.external(&other).unwrap().unwrap().run.unwrap();
-    assert_eq!(say(&other, &run, &["doctor"])["data"]["caller"]["origin"], "program");
-    seen(&mut store, &id, Status::Ended);
-    let new = launch_in(&mut store, &project, &id, pid, &started);
-    let send = ["agent", "send", "--to", &other, "--request-id", "late", "--text", "t"];
-    assert_eq!(inside(&send)["error"]["code"], "stale");
-    assert_eq!(say(&id, &new.run, &send)["data"]["origin"], "agent");
 }

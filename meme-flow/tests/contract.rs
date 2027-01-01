@@ -76,7 +76,9 @@ fn outputs() {
         }
         for (i, case) in load(&format!("{name}.json"))["data"].as_array().unwrap().iter().enumerate() {
             let args: Vec<&str> = case["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
-            if args.first().is_some_and(|a| elsewhere.contains_key(a)) {
+            // 製品を開くコマンドは、動かさない。引数の形だけを、下の arguments で比べる
+            let opens = args.starts_with(&["parent", "open"]) || args.starts_with(&["session", "handoff"]);
+            if opens || args.first().is_some_and(|a| elsewhere.contains_key(a)) {
                 continue;
             }
             if session.is_empty() && args.contains(&SID) {
@@ -158,7 +160,7 @@ fn arguments() {
     assert!(unlisted.is_empty() && stale.is_empty(), "not in differences.json: {unlisted:#?}\nno longer differs: {stale:#?}");
 }
 
-/// 比較の表に、現行のコマンドが全部あり、対応の書き方が引数の定義と合う。作っている途中のものは、入ると起動に進みうるので、動かさない。
+/// 比較の表に、現行のコマンドが全部あり、対応の書き方が引数の定義と合う。表のコマンドは動かさない。
 #[test]
 fn coverage_lists_every_command() {
     let text = include_str!("../contract/coverage.md");
@@ -183,20 +185,9 @@ fn coverage_lists_every_command() {
         }
         match status {
             "同じ" | "違う" | "未対応" => assert!(at.is_some(), "{name}"),
-            "要判断" => assert!(at.is_none(), "{name}"),
+            // 引数の定義に無いので、引数の誤りとして断られる。できたようには見えない
+            "持たない" => assert!(at.is_none(), "{name}"),
             other => panic!("{name}: {other}"),
-        }
-    }
-}
-
-/// 持たせるかが決まっていないコマンドは、引数の誤りとして断る。できたようには見せない。
-#[test]
-fn undecided_commands_are_refused() {
-    let home = Home::new();
-    for (name, entry) in reasons(&load("differences.json"), "commands") {
-        if entry["undecided"] == true {
-            let done = home.run(&[name, "--json"], "");
-            assert_eq!((done.exit, done.json()["ok"].clone()), (2, json!(false)), "{name}");
         }
     }
 }

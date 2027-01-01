@@ -1,4 +1,6 @@
 //! 一時の置き場で、本物の meme-flow を動かす。利用者の環境変数・設定・記録は使わない。
+// どの試験も、一部だけを使う
+#![allow(dead_code)]
 
 use std::io::Write;
 use std::path::Path;
@@ -43,8 +45,6 @@ impl Home {
         Paths { state: self.path.join("config/state"), config: self.path.join("config") }
     }
 
-    /// 使わない試験もある
-    #[allow(dead_code)]
     pub fn store(&self) -> Store {
         Store::open(&self.paths()).unwrap()
     }

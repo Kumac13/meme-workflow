@@ -122,6 +122,10 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
             drop(rest);
             Err(not_yet("Delegated work"))
         }
+        Command::Skills(Skills::Install(rest)) => {
+            drop(rest);
+            Err(not_yet("Installing skills"))
+        }
         Command::Skills(Skills::List) => Ok(Out::Data(skills::list())),
         Command::Skills(Skills::Get { name, full, reference, current_project }) => {
             let text = skills::get(paths, &name, full, reference.as_deref(), current_project)?;
@@ -268,7 +272,11 @@ fn project(paths: &Paths, action: Project) -> Result<Out> {
 
 fn here(config: &Config) -> Result<&config::Project> {
     let cwd = std::env::current_dir()?;
-    config.project_at(&cwd.canonicalize().unwrap_or(cwd)).ok_or_else(|| Error::not_found("No matching project. Choose one with project list"))
+    config.project_at(&cwd.canonicalize().unwrap_or(cwd)).ok_or_else(no_project)
+}
+
+fn no_project() -> Error {
+    Error::not_found("No matching project. Choose one with project list")
 }
 
 fn assign(paths: &Paths, id: &str, name: Option<&str>) -> Result<Out> {

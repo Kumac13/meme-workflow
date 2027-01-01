@@ -195,10 +195,17 @@ fn dispatch_row(r: &Row) -> rusqlite::Result<Dispatch> {
     })
 }
 
+/// 担当を頼んだ親の起動。製品 CLI ではコマンド開始後に届いた訂正も区別する。
+#[derive(Debug, Clone)]
+pub enum ParentRun {
+    Native(Claim),
+    Product { claim: Claim, started_after: i64 },
+}
+
 /// 試行を始める予約。確かめ終わった値だけを入れる。
 pub struct Reservation<'a> {
     pub by: &'a Principal,
-    pub parent_run: Option<&'a Claim>,
+    pub parent_run: Option<&'a ParentRun>,
     /// 依頼キーを分ける送り手
     pub sender: &'a str,
     /// 担当を所有する親
@@ -298,8 +305,8 @@ impl Store {
     pub fn reserve(&mut self, r: &Reservation, keep: bool) -> Result<(Dispatch, bool)> {
         let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
-        if let Some(claim) = r.parent_run {
-            check_worker_order(&tx, claim, r.for_id)?;
+        if let Some(run) = r.parent_run {
+            check_worker_order(&tx, run, r.for_id, r.worker)?;
         }
         if let Some(previous) = same_request(&tx, r.sender, r.request_id, r.digest)? {
             return Ok((previous, false));
@@ -488,11 +495,11 @@ impl Store {
 
     /// 手動で止められている担当への依頼を、保存だけする。本人が再開した後に、担当の入力になる。
     #[allow(clippy::too_many_arguments)]
-    pub fn save_for_worker(&mut self, by: &Principal, worker: &str, key: &str, digest: &str, text: &str, tasks: &[i64], for_id: Option<&str>, parent_run: Option<&Claim>) -> Result<Sent> {
+    pub fn save_for_worker(&mut self, by: &Principal, worker: &str, key: &str, digest: &str, text: &str, tasks: &[i64], for_id: Option<&str>, parent_run: Option<&ParentRun>) -> Result<Sent> {
         let (now, caps) = (now_ms(), self.caps);
         let tx = self.tx()?;
-        if let Some(claim) = parent_run {
-            check_worker_order(&tx, claim, for_id)?;
+        if let Some(run) = parent_run {
+            check_worker_order(&tx, run, for_id, Some(worker))?;
         }
         let key = saved_key(key);
         if let Some(sent) = accepted(&tx, by, &key, digest)? {
@@ -539,8 +546,13 @@ impl Store {
         }
     }
 
-    pub(crate) fn check_worker_order(&self, claim: &Claim, request: Option<&str>) -> Result<()> {
-        check_worker_order(&self.db, claim, request)
+    pub(crate) fn product_worker_run(&self, claim: Claim) -> Result<ParentRun> {
+        let started_after = self.db.query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
+        Ok(ParentRun::Product { claim, started_after })
+    }
+
+    pub(crate) fn check_worker_order(&self, run: &ParentRun, for_id: Option<&str>, worker: Option<&str>) -> Result<()> {
+        check_worker_order(&self.db, run, for_id, worker)
     }
 
     /// 書く担当を準備する前に、そうしてよいかを確かめ、for_id(親のイベントか依頼)が属する、親の依頼を返す。規則は、予約のときと同じ。
@@ -811,13 +823,31 @@ pub(super) fn forward_correction(db: &Connection, request: &str, source: &str, d
     Ok(())
 }
 
-/// Runtime が判断してから、使う依頼への訂正や取消が届いていれば予約しない。
-fn check_worker_order(db: &Connection, claim: &Claim, request: Option<&str>) -> Result<()> {
-    guard(db, claim)?;
+/// 親が判断してから、使う依頼への訂正や取消が届いていれば予約しない。
+fn check_worker_order(db: &Connection, run: &ParentRun, for_id: Option<&str>, worker: Option<&str>) -> Result<()> {
+    let (claim, request, started_after) = match run {
+        ParentRun::Native(claim) => {
+            guard(db, claim)?;
+            (claim, for_id.map(String::from), None)
+        }
+        ParentRun::Product { claim, started_after } => {
+            super::external::guard(db, claim)?;
+            let request = match for_id {
+                Some(id) => origin(db, id, Some(&claim.agent.id))?.1,
+                // --for を省いて質問に答えるときは、担当の依頼を続ける。
+                None => match worker.map(|id| open_question(db, id)).transpose()?.flatten() {
+                    Some(question) => work(db, &question.request)?.for_request,
+                    None => None,
+                },
+            };
+            (claim, request, Some(*started_after))
+        }
+    };
     let changed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN events e ON e.id=d.event_id
-         WHERE d.agent_id=? AND e.request_id=? AND d.presented_run IS NULL AND d.moved_at IS NULL AND e.kind IN ('correction','cancel'))",
-        params![claim.agent.id, request],
+         WHERE d.agent_id=?1 AND e.request_id=?2 AND d.moved_at IS NULL AND e.kind IN ('correction','cancel')
+         AND CASE WHEN ?3 IS NULL THEN d.presented_run IS NULL ELSE d.received_at IS NULL OR e.seq>?3 END)",
+        params![claim.agent.id, request, started_after],
         |r| r.get(0),
     )?;
     if changed {

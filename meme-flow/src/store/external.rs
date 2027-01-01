@@ -401,7 +401,7 @@ fn another_parent_has(db: &Connection, external: &External, conversation: &str) 
 }
 
 /// claim が、いま開いている起動か。製品が発言を待っている間も書けるので、エージェントの状態は見ない。
-fn guard(db: &Connection, claim: &Claim) -> Result<()> {
+pub(super) fn guard(db: &Connection, claim: &Claim) -> Result<()> {
     if let Some(next) = agent(db, &claim.agent.id)?.transferred_to {
         return Err(Error { message: format!("This parent was transferred to {next}. Nothing was changed"), ..Error::stale() });
     }

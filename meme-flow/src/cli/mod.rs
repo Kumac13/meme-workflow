@@ -24,6 +24,8 @@ pub use args::command;
 use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Runner, Session, Skills, USAGE};
 pub(crate) use caller::{MARKS, tool};
 pub(crate) use view::{Look, Sessions};
+#[cfg(test)]
+pub(crate) use worker::Command as WorkerCommand;
 
 use crate::config::{self, Config, Paths};
 use crate::external::command::{available, launch, which};
@@ -131,7 +133,7 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Worker(action) => {
             // 古い起動と、交代した後の親には、担当を動かさせない
             let caller = if action.writes() { caller::writer(paths)? } else { caller::identify(paths) };
-            worker::handle(paths, caller.principal, action).map(Out::Data)
+            worker::handle(paths, caller, action).map(Out::Data)
         }
         Command::Report(said) => worker::handle_say(paths, false, &said).map(Out::Data),
         Command::Ask(said) => worker::handle_say(paths, true, &said).map(Out::Data),

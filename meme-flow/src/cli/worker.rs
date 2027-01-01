@@ -7,8 +7,9 @@ use clap::{ArgGroup, Args, Subcommand};
 use serde_json::Value;
 
 use crate::config::Paths;
-use crate::store::Store;
-use crate::types::{Error, Principal, Result};
+use super::caller;
+use crate::store::{Claim, Store};
+use crate::types::{Error, Result};
 use crate::worker::task::{FINISH_SHAPE, SHAPE};
 use crate::worker::{Caller, DISPATCH_ENV, MODES, Order, TOKEN_ENV, Workers, say, task_finished};
 
@@ -121,7 +122,8 @@ pub struct Work {
 }
 
 impl Work {
-    fn order(self) -> Result<Order> {
+    pub(crate) fn order(self, store: &Store, claim: Option<Claim>) -> Result<Order> {
+        let parent_run = claim.map(|claim| store.product_worker_run(claim)).transpose()?;
         let prompt = match self.prompt {
             Some(text) => text,
             None => read_text(self.prompt_file.as_deref().unwrap_or("-"))?,
@@ -134,6 +136,7 @@ impl Work {
             tasks: self.task,
             task_next: self.task_next,
             task_report: self.task_report,
+            parent_run,
             ..Order::default()
         })
     }
@@ -157,20 +160,20 @@ fn existing(paths: &Paths) -> Result<Store> {
     if paths.db().try_exists()? { Store::open(paths) } else { Store::open_to_read(paths) }
 }
 
-/// worker の1つのコマンドを行う。principal は、入口が接続元から決めたもの。supervise は、入口が直接動かす。
-pub fn handle(paths: &Paths, principal: Principal, command: Command) -> Result<Value> {
+/// worker の1つのコマンドを行う。supervise は、入口が直接動かす。
+pub fn handle(paths: &Paths, identified: caller::Caller, command: Command) -> Result<Value> {
     let store = if matches!(command, Command::Start { .. } | Command::TaskFinished { .. }) { Store::open(paths) } else { existing(paths) };
     let (workers, mut store) = (Workers::new(paths)?, store?);
     let store = &mut store;
-    let caller = |store: &Store, session: Option<String>| Caller::from_env(store, principal, session.as_deref());
+    let caller = |store: &Store, session: Option<String>| Caller::from_env(store, identified.principal, session.as_deref());
     match command {
         Command::Start { work, cwd, worktree, model, provider, mode, parent_session } => {
             let caller = caller(store, parent_session)?;
-            workers.start(store, &caller, &Order { cwd, worktree, model, provider, mode, ..work.order()? })
+            workers.start(store, &caller, &Order { cwd, worktree, model, provider, mode, ..work.order(store, identified.claim)? })
         }
         Command::Send { work, worker_id, parent_session } => {
             let caller = caller(store, parent_session)?;
-            workers.start(store, &caller, &Order { worker_id: Some(worker_id), ..work.order()? })
+            workers.start(store, &caller, &Order { worker_id: Some(worker_id), ..work.order(store, identified.claim)? })
         }
         // ここの --parent-session は、絞り込むだけ。だれの担当の一覧も見られる
         Command::List { project, parent_session } => {

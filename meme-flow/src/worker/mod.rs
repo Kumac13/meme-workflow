@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Paths, Project, expand, normalize};
 use crate::external::command::KEYS;
-use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED, call_key};
+use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, ParentRun, Pending, Reservation, STOPPED, call_key};
 use crate::store::{Call, Claim, Sent, Store};
 use crate::types::*;
 use process::Seen;
@@ -177,8 +177,8 @@ pub struct Order {
     pub task_report: Vec<String>,
     /// 担当に届いているもので続けるとき、その依頼。Workers::resume_pending だけが使う
     pub(crate) pending: Option<String>,
-    /// Runtime の親が頼むとき、予約の時点でも有効でなければならない実行
-    pub(crate) parent_run: Option<Claim>,
+    /// 親が頼むとき、予約の時点でも有効でなければならない実行
+    pub(crate) parent_run: Option<ParentRun>,
 }
 
 impl Order {
@@ -251,8 +251,8 @@ impl Workers {
     /// 予約だけが残っていれば、その試行の起動を引き受ける。
     /// 手動で止められている担当への続きは、保存だけして、そのことを返す。
     pub fn start(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<Value> {
-        if let Some(claim) = &order.parent_run {
-            store.check_worker_order(claim, order.for_id.as_deref())?;
+        if let Some(run) = &order.parent_run {
+            store.check_worker_order(run, order.for_id.as_deref(), order.worker_id.as_deref())?;
         }
         if order.worker_id.is_some()
             && let Some(sent) = store.saved_for_worker(&caller.principal, &order.request_id, &order.saved_digest())?
@@ -349,12 +349,16 @@ impl Workers {
     }
 
     fn reserve(&self, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
+        self.reserve_with_probe(store, caller, order, |plan| usable(plan, order.worker_id.is_some()))
+    }
+
+    fn reserve_with_probe(&self, store: &mut Store, caller: &Caller, order: &Order, probe: impl FnOnce(&Plan) -> Result<()>) -> Result<(Dispatch, bool)> {
         match self.plan(store, caller, order)? {
             Planned::Before(d) => Ok((*d, false)),
             Planned::New(plan) => {
                 // 製品を動かして確かめるのは、空きがあるときだけ。空きを待つ間、管理プロセスは毎秒ここを通る
                 self.book(store, caller, order, &plan, false)?;
-                usable(&plan, order.worker_id.is_some())?;
+                probe(&plan)?;
                 self.book(store, caller, order, &plan, true)
             }
         }
@@ -758,7 +762,7 @@ fn order_of(store: &Store, claim: &Claim, call: &Call) -> Result<Order> {
         task_next: numbers("task_next"),
         task_report: call.input["task_report"].as_array().into_iter().flatten().map(Value::to_string).collect(),
         worker_id,
-        parent_run: Some(claim.clone()),
+        parent_run: Some(ParentRun::Native(claim.clone())),
         ..Order::default()
     })
 }

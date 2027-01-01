@@ -1257,6 +1257,88 @@ fn worker_reservation_rechecks_parent_after_probe() {
 }
 
 #[test]
+fn product_worker_cli_rechecks_corrections_after_probe() {
+    use clap::Parser;
+    use crate::cli::WorkerCommand;
+    use crate::external::{Provider, command::Start, tmux};
+    use crate::store::external::Reserve;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(subcommand)]
+        command: WorkerCommand,
+    }
+
+    for (subcommand, change, expected) in [
+        ("start", "during", "request_changed"),
+        ("send", "during_ack", "request_changed"),
+        ("send", "question", "request_changed"),
+        ("start", "shown_before", "request_changed"),
+        ("send", "ack_before", "ok"),
+        ("start", "other", "ok"),
+        ("send", "other", "ok"),
+    ] {
+        let mut p = Place::new();
+        let project = Config::load(&p.workers.paths).projects.remove(0);
+        let start = Start {
+            agent: new_id(), run: new_id(), cwd: p.root.clone(), provider: Provider::Codex,
+            conversation: Some(new_id()), resume: false, model: String::new(), prompt: None,
+        };
+        let parent = &start.agent;
+        p.store.reserve_external(&Principal::Human, &Reserve { project: &project, start: &start, before: None, last: false }).unwrap();
+        p.store.launched(parent, &start.run, &tmux::Place { socket: "unused".into(), pane: "%0".into() }, None, "").unwrap();
+        let claim = p.store.external_claim(parent, &start.run).unwrap();
+        let caller = agent(parent);
+        let (event, request) = p.ask(parent, "赤で作る");
+        let (other, _) = p.ask(parent, "別件");
+        let worker = if subcommand == "send" {
+            let seed = Order { for_id: Some(request.clone()), ..p.order("seed") };
+            let (d, _) = p.reserve_as(&caller, &seed).unwrap();
+            let end = if change == "question" {
+                Ending { question: Some("どちらの赤ですか？".into()), result: None, ..ending(&d, &answer(""), Some(0)) }
+            } else {
+                ending(&d, &answer("done"), Some(0))
+            };
+            assert!(p.store.end_dispatch(&d.id, d.pid, &end).unwrap());
+            d.worker.id
+        } else { String::new() };
+        let mut incoming = Store::open(&p.workers.paths).unwrap();
+        let correct = |store: &mut Store| {
+            let corrects = if change == "other" { &other } else { &event };
+            let draft = crate::store::Send { to: parent.clone(), key: "correction".into(), text: "青で作る".into(), corrects: Some(corrects.clone()), ..Default::default() };
+            let correction = store.send(&Principal::Human, Channel::Cli, &draft).unwrap().event;
+            if matches!(change, "shown_before" | "ack_before" | "during_ack") {
+                store.external_show(&claim, 0).unwrap();
+            }
+            if matches!(change, "ack_before" | "during_ack") {
+                store.external_read(&claim, correction.seq).unwrap();
+            }
+        };
+        if matches!(change, "shown_before" | "ack_before") { correct(&mut incoming); }
+        let for_id = if subcommand == "start" { &event } else { &request };
+        let mut args = vec!["worker", subcommand, "--request-id", "cli", "--prompt", "決めた内容で作る"];
+        if change != "question" { args.extend(["--for", for_id]); }
+        let cwd = p.root.to_str().unwrap();
+        if subcommand == "start" { args.extend(["--cwd", cwd]); } else { args.push(&worker); }
+        let order = match Line::try_parse_from(args).unwrap().command {
+            WorkerCommand::Start { work, cwd, mode, .. } => Order { cwd, mode, ..work.order(&p.store, Some(claim.clone())).unwrap() },
+            WorkerCommand::Send { work, worker_id, .. } => Order { worker_id: Some(worker_id), ..work.order(&p.store, Some(claim.clone())).unwrap() },
+            _ => unreachable!(),
+        };
+        let before = p.store.dispatches(None, Some(parent)).unwrap().len();
+        let mut probed = false;
+        let reserved = p.workers.reserve_with_probe(&mut p.store, &caller, &order, |_| {
+            probed = true;
+            if !matches!(change, "shown_before" | "ack_before") { correct(&mut incoming); }
+            Ok(())
+        });
+        assert_eq!(code(reserved), expected, "{subcommand} {change}");
+        assert_eq!(probed, change != "shown_before", "{subcommand} {change}");
+        assert_eq!(p.store.dispatches(None, Some(parent)).unwrap().len(), before + usize::from(expected == "ok"), "{subcommand} {change}");
+    }
+}
+
+#[test]
 fn parent_correction_reaches_its_reserved_and_running_workers() {
     for phase in ["reserved", "prepared", "running"] {
         let mut p = Place::new();

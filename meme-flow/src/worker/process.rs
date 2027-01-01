@@ -210,15 +210,20 @@ pub fn which(name: &str) -> Option<PathBuf> {
 /// 短く終わるコマンドの標準出力。失敗か時間切れなら空。
 pub fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> String {
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null());
+    command.args(args);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command_output(&mut command)
+}
+
+pub(super) fn command_output(command: &mut Command) -> String {
+    command.stdin(Stdio::null());
     // 製品の確かめにも使う
     for name in KEYS {
         command.env_remove(name);
     }
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    match finish(&mut command, Duration::from_secs(8)) {
+    match finish(command, Duration::from_secs(8)) {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => String::new(),
     }

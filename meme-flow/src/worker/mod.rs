@@ -4,6 +4,7 @@
 //! 製品の出力はファイルに直接書かせるので、見届けるプロセスが落ちても製品は動き続け、後から reconcile が結果を拾う。
 
 mod environment;
+mod inspect;
 pub(crate) mod process;
 pub mod providers;
 pub mod run;
@@ -681,7 +682,14 @@ impl Workers {
 
 /// この環境の製品の CLI で動かせるか。製品を `--help` などで動かして確かめる。モデルは呼ばない。
 fn usable(plan: &Plan, resumes: bool) -> Result<()> {
-    let probe = plan.provider.probe();
+    let unavailable = |err: std::io::Error| Error::unavailable(err.to_string());
+    let sandbox = inspect::Sandbox::for_worker(plan.provider.name, &plan.mode, &plan.project.root, &plan.checkout).map_err(unavailable)?;
+    let probe = if let Some(sandbox) = sandbox {
+        sandbox.check().map_err(unavailable)?;
+        plan.provider.probe_with(|path, args| process::command_output(sandbox.command(path).args(args)))
+    } else {
+        plan.provider.probe()
+    };
     if probe.path.is_none() {
         return Err(Error::unavailable(format!("Install {}", plan.provider.name)));
     }

@@ -140,8 +140,12 @@ impl Provider {
 
     /// --help に出る引数から、対応する mode を調べる。
     pub fn probe(&self) -> Probe {
+        self.probe_with(|path, args| process::output(path, args, None))
+    }
+
+    pub(super) fn probe_with(&self, output: impl Fn(&Path, &[&str]) -> String) -> Probe {
         let path = process::which(self.name);
-        let run = |args: &[&str]| path.as_deref().map(|p| process::output(p, args, None)).unwrap_or_default();
+        let run = |args: &[&str]| path.as_deref().map(|p| output(p, args)).unwrap_or_default();
         let (modes, resume) = self.supported(&run(self.help));
         let version = run(&["--version"]).lines().next().unwrap_or_default().chars().take(128).collect();
         Probe { version, modes, resume, path }
@@ -221,6 +225,7 @@ fn claude_command(mode: &str, model: &str, resume: Option<&str>, connection: &[S
         };
         if matches!(mode, "inspect" | "edit") {
             // acceptEdits は --print ではテストの実行も report も拒否する。auto は1つずつ判定して通す
+            // inspect では、別途 worker::inspect が OS で checkout の書き込みを拒む。
             args.extend(strings(&["--tools", tools, "--permission-mode", "auto", "--allowedTools"]));
             args.extend(strings(&REPORTING));
         } else {

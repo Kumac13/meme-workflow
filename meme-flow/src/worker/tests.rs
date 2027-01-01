@@ -306,11 +306,29 @@ fn result_is_kept_and_started_once() {
 }
 
 /// 起動するはずのコマンドの中身。値を見るだけで、起動しない。
+#[cfg(target_os = "macos")]
+#[test]
+fn inspect_launch_wraps_the_command_prefix_at_the_checkout() {
+    let mut p = Place::new();
+    fs::create_dir(p.root.join(".git")).unwrap();
+    let nested = p.root.join("nested");
+    p.configure(json!({"command_prefix": {"claude": ["/usr/bin/env", "--"]}}));
+    let (d, _) = p.reserve(&Order { mode: "inspect".into(), cwd: nested.to_string_lossy().into(), ..p.order("inspect") }).unwrap();
+    let (command, _) = p.prepare(&d).unwrap();
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(command.get_program(), "/usr/bin/sandbox-exec");
+    assert_eq!(command.get_current_dir(), Some(nested.as_path()));
+    assert!(args.iter().any(|arg| arg.to_str().is_some_and(|arg| arg.ends_with(p.root.to_str().unwrap()))));
+    assert!(args.windows(3).any(|args| args == ["/usr/bin/env", "--", "claude"]));
+    assert!(args.windows(2).any(|args| args == ["--permission-mode", "auto"]));
+}
+
+/// 起動するはずのコマンドの中身。値を見るだけで、起動しない。
 #[test]
 fn commands_carry_only_what_the_worker_needs() {
     let mut p = Place::new();
     let nested = p.root.join("nested");
-    let (d, _) = p.reserve(&Order { mode: "inspect".into(), cwd: nested.to_string_lossy().into(), ..p.order("one") }).unwrap();
+    let (d, _) = p.reserve(&Order { cwd: nested.to_string_lossy().into(), ..p.order("one") }).unwrap();
     let env = |command: &Command, name: &str| command.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
     let args = |command: &Command| command.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
 

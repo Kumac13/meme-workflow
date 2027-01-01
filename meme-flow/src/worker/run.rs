@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::process::{self, Seen};
 use super::providers::{self, Connection, Provider, Response, failure};
-use super::{DISPATCH_ENV, TOKEN_ENV, check_directory, ending, environment, folder, project, text};
+use super::{DISPATCH_ENV, TOKEN_ENV, check_directory, ending, environment, folder, inspect, project, text};
 use crate::config::Paths;
 use crate::external::command::KEYS;
 use crate::store::Store;
@@ -198,13 +198,17 @@ pub(super) fn prepare(paths: &Paths, store: &Store, d: &Dispatch, provider: &Pro
     if !check_directory(&project, &d.worker.cwd).is_ok_and(same) {
         return Ok(None);
     }
+    let sandbox = inspect::Sandbox::for_worker(provider.name, &d.worker.mode, &project.root, Path::new(&d.checkout))?;
     let (events, texts): (Vec<String>, Vec<String>) = store.worker_inputs(d)?.into_iter().unzip();
     let reports = provider.reports.contains(&d.worker.mode.as_str()) && process::which("meme-flow").is_some();
     let prompt = folder.join("prompt.txt");
     process::private(&prompt)?.write_all(text::prompt(d, reports, &texts).as_bytes())?;
     let connection = provider.connection(&d.worker.mode, Path::new(&d.worker.cwd), folder)?;
     let args = arguments(d, provider, settings.command_prefix(provider.name)?, &connection);
-    let mut command = Command::new(&args[0]);
+    let mut command = match sandbox {
+        Some(sandbox) => sandbox.command(&args[0]),
+        None => Command::new(&args[0]),
+    };
     command.args(&args[1..]).current_dir(&d.worker.cwd);
     command.env_clear().envs(environment::passed(provider.name, &connection.wanted, std::env::vars_os()));
     command.env(DISPATCH_ENV, &d.id).env(TOKEN_ENV, token).envs(paths.env()?).envs(&connection.env);

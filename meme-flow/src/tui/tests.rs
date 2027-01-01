@@ -35,6 +35,8 @@ fn agent(id: &str, title: &str, state: AgentState) -> Seen {
             state_since: NOW - HOUR,
             generation: 0,
             failure: String::new(),
+            transferred_to: None,
+            forked_from: None,
             open_questions: 0,
             unread: 0,
         },

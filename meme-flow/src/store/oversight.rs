@@ -1,0 +1,323 @@
+//! エージェントをまたぐこと。待ちの照会、循環待ち、Master、交代と分岐。
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use rusqlite::{Connection, params};
+
+use super::flow::ids;
+use super::*;
+
+/// 終わっていない依頼が、何を待っているか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitState {
+    /// 互いに待っていて、誰も進めない
+    Cycle,
+    /// 待っている先に、動いているか分からないものがある
+    Unobservable,
+    /// 待っている先が、止まっているか失敗している
+    Stopped,
+    /// 本人の返事か承認を待っている
+    User,
+    /// ほかのエージェントが処理している
+    Agent,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Wait {
+    pub request_id: String,
+    pub agent_id: String,
+    /// 待っている先の依頼。本人を待っているだけなら空
+    pub on: Vec<String>,
+    pub state: WaitState,
+    pub since: i64,
+}
+
+/// 互いに待っている依頼のまとまり。(依頼, 引き受けたエージェント) の並び。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Cycle {
+    pub requests: Vec<(String, String)>,
+}
+
+/// まだ Master が無いときに、作るための材料。
+#[derive(Debug, Clone)]
+pub struct NewMaster {
+    pub project: Project,
+    pub model: String,
+}
+
+struct Node {
+    agent: String,
+    state: AgentState,
+    waiting: bool,
+    since: i64,
+    /// 本人の返事か承認を待っている
+    user: bool,
+    /// まだ読んでいない入力があるので、これから変わりうる
+    pending: bool,
+    on: Vec<String>,
+}
+
+impl Store {
+    /// 返事を待っている依頼と、その理由。循環待ち、単なる待ち、観測できないものを分ける。
+    pub fn waits(&self) -> Result<Vec<Wait>> {
+        let nodes = graph(&self.db)?;
+        let stuck: HashSet<String> = cycles(&nodes).into_iter().flat_map(|c| c.requests).map(|(r, _)| r).collect();
+        let mut out: Vec<Wait> = nodes
+            .iter()
+            .filter(|(_, n)| n.waiting)
+            .map(|(id, n)| {
+                let ahead = reach(&nodes, id);
+                let any = |check: &dyn Fn(&Node) -> bool| ahead.iter().filter_map(|a| nodes.get(a)).any(check);
+                let state = if stuck.contains(id) {
+                    WaitState::Cycle
+                } else if any(&|n| n.state == AgentState::Unknown) {
+                    WaitState::Unobservable
+                } else if any(&|n| matches!(n.state, AgentState::Stopped | AgentState::Failed)) {
+                    WaitState::Stopped
+                } else if n.user || any(&|n| n.user) {
+                    WaitState::User
+                } else {
+                    WaitState::Agent
+                };
+                Wait { request_id: id.clone(), agent_id: n.agent.clone(), on: n.on.clone(), state, since: n.since }
+            })
+            .collect();
+        out.sort_by(|a, b| (a.since, &a.request_id).cmp(&(b.since, &b.request_id)));
+        Ok(out)
+    }
+
+    /// 互いに待っていて、誰も進めない依頼。モデルは使わず、記録だけで決める。
+    pub fn cycles(&self) -> Result<Vec<Cycle>> {
+        Ok(cycles(&graph(&self.db)?))
+    }
+
+    /// Master。無ければ作る。本人が呼んだときに使う。
+    pub fn open_master(&mut self, by: &Principal, new: &NewMaster) -> Result<Agent> {
+        not_agent(by)?;
+        let project = self.project_id(&new.project)?;
+        let tx = self.tx()?;
+        let id = match master(&tx)? {
+            Some(id) => id,
+            None => create_master(&tx, &project, new, now_ms())?,
+        };
+        tx.commit()?;
+        self.agent(&id)
+    }
+
+    /// 循環待ちを Master に知らせて、動けるようにする。同じ循環では1回だけで、2回目からは false を返す。
+    /// Master も、作る材料も無ければ、本人にだけ知らせる。
+    pub fn raise_cycle(&mut self, cycle: &Cycle, new: Option<&NewMaster>) -> Result<bool> {
+        let key = format!("cycle:{}", cycle.requests.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>().join(","));
+        let project = match new {
+            Some(new) => Some(self.project_id(&new.project)?),
+            None => None,
+        };
+        let now = now_ms();
+        let tx = self.tx()?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM incidents WHERE key=?)", [&key], |r| r.get(0))? {
+            return Ok(false);
+        }
+        // 見つけてから知らせるまでに、解けているかもしれない
+        if !cycles(&graph(&tx)?).contains(cycle) {
+            return Ok(false);
+        }
+        let mut text = "These requests wait for each other and none of them can go on:\n".to_string();
+        for (request, agent) in &cycle.requests {
+            let body: String = tx.query_row("SELECT e.body FROM requests r JOIN events e ON r.event_id=e.id WHERE r.id=?", [request], |r| r.get(0))?;
+            text += &format!("\n- request {request}, held by agent {agent}: {}", body.chars().take(300).collect::<String>());
+        }
+        let master = match (master(&tx)?, new, &project) {
+            (Some(id), ..) => Some(id),
+            (None, Some(new), Some(project)) => Some(create_master(&tx, project, new, now)?),
+            _ => None,
+        };
+        let from = Principal::Program;
+        let event = match &master {
+            Some(master) => {
+                text += "\n\nDecide which one can go on without the other, and tell the agent that holds it with send_request.";
+                let request = new_id();
+                let draft = Draft { to: Some(master), request: Some(&request), ..Draft::new(&from, Channel::Manager, EventKind::Monitor, master, &text) };
+                let event = insert(&tx, &draft, now)?;
+                tx.execute(
+                    "INSERT INTO requests(id,agent_id,event_id,state,created_at,updated_at) VALUES(?,?,?,'accepted',?,?)",
+                    params![request, master, event, now, now],
+                )?;
+                deliver(&tx, &event, master, master, true, now)?;
+                event
+            }
+            None => insert(&tx, &Draft::new(&from, Channel::Manager, EventKind::Monitor, &cycle.requests[0].1, &text), now)?,
+        };
+        tx.execute("INSERT INTO incidents(key,kind,event_id,created_at) VALUES(?,'cycle',?,?)", params![key, event, now])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 親を交代する。終わっていない依頼・質問・担当と、返事の届け先を to に移す。元の宛先は配送に残る。
+    /// 前の親に出ていた承認は、移さずに無効にする。
+    pub fn transfer(&mut self, by: &Principal, from: &str, to: &str) -> Result<Agent> {
+        not_agent(by)?;
+        let now = now_ms();
+        let tx = self.tx()?;
+        let (old, new) = (agent(&tx, from)?, agent(&tx, to)?);
+        if old.id == new.id || old.role == Role::Sub || new.role != old.role || new.project_id != old.project_id {
+            return Err(Error::invalid("An agent can only be transferred to another agent of the same role and project"));
+        }
+        if old.transferred_to.is_some() || new.transferred_to.is_some() {
+            return Err(Error::conflict("One of these agents was already transferred"));
+        }
+        let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE agent_id=? AND state='started')", [from], |r| r.get(0))?;
+        if busy {
+            return Err(Error { code: "busy", message: "A call of this agent is still running".into(), retryable: true });
+        }
+        tx.execute("UPDATE runs SET state='cancelled',ended_at=?,partial='' WHERE agent_id=? AND state='running'", params![now, from])?;
+        set_state(&tx, from, AgentState::Stopped, "", now)?;
+        tx.execute("UPDATE agents SET transferred_to=? WHERE id=?", params![to, from])?;
+        // 終わっていない依頼に結んだものと、まだ読んでいないものを、新しい親の入力に入れ直す
+        let moving = strings(
+            &tx,
+            &format!(
+                "SELECT d.event_id FROM deliveries d JOIN events e ON d.event_id=e.id LEFT JOIN requests r ON e.request_id=r.id
+                 WHERE d.agent_id=? AND d.moved_at IS NULL AND d.handled_at IS NULL AND (r.state IN {OPEN} OR d.received_at IS NULL) ORDER BY e.seq"
+            ),
+            [from],
+        )?;
+        for event in &moving {
+            let original: String =
+                tx.query_row("SELECT original_agent FROM deliveries WHERE event_id=? AND agent_id=? AND moved_at IS NULL", params![event, from], |r| r.get(0))?;
+            tx.execute("UPDATE deliveries SET moved_at=? WHERE event_id=? AND agent_id=?", params![now, event, from])?;
+            deliver(&tx, event, to, &original, true, now)?;
+        }
+        tx.execute("UPDATE requests SET agent_id=?,returned=0,state=CASE state WHEN 'working' THEN 'accepted' ELSE state END WHERE agent_id=? AND state IN ('accepted','working','waiting_reply')", params![to, from])?;
+        tx.execute("UPDATE questions SET asker=? WHERE asker=? AND state='open'", params![to, from])?;
+        tx.execute("UPDATE questions SET answerer=? WHERE answerer=? AND state='open'", params![to, from])?;
+        tx.execute("UPDATE agents SET owner_id=? WHERE owner_id=?", params![to, from])?;
+        let waiting = ids(&tx, "SELECT request_id FROM approvals WHERE agent_id=? AND state='requested' AND request_id IS NOT NULL", from)?;
+        tx.execute("UPDATE approvals SET state='revoked' WHERE agent_id=? AND state IN ('requested','active')", [from])?;
+        for request in waiting {
+            flow::release(&tx, &request, now)?;
+        }
+        let text = format!("Transferred to agent {to}");
+        insert(&tx, &Draft::new(&Principal::Program, Channel::Manager, EventKind::Monitor, from, &text), now)?;
+        tx.commit()?;
+        self.agent(to)
+    }
+
+    /// 会話の写しから、新しい親を分岐する。終わっていない依頼・質問・担当は元に残し、写した側には引き取らせない。
+    pub fn fork(&mut self, by: &Principal, from: &str) -> Result<Agent> {
+        not_agent(by)?;
+        let (id, now) = (new_id(), now_ms());
+        let tx = self.tx()?;
+        let old = agent(&tx, from)?;
+        if old.role != Role::Parent {
+            return Err(Error::invalid("Only a parent can be forked"));
+        }
+        tx.execute(
+            "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,forked_from,selected_at,created_at)
+             SELECT ?1,project_id,role,title,runner,model,cwd,permissions,'idle',?2,id,?2,?2 FROM agents WHERE id=?3",
+            params![id, now, from],
+        )?;
+        // 結果の揃っていないツール呼び出しで終わる応答は、写さない
+        tx.execute(
+            "INSERT INTO messages(agent_id,run_id,role,blocks,events,created_at)
+             SELECT ?1,run_id,role,blocks,events,created_at FROM messages m WHERE agent_id=?2
+             AND NOT (role='assistant' AND seq=(SELECT max(seq) FROM messages WHERE agent_id=?2) AND EXISTS(SELECT 1 FROM tool_calls WHERE message_seq=m.seq))
+             ORDER BY seq",
+            params![id, from],
+        )?;
+        let run: Option<String> = tx.query_row("SELECT run_id FROM messages WHERE agent_id=? ORDER BY seq DESC LIMIT 1", [&id], |r| r.get(0)).optional()?;
+        if let Some(run) = run {
+            let text = format!("[meme-flow] You are agent {id}, forked from agent {from}. Everything above is history. Open requests, questions and subs above still belong to {from}; do not work on them.");
+            tx.execute(
+                "INSERT INTO messages(agent_id,run_id,role,blocks,created_at) VALUES(?,?,'user',?,?)",
+                params![id, run, serde_json::to_string(&[Block::Text { text }])?, now],
+            )?;
+        }
+        tx.commit()?;
+        self.agent(&id)
+    }
+}
+
+fn master(db: &Connection) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT id FROM agents WHERE role='master' AND transferred_to IS NULL", [], |r| r.get(0)).optional()?)
+}
+
+fn create_master(db: &Connection, project: &str, new: &NewMaster, now: i64) -> Result<String> {
+    let id = new_id();
+    db.execute(
+        "INSERT INTO agents(id,project_id,role,title,runner,model,cwd,permissions,state,state_since,selected_at,created_at)
+         VALUES(?,?,'master','Master',?,?,?,'[]','idle',?,?,?)",
+        params![id, project, NATIVE, new.model, new.project.root.to_string_lossy(), now, now, now],
+    )?;
+    Ok(id)
+}
+
+/// 終わっていない依頼と、それが待っている依頼。
+fn graph(db: &Connection) -> Result<HashMap<String, Node>> {
+    let mut nodes = HashMap::new();
+    let mut query = db.prepare_cached(&format!(
+        "SELECT r.id,r.agent_id,a.state,r.state='waiting_reply',r.updated_at,
+            EXISTS(SELECT 1 FROM questions q WHERE q.request_id=r.id AND q.answerer IS NULL AND q.state='open')
+                OR EXISTS(SELECT 1 FROM approvals p WHERE p.request_id=r.id AND p.state='requested'),
+            EXISTS(SELECT 1 FROM deliveries d JOIN events e ON d.event_id=e.id
+                WHERE d.agent_id=r.agent_id AND d.presented_run IS NULL AND d.moved_at IS NULL AND e.kind<>'progress')
+         FROM requests r JOIN agents a ON r.agent_id=a.id WHERE r.state IN {OPEN}"
+    ))?;
+    for row in query.query_map([], |r| {
+        let node = Node { agent: r.get(1)?, state: r.get(2)?, waiting: r.get(3)?, since: r.get(4)?, user: r.get(5)?, pending: r.get(6)?, on: vec![] };
+        Ok((r.get::<_, String>(0)?, node))
+    })? {
+        let (id, node) = row?;
+        nodes.insert(id, node);
+    }
+    // 頼んだ依頼と質問は for_request に、自分で止めたものは waits_on にある
+    let mut query = db.prepare_cached(&format!(
+        "SELECT for_request,id FROM requests WHERE for_request IS NOT NULL AND state IN {OPEN}
+         UNION SELECT id,waits_on FROM requests WHERE waits_on IS NOT NULL AND state IN {OPEN} ORDER BY 1,2"
+    ))?;
+    for row in query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (from, to) = row?;
+        if nodes.contains_key(&to)
+            && let Some(node) = nodes.get_mut(&from)
+        {
+            node.on.push(to);
+        }
+    }
+    Ok(nodes)
+}
+
+/// id から、待っている先をたどって着く依頼。id 自身は、回って戻ったときだけ含む。
+fn reach(nodes: &HashMap<String, Node>, id: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut next = nodes.get(id).map(|n| n.on.clone()).unwrap_or_default();
+    while let Some(one) = next.pop() {
+        if let Some(node) = nodes.get(&one)
+            && found.insert(one)
+        {
+            next.extend(node.on.iter().cloned());
+        }
+    }
+    found
+}
+
+/// 互いにたどり着く依頼のうち、どれも待ち状態で、本人の返事も、読んでいない入力も、動いている実行も無いもの。
+fn cycles(nodes: &HashMap<String, Node>) -> Vec<Cycle> {
+    let ahead: HashMap<&String, BTreeSet<String>> = nodes.keys().map(|id| (id, reach(nodes, id))).collect();
+    let mut seen = BTreeSet::new();
+    let mut out = vec![];
+    for (id, mine) in &ahead {
+        if !mine.contains(*id) {
+            continue;
+        }
+        let group: Vec<String> = mine.iter().filter(|other| ahead[other].contains(*id)).cloned().collect();
+        let stuck = group.iter().all(|r| {
+            let n = &nodes[r];
+            n.waiting && !n.user && !n.pending && n.state == AgentState::Idle
+        });
+        if stuck && seen.insert(group.clone()) {
+            out.push(Cycle { requests: group.into_iter().map(|r| (r.clone(), nodes[&r].agent.clone())).collect() });
+        }
+    }
+    out.sort_by(|a, b| a.requests.cmp(&b.requests));
+    out
+}

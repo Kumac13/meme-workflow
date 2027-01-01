@@ -1,4 +1,4 @@
-"""Worker rules, called in this process. No worker CLI, real or fake, is ever started."""
+"""Worker rules and CLI protocol with local substitutes. No real provider is called."""
 import argparse
 import concurrent.futures
 import contextlib
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -20,7 +21,7 @@ from meme_workflow import journal, providers, runner, store, wake, workers
 
 def ready(name):
     """必要な引数がそろった CLI。本物の probe は、製品ごとに2回プロセスを起動する。"""
-    return dict(path="/" + name, version="test", modes=list(providers.ADAPTERS[name].REQUIRED), resume=True)
+    return dict(path="/" + name, version="test", modes=list(providers.ADAPTERS[name].REQUIRED))
 
 
 class Safety(unittest.TestCase):
@@ -31,7 +32,7 @@ class Safety(unittest.TestCase):
 
 
 class WorkerRules(unittest.TestCase):
-    """tmux も担当も起動せず、worker コマンドの中身を同じプロセスで呼ぶ。"""
+    """tmux を起動せず、worker コマンドの中身を同じプロセスで呼ぶ。"""
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -90,8 +91,7 @@ class WorkerRules(unittest.TestCase):
         self.assertEqual(caught.exception.code, code)
 
     def end(self, row):
-        """担当が会話を残して終わった。"""
-        self.db.execute("UPDATE workers SET provider_id='conversation' WHERE id=?", (row["worker_id"],))
+        """担当が終わった。"""
         self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (row["dispatch_id"],))
 
     def running(self, row, token="token"):
@@ -117,38 +117,143 @@ class WorkerRules(unittest.TestCase):
         runner.finish(self.db, row["dispatch_id"], response, code, Mock())
         return workers.attempt(self.db, row["dispatch_id"])
 
-    def test_command_and_result(self):
-        prompt, answer = "日本語\n'\" # $(touch unexpected)\n", '{"result":"done","artifacts":[{"ref":"file","version":"v1"}]}'
-        for name, flag, events in (
-                ("claude", "--restricted", [dict(type="result", result=answer, session_id="conversation")]),
-                ("codex", "read-only", [dict(type="thread.started", thread_id="conversation"),
-                                        dict(type="item.completed", item=dict(type="agent_message", text=answer)),
-                                        dict(type="turn.completed")])):
-            output = "\n".join(map(json.dumps, events)).encode()
-            row = self.start(name, prompt, name)
-            follow = None
-            for resumed in (False, True):
-                if resumed:
-                    row = follow = self.call("send", row["worker_id"], "--title", " 続きを\n調べる ",
-                                             "--request-id", name + "-2", prompt=prompt)
-                call, sent, response = self.execute(row, output)
-                argv = call[0][0]
-                self.assertEqual(argv[0], name)
+    def result(self, row, *flags):
+        return workers.handle(self.parser.parse_args(["worker", "result", row["dispatch_id"], *flags]))
+
+    def fake_output(self, name, conversation, **answer):
+        value = json.dumps(answer)
+        if name == "claude":
+            events = [dict(type="result", result=value, session_id=conversation)]
+        else:
+            events = [dict(type="thread.started", thread_id=conversation),
+                      dict(type="item.completed", item=dict(type="agent_message", text=value)),
+                      dict(type="turn.completed")]
+        return "\n".join(map(json.dumps, events)).encode()
+
+    def fake_cli(self, name):
+        path = self.home / name
+        path.write_text("#!" + sys.executable + "\n" + '''
+import json, os, sys
+from pathlib import Path
+
+record = Path(__file__).with_suffix(".capture")
+record.write_text(json.dumps(dict(argv=sys.argv, cwd=os.getcwd(), prompt=sys.stdin.read(),
+                                  dispatch=os.environ["MEME_WORKFLOW_DISPATCH"],
+                                  token=os.environ["MEME_WORKFLOW_TOKEN"])))
+output = record.with_suffix(".output").read_bytes()
+if output:
+    sys.stdout.buffer.write(output)
+else:
+    sys.stderr.write("quota\\n")
+    sys.exit(1)
+''')
+        path.chmod(0o700)
+        return path.with_suffix(".capture")
+
+    def test_each_send_starts_a_fresh_conversation(self):
+        goal = "目的: 日本語\n'\" # $(touch unexpected)\n"
+        original = goal + "巨大な依頼本文" * 2100 + "\n守る条件: ファイルを変更しない"
+        report = "現状: 調査完了\n" + "巨大な調査出力" * 3700 + "\n成果: file\n残件: 再確認"
+        question = "どの版で再確認する？"
+        review = "file を再確認して、版が不明なら聞いてください。"
+        reply = "v2 を使ってください。"
+        retry = "同じ条件で再試行してください。"
+        parent = "abcdef12"
+        for name, flag in (("claude", "--restricted"), ("codex", "read-only")):
+            capture = self.fake_cli(name)
+            start = row = self.start(name, original, name, parent=parent)
+            done = []
+            for step, (prompt, answer) in enumerate((
+                    (original, dict(result=report, artifacts=[dict(ref="file", version="v1")])),
+                    (review, dict(question=question)), (reply, None), (retry, dict(result="done")))):
+                if step:
+                    args = ("send", row["worker_id"], "--title", " 続きを\n調べる ", "--request-id", name + str(step))
+                    row = self.call(*args, prompt=prompt, parent=parent)
+                    self.assertEqual(self.call(*args, prompt=prompt, parent=parent)["dispatch_id"], row["dispatch_id"])
+                    self.assertEqual(row["title"], "続きを 調べる")
+                self.assertIsNone(row["provider_id"])
+                for key in ("worker_id", "context_id", "provider", "mode", "cwd", "model", "parent_session"):
+                    self.assertEqual(row[key], start[key], key)
+                conversation = "%s-session-%d" % (name, step) if answer else None
+                output = self.fake_output(name, conversation, **answer) if answer else b""
+                capture.with_suffix(".output").write_bytes(output)
+                response = providers.Response()
+                code = runner.execute(self.db, self.running(row), "topic", response, "token", threading.Event(), Mock())
+                self.assertEqual(code, 0 if answer else 1)
+                called = json.loads(capture.read_text())
+                argv, sent = called["argv"], called["prompt"]
+                self.assertEqual(Path(argv[0]).name, name)
                 self.assertIn(flag, argv)
-                self.assertEqual("opus" in argv, name == "claude")
-                self.assertEqual("conversation" in argv, resumed)
+                self.assertEqual(argv[argv.index("--model") + 1], workers.DEFAULT_MODELS[name])
+                self.assertNotIn("--resume", argv)
+                self.assertNotIn("resume", argv)
+                self.assertFalse(any(arg.startswith(name + "-session-") for arg in argv))
                 self.assertNotIn(prompt, argv)                  # 依頼は標準入力だけで渡す
-                self.assertTrue(sent.endswith("\n\n# 依頼\n\n" + prompt), sent)
+                self.assertTrue(sent.endswith("\n\n# 依頼\n\n" + prompt))
                 self.assertIn("dispatch_id: %s / 話題: topic" % row["dispatch_id"], sent)
-                self.assertEqual(call[1]["cwd"], str(self.root))
-                self.assertEqual((call[1]["env"]["MEME_WORKFLOW_DISPATCH"], call[1]["env"]["MEME_WORKFLOW_TOKEN"]),
-                                 (row["dispatch_id"], "token"))
+                self.assertEqual((called["cwd"], called["dispatch"], called["token"]),
+                                 (str(self.root), row["dispatch_id"], "token"))
+                if step:
+                    handoff = sent.split("# 引き継ぎ\n", 1)[1].split("\n\n# 依頼\n\n", 1)[0]
+                    self.assertLess(len(handoff), 5000)
+                    self.assertEqual(sent.count("# 引き継ぎ\n"), 1)
+                    for value in (goal.strip(), "守る条件: ファイルを変更しない", "現状: 調査完了", "成果: file",
+                                  "残件: 再確認", done[-1]["dispatch_id"], "試行 ID と必要な項目を添えて親に確認する"):
+                        self.assertIn(value, handoff)
+                    for value in (original, report, "--include-prompt"):
+                        self.assertNotIn(value, handoff)
+                    if step == 2:
+                        self.assertIn(question, handoff)
+                        self.assertIn(review, handoff)
+                    if step == 3:
+                        self.assertIn("failed / limit / exit 1", handoff)
+                        self.assertIn(reply, handoff)
+                else:
+                    self.assertNotIn("# 引き継ぎ", sent)
                 with patch.object(workers, "identity", return_value="running"):
-                    self.finish(row, 0, response)
-                result = workers.handle(self.parser.parse_args(["worker", "result", row["dispatch_id"]]))
-                self.assertEqual((result["state"], result["result"]), ("succeeded", "done"))
-                self.assertEqual(result["artifacts"], [{"ref": "file", "version": "v1"}])
-            self.assertEqual(follow["title"], "続きを 調べる")
+                    self.finish(row, code, response)
+                result = self.result(row)
+                self.assertEqual(result["provider_id"], conversation)
+                self.assertEqual(result["state"], ("succeeded", "waiting_input", "failed", "succeeded")[step])
+                self.assertNotIn("prompt", result)
+                self.assertEqual(self.result(row, "--include-prompt")["prompt"], prompt)
+                done.append(result)
+            old = self.result(start)
+            self.assertEqual((old["provider_id"], old["result"], old["artifacts"]),
+                             (name + "-session-0", report, [{"ref": "file", "version": "v1"}]))
+            self.assertEqual(len({r["dispatch_id"] for r in done}), 4)
+            self.assertTrue({name + "-session-" + str(n) for n in (0, 1, 3)} <= workers.conversation_ids(self.db))
+
+    def test_another_parent_can_read_the_result_without_acknowledging_it(self):
+        parent = "abcdef12"
+        row = self.start("owned", prompt="元の依頼", parent=parent)
+        self.running(row)
+        with patch.object(workers, "identity", return_value="running"):
+            self.finish(row, text='{"result":"報告"}')
+        other = self.result(row, "--parent-session", "12345678", "--include-prompt")
+        self.assertEqual((other["result"], other["prompt"]), ("報告", "元の依頼"))
+        dispatch = row["dispatch_id"]
+        self.assertIsNone(workers.attempt(self.db, dispatch)["notified"])
+        self.result(row, "--parent-session", parent)
+        self.assertEqual(workers.attempt(self.db, dispatch)["notified"], "read")
+
+    def test_existing_worker_handoff_preserves_legacy_history(self):
+        for name, legacy_id in (("claude", "old-claude"), ("codex", None)):
+            old = self.start(name, "元の目的", name)
+            self.db.execute("UPDATE workers SET provider_id=? WHERE id=?", (legacy_id, old["worker_id"]))
+            self.db.execute("UPDATE dispatches SET conversation_id=NULL,state='failed',error='runner_lost' WHERE id=?",
+                            (old["dispatch_id"],))
+            row = self.send(old, name + "-next", "途中の差分を確認して続けて")
+            conversation = "new-" + name
+            call, sent, response = self.execute(row, self.fake_output(name, conversation, result="done"))
+            self.assertNotIn(legacy_id, call[0][0])
+            self.assertIn("元の目的", sent)
+            self.assertIn("failed / runner_lost", sent)
+            with patch.object(workers, "identity", return_value="running"):
+                self.assertEqual(self.finish(row, response=response)["provider_id"], conversation)
+            self.assertEqual(self.result(old)["provider_id"], legacy_id)
+            self.assertEqual(self.send(old, name + "-next", "途中の差分を確認して続けて")["provider_id"], conversation)
+        self.assertTrue({"old-claude", "new-claude", "new-codex"} <= workers.conversation_ids(self.db))
 
     def test_codex_names_its_model(self):
         """指定が無い Codex の担当を、利用者の Codex の既定(astra)で動かさない。"""
@@ -246,8 +351,8 @@ class WorkerRules(unittest.TestCase):
                 self.running(row)
                 failed = self.finish(row, **fields)
                 self.assertEqual((failed["state"], failed["error"]), ("failed", reason))
-            with self.refused("resume_failed"):                  # 会話 ID が無いので、続けられない
-                self.send(row, "follow")
+            follow = self.send(row, "follow")                    # 会話 ID が無くても、同じ担当で続けられる
+            self.end(follow)
 
             row = self.start("question")
             self.running(row)
@@ -255,8 +360,8 @@ class WorkerRules(unittest.TestCase):
             self.assertEqual((asked["state"], asked["question"]), ("waiting_input", "which?"))
             row = self.send(row, "answer")
             self.running(row)
-            failed = self.finish(row, conversation="other")      # 別の会話につながった
-            self.assertEqual((failed["state"], failed["error"]), ("failed", "resume_failed"))
+            failed = self.finish(row, conversation="conversation")    # 前の会話を返す CLI は失敗にする
+            self.assertEqual((failed["state"], failed["error"]), ("failed", "session_reused"))
 
             said = self.home / "said"
             said.write_text("explicit")

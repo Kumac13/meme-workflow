@@ -67,7 +67,7 @@ def connect(mode, cwd, folder):
     return ["--mcp-config", str(path)], {}
 
 
-def command(mode, model, resume, connection=()):
+def command(mode, model, connection=()):
     from .. import data
     args = ["claude", "--print", "--verbose", "--output-format", "stream-json", "--strict-mcp-config", *connection]
     if mode == "task":
@@ -86,8 +86,6 @@ def command(mode, model, resume, connection=()):
                      "--settings", str(data.worker_settings())])         # シミュレータの直接の作成を断る hook
     if model:
         args.extend(["--model", model])
-    if resume:
-        args.extend(["--resume", resume])
     return args
 
 

@@ -51,7 +51,7 @@ class TaskDispatch(unittest.TestCase):
                 action="append", text=None, id=context, kind="verification", speaker=speaker, source=source, version=None,
                 supersedes=supersedes))["entry_id"]
 
-    def test_task_gate_and_resumed_prompt(self):
+    def test_task_gate_on_each_dispatch(self):
         with self.assertRaisesRegex(store.Error, "match"):
             self.reserve("wrong", "--task-next", "7", context=self.topic(None))
         worker, entry = None, self.report()
@@ -67,7 +67,6 @@ class TaskDispatch(unittest.TestCase):
             self.assertEqual(self.reserve(*args, worker=worker)["id"], row["id"])
             self.assertEqual(row["task"], 7)
             worker = row["worker_id"]
-            self.db.execute("UPDATE workers SET provider_id='conversation' WHERE id=?", (worker,))
             self.db.execute("UPDATE dispatches SET state='succeeded' WHERE id=?", (row["id"],))
 
     def test_parent_records_its_own_readback(self):
@@ -121,10 +120,10 @@ class TaskDispatch(unittest.TestCase):
     def test_instructions_by_mode(self):
         # 権限の確認を無効にする引数は使わない
         for mode in ("inspect", "edit"):
-            self.assertIn("Bash(gh pr merge *)", providers.claude.command(mode, None, None))        # merge は親だけが行う
+            self.assertIn("Bash(gh pr merge *)", providers.claude.command(mode, None))        # merge は親だけが行う
         for mode, tools, permission in (("inspect", "Read,Glob,Grep,Bash", "auto"), ("edit", "Read,Glob,Grep,Edit,Write,Bash", "auto"),
                                         ("task", "Read,Glob,Grep,Bash", "dontAsk")):
-            argv = providers.claude.command(mode, None, None)
+            argv = providers.claude.command(mode, None)
             self.assertEqual(argv[argv.index("--tools") + 1], tools)
             self.assertEqual(argv[argv.index("--permission-mode") + 1], permission)
             self.assertFalse([a for a in argv if "skip-permissions" in a or "bypass" in a])

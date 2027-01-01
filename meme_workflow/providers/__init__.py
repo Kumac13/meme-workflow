@@ -27,7 +27,7 @@ def probe(name):
         "version": output(path, "--version").split("\n")[0][:128] if path else "",
         "modes": [mode for mode, flags in adapter.REQUIRED.items()
                   if all(f in help_text for f in flags)],
-        "resume": adapter.RESUME in help_text.replace(",", " ").split(),
+        "resume": adapter.RESUME in help_text.replace(",", " ").split(),  # doctor の表示用
     }
 
 
@@ -38,8 +38,6 @@ def failure(message):
         return "authentication"
     if any(s in message for s in ("limit", "quota", "429", "credit")):
         return "limit"
-    if any(s in message for s in ("resume", "no conversation", "session not found")):
-        return "resume_failed"
     return "provider_error"
 
 

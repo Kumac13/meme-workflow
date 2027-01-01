@@ -312,7 +312,7 @@ class Cleaning(Case):
         (self.top / "f").write_text("2\n")
         self.passes()
         self.assertFalse(self.top.exists(), self.log())
-        info = dict(path="x", resume=True, modes=list(workers.providers.ADAPTERS["claude"].REQUIRED))
+        info = dict(path="x", resume=False, modes=list(workers.providers.ADAPTERS["claude"].REQUIRED))
         args = Namespace(request_id="next", worker_id="w0", task_next=None, task_report=None, title="t")
         with patch.object(workers.providers, "probe", return_value=info), patch.object(workers.shutil, "which", return_value="x"):
             row, new = workers.reserve(self.db, args, "続き", B)

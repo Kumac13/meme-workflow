@@ -772,9 +772,12 @@ fn input_is_recorded_before_the_launch() {
             p.db.execute_batch(refusing).unwrap();
         }
         let (mut store, mut launched) = (Store::open(&p.workers.paths).unwrap(), false);
+        p.db.busy_timeout(Duration::ZERO).unwrap();
         let begun = run::begin(&mut store, &d, &[], || {
             launched = true;
             assert!(presented(&p, &d), "{stage}"); // この直後に落ちても、同じ依頼では動かない
+            let write = p.db.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(write.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
             if stage == "unlaunched" { Err(Error::unavailable("no CLI")) } else { Ok(()) }
         });
         assert_eq!((launched, begun.is_ok(), presented(&p, &d)), (stage != "unrecorded", stage == "launched", stage == "launched"), "{stage}");
@@ -787,6 +790,100 @@ fn input_is_recorded_before_the_launch() {
         assert_eq!((p.state(&d).0, p.told_kinds()), (state, vec![kind]), "{stage}");
         assert!(p.store.pending_workers().unwrap().is_empty(), "{stage}");
     }
+}
+
+#[test]
+fn worker_launch_rechecks_corrections_after_preparation() {
+    for same_request in [true, false] {
+        let mut p = Place::new();
+        let parent = p.parent.clone();
+        p.ask(&parent, "仕事");
+        let claim = p.begin(&parent);
+        let d = p.employ(&claim, work()).unwrap();
+        let event = if same_request {
+            d.request_event.clone().unwrap()
+        } else {
+            p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "別件".into(), corrects: None, tasks: vec![] });
+            p.store.requests(&d.worker.id).unwrap().remove(1).event_id
+        };
+        let d = run::take(&mut p.store, &d.id, TOKEN).unwrap().unwrap();
+        let (_, inputs) = p.prepare(&d).unwrap();
+        let call = p.plan(&claim, "op", json!({}));
+        let op = Op::Request { to: d.worker.id.clone(), request: None, text: "青で作る".into(), corrects: Some(event), tasks: vec![] };
+        let mut incoming = Store::open(&p.workers.paths).unwrap();
+        assert!(incoming.act(&claim, &call, &op).unwrap());
+        assert_eq!(incoming.worker_inputs(&d).unwrap().len(), usize::from(same_request));
+
+        let mut launched = false;
+        let first = code(run::begin(&mut p.store, &d, &inputs, || { launched = true; Ok(()) }));
+        assert_eq!((first, launched), if same_request { ("worker_inputs_changed", false) } else { ("ok", true) });
+        if same_request {
+            let (_, fresh) = p.prepare(&d).unwrap();
+            let prompt = fs::read_to_string(p.workers.folder(&d.id).join("prompt.txt")).unwrap();
+            assert_eq!(fresh.len(), 1);
+            assert!(prompt.contains("青で作る"));
+            run::begin(&mut p.store, &d, &fresh, || Ok(())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn worker_launch_rechecks_stop_cancel_and_task_evidence() {
+    for change in ["stop worker", "stop agent", "cancel", "task complete"] {
+        let mut p = Place::new();
+        let mut order = p.order("one");
+        let owner = if change == "task complete" {
+            order.mode = "edit".into();
+            order.task_next = vec![7];
+            order.task_report = vec![reading(&p, "-2 seconds", json!({}))];
+            program(Some("abcdef12"))
+        } else {
+            p.caller()
+        };
+        let (d, _) = p.reserve_as(&owner, &order).unwrap();
+        let d = run::take(&mut p.store, &d.id, TOKEN).unwrap().unwrap();
+        let (_, inputs) = p.prepare(&d).unwrap();
+        let mut incoming = Store::open(&p.workers.paths).unwrap();
+        match change {
+            "stop worker" => { incoming.stop_dispatch(&d.id, true).unwrap(); }
+            "stop agent" => { incoming.stop(&Principal::Human, &d.worker.id).unwrap(); }
+            "cancel" => {
+                let request = p.store.requests(&d.worker.id).unwrap().remove(0);
+                incoming.cancel(&Principal::Human, Channel::Cli, &request.id, "cancel", "やめる").unwrap();
+            }
+            _ => {
+                let completion = reading(&p, "-1 seconds", json!({"phase": "finish", "after": "done"}));
+                task_finished(&mut incoming, &owner, &completion).unwrap();
+            }
+        }
+        let mut launched = false;
+        let result = code(run::begin(&mut p.store, &d, &inputs, || { launched = true; Ok(()) }));
+        let expected = if change == "task complete" { "task_evidence_expired" } else { "interrupted" };
+        assert_eq!((result, launched), (expected, false), "{change}");
+    }
+}
+
+#[test]
+fn worker_launch_rechecks_after_presentation_commit() {
+    let mut p = Place::new();
+    let parent = p.parent.clone();
+    p.ask(&parent, "仕事");
+    let claim = p.begin(&parent);
+    let d = p.employ(&claim, work()).unwrap();
+    let d = run::take(&mut p.store, &d.id, TOKEN).unwrap().unwrap();
+    let (_, inputs) = p.prepare(&d).unwrap();
+    let call = p.plan(&claim, "op", json!({}));
+    let op = Op::Request { to: d.worker.id.clone(), request: None, text: "青で作る".into(), corrects: d.request_event.clone(), tasks: vec![] };
+    let mut incoming = Store::open(&p.workers.paths).unwrap();
+
+    let presented = p.store.worker_presented(&d, &inputs).unwrap();
+    assert!(incoming.act(&claim, &call, &op).unwrap());
+    assert_eq!(code(p.store.lock_worker_launch(&d)), "worker_inputs_changed");
+    p.store.worker_not_presented(&d, &presented).unwrap();
+
+    let (_, fresh) = p.prepare(&d).unwrap();
+    assert_eq!(fresh.len(), 1);
+    run::begin(&mut p.store, &d, &fresh, || Ok(())).unwrap();
 }
 
 /// 2つのプロセスが同時に回収しても、片方が読んでいる間は、もう片方は何も決めない。

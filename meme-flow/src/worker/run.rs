@@ -17,7 +17,7 @@ use super::{DISPATCH_ENV, TOKEN_ENV, check_directory, ending, environment, folde
 use crate::config::Paths;
 use crate::external::command::KEYS;
 use crate::store::Store;
-use crate::store::worker::{Dispatch, DispatchState};
+use crate::store::worker::{Dispatch, DispatchState, INPUTS_CHANGED};
 use crate::types::*;
 
 /// 終わった後に消すファイル。依頼、製品の出力、接続の設定には、秘密が混ざりうる。
@@ -131,24 +131,32 @@ pub fn clean(folder: &Path) {
 /// 製品を起動して、終わりか停止まで待つ。
 fn work(paths: &Paths, store: &mut Store, d: &Dispatch, provider: &Provider, folder: &Path, token: &str, quit: &AtomicBool) -> (Response, Option<i64>) {
     let failed = |error: &str| (Response { error: Some(error.into()), ..Response::default() }, None);
-    let ready = prepare(paths, store, d, provider, folder, token);
-    let (mut command, inputs) = match ready {
-        Ok(Some(ready)) => ready,
-        Ok(None) => return failed("directory_changed"),
-        Err(e) => {
-            eprintln!("meme-flow: {e}");
-            return failed("launch_failed");
+    let (mut tail, mut child) = loop {
+        if quit.load(Ordering::Relaxed) {
+            return failed("interrupted");
         }
-    };
-    // 準備の間に、止めるよう頼まれていないか
-    if quit.load(Ordering::Relaxed) || store.dispatch(&d.id).is_ok_and(|now| now.state == DispatchState::Stopping) {
-        return failed("interrupted");
-    }
-    let (mut tail, mut child) = match begin(store, d, &inputs, || Ok((Tail::open(folder)?, process::spawn(&mut command, &folder.join("child"))?))) {
-        Ok(started) => started,
-        Err(e) => {
-            eprintln!("meme-flow: {e}");
-            return failed("launch_failed");
+        let (mut command, inputs) = match prepare(paths, store, d, provider, folder, token) {
+            Ok(Some(ready)) => ready,
+            Ok(None) => return failed("directory_changed"),
+            Err(e) => {
+                eprintln!("meme-flow: {e}");
+                return failed("launch_failed");
+            }
+        };
+        match begin(store, d, &inputs, || {
+            let tail = Tail::open(folder)?;
+            if quit.load(Ordering::Relaxed) {
+                return Err(Error::new("interrupted", "The supervisor was stopped before launch"));
+            }
+            Ok((tail, process::spawn(&mut command, &folder.join("child"))?))
+        }) {
+            Ok(started) => break started,
+            Err(e) if e.code == INPUTS_CHANGED => continue,
+            Err(e) if matches!(e.code, "interrupted" | "task_evidence_expired") => return failed(e.code),
+            Err(e) => {
+                eprintln!("meme-flow: {e}");
+                return failed("launch_failed");
+            }
         }
     };
     let mut response = Response::default();
@@ -173,14 +181,14 @@ fn work(paths: &Paths, store: &mut Store, d: &Dispatch, provider: &Provider, fol
 }
 
 /// 依頼と inputs を提示済みにしてから、start で製品を起動する。起動した後に落ちても、同じ依頼では二度と動かない。
-/// 残せなければ起動せず、起動できなければ提示を取り消す。どちらも、呼ぶ側が失敗として終わらせる。
+/// 提示の確定後に前提を照合し直す。照合と起動の間には、訂正や停止を書き込めない。
 pub(super) fn begin<T>(store: &mut Store, d: &Dispatch, inputs: &[String], start: impl FnOnce() -> Result<T>) -> Result<T> {
     let presented = patiently(|| store.worker_presented(d, inputs))?;
-    start().inspect_err(|_| {
-        if let Err(e) = patiently(|| store.worker_not_presented(d, &presented)) {
-            eprintln!("meme-flow: {e}");
-        }
-    })
+    let started = store.lock_worker_launch(d).and_then(|_lock| start());
+    if started.is_err() {
+        patiently(|| store.worker_not_presented(d, &presented))?;
+    }
+    started
 }
 
 /// 起動するコマンドと、依頼と一緒に渡す届いていたものの ID。作業フォルダが頼まれたときと違えば None。起動はしない。

@@ -1,7 +1,7 @@
 //! 担当(Sub)と、その試行の記録。
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, named_params, params};
 use serde_json::{Value, json};
 
 use super::flow::{Caps, Mine, accepted, cancel, close, deliver_request, new_request, own_request, refuse_deep, tell_halted, work};
@@ -11,6 +11,7 @@ use crate::worker::task::{Completion, Reading};
 
 /// 終わっていない試行の状態。
 const ACTIVE: &str = "('starting','running','stopping','unknown')";
+pub(crate) const INPUTS_CHANGED: &str = "worker_inputs_changed";
 
 /// 試行の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,13 +444,7 @@ impl Store {
     /// この試行の依頼に届いて、まだ入力に入れていないもの(質問への返事や訂正など)。受け付けた順の (ID, 文)。
     /// ほかの依頼に届いたものは、その依頼を進める試行に渡す。
     pub fn worker_inputs(&self, d: &Dispatch) -> Result<Vec<(String, String)>> {
-        let sql = format!(
-            "{} WHERE d.agent_id=?1 AND d.presented_at IS NULL AND d.handled_at IS NULL AND e.id IS NOT ?2 AND (e.request_id IS NULL OR e.request_id=?3) ORDER BY e.seq",
-            super::EVENT
-        );
-        let mut query = self.db.prepare_cached(&sql)?;
-        let events: Vec<Event> = query.query_map(params![d.worker.id, d.request_event, d.request], event_row)?.collect::<rusqlite::Result<_>>()?;
-        Ok(events.into_iter().map(|e| (e.id.clone(), render(&e, &d.worker.id))).collect())
+        Ok(worker_input_events(&self.db, d)?.into_iter().map(|e| (e.id.clone(), render(&e, &d.worker.id))).collect())
     }
 
     /// 動かす理由のある担当の、次に進める依頼。続ける試行が無くなった担当は、休止に戻す。
@@ -560,6 +555,7 @@ impl Store {
     pub fn worker_presented(&mut self, d: &Dispatch, inputs: &[String]) -> Result<Vec<String>> {
         let (now, mut new) = (now_ms(), vec![]);
         let tx = self.tx()?;
+        check_worker_launch(&tx, d, inputs)?;
         for event in inputs.iter().chain(&d.request_event) {
             if tx.execute("UPDATE deliveries SET presented_at=? WHERE event_id=? AND agent_id=? AND presented_at IS NULL", params![now, event, d.worker.id])? == 1 {
                 new.push(event.clone());
@@ -567,6 +563,13 @@ impl Store {
         }
         tx.commit()?;
         Ok(new)
+    }
+
+    /// 提示の確定後にもう一度照合する。呼び出し側は製品の起動が返るまで書き込みロックを持つ。
+    pub(crate) fn lock_worker_launch(&mut self, d: &Dispatch) -> Result<Transaction<'_>> {
+        let tx = self.tx()?;
+        check_worker_launch(&tx, d, &[])?;
+        Ok(tx)
     }
 
     /// 起動できなかった。worker_presented で入れたことにしたものを戻す。
@@ -870,6 +873,30 @@ fn expired_launch_evidence(db: &Connection, dispatch: &Dispatch) -> Result<bool>
         params![dispatch.id, issuer],
         |r| r.get(0),
     )?)
+}
+
+fn worker_input_events(db: &Connection, d: &Dispatch) -> Result<Vec<Event>> {
+    let sql = format!(
+        "{} WHERE d.agent_id=?1 AND d.presented_at IS NULL AND d.handled_at IS NULL AND e.id IS NOT ?2 AND (e.request_id IS NULL OR e.request_id=?3) ORDER BY e.seq",
+        super::EVENT
+    );
+    let mut query = db.prepare_cached(&sql)?;
+    Ok(query.query_map(params![d.worker.id, d.request_event, d.request], event_row)?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn check_worker_launch(db: &Connection, d: &Dispatch, inputs: &[String]) -> Result<()> {
+    let current = dispatch(db, &d.id)?;
+    let stopped: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state='stopped')", [&d.worker.id], |r| r.get(0))?;
+    if current.state != DispatchState::Running || current.pid != d.pid || stopped {
+        return Err(Error::new("interrupted", "The worker was stopped before launch"));
+    }
+    if current.worker.mode == "edit" && expired_launch_evidence(db, &current)? {
+        return Err(Error::new("task_evidence_expired", "Task evidence expired before the worker started"));
+    }
+    if !worker_input_events(db, &current)?.iter().map(|e| &e.id).eq(inputs) {
+        return Err(Error::new(INPUTS_CHANGED, "Worker inputs changed before launch"));
+    }
+    Ok(())
 }
 
 /// 関連する Task と、その照合。続きの試行は、前の試行の Task を引き継ぐ。edit では、すべての Task に照合が要る。

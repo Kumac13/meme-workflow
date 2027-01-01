@@ -119,6 +119,23 @@ pub fn clean(text: &str) -> String {
     out
 }
 
+/// 見えない文字を、番号にして見せる。本人が中身を確かめて承認するものには、取り除かずにこれを使う。
+pub fn reveal(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control() || matches!(c, '\u{ad}' | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if hidden(c) => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 1行にする。
 pub fn line(text: &str) -> String {
     clean(text).split_whitespace().collect::<Vec<_>>().join(" ")

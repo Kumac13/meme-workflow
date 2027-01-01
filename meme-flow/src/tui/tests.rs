@@ -1,5 +1,9 @@
 //! 画面を文字の格子に描き、meme-workflow の記録(contract/tui.json)と比べる。続けて、遅い応答と着信で、操作の対象がずれないことを確かめる。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
@@ -9,11 +13,13 @@ use super::chat::{self, Chat, Feed, Mode};
 use super::list::{Key, Records};
 use super::text::{pad, width};
 use super::tmux::{Layout, Pane, SESSION};
-use super::{draw, read_detail, read_feed, read_records, send};
+use super::{draw, read_detail, read_feed, read_records, rotate, send};
 use crate::config::{Auth, Config, ModelConfig, Paths, Project};
+use crate::manager;
+use crate::model::{Connect, Failure, Input, Model, OnSignal, Output, Signal, Stop};
 use crate::store::view::{Seen, Situation, Talk};
-use crate::store::{Agent, Store};
-use crate::types::{AgentState, Principal, RequestState, Role};
+use crate::store::{Agent, Approval, Begin, Call, Claim, NewMaster, NewSub, Op, Store};
+use crate::types::{AgentState, Block, Channel, Principal, RequestState, Role};
 
 const HOUR: i64 = 90 * 60 * 1000;
 const NOW: i64 = 1_800_000_000_000;
@@ -43,6 +49,7 @@ fn agent(id: &str, title: &str, state: AgentState) -> Seen {
         root: "/usr".into(),
         request: None,
         tasks: vec![],
+        approvals: 0,
     }
 }
 
@@ -65,17 +72,21 @@ fn records() -> Records {
         old.agent.state_since -= i;
         seen.push(old);
     }
-    Records { seen, config, manager: true, at: NOW }
+    Records { seen, config, manager: true, at: NOW, ..Records::default() }
 }
 
 fn detail(id: &str) -> Detail {
-    Detail { situation: Some(Situation { agent: id.into(), request: None, more: vec![], questions: vec![], called: vec![], waiting: 0 }), talk: None }
+    Detail { situation: Some(Situation { agent: id.into(), request: None, more: vec![], open: vec![], approvals: vec![], questions: vec![], called: vec![], waiting: 0 }), talk: None }
 }
 
 fn app() -> App {
     let paths = Paths { state: "/nonexistent".into(), config: "/nonexistent".into() };
     let mut app = App::new(paths, None);
     app.on_records(records());
+    // 記録は、並べ替える前の行を画面に渡して作ってある(capture.py の build_rows)。その並びのまま止めておく
+    let main = app.groups.iter_mut().find(|g| g.name == "main").unwrap();
+    main.rows[..3].rotate_left(1);
+    app.moving = true;
     serve(&mut app);
     app
 }
@@ -142,9 +153,10 @@ fn translate(line: &str, w: usize) -> String {
     line.replace("   ~/demo", "   /usr").replace("e: edit note", "e: details").replace(">  架空の画面を直す", ">  Parent 架空の画面を直す")
 }
 
-/// 一覧の部分を読み替える。サーバーの2行は、まだ作らないので詰める。
+/// 一覧の部分を読み替える。先頭に Master の2行が増え、サーバーの2行は、まだ作らないので詰める。
 fn translate_list(lines: &[String], w: usize) -> Vec<String> {
-    let mut out: Vec<String> = lines.iter().filter(|l| !l.starts_with(" (servers)") && !l.starts_with("   main/api")).map(|l| translate(l, w)).collect();
+    let mut out = vec![" (master)".to_string(), pad("   Master", w - 1 - "not started".len()) + "not started"];
+    out.extend(lines.iter().filter(|l| !l.is_empty() && !l.starts_with(" (servers)") && !l.starts_with("   main/api")).map(|l| translate(l, w)));
     out.resize(lines.len(), String::new());
     out
 }
@@ -181,17 +193,27 @@ fn the_screen_matches_the_recorded_one() {
 /// 現行と違う文にしたもの。(開始の位置, キー, meme-flow の文)
 const SAID: [(&str, &str, &str); 12] = [
     ("empty project", "Enter", "No sessions in other. Press n to start one"),
-    ("ended", "f", "未対応: f (fork)"),
-    ("ended", "R", "未対応: R (rotate)"),
+    ("ended", "f", "Fork = new session from its history: \"Old 0\"? (y/n)"),
+    ("ended", "R", "Session has ended. Press r to resume it, or f to fork from its history"),
     ("ended", "m", "未対応: m (move project)"),
     ("session", "x", "Close session \"架空の画面を直す\" (running)? (y/n)"),
     ("session", "r", "Only stopped, failed or unknown sessions can be resumed"),
-    ("session", "f", "未対応: f (fork)"),
-    ("session", "R", "未対応: R (rotate)"),
+    ("session", "f", "Fork = new session from its history: \"架空の画面を直す\"? (y/n)"),
+    ("session", "R", "Rotate (running) = stop it, continue in a new session: \"架空の画面を直す\""),
     ("session", "m", "未対応: m (move project)"),
     ("session", "o", "This session is not in a tmux pane"),
     ("*", "a", "Showing panes without an agent"),
     ("*", "p", ""),
+];
+
+/// 先頭に Master の行が増えたので、現行より上まで行けるもの。(開始の位置, キー, 着く場所)
+const ABOVE: [(&str, &str, &str); 6] = [
+    ("project", "k", "SESSIONS"),
+    ("project", "Up", "SESSIONS"),
+    ("project", "g", "PROJECTS"),
+    ("session", "g", "PROJECTS"),
+    ("ended", "g", "PROJECTS"),
+    ("empty project", "g", "PROJECTS"),
 ];
 
 #[test]
@@ -213,6 +235,10 @@ fn each_key_does_what_it_did() {
             let did = press(&mut app, &[name]);
             let at = format!("{place} {name}: {did:?}");
             compared += 1;
+            if let Some((.., level)) = ABOVE.iter().find(|a| (a.0, a.1) == (place, name)) {
+                assert_eq!((app.project.as_deref(), app.level.name(), app.message.as_str()), (Some("(master)"), *level, ""), "{at}");
+                continue;
+            }
 
             let said = SAID.iter().find(|s| (s.0 == place || s.0 == "*") && s.1 == name).map_or(case["message"].as_str().unwrap(), |s| s.2);
             assert_eq!(app.message, said, "{at}");
@@ -347,7 +373,7 @@ fn arrivals_do_not_move_the_selection() {
     assert_eq!(app.current().unwrap().key, chosen);
 
     // 閉じる問いの途中で、相手が終われば取り消す。別の行には向かない
-    press(&mut app, &["k", "k", "k", "k", "x"]);
+    press(&mut app, &["k", "x"]);
     assert!(matches!(&app.ask, Some(Ask::Close { key: Key::Agent(id), .. }) if id == "a1"));
     next.seen.iter_mut().filter(|s| s.agent.id == "a1").for_each(|s| s.agent.state = AgentState::Stopped);
     next.at += 1;
@@ -389,6 +415,8 @@ fn feed(agent: &str) -> Feed {
         titles: Default::default(),
         talk: Talk { said: vec![], partial: String::new(), older: false },
         questions: vec![],
+        approvals: vec![],
+        open: vec![],
         own: vec![],
         manager: true,
         draft: None,
@@ -438,6 +466,401 @@ fn what_is_typed_stays_with_its_session() {
     types(&mut chat, "左");
     chat.key(key("Enter"));
     assert_eq!(sent(&mut chat).unwrap().2, Mode::Reply("q1".into()));
+}
+
+/// 現行と同じ並び(待ちの長い順、作業中、終了の新しい順)。続けて移っている間は並べ替えず、止まったら直す。
+#[test]
+fn rows_hold_still_while_moving() {
+    let mut app = App::new(Paths { state: "/nonexistent".into(), config: "/nonexistent".into() }, None);
+    let mut next = records();
+    let mut long = agent("a3", "長く待つ", AgentState::Idle);
+    long.agent.state_since = NOW - 2 * HOUR;
+    next.seen.push(long);
+    app.on_records(next.clone());
+    let order = |app: &App| app.group().unwrap().rows.iter().filter_map(|r| r.agent().map(String::from)).collect::<Vec<_>>();
+    assert_eq!(order(&app), ["a3", "a2", "a1", "s1", "old0", "old1", "old2"]);
+
+    // j を押している途中に、次の行が作業中に、いまの行が終了に変わり、新しい待ちが前に入る
+    press(&mut app, &["j"]);
+    let mut state = |app: &mut App, id: &str, state: AgentState, since: i64| {
+        let seen = next.seen.iter_mut().find(|s| s.agent.id == id).unwrap();
+        (seen.agent.state, seen.agent.state_since) = (state, since);
+        next.at += 1;
+        app.on_records(next.clone());
+    };
+    state(&mut app, "a2", AgentState::Running, NOW);
+    state(&mut app, "a3", AgentState::Stopped, NOW);
+    state(&mut app, "a1", AgentState::Idle, NOW - 3 * HOUR);
+    assert_eq!(app.current().unwrap().agent(), Some("a3"));
+    let mut visited = vec![];
+    for _ in 0..3 {
+        press(&mut app, &["j"]);
+        visited.push(app.current().unwrap().agent().unwrap().to_string());
+    }
+    assert_eq!(visited, ["a2", "a1", "old0"]);
+    press(&mut app, &["k"]);
+    assert_eq!(app.current().unwrap().agent(), Some("a1"));
+
+    // 止まったら本来の並びになる。選択も、右に出す相手も替わらない
+    app.settle();
+    app.todo.clear();
+    app.rest();
+    assert_eq!(order(&app)[..4], ["a1", "s1", "a2", "a3"]);
+    assert_eq!(app.current().unwrap().agent(), Some("a1"));
+    // 右の会話の中に居る間に並び替わっても、同じ相手に居る
+    press(&mut app, &["Enter"]);
+    state(&mut app, "a1", AgentState::Running, NOW);
+    assert_eq!((app.level, app.current().unwrap().agent()), (Level::Input, Some("a1")));
+    app.settle();
+    assert!(!app.todo.iter().any(|d| matches!(d, Do::Show(_))), "{:?}", app.todo);
+}
+
+fn approval(id: &str, target: &str, body: &str) -> Approval {
+    Approval { event_id: id.into(), action: "write_file".into(), target: target.into(), version: "new".into(), body: body.into() }
+}
+
+#[test]
+fn only_the_approval_on_the_screen_is_answered() {
+    let shown = |chat: &mut Chat| {
+        let (buf, _) = chat.draw(60, 20);
+        (0..20).map(|y| plain(&buf, y)).collect::<Vec<_>>().join("\n")
+    };
+    let answers = |chat: &mut Chat| {
+        let found = std::mem::take(&mut chat.todo).into_iter().filter_map(|d| if let chat::Do::Approve { event, granted, .. } = d { Some((event, granted)) } else { None });
+        found.collect::<Vec<_>>()
+    };
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let mut asked = feed("a1");
+    let long = (0..40).map(|i| format!("{i} 行目")).collect::<Vec<_>>().join("\n");
+    asked.approvals = vec![approval("e1", "/tmp/one.txt", &format!("{long}\n見えない\u{202e}文字"))];
+    let mut chat = Chat::default();
+    chat.aim("a1", true);
+    chat.on_feed(asked.clone());
+    types(&mut chat, "下書き");
+    assert!(shown(&mut chat).contains("Tab: review 1 approval"));
+
+    // 描く前に打たれた y と、最後まで出していない間の y は受けない
+    chat.key(tab);
+    chat.key(key("y"));
+    assert!(shown(&mut chat).contains("対象  /tmp/one.txt"));
+    chat.key(key("y"));
+    assert!(answers(&mut chat).is_empty());
+    // 読んでいる間に、別の承認が前に入っても、出しているものは替わらない
+    asked.approvals.insert(0, approval("e0", "/tmp/zero.txt", "先に入った"));
+    chat.on_feed(asked.clone());
+    for _ in 0..4 {
+        chat.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let text = shown(&mut chat);
+        assert!(text.contains("/tmp/one.txt") && !text.contains("zero"), "{text}");
+    }
+    assert!(shown(&mut chat).contains("見えない<U+202E>文字"));
+    chat.key(key("y"));
+    chat.key(key("y"));
+    assert_eq!(answers(&mut chat), [("e1".to_string(), true)]);
+    // 済んだら会話に戻り、下書きは残る。次の承認は、自分で開くまで出さない
+    chat.on_answered("e1", Ok("Approved".into()));
+    let text = shown(&mut chat);
+    assert!(text.contains("Approved") && text.contains("下書き"), "{text}");
+    chat.key(key("y"));
+    assert!(shown(&mut chat).contains("下書きy") && answers(&mut chat).is_empty());
+
+    // 出している間に無くなったら、受けない
+    asked.approvals.pop();
+    chat.on_feed(asked.clone());
+    chat.key(tab);
+    assert!(shown(&mut chat).contains("/tmp/zero.txt"));
+    asked.approvals.clear();
+    chat.on_feed(asked.clone());
+    chat.key(key("y"));
+    assert!(shown(&mut chat).contains("no longer open") && answers(&mut chat).is_empty());
+    // 相手が替わったら閉じる。前の相手の承認には向かわない
+    asked.approvals = vec![approval("e2", "/tmp/two.txt", "短い")];
+    chat.key(key("Esc"));
+    chat.on_feed(asked.clone());
+    chat.key(tab);
+    shown(&mut chat);
+    chat.aim("a2", true);
+    chat.key(key("y"));
+    assert!(answers(&mut chat).is_empty());
+    // 断る
+    chat.aim("a1", true);
+    chat.on_feed(asked);
+    chat.key(tab);
+    shown(&mut chat);
+    chat.key(key("n"));
+    assert_eq!(answers(&mut chat), [("e2".to_string(), false)]);
+}
+
+/// 一時フォルダの DB と、その画面。
+struct Desk {
+    temp: tempfile::TempDir,
+    paths: Paths,
+    project: Project,
+    store: Store,
+    keys: usize,
+}
+
+impl Desk {
+    fn new() -> Desk {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths { state: temp.path().join("state"), config: temp.path().join("config") };
+        let root = temp.path().canonicalize().unwrap().join("demo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&paths.config).unwrap();
+        let model = serde_json::json!({"kind": "scripted", "model": "x", "auth": {"env": "MEME_FLOW_TEST_UNUSED"}});
+        let config = serde_json::json!({"default_model": "demo", "models": {"demo": model}, "projects": [{"name": "demo", "root": root}]});
+        std::fs::write(paths.config_file(), config.to_string()).unwrap();
+        let project = Project { name: "demo".into(), root, subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] };
+        let mut store = Store::open(&paths).unwrap();
+        store.start_manager("m", 0).unwrap();
+        Desk { temp, paths, project, store, keys: 0 }
+    }
+    fn parent(&mut self, title: &str) -> String {
+        let id = self.store.create_parent(&Principal::Human, &self.project, "demo", &self.project.root, &["read", "write:approval"]).unwrap().id;
+        self.say(&id, &Mode::Request, title);
+        id
+    }
+    fn say(&mut self, to: &str, mode: &Mode, text: &str) {
+        self.keys += 1;
+        send(&self.paths, &mut self.store, to, &format!("k{}", self.keys), mode, text).unwrap();
+    }
+    fn begin(&mut self, agent: &str) -> Claim {
+        let claim = self.store.claim("m").unwrap().unwrap();
+        assert_eq!(claim.agent.id, agent);
+        self.store.take_in(&claim).unwrap();
+        claim
+    }
+    fn plan(&mut self, claim: &Claim) -> Call {
+        self.keys += 1;
+        let block = Block::ToolCall { id: format!("c{}", self.keys), name: "write_file".into(), input: Value::Null };
+        self.store.save_response(claim, &[block], 1, 1).unwrap().remove(0)
+    }
+    fn act(&mut self, claim: &Claim, op: Op) {
+        let call = self.plan(claim);
+        assert!(self.store.act(claim, &call, &op).unwrap());
+        self.store.save_results(claim).unwrap();
+    }
+    fn request(&self, agent: &str) -> String {
+        self.store.requests(agent).unwrap().last().unwrap().id.clone()
+    }
+    /// 一覧と下段。id の行を選ぶ。
+    fn screen(&self, id: &str) -> String {
+        let mut app = App::new(self.paths.clone(), None);
+        app.on_records(read_records(&self.paths, &self.store).unwrap());
+        app.todo.clear();
+        press(&mut app, &["h", "g"]);
+        while app.current().and_then(|r| r.agent()) != Some(id) || app.level != Level::Sessions {
+            press(&mut app, &["j"]);
+            assert_ne!(app.message, "No more rows", "{id}");
+        }
+        app.on_detail(id.into(), read_detail(&self.store, id, false).unwrap());
+        lines(&mut app, 100, 90).join("\n")
+    }
+    fn chat(&self, id: &str) -> Chat {
+        let mut chat = Chat::default();
+        chat.aim(id, true);
+        chat.on_feed(read_feed(&self.paths, &self.store, id, 100).unwrap());
+        chat.draw(80, 40);
+        chat
+    }
+}
+
+fn has(shown: &str, texts: &[&str]) {
+    for text in texts {
+        assert!(shown.contains(text), "{text}\n{shown}");
+    }
+}
+
+/// 交代は、仕事を移して元を止める。できなければ元のまま。分岐は、元を残して仕事を持っていかない。
+#[test]
+fn rotating_moves_the_work_and_forking_leaves_it() {
+    let mut desk = Desk::new();
+    let old = desk.parent("画面を直す");
+    let run = desk.begin(&old);
+    let sub = NewSub { title: "調べる担当".into(), runner: "cli".into(), model: "demo".into(), cwd: "/tmp".into(), permissions: vec![], text: "調べて".into(), tasks: vec![] };
+    desk.act(&run, Op::Delegate { request: None, sub });
+    desk.act(&run, Op::Ask { to: None, request: None, step: "色".into(), text: "何色ですか".into() });
+    // 操作の途中は、交代できない。余分な会話も作らない
+    let call = desk.plan(&run);
+    assert!(desk.store.begin_call(&run, &call, "/tmp/x", "1").unwrap());
+    let agents = desk.store.agents().unwrap().len();
+    assert!(rotate(&mut desk.store, &old, "demo").unwrap_err().message.contains("Not rotated"));
+    assert_eq!((desk.store.agents().unwrap().len(), desk.store.agent(&old).unwrap().state), (agents, AgentState::Running));
+    desk.store.end_call(&call, Ok("ok")).unwrap();
+    desk.store.save_results(&run).unwrap();
+
+    let fork = desk.store.fork(&Principal::Human, &old).unwrap().id;
+    has(&desk.screen(&fork), &["Parent [fork] 画面を直す", "Forked from 画面を直す", "Enter: send a request"]);
+    assert!(desk.store.requests(&fork).unwrap().is_empty() && desk.store.open_questions(&fork).unwrap().is_empty());
+
+    let new = rotate(&mut desk.store, &old, "demo").unwrap();
+    assert!(desk.store.check(&run).is_err(), "元の実行は、もう書けない");
+    assert_eq!(desk.store.agent(&old).unwrap().state, AgentState::Stopped);
+    has(&desk.screen(&old), &["Rotated to 画面を直す"]);
+    has(&desk.screen(&new), &["Rotated from 画面を直す", "(taken over from 画面を直す)", "# Questions", "何色ですか", "# Subs", "調べる担当", "1 question"]);
+    // 引き継いだ質問に、右の会話から答えられる
+    let mut chat = desk.chat(&new);
+    types(&mut chat, "赤");
+    chat.key(key("Enter"));
+    let Some(chat::Do::Send { agent, mode, text, .. }) = chat.todo.pop() else { panic!() };
+    desk.say(&agent, &mode, &text);
+    assert!(desk.store.open_questions(&new).unwrap().is_empty());
+    // もう一度は交代できず、後から作ったものは止める
+    assert!(rotate(&mut desk.store, &old, "demo").is_err());
+    let running = desk.store.agents().unwrap().iter().filter(|a| a.state != AgentState::Stopped && a.role == Role::Parent).count();
+    assert_eq!(running, 2, "後継と分岐だけが残る");
+}
+
+/// 承認と取消を、画面から記録まで通す。
+#[test]
+fn approvals_and_cancels_reach_the_records() {
+    let mut desk = Desk::new();
+    let id = desk.parent("書き直す");
+    let run = desk.begin(&id);
+    let call = desk.plan(&run);
+    let body = "write_file /tmp/a.txt\nversion: new\n\n新しい中身";
+    assert_eq!(desk.store.begin_approved(&run, &call, "/tmp/a.txt", "new", "新しい中身", body).unwrap(), Begin::NotApproved);
+    desk.store.save_results(&run).unwrap();
+    has(&desk.screen(&id), &["1 approval", "# Approvals", "write_file  /tmp/a.txt", "Enter: review the approval", "# Waits", "user"]);
+    let mut chat = desk.chat(&id);
+    chat.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    let (buf, _) = chat.draw(80, 40);
+    has(&(0..40).map(|y| plain(&buf, y)).collect::<Vec<_>>().join("\n"), &["操作  write_file", "対象  /tmp/a.txt", "版  new", "新しい中身", "y: approve"]);
+    chat.key(key("y"));
+    let Some(chat::Do::Approve { event, key: k, granted, .. }) = chat.todo.pop() else { panic!() };
+    desk.store.approve(&Principal::Human, Channel::Tui, &event, &k, granted).unwrap();
+    assert!(desk.store.open_approvals(&id).unwrap().is_empty());
+
+    // Tab で取消まで回る。理由が空なら送らない
+    let mut chat = desk.chat(&id);
+    for _ in 0..3 {
+        chat.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let (buf, _) = chat.draw(80, 40);
+        if (0..40).any(|y| plain(&buf, y).starts_with("── 取消: 書き直す")) {
+            break;
+        }
+    }
+    chat.todo.clear();
+    chat.key(key("Enter"));
+    assert!(chat.todo.is_empty());
+    types(&mut chat, "不要になった");
+    chat.key(key("Enter"));
+    let Some(chat::Do::Send { agent, mode, text, .. }) = chat.todo.pop() else { panic!() };
+    assert_eq!(mode, Mode::Cancel(desk.request(&id)));
+    desk.say(&agent, &mode, &text);
+    assert_eq!(desk.store.requests(&id).unwrap()[0].state, RequestState::Cancelled);
+}
+
+/// Master は、選んだだけでは作らない。呼び出し先と、互いに待っている依頼を、行と下段に出す。
+#[test]
+fn the_master_and_what_is_waited_for_are_shown() {
+    let mut desk = Desk::new();
+    let mut app = App::new(desk.paths.clone(), None);
+    app.on_records(read_records(&desk.paths, &desk.store).unwrap());
+    app.todo.clear();
+    let did = press(&mut app, &["g", "j"]);
+    assert_eq!(app.current().unwrap().key, Key::Master);
+    app.settle();
+    assert!(!did.iter().chain(&app.todo).any(|d| matches!(d, Do::Master { .. } | Do::Enter(_))));
+    let did = press(&mut app, &["Enter"]);
+    let Some(Do::Master { project, model }) = did.iter().find(|d| matches!(d, Do::Master { .. })) else { panic!("{did:?}") };
+    let master = desk.store.open_master(&Principal::Human, &NewMaster { project: project.clone(), model: model.clone() }).unwrap().id;
+    app.on_records(Records { at: i64::MAX, ..read_records(&desk.paths, &desk.store).unwrap() });
+    app.on_done(Did::Opened { agent: master.clone(), group: None, said: String::new() });
+    assert!(app.todo.iter().any(|d| matches!(d, Do::Enter(t) if t.agent == master)));
+
+    let (a, b) = (desk.parent("まとめる"), desk.parent("幅を決める"));
+    let run = desk.begin(&a);
+    desk.act(&run, Op::Ask { to: Some(b.clone()), request: None, step: "まとめ".into(), text: "幅は?".into() });
+    desk.store.finish(&run, "").unwrap();
+    has(&desk.screen(&a), &["waits: 幅を決める", "# Waits", "for 幅を決める: 幅は?"]);
+    let (r1, rb) = (desk.request(&a), desk.request(&b));
+    let run = desk.begin(&b);
+    let mine = desk.store.requests(&b).unwrap()[0].id.clone();
+    desk.act(&run, Op::Ask { to: Some(a.clone()), request: Some(rb), step: "幅".into(), text: "色は?".into() });
+    desk.act(&run, Op::Complete { request: mine, done: true, text: "済み".into() });
+    desk.store.finish(&run, "").unwrap();
+    let run = desk.begin(&a);
+    let asked = desk.request(&a);
+    desk.act(&run, Op::Hold { request: asked, on: r1 });
+    desk.store.finish(&run, "").unwrap();
+    assert_eq!(desk.store.cycles().unwrap().len(), 1);
+    has(&desk.screen(&a), &["waits: cycle", "  cycle  "]);
+
+    // Master の呼び出し先は、選んでいなくても出る
+    desk.say(&master, &Mode::Request, "新しい仕事");
+    let run = desk.begin(&master);
+    let c = desk.parent("別の件");
+    desk.act(&run, Op::Request { to: c.clone(), request: None, text: "頼む".into(), corrects: None, tasks: vec![] });
+    let shown = desk.screen(&a);
+    let at = shown.lines().position(|l| l.starts_with("   Master")).unwrap();
+    assert!(shown.lines().nth(at + 1).is_some_and(|l| l.contains("└ demo / 別の件") && l.ends_with("accepted")), "{shown}");
+    has(&desk.screen(&master), &["# Calls", "demo / 別の件"]);
+    drop(desk.temp);
+}
+
+/// 返す文を2つに分けて送り、間で合図を待つモデル。通信はしない。
+struct Slow {
+    step: Arc<AtomicUsize>,
+}
+
+impl Model for Slow {
+    fn infer(&mut self, input: &Input, on: &mut OnSignal) -> std::result::Result<Output, Failure> {
+        // 本物と同じように、続きを待つ間も受信は続く。途中の文は、そのときに保存される
+        let step = self.step.clone();
+        let mut until = |text: &str, n: usize| {
+            on(Signal::Text(text));
+            (0..600).any(|_| { std::thread::sleep(Duration::from_millis(5)); on(Signal::Alive); step.load(Ordering::Relaxed) >= n });
+        };
+        let first = input.messages.iter().filter(|m| m.assistant).count() == 0;
+        if first {
+            until("まず読み", 1);
+            until("ます", 2);
+            let read = Block::ToolCall { id: "r".into(), name: "list_files".into(), input: serde_json::json!({"path": "."}) };
+            return Ok(Output { blocks: vec![Block::Text { text: "まず読みます".into() }, read], stop: Stop::Tools, input_tokens: 1, output_tokens: 1 });
+        }
+        until("直しま", 3);
+        Ok(Output { blocks: vec![Block::Text { text: "直しました".into() }], stop: Stop::End, input_tokens: 1, output_tokens: 1 })
+    }
+}
+
+/// 管理プロセスが動いている間の、右の会話。途中の文・道具・返信が順に出て、入力中の下書きは変わらない。
+#[test]
+fn a_running_session_is_shown_as_it_works() {
+    let mut desk = Desk::new();
+    desk.store.stop_manager("m").unwrap();
+    let id = desk.parent("直して");
+    let (step, quit) = (Arc::new(AtomicUsize::new(0)), AtomicBool::new(false));
+    let model = step.clone();
+    let connect: Arc<Connect> = Arc::new(move |_: &ModelConfig| Ok(Box::new(Slow { step: model.clone() }) as Box<dyn Model>));
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| manager::run(&desk.paths, connect, &quit));
+        let mut chat = desk.chat(&id);
+        types(&mut chat, "途中の下書き");
+        let mut wait = |text: &str| {
+            let mut shown = String::new();
+            for _ in 0..600 {
+                chat.on_feed(read_feed(&desk.paths, &desk.store, &id, 100).unwrap());
+                let (buf, _) = chat.draw(80, 40);
+                shown = (0..40).map(|y| plain(&buf, y)).collect::<Vec<_>>().join("\n");
+                if shown.contains(text) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            shown.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+        };
+        let seen = [wait("まず読み"), { step.store(1, Ordering::Relaxed); wait("まず読みます") }, { step.store(2, Ordering::Relaxed); wait("直しま") }, { step.store(3, Ordering::Relaxed); wait("── 返信") }];
+        quit.store(true, Ordering::Relaxed);
+        running.join().unwrap().unwrap();
+        has(&seen[0], &["まず読み", "作業中"]);
+        assert!(!seen[0].contains("まず読みます"), "{}", seen[0]);
+        has(&seen[1], &["まず読みます", "作業中"]);
+        has(&seen[2], &["まず読みます", "探す  .", "直しま", "作業中"]);
+        has(&seen[3], &["── 返信", "直しました"]);
+        assert!(!seen[3].contains("作業中"), "{}", seen[3]);
+        seen.iter().for_each(|s| has(s, &["途中の下書き"]));
+    });
 }
 
 /// 記録(DB)から画面までを通す。モデルも管理プロセスも動かさない。

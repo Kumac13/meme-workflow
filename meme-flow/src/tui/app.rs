@@ -6,12 +6,12 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 
 use super::form::{Form, Step};
-use super::list::{Group, Key, Kind, MASTER, OTHER, RECENT_ENDED, Records, Row, build};
+use super::list::{Group, Key, Kind, MASTER, OTHER, RECENT_ENDED, Records, Row, build, hold};
 use super::text::clip;
 use super::tmux::{Layout, Pane, Target};
 use crate::config::{Paths, Project};
 use crate::store::view::{Situation, Talk};
-use crate::types::AgentState;
+use crate::types::{AgentState, Role};
 
 /// いま操作している場所。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +61,10 @@ pub enum Do {
     Parent(Project),
     Stop { agent: String, title: String },
     Resume { agent: String },
+    /// Master を開く。無ければ作る
+    Master { project: Project, model: String },
+    Fork { agent: String, title: String },
+    Rotate { agent: String, title: String, model: String },
     /// 名前を直した Project を、記録にも伝える
     Rename(Project),
     /// 最後に入った会話として覚える
@@ -72,8 +76,8 @@ pub enum Did {
     Entered(Result<bool, String>),
     /// turn は、tmux を読み始めたときの番号
     Shown { inside: bool, turn: u64 },
-    /// 会話を開いた(作った・再開した)。中へ入る。group は、新しく作ったときの Project
-    Opened { agent: String, group: Option<String> },
+    /// 会話を開いた(作った・再開した・引き継いだ)。中へ入る。group は、新しく作ったときの Project
+    Opened { agent: String, group: Option<String>, said: String },
     Requests(Vec<(char, String)>),
     /// vim で開く候補が2つ以上ある
     Files { target: Target, folder: String, top: String, files: Vec<String> },
@@ -85,8 +89,9 @@ pub enum Did {
 #[derive(Debug, Clone)]
 pub enum Ask {
     Close { key: Key, title: String },
-    /// 新しい会話のモデル
-    Model { group: String, project: Project, default: String, models: Vec<String> },
+    Fork { agent: String, title: String },
+    /// 新しい会話のモデル。rotate があれば、その (エージェント, 題) を引き継ぐ
+    Model { group: String, project: Project, default: String, models: Vec<String>, rotate: Option<(String, String)> },
     /// 新しい会話の場所
     Folder { group: String, project: Project, model: String, dirs: Vec<(String, std::path::PathBuf)> },
     Form(Form),
@@ -130,6 +135,8 @@ pub struct App {
     pub todo: Vec<Do>,
     /// 選んだ行が変わり、まだ右を切り替えていない
     pub moved: bool,
+    /// 続けて行を移っている途中。止まるまで、着信で行を並べ替えない
+    pub moving: bool,
     /// 右へ入る途中。済むまでキーを待たせる
     pub entering: Option<Target>,
     held: Vec<KeyEvent>,
@@ -169,6 +176,7 @@ impl App {
             warned: vec![],
             todo: vec![],
             moved: true,
+            moving: false,
             entering: None,
             held: vec![],
             heard: vec![],
@@ -219,6 +227,12 @@ impl App {
         self.moved && self.entering.is_none() || self.view() != self.saved
     }
 
+    /// 行を移るキーが止まって、しばらく経った。移っている間に変わった分を、本来の並びに直す。
+    pub fn rest(&mut self) {
+        self.moving = false;
+        self.rebuild();
+    }
+
     // ---------- 一覧 ----------
 
     pub fn group(&self) -> Option<&Group> {
@@ -246,9 +260,13 @@ impl App {
         let Some(records) = &self.records else { return };
         let before = self.current().map(|r| (r.key.clone(), r.ended));
         let keep = before.as_ref().map(|(k, _)| k.clone()).or_else(|| self.project.as_ref().and_then(|p| self.inner.get(p)).cloned());
-        self.groups = build(records, &self.panes, self.all_ended, self.plain, keep.as_ref());
+        let old = std::mem::replace(&mut self.groups, build(records, &self.panes, self.all_ended, self.plain, keep.as_ref()));
+        if self.moving {
+            hold(&mut self.groups, &old);
+        }
         if self.group().is_none() {
-            (self.project, self.level) = (self.groups.first().map(|g| g.name.clone()), Level::Projects);
+            let first = self.groups.iter().find(|g| g.name != MASTER).or(self.groups.first());
+            (self.project, self.level) = (first.map(|g| g.name.clone()), Level::Projects);
         }
         // 選んでいる行が無いまま出していた行も、ほかの会話が増えたり終わったりしたときに、別の行に替わらないようにする
         if let (Some((key, _)), Some(group)) = (&before, self.group().map(|g| g.name.clone()))
@@ -406,7 +424,10 @@ impl App {
                 }
             }
             Did::Shown { .. } => {}
-            Did::Opened { agent, group } => {
+            Did::Opened { agent, group, said } => {
+                if !said.is_empty() {
+                    self.tell(said);
+                }
                 let found = self.groups.iter().find(|g| g.find(&Key::Agent(agent.clone())).is_some()).map(|g| g.name.clone());
                 if let Some(group) = found.or(group) {
                     self.select(&group, Key::Agent(agent.clone()));
@@ -442,6 +463,7 @@ impl App {
     fn on_requests(&mut self, asked: Vec<(char, String)>) {
         let doing = match &self.ask {
             Some(Ask::Close { .. }) => Some("Waiting for y or n to close. Press n"),
+            Some(Ask::Fork { .. }) => Some("Waiting for y or n to fork. Press n"),
             Some(Ask::Model { .. }) => Some("Choosing a model. Press Esc"),
             Some(Ask::Folder { .. }) => Some("Choosing a folder for a new session. Press Esc"),
             Some(Ask::Form(_)) => Some("Editing a project. Press Esc"),
@@ -577,7 +599,7 @@ impl App {
         if let Some(key) = key {
             self.inner.insert(group, key);
         }
-        self.moved = true;
+        (self.moved, self.moving) = (true, true);
     }
 
     /// C-j / C-k。操作している場所を保ったまま、隣の Project の一番上の会話へ移る。
@@ -587,6 +609,7 @@ impl App {
         let group = &self.groups[to];
         let (name, first) = (group.name.clone(), group.first().map(|r| r.key.clone()));
         self.project = Some(name.clone());
+        self.moving = true;
         match first {
             Some(key) => drop(self.inner.insert(name.clone(), key)),
             None => drop(self.inner.remove(&name)),
@@ -612,6 +635,7 @@ impl App {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.todo.push(Do::Leave(None)),
             KeyCode::Char('i') => match self.current() {
+                Some(row) if row.key == Key::Master => self.open_master(),
                 Some(_) => self.enter(self.target()),
                 None => self.message = "Nothing to open".into(),
             },
@@ -633,6 +657,14 @@ impl App {
 
     fn key_session(&mut self, code: KeyCode, row: &Row) {
         let agent = row.agent().map(String::from);
+        if row.key == Key::Master {
+            match code {
+                KeyCode::Enter | KeyCode::Char('i') => self.open_master(),
+                KeyCode::Char('x' | 'o' | 'e' | 'r' | 'f' | 'R' | 'm') => self.message = "Master is not started. Press Enter to open it".into(),
+                _ => {}
+            }
+            return;
+        }
         match (code, agent) {
             (KeyCode::Enter | KeyCode::Char('i'), _) => {
                 if row.ended {
@@ -656,24 +688,74 @@ impl App {
             (KeyCode::Char('e'), Some(_)) => self.full = !self.full,
             (KeyCode::Char('r'), Some(agent)) => {
                 if matches!(row.state, Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown)) {
-                    self.todo.push(Do::Resume { agent });
+                    self.resume(agent);
                 } else {
                     self.message = "Only stopped, failed or unknown sessions can be resumed".into();
                 }
             }
+            (KeyCode::Char('f' | 'R'), Some(agent)) if self.role(&agent) == Some(Role::Master) => {
+                self.message = if code == KeyCode::Char('f') { "未対応: f (only a parent can be forked)" } else { "未対応: R (there is only one Master)" }.into();
+            }
+            (KeyCode::Char('f'), Some(agent)) => {
+                self.message = format!("Fork = new session from its history: \"{}\"? (y/n)", clip(&row.title, 40));
+                self.ask = Some(Ask::Fork { agent, title: row.title.clone() });
+            }
+            (KeyCode::Char('R'), Some(_)) if row.ended => self.message = "Session has ended. Press r to resume it, or f to fork from its history".into(),
+            (KeyCode::Char('R'), Some(agent)) => self.rotate(agent, row),
             // 記録の側の操作が、まだ無い
-            (KeyCode::Char('f'), _) => self.message = "未対応: f (fork)".into(),
-            (KeyCode::Char('R'), _) => self.message = "未対応: R (rotate)".into(),
             (KeyCode::Char('m'), _) => self.message = "未対応: m (move project)".into(),
             _ => {}
         }
     }
 
+    fn role(&self, agent: &str) -> Option<Role> {
+        Some(self.records.as_ref()?.seen(agent)?.agent.role)
+    }
+
+    fn resume(&mut self, agent: String) {
+        let next = self.records.as_ref().and_then(|r| Some(r.title(r.seen(&agent)?.agent.transferred_to.as_ref()?)));
+        match next {
+            Some(title) => self.message = format!("Rotated to \"{}\". It continues there", clip(&title, 40)),
+            None => self.todo.push(Do::Resume { agent }),
+        }
+    }
+
+    /// R。引き継ぐ新しい会話のモデルを選ばせる。
+    fn rotate(&mut self, agent: String, row: &Row) {
+        let Some(seen) = self.records.as_ref().and_then(|r| r.seen(&agent)) else { return };
+        // 設定から外れた Project の会話も、記録にある場所のまま引き継ぐ
+        let here = self.group().and_then(|g| g.project.clone());
+        let project = here.unwrap_or_else(|| Project { name: seen.agent.project.clone(), root: seen.root.clone().into(), subdirs: vec![], default_model: String::new(), description: String::new(), skills: vec![] });
+        let busy = if row.state == Some(AgentState::Running) { " (running)" } else { "" };
+        let message = format!("Rotate{busy} = stop it, continue in a new session: \"{}\"", clip(&row.title, 40));
+        self.choose(project, Some((agent, row.title.clone())), message);
+    }
+
+    /// Master を開く。まだ無ければ、モデルの決まる最初の Project で作る。
+    fn open_master(&mut self) {
+        let Some(config) = self.records.as_ref().map(|r| &r.config) else { return };
+        if config.projects.is_empty() {
+            self.message = "Press N to register a project".into();
+            return;
+        }
+        let found = config.projects.iter().map(|p| config.choose_model(p, None).map(|model| Do::Master { project: p.clone(), model }));
+        match found.reduce(Result::or) {
+            Some(Ok(todo)) => self.todo.push(todo),
+            Some(Err(why)) => self.message = why.message,
+            None => {}
+        }
+    }
+
     fn open_parent(&mut self) {
         let chosen = self.current().filter(|r| self.level == Level::Sessions && r.kind == Kind::Session).cloned();
+        let master = self.project.as_deref() == Some(MASTER) && self.current().is_some_and(|r| r.key == Key::Master);
+        if master {
+            self.open_master();
+            return;
+        }
         if let Some(row) = chosen {
             match row.agent().filter(|_| row.ended) {
-                Some(agent) => self.todo.push(Do::Resume { agent: agent.to_string() }),
+                Some(agent) => self.resume(agent.to_string()),
                 None => self.enter(self.target()),
             }
             return;
@@ -691,10 +773,14 @@ impl App {
             self.message = "No project selected".into();
             return;
         };
-        let (Some(project), Some(records)) = (group.project.clone(), &self.records) else {
-            self.message = "Select a project to start a session".into();
-            return;
-        };
+        match group.project.clone() {
+            Some(project) => self.choose(project, None, String::new()),
+            None => self.message = "Select a project to start a session".into(),
+        }
+    }
+
+    fn choose(&mut self, project: Project, rotate: Option<(String, String)>, message: String) {
+        let Some(records) = &self.records else { return };
         let default = records.config.choose_model(&project, None);
         let mut models: Vec<String> = records.config.models.keys().cloned().collect();
         if models.is_empty() {
@@ -703,7 +789,8 @@ impl App {
         }
         let default = default.unwrap_or_default();
         models.sort_by_key(|m| *m != default);
-        self.ask = Some(Ask::Model { group: group.name.clone(), project, default, models });
+        self.message = message;
+        self.ask = Some(Ask::Model { group: project.name.clone(), project, default, models, rotate });
     }
 
     /// 問いの途中のキー。
@@ -737,17 +824,31 @@ impl App {
                     return;
                 }
                 self.message.clear();
-                self.todo.push(match row {
-                    Key::Agent(agent) => Do::Stop { agent, title },
-                    Key::Pane(pane) => Do::ClosePane(pane),
-                });
+                match row {
+                    Key::Agent(agent) => self.todo.push(Do::Stop { agent, title }),
+                    Key::Pane(pane) => self.todo.push(Do::ClosePane(pane)),
+                    Key::Master => {}
+                }
             }
-            Ask::Model { group, project, default, models } => {
+            Ask::Fork { agent, title } => {
+                if key.code == KeyCode::Char('y') {
+                    self.message.clear();
+                    self.todo.push(Do::Fork { agent, title });
+                } else {
+                    self.message = "Cancelled".into();
+                }
+            }
+            Ask::Model { group, project, default, models, rotate } => {
                 let chosen = if enter { Some(default.clone()).filter(|d| !d.is_empty()) } else { number.and_then(|n| models.get(n)).cloned() };
                 let Some(model) = chosen else {
-                    self.ask = Some(Ask::Model { group, project, default, models });
+                    self.ask = Some(Ask::Model { group, project, default, models, rotate });
                     return;
                 };
+                if let Some((agent, title)) = rotate {
+                    self.message.clear();
+                    self.todo.push(Do::Rotate { agent, title, model });
+                    return;
+                }
                 let mut dirs = project.folders();
                 dirs.truncate(9);
                 if dirs.len() == 1 {

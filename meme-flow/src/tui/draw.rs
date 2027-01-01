@@ -5,7 +5,7 @@ use ratatui::style::{Color, Style};
 
 use super::app::{App, Ask, Detail, Level};
 use super::canvas::{BOLD, DIM, PLAIN, REVERSE, canvas, put};
-use super::list::{Group, Kind, Records, Row, Tone, join, project_lines, title};
+use super::list::{Group, Key, Kind, Records, Row, Tone, join, project_lines, wait_name};
 use super::text::{clean, clip, clock, elapsed, line, pack, pad, tail, width, wrap};
 use crate::store::Event;
 use crate::store::view::{Said, Seen};
@@ -57,7 +57,7 @@ fn help(app: &App) -> Vec<String> {
 /// 問いの選択肢。
 fn choices(ask: &Ask) -> Option<Vec<String>> {
     let (head, names) = match ask {
-        Ask::Model { default, models, .. } => ("Start:", models.iter().map(|m| if m == default { format!("{m} (default)") } else { m.clone() }).take(9).collect::<Vec<_>>()),
+        Ask::Model { default, models, rotate, .. } => (if rotate.is_some() { "Rotate:" } else { "Start:" },models.iter().map(|m| if m == default { format!("{m} (default)") } else { m.clone() }).take(9).collect::<Vec<_>>()),
         Ask::Folder { dirs, .. } => ("Dir:", dirs.iter().map(|(label, _)| label.clone()).collect()),
         _ => return None,
     };
@@ -251,7 +251,9 @@ fn note_of(app: &App, room: usize) -> Note {
     let Some(row) = app.current() else {
         return hint("NOTE", if app.records.is_some() && app.project.is_some() { "No sessions here. Press n to start one." } else { "" });
     };
-    let Some(agent) = row.agent() else { return hint("NOTE", "Not an agent session") };
+    let Some(agent) = row.agent() else {
+        return hint("NOTE", if row.key == Key::Master { "Takes requests and passes them to parents. Enter: open" } else { "Not an agent session" });
+    };
     // 読み終わるまでは空けておく。前の行のものは出さない
     let (Some(records), Some(detail)) = (&app.records, app.detail()) else { return hint("NOTE", "") };
     match records.seen(agent) {
@@ -274,7 +276,15 @@ fn body(text: &str) -> Vec<String> {
     clean(text).trim_end().lines().map(|l| format!("  {l}")).collect()
 }
 
-/// 下段。Task・依頼と発信者・未処理の質問・担当・次の操作を、記録から出す。
+/// 交代で引き継いだものの、元の宛先。
+fn taken(event: &Event, name: impl Fn(&str) -> String) -> String {
+    match &event.delivery {
+        Some(d) if d.original_agent != d.agent_id => format!("  (taken over from {})", name(&d.original_agent)),
+        _ => String::new(),
+    }
+}
+
+/// 下段。Task・依頼と発信者・未処理の承認と質問・待っている相手・担当・次の操作を、記録から出す。
 pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool) -> Note {
     let (a, now) = (&seen.agent, records.at);
     let Some(s) = &detail.situation else { return Note { title: "NOTE", tags: vec![], lines: vec![], hint: true } };
@@ -294,7 +304,9 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
             out.extend(body(if a.failure.is_empty() { a.state.as_str() } else { &a.failure }));
             out.push("  r: resume".into());
         }
+        AgentState::Stopped if a.transferred_to.is_some() => out.push("  Rotated. Its work continues in the session below".into()),
         AgentState::Stopped => out.push("  r: resume".into()),
+        _ if !s.approvals.is_empty() => out.push("  Enter: review the approval".into()),
         _ if !s.questions.is_empty() => out.push("  Enter: reply to the question".into()),
         _ if a.unread > 0 => out.push(format!("  Enter: read {} unread", a.unread)),
         AgentState::Running => out.push("  Running".into()),
@@ -302,9 +314,28 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
         AgentState::Runnable => {}
         AgentState::Idle => out.push("  Enter: send a request".into()),
     }
+    let before = records.before(&a.id).map(|b| ("Rotated from", b.agent.id.as_str()));
+    let links = [a.transferred_to.as_deref().map(|id| ("Rotated to", id)), before, a.forked_from.as_deref().map(|id| ("Forked from", id))];
+    out.extend(links.iter().flatten().map(|(how, id)| format!("  {how} {}  ({})", name(id), id.chars().take(8).collect::<String>())));
 
     if !tasks.is_empty() {
         out.extend([String::new(), "# Task".into(), format!("  {}", tasks.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "))]);
+    }
+    if !s.approvals.is_empty() {
+        out.extend([String::new(), "# Approvals".into()]);
+        for approval in &s.approvals {
+            out.push(format!("  {}  {}", approval.action, line(&approval.target)));
+        }
+    }
+    let waits: Vec<_> = records.waits.iter().filter(|w| w.agent_id == a.id).collect();
+    if !waits.is_empty() {
+        out.extend([String::new(), "# Waits".into()]);
+        let text = |id: &str| records.holders.get(id).map(|(agent, text)| (name(agent), clip(&line(text), 40)));
+        for wait in waits {
+            let mine = text(&wait.request_id).map(|(_, t)| t).unwrap_or_default();
+            out.push(format!("  {}  {}  {mine}", wait_name(wait.state), elapsed(wait.since, now)));
+            out.extend(wait.on.iter().filter_map(|id| text(id)).map(|(agent, text)| format!("    for {agent}: {text}")));
+        }
     }
     if !s.questions.is_empty() {
         out.extend([String::new(), "# Questions".into()]);
@@ -314,12 +345,16 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
         }
     }
     if let Some((_, event)) = &s.request {
-        out.extend([String::new(), format!("# Request  {state}  from {}  {}", sender(event, name), clock(event.created_at, now))]);
+        out.extend([String::new(), format!("# Request  {state}  from {}  {}{}", sender(event, name), clock(event.created_at, now), taken(event, name))]);
         out.extend(body(&event.body));
         for more in &s.more {
             out.push(format!("# {}  from {}  {}", more.kind, sender(more, name), clock(more.created_at, now)));
             out.extend(body(&more.body));
         }
+    }
+    if !s.open.is_empty() {
+        out.extend([String::new(), "# Other requests".into()]);
+        out.extend(s.open.iter().map(|r| format!("  {}  {}  {}", r.state, clock(r.created_at, now), clip(&line(&r.body), 80))));
     }
     if a.role == Role::Master && !s.called.is_empty() {
         out.extend([String::new(), "# Calls".into()]);
@@ -333,7 +368,7 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
         out.extend([String::new(), "# Subs".into()]);
         for sub in subs {
             let request = sub.request.map(RequestState::as_str).unwrap_or_default();
-            out.push(format!("  {}  {}  {request}", title(sub), sub.agent.state));
+            out.push(format!("  {}  {}  {request}", name(&sub.agent.id), sub.agent.state));
         }
     }
     if full {
@@ -368,7 +403,7 @@ pub fn kind_name(kind: EventKind) -> &'static str {
         EventKind::Progress => "経過",
         EventKind::Completed => "完了",
         EventKind::Failed => "失敗",
-        EventKind::Cancel => "停止",
+        EventKind::Cancel => "取消",
         EventKind::Approval => "承認",
         EventKind::Monitor => "知らせ",
     }

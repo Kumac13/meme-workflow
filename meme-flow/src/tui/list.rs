@@ -1,5 +1,6 @@
 //! 記録と tmux のペインから、一覧の行を組み立てる。DB にも tmux にも触らない。
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -7,7 +8,8 @@ use serde_json::{Value, json};
 use super::text::{clip, elapsed, line, width};
 use super::tmux::Pane;
 use crate::config::{Config, Project, normalize, short_path};
-use crate::store::view::Seen;
+use crate::store::view::{Called, Seen};
+use crate::store::{Wait, WaitState};
 use crate::types::{AgentState, RequestState, Role};
 
 /// Master のまとまり。一覧の最初に出す。
@@ -24,6 +26,12 @@ pub struct Records {
     pub config: Config,
     /// 管理プロセスが動いているか
     pub manager: bool,
+    /// 返事を待っている依頼
+    pub waits: Vec<Wait>,
+    /// 終わっていない依頼の ID → 引き受けたエージェントと、依頼の文
+    pub holders: HashMap<String, (String, String)>,
+    /// Master が出した依頼。終わっていないものが先
+    pub calls: Vec<Called>,
     pub at: i64,
 }
 
@@ -31,17 +39,35 @@ impl Records {
     pub fn seen(&self, id: &str) -> Option<&Seen> {
         self.seen.iter().find(|s| s.agent.id == id)
     }
+    /// 前のエージェント。交代していなければ None。
+    pub fn before(&self, id: &str) -> Option<&Seen> {
+        self.seen.iter().find(|s| s.agent.transferred_to.as_deref() == Some(id))
+    }
     pub fn title(&self, id: &str) -> String {
-        self.seen(id).map_or_else(|| short_id(id), title)
+        let named = |s: &Seen| Some(line(&s.agent.title)).filter(|t| !t.is_empty());
+        // 交代したばかりで題の無いものは、前のエージェントの題で出す
+        self.seen(id).and_then(named).or_else(|| self.before(id).and_then(named)).unwrap_or_else(|| id.chars().take(8).collect())
+    }
+    /// いちばん先に伝える待ち。並びは、異常から順。
+    fn wait(&self, agent: &str) -> Option<&Wait> {
+        let order = [WaitState::Cycle, WaitState::Unobservable, WaitState::Stopped, WaitState::User, WaitState::Agent];
+        self.waits.iter().filter(|w| w.agent_id == agent).min_by_key(|w| order.iter().position(|o| *o == w.state))
     }
 }
 
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
+/// 待ちの種類の名前。記録と同じ語で出す。
+pub fn wait_name(state: WaitState) -> &'static str {
+    match state {
+        WaitState::Cycle => "cycle",
+        WaitState::Unobservable => "unobservable",
+        WaitState::Stopped => "stopped",
+        WaitState::User => "user",
+        WaitState::Agent => "agent",
+    }
 }
 
-pub fn title(seen: &Seen) -> String {
-    Some(line(&seen.agent.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| short_id(&seen.agent.id))
+fn stuck(wait: &Wait) -> bool {
+    matches!(wait.state, WaitState::Cycle | WaitState::Unobservable | WaitState::Stopped)
 }
 
 /// 選んだ行を見分けるもの。並びや状態が変わっても、同じ相手を指す。
@@ -49,6 +75,8 @@ pub fn title(seen: &Seen) -> String {
 pub enum Key {
     Agent(String),
     Pane(String),
+    /// まだ作っていない Master。開くときに作る
+    Master,
 }
 
 impl Key {
@@ -56,6 +84,7 @@ impl Key {
         match self {
             Self::Agent(id) => json!(["agent", id]),
             Self::Pane(id) => json!(["pane", id]),
+            Self::Master => json!(["master", ""]),
         }
     }
     pub fn parse(value: &Value) -> Option<Key> {
@@ -63,6 +92,7 @@ impl Key {
         match value[0].as_str()? {
             "agent" => Some(Self::Agent(id)),
             "pane" => Some(Self::Pane(id)),
+            "master" => Some(Self::Master),
             _ => None,
         }
     }
@@ -72,7 +102,7 @@ impl Key {
 pub enum Kind {
     /// Master か Parent
     Session,
-    /// 担当。親が何を任せているかを見せるだけで、選べない
+    /// 担当と、Master の呼び出し先。何を任せているかを見せるだけで、選べない
     Sub,
     /// エージェントの居ない tmux のペイン
     Pane,
@@ -117,7 +147,7 @@ impl Row {
     pub fn agent(&self) -> Option<&str> {
         match &self.key {
             Key::Agent(id) => Some(id),
-            Key::Pane(_) => None,
+            Key::Pane(_) | Key::Master => None,
         }
     }
 }
@@ -169,8 +199,8 @@ pub fn plural(n: i64, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
-fn session(seen: &Seen, project: Option<&Project>, pane: Option<&Pane>, now: i64) -> Row {
-    let a = &seen.agent;
+fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Option<&Pane>) -> Row {
+    let (a, now) = (&seen.agent, records.at);
     let ended = a.state == AgentState::Stopped;
     let state = (state_text(a.state.as_str(), &if ended { String::new() } else { elapsed(a.state_since, now) }), if tone_of(a.state) == Tone::Bad { Tone::Bad } else { Tone::Plain });
     let tags: Vec<Segment> = seen.tasks.first().map(|t| (clip(&format!("#{t}"), 7), Tone::Plain)).into_iter().collect();
@@ -183,16 +213,32 @@ fn session(seen: &Seen, project: Option<&Project>, pane: Option<&Pane>, now: i64
         counts.push((plural(a.open_questions, "question"), Tone::Waiting));
         short.push((format!("{}q", a.open_questions), Tone::Waiting));
     }
+    if seen.approvals > 0 {
+        counts.push((plural(seen.approvals, "approval"), Tone::Waiting));
+        short.push((format!("{}a", seen.approvals), Tone::Waiting));
+    }
+    // 誰の返事を待っているか。本人を待つものは、質問と承認の数で分かる
+    let wait = records.wait(&a.id).filter(|w| w.state != WaitState::User || (a.open_questions == 0 && seen.approvals == 0));
+    let on = |w: &Wait| match w.on.first().and_then(|r| records.holders.get(r)) {
+        Some((agent, _)) if w.state == WaitState::Agent => clip(&records.title(agent), 16),
+        _ => wait_name(w.state).to_string(),
+    };
+    let waits: Vec<Segment> = wait.iter().map(|w| (format!("waits: {}", on(w)), if stuck(w) { Tone::Bad } else { Tone::Plain })).collect();
+    let bad: Vec<Segment> = wait.iter().filter(|w| stuck(w)).map(|w| (wait_name(w.state).to_string(), Tone::Bad)).collect();
     let with = |parts: &[&[Segment]]| parts.iter().flat_map(|p| p.iter().cloned()).chain([state.clone()]).collect::<Vec<_>>();
     let role = if a.role == Role::Master { "Master " } else { "Parent " };
-    let title = title(seen);
+    let title = records.title(&a.id);
+    // Master の題は、役割の名前と同じ
+    let name = if a.role == Role::Master && title == "Master" { "" } else { &title };
+    // 題は切れることがあるので、印は前に置く
+    let fork = if a.forked_from.is_some() { "[fork] " } else { "" };
     Row {
         key: Key::Agent(a.id.clone()),
         kind: Kind::Session,
-        left: format!("{role}{}{title}", label(&a.cwd, project)),
+        left: format!("{role}{fork}{}{name}", if name.is_empty() { String::new() } else { label(&a.cwd, project) }).trim_end().to_string(),
         title,
         tree: "",
-        right: vec![with(&[&tags, &counts]), with(&[&counts]), with(&[&short]), with(&[])],
+        right: vec![with(&[&tags, &counts, &waits]), with(&[&counts, &waits]), with(&[&short, &bad]), with(&[&short]), with(&[])],
         tone: tone_of(a.state),
         state: Some(a.state),
         ended,
@@ -201,7 +247,24 @@ fn session(seen: &Seen, project: Option<&Project>, pane: Option<&Pane>, now: i64
     }
 }
 
-fn sub(seen: &Seen) -> Row {
+/// 右端の状態だけを持つ、選べない行。
+fn beneath(agent: &str, left: String, shown: &str, tone: Tone, done: bool) -> Row {
+    Row {
+        key: Key::Agent(agent.into()),
+        kind: Kind::Sub,
+        title: left.clone(),
+        left,
+        tree: "",
+        right: vec![vec![(shown.to_string(), Tone::Plain)]],
+        tone,
+        state: None,
+        ended: done,
+        pane: None,
+        folder: String::new(),
+    }
+}
+
+fn sub(seen: &Seen, records: &Records) -> Row {
     let a = &seen.agent;
     let busy = matches!(a.state, AgentState::Running | AgentState::Runnable);
     // 動いていなければ、依頼がどう終わったかのほうを出す
@@ -210,20 +273,42 @@ fn sub(seen: &Seen) -> Row {
         _ => (a.state.as_str(), !busy && !matches!(a.state, AgentState::Failed | AgentState::Unknown)),
     };
     let bad = matches!(a.state, AgentState::Failed | AgentState::Unknown) || (!busy && seen.request == Some(RequestState::Failed));
-    let tone = if bad { Tone::Bad } else if busy { Tone::Busy } else if done { Tone::Dim } else { Tone::Waiting };
-    Row {
-        key: Key::Agent(a.id.clone()),
-        kind: Kind::Sub,
-        title: title(seen),
-        left: title(seen),
-        tree: "",
-        right: vec![vec![(shown.to_string(), Tone::Plain)]],
-        tone,
-        state: Some(a.state),
-        ended: done,
-        pane: None,
-        folder: a.cwd.clone(),
+    let title = records.title(&a.id);
+    if let Some(wait) = records.wait(&a.id).filter(|w| stuck(w)) {
+        return beneath(&a.id, title, &format!("waits: {}", wait_name(wait.state)), Tone::Bad, false);
     }
+    let tone = if bad { Tone::Bad } else if busy { Tone::Busy } else if done { Tone::Dim } else { Tone::Waiting };
+    beneath(&a.id, title, shown, tone, done)
+}
+
+/// Master の呼び出し先。相手ごとに、終わっていない依頼か、最後の依頼の状態を出す。
+fn calls(records: &Records, all_ended: bool) -> Vec<Row> {
+    let (mut rows, mut ended): (Vec<Row>, usize) = (vec![], 0);
+    for call in &records.calls {
+        if rows.iter().any(|r| r.agent() == Some(&call.agent)) {
+            continue;
+        }
+        let done = call.state.finished();
+        ended += done as usize;
+        if done && !all_ended && ended > RECENT_ENDED {
+            continue;
+        }
+        let project = records.seen(&call.agent).map(|s| s.agent.project.clone()).unwrap_or_default();
+        let tone = match call.state {
+            RequestState::Failed => Tone::Bad,
+            RequestState::Working => Tone::Busy,
+            _ if done => Tone::Dim,
+            _ => Tone::Waiting,
+        };
+        rows.push(beneath(&call.agent, format!("{project} / {}", records.title(&call.agent)), call.state.as_str(), tone, done));
+    }
+    branches(&mut rows);
+    rows
+}
+
+fn branches(rows: &mut [Row]) {
+    let last = rows.len().saturating_sub(1);
+    rows.iter_mut().enumerate().for_each(|(i, r)| r.tree = if i == last { "└ " } else { "├ " });
 }
 
 fn group_of<'a>(seen: &Seen, config: &'a Config) -> Option<&'a Project> {
@@ -232,10 +317,35 @@ fn group_of<'a>(seen: &Seen, config: &'a Config) -> Option<&'a Project> {
     config.projects.iter().find(|p| p.root == root).or_else(|| config.projects.iter().find(|p| p.name == seen.agent.project))
 }
 
-/// Project ごとの行。並びは作った順で、状態が変わっても入れ替えない(着信で、選んでいる行が動かないように)。
-/// 止めたものは後ろに、新しい順で置く。keep は、件数から外れても出しておく行。
+/// 並びは現行と同じ。入力を待っているものを待ちの長い順に、次に動いているもの、最後に止めたものを新しい順に置く。
+fn order(seen: &Seen) -> (u8, i64, &str) {
+    let a = &seen.agent;
+    match a.state {
+        AgentState::Idle | AgentState::Failed | AgentState::Unknown => (0, a.state_since, &a.id),
+        AgentState::Running | AgentState::Runnable => (1, a.state_since, &a.id),
+        AgentState::Stopped => (2, -a.state_since, &a.id),
+    }
+}
+
+/// 前に出していた並びのままにする。担当は、親の行に付いて動く。新しいものは後ろに置く。
+pub fn hold(groups: &mut [Group], before: &[Group]) {
+    for group in groups {
+        let Some(old) = before.iter().find(|g| g.name == group.name) else { continue };
+        let mut blocks: Vec<Vec<Row>> = vec![];
+        for row in std::mem::take(&mut group.rows) {
+            match blocks.last_mut() {
+                Some(block) if !row.selectable() => block.push(row),
+                _ => blocks.push(vec![row]),
+            }
+        }
+        blocks.sort_by_key(|b| old.rows.iter().position(|r| r.selectable() && r.key == b[0].key).unwrap_or(usize::MAX));
+        group.rows = blocks.into_iter().flatten().collect();
+    }
+}
+
+/// Project ごとの行。keep は、件数から外れても出しておく行。
 pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, keep: Option<&Key>) -> Vec<Group> {
-    let (config, now) = (&records.config, records.at);
+    let config = &records.config;
     let names = || std::iter::once(MASTER).chain(config.projects.iter().map(|p| p.name.as_str())).chain([OTHER]);
     let mut groups: Vec<Group> = names()
         .map(|name| Group { name: name.to_string(), project: config.projects.iter().find(|p| p.name == name).cloned(), rows: vec![], right: String::new(), tone: Tone::Plain })
@@ -251,25 +361,43 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
         };
         if seen.agent.state == AgentState::Stopped { ended.push((at, seen)) } else { live.push((at, seen)) }
     }
-    ended.sort_by_key(|(_, s)| -s.agent.state_since);
+    live.sort_by(|a, b| order(a.1).cmp(&order(b.1)));
+    ended.sort_by(|a, b| order(a.1).cmp(&order(b.1)));
     let mut orphans: Vec<&Seen> = records.seen.iter().filter(|s| s.agent.role == Role::Sub).collect();
     let mut take = |owner: &str| {
         let mut rows: Vec<Row> = vec![];
         orphans.retain(|s| {
             let mine = s.agent.owner_id.as_deref() == Some(owner);
             if mine {
-                rows.push(sub(s));
+                rows.push(sub(s, records));
             }
             !mine
         });
         rows.retain(|r| all_ended || !r.ended);
-        let last = rows.len().saturating_sub(1);
-        rows.iter_mut().enumerate().for_each(|(i, r)| r.tree = if i == last { "└ " } else { "├ " });
+        branches(&mut rows);
         rows
     };
+    if !records.seen.iter().any(|s| s.agent.role == Role::Master && s.agent.transferred_to.is_none()) {
+        groups[0].rows.push(Row {
+            key: Key::Master,
+            kind: Kind::Session,
+            title: "Master".into(),
+            left: "Master".into(),
+            tree: "",
+            right: vec![vec![("not started".into(), Tone::Dim)]],
+            tone: Tone::Dim,
+            state: None,
+            ended: false,
+            pane: None,
+            folder: String::new(),
+        });
+    }
     for (at, seen) in live {
-        let row = session(seen, groups[at].project.as_ref(), pane_of(&seen.agent.id), now);
+        let row = session(seen, records, groups[at].project.as_ref(), pane_of(&seen.agent.id));
         groups[at].rows.push(row);
+        if seen.agent.role == Role::Master {
+            groups[at].rows.extend(calls(records, all_ended));
+        }
         groups[at].rows.extend(take(&seen.agent.id));
     }
     for pane in panes.iter().filter(|p| p.free()) {
@@ -298,8 +426,11 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
         let kept = keep.is_some_and(|k| *k == Key::Agent(seen.agent.id.clone()));
         if all_ended || shown[at] < RECENT_ENDED || kept {
             shown[at] += 1;
-            let row = session(seen, groups[at].project.as_ref(), pane_of(&seen.agent.id), now);
+            let row = session(seen, records, groups[at].project.as_ref(), pane_of(&seen.agent.id));
             groups[at].rows.push(row);
+            if seen.agent.role == Role::Master {
+                groups[at].rows.extend(calls(records, all_ended));
+            }
             groups[at].rows.extend(take(&seen.agent.id));
         }
     }
@@ -338,7 +469,8 @@ fn summary(group: &Group, records: &Records) -> (String, Tone) {
 pub fn project_lines(group: &Group, room: usize) -> Vec<String> {
     let sessions: Vec<&Row> = group.rows.iter().filter(|r| r.kind == Kind::Session).collect();
     let ended = sessions.iter().filter(|r| r.ended).count();
-    let count = format!("sessions: {} active, {ended} ended shown", sessions.len() - ended);
+    let active = sessions.iter().filter(|r| !r.ended && r.key != Key::Master).count();
+    let count = format!("sessions: {active} active, {ended} ended shown");
     let Some(project) = &group.project else {
         let about = if group.name == MASTER { "Takes requests and passes them to parents." } else { "Sessions that belong to no project." };
         return vec![format!("# {}", group.name), about.into(), String::new(), count, String::new(), "N: new project".into()];

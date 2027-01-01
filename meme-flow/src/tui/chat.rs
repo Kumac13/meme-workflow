@@ -1,4 +1,4 @@
-//! 右の会話の画面。選んだエージェントの会話を出し、本人の依頼・返信・訂正を受け取る。
+//! 右の会話の画面。選んだエージェントの会話を出し、本人の依頼・返信・訂正・取消と、承認を受け取る。
 //!
 //! DB には触らず、してほしいこと(Do)を並べて、結果を受け取る。届いたものは会話の側だけを書き直し、入力欄には触らない。
 
@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use super::canvas::{BOLD, DIM, PLAIN, canvas, put};
 use super::draw::{WAITING, kind_name, sender};
-use super::text::{clean, clip, clock, graphemes, line, pack, tail, width, wrap};
+use super::text::{clean, clip, clock, graphemes, line, pack, reveal, tail, width, wrap};
 use crate::store::view::{Said, Seen, Talk};
-use crate::store::{Event, Question};
+use crate::store::{Approval, Event, Question, Request};
 use crate::types::{AgentState, CallState, EventKind, Origin, new_id};
 
 /// 一度に読む会話の数。先頭まで戻ったら、倍に増やす。
@@ -26,12 +26,23 @@ pub enum Mode {
     Request,
     Reply(String),
     Correct(String),
+    /// 依頼の ID
+    Cancel(String),
+}
+
+/// Tab で回る先。
+#[derive(Clone)]
+enum Stop {
+    Mode(Mode),
+    Review(Approval),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Do {
     Load { agent: String, limit: i64 },
     Send { agent: String, key: String, mode: Mode, text: String },
+    /// event は、本人が見ていた、承認を求めるイベント
+    Approve { agent: String, key: String, event: String, granted: bool },
     SaveDraft { agent: String, draft: String },
     /// 本人が読んだ位置
     Ack { agent: String, through: i64 },
@@ -45,6 +56,9 @@ pub struct Feed {
     pub titles: HashMap<String, String>,
     pub talk: Talk,
     pub questions: Vec<Question>,
+    pub approvals: Vec<Approval>,
+    /// 終わっていない依頼。新しい順
+    pub open: Vec<Request>,
     /// 訂正できる、本人の依頼。新しい順
     pub own: Vec<Event>,
     pub manager: bool,
@@ -75,6 +89,7 @@ impl Draft {
             Mode::Request => ("request", ""),
             Mode::Reply(event) => ("reply", event.as_str()),
             Mode::Correct(event) => ("correction", event.as_str()),
+            Mode::Cancel(request) => ("cancel", request.as_str()),
         };
         json!({"text": self.text, "kind": kind, "event": event, "key": self.key}).to_string()
     }
@@ -86,6 +101,7 @@ impl Draft {
         self.mode = match text("kind").as_str() {
             "reply" => Mode::Reply(text("event")),
             "correction" => Mode::Correct(text("event")),
+            "cancel" => Mode::Cancel(text("event")),
             _ => Mode::Request,
         };
     }
@@ -151,9 +167,16 @@ impl Draft {
     }
 }
 
-struct Sending {
-    agent: String,
-    held: Vec<KeyEvent>,
+/// 承認を求められた操作の画面。開いたときの写しを持ち、着信で中身も相手も替えない。
+struct Review {
+    approval: Approval,
+    top: usize,
+    shown: bool,
+    /// 最後の行まで画面に出した。見ていないものは承認させない
+    read: bool,
+    /// 送り直しても、1回だけ受け付けられるようにするキー
+    key: String,
+    sending: bool,
 }
 
 pub struct Chat {
@@ -161,7 +184,9 @@ pub struct Chat {
     inside: bool,
     feed: Option<Feed>,
     drafts: HashMap<String, Draft>,
-    sending: Option<Sending>,
+    /// 送っている途中の相手と、その間に打たれたキー
+    sending: HashMap<String, Vec<KeyEvent>>,
+    review: Option<Review>,
     message: String,
     /// 下の端から、何行上を見ているか。0 なら、新しいものに付いていく
     up: usize,
@@ -181,7 +206,8 @@ impl Default for Chat {
             inside: false,
             feed: None,
             drafts: HashMap::new(),
-            sending: None,
+            sending: HashMap::new(),
+            review: None,
             message: String::new(),
             up: 0,
             lines: vec![],
@@ -204,6 +230,7 @@ impl Chat {
             self.keep();
             self.agent = agent.to_string();
             (self.feed, self.up, self.limit, self.lines, self.message) = (None, 0, PAGE, vec![], String::new());
+            self.review = None;
             if !agent.is_empty() {
                 self.todo.push(Do::Load { agent: agent.to_string(), limit: PAGE });
             }
@@ -271,8 +298,18 @@ impl Chat {
         }
     }
 
+    /// 承認か拒否が済んだ。下書きには触らない。次の承認を待つものがあっても、自動では開かない。
+    pub fn on_answered(&mut self, event: &str, result: Result<String, String>) {
+        let Some(review) = self.review.as_mut().filter(|r| r.approval.event_id == event) else { return };
+        review.sending = false;
+        if result.is_ok() {
+            self.review = None;
+        }
+        self.message = result.unwrap_or_else(|why| why);
+    }
+
     pub fn on_sent(&mut self, agent: &str, result: Result<String, String>) {
-        let held = self.sending.take_if(|s| s.agent == agent).map(|s| s.held).unwrap_or_default();
+        let held = self.sending.remove(agent).unwrap_or_default();
         let ok = result.is_ok();
         if let (true, Some(draft)) = (ok, self.drafts.get_mut(agent)) {
             *draft = Draft { loaded: true, ..Draft::default() };
@@ -293,7 +330,7 @@ impl Chat {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if !self.agent.is_empty() && self.sending.is_none() {
+        if !self.agent.is_empty() && self.review.is_none() && !self.sending.contains_key(&self.agent) {
             self.draft().insert(&clean(text));
         }
     }
@@ -308,6 +345,12 @@ impl Chat {
         }
         let (control, alt) = (key.modifiers.contains(KeyModifiers::CONTROL), key.modifiers.contains(KeyModifiers::ALT));
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if self.review.is_some() {
+            if !control && !alt {
+                self.key_review(key.code);
+            }
+            return;
+        }
         match key.code {
             KeyCode::PageUp => return self.scroll(self.page as isize),
             KeyCode::PageDown => return self.scroll(-(self.page as isize)),
@@ -315,8 +358,8 @@ impl Chat {
             KeyCode::Down if shift => return self.scroll(-3),
             _ => {}
         }
-        if let Some(sending) = &mut self.sending {
-            sending.held.push(key);
+        if let Some(held) = self.sending.get_mut(&self.agent) {
+            held.push(key);
             return;
         }
         self.message.clear();
@@ -352,15 +395,63 @@ impl Chat {
         }
     }
 
-    /// Tab。依頼、質問への返信(古い順)、依頼の訂正(新しい順)を回る。
+    /// Tab。依頼、承認(古い順)、質問への返信(古い順)、依頼の訂正(新しい順)、依頼の取消(新しい順)を回る。
     fn turn_mode(&mut self) {
         let Some(feed) = &self.feed else { return };
-        let mut modes = vec![Mode::Request];
-        modes.extend(feed.questions.iter().map(|q| Mode::Reply(q.event_id.clone())));
-        modes.extend(feed.own.iter().map(|e| Mode::Correct(e.id.clone())));
-        let draft = self.draft();
-        let at = modes.iter().position(|m| *m == draft.mode).map_or(0, |i| (i + 1) % modes.len());
-        (draft.mode, draft.key) = (modes.swap_remove(at), String::new());
+        let mut stops = vec![Stop::Mode(Mode::Request)];
+        stops.extend(feed.approvals.iter().cloned().map(Stop::Review));
+        stops.extend(feed.questions.iter().map(|q| Stop::Mode(Mode::Reply(q.event_id.clone()))));
+        stops.extend(feed.own.iter().map(|e| Stop::Mode(Mode::Correct(e.id.clone()))));
+        stops.extend(feed.open.iter().map(|r| Stop::Mode(Mode::Cancel(r.id.clone()))));
+        let (review, mode) = (self.review.take(), self.draft().mode.clone());
+        let here = |s: &Stop| match (s, &review) {
+            (Stop::Review(a), Some(r)) => a.event_id == r.approval.event_id,
+            (Stop::Mode(m), None) => *m == mode,
+            _ => false,
+        };
+        let at = stops.iter().position(here).map_or(0, |i| (i + 1) % stops.len());
+        match stops.swap_remove(at) {
+            Stop::Mode(mode) => {
+                let draft = self.draft();
+                (draft.mode, draft.key) = (mode, String::new());
+            }
+            Stop::Review(approval) => self.review = Some(Review { approval, top: 0, shown: false, read: false, key: String::new(), sending: false }),
+        }
+    }
+
+    /// 承認の画面のキー。送るのは、いま画面に出している写しのイベントだけ。
+    fn key_review(&mut self, code: KeyCode) {
+        let page = self.page;
+        let open = self.still_open();
+        let Some(review) = self.review.as_mut().filter(|r| !r.sending) else { return };
+        self.message.clear();
+        match code {
+            KeyCode::Tab => self.turn_mode(),
+            KeyCode::Esc => self.review = None,
+            KeyCode::PageUp => review.top = review.top.saturating_sub(page),
+            KeyCode::PageDown => review.top += page, // 下の端は、描くときに止める
+            KeyCode::Up => review.top = review.top.saturating_sub(1),
+            KeyCode::Down => review.top += 1,
+            KeyCode::Char('y' | 'n') if !open => self.message = "No longer open. Press Esc".into(),
+            KeyCode::Char('y' | 'n') if !review.shown => {} // 描く前に打たれた、別の画面に向けたキー
+            KeyCode::Char('y') if !review.read => self.message = "Read to the end first (PageDown)".into(),
+            KeyCode::Char(c @ ('y' | 'n')) => {
+                if review.key.is_empty() {
+                    review.key = new_id();
+                }
+                review.sending = true;
+                // 承認と拒否は別の内容なので、キーも分ける
+                let todo = Do::Approve { agent: self.agent.clone(), key: format!("{}:{c}", review.key), event: review.approval.event_id.clone(), granted: c == 'y' };
+                self.todo.push(todo);
+            }
+            _ => {}
+        }
+    }
+
+    /// 出している承認が、まだ答えを待っているか。
+    fn still_open(&self) -> bool {
+        let (Some(review), Some(feed)) = (&self.review, &self.feed) else { return false };
+        feed.approvals.iter().any(|a| a.event_id == review.approval.event_id)
     }
 
     fn scroll(&mut self, by: isize) {
@@ -377,6 +468,9 @@ impl Chat {
         let agent = self.agent.clone();
         let draft = self.draft();
         if draft.text.trim().is_empty() {
+            if matches!(draft.mode, Mode::Cancel(_)) {
+                self.message = "Write why, then press Enter to cancel the request".into();
+            }
             return;
         }
         if draft.key.is_empty() {
@@ -384,7 +478,7 @@ impl Chat {
         }
         let todo = Do::Send { agent: agent.clone(), key: draft.key.clone(), mode: draft.mode.clone(), text: draft.text.clone() };
         self.todo.push(todo);
-        self.sending = Some(Sending { agent, held: vec![] });
+        self.sending.insert(agent, vec![]);
     }
 
     // ---------- 描画 ----------
@@ -407,7 +501,52 @@ impl Chat {
                 let body = feed.own.iter().find(|e| e.id == id).map(|e| line(&e.body));
                 format!("{}: {}", kind_name(EventKind::Correction), body.unwrap_or(id))
             }
+            Mode::Cancel(id) => {
+                let body = feed.open.iter().find(|r| r.id == id).map(|r| line(&r.body));
+                format!("{}: {}", kind_name(EventKind::Cancel), body.unwrap_or_else(|| "(no longer open)".into()))
+            }
         }
+    }
+
+    /// 承認の画面。操作・対象・版と、求められた中身を全部出す。
+    fn draw_review(&mut self, mut buf: Buffer, room: usize) -> Buffer {
+        let open = self.still_open();
+        let (w, h) = (buf.area.width as usize, buf.area.height as usize);
+        let Some(review) = &mut self.review else { return buf };
+        let a = &review.approval;
+        let head = [("操作", &a.action), ("対象", &a.target), ("版", &a.version)].map(|(k, v)| format!("{k}  {}", reveal(v).replace('\n', "<U+000A>")));
+        let lines: Vec<String> = head.iter().map(String::as_str).chain(["", reveal(&a.body).as_str()]).flat_map(|t| wrap(t, room)).collect();
+        let layout = |read: bool| {
+            let hints: &[&str] = match (open, read) {
+                (false, _) => &["Esc: back"],
+                (true, true) => &["y: approve", "n: refuse", "Esc: back", "PageUp/PageDown: scroll", "Tab: next"],
+                (true, false) => &["PageDown: read to the end to approve", "n: refuse", "Esc: back", "Tab: next"],
+            };
+            let keys = pack(hints, room);
+            (h.saturating_sub(2 + keys.len()).max(1), keys)
+        };
+        let (mut body, mut keys) = layout(true);
+        if !review.read && review.top + body < lines.len() {
+            (body, keys) = layout(false);
+        }
+        self.page = body.saturating_sub(1).max(1);
+        review.top = review.top.min(lines.len().saturating_sub(body));
+        let end = (review.top + body).min(lines.len());
+        for (y, text) in lines[review.top..end].iter().enumerate() {
+            put(&mut buf, y, 1, text, if review.top + y < head.len() { BOLD } else { PLAIN });
+        }
+        review.shown = true;
+        review.read |= end == lines.len();
+        let note = if !open { "  (no longer open)" } else if review.sending { "  (sending)" } else { "" };
+        let place = format!(" {}-{end}/{} ─", review.top + 1, lines.len());
+        let title = clip(&format!("── {}{note}: {} {} ", kind_name(EventKind::Approval), line(&a.action), line(&a.target)), room.saturating_sub(width(&place)));
+        let fill = (w - 1).saturating_sub(width(&title) + width(&place));
+        put(&mut buf, body, 0, &(title + &"─".repeat(fill) + &place), BOLD);
+        put(&mut buf, body + 1, 1, &self.message, BOLD);
+        for (i, hint) in keys.iter().enumerate() {
+            put(&mut buf, body + 2 + i, 1, hint, BOLD);
+        }
+        buf
     }
 
     /// 格子と、カーソルの位置。
@@ -429,15 +568,22 @@ impl Chat {
             self.room = room;
             self.render();
         }
+        if self.review.is_some() {
+            return (self.draw_review(buf, room), None);
+        }
         let empty = Draft::default();
         let draft = self.drafts.get(&self.agent).unwrap_or(&empty);
         let text = draft.rows(room);
         let (cy, cx) = draft.cursor(&text);
-        let mut hints = vec!["Enter: send", "M-Enter: new line", "Tab: request / reply / correct", "PageUp/PageDown: scroll"];
-        let waiting = self.feed.as_ref().map_or(0, |f| f.questions.len());
+        let mut hints = vec!["Enter: send", "M-Enter: new line", "Tab: request / approve / reply / correct / cancel", "PageUp/PageDown: scroll"];
+        let (waiting, asked) = self.feed.as_ref().map_or((0, 0), |f| (f.questions.len(), f.approvals.len()));
         let question = super::list::plural(waiting as i64, "question");
         if waiting > 0 && !matches!(draft.mode, Mode::Reply(_)) {
             hints.insert(0, &question);
+        }
+        let approval = format!("Tab: review {}", super::list::plural(asked as i64, "approval"));
+        if asked > 0 {
+            hints.insert(0, &approval);
         }
         let keys = pack(&hints, room);
         let typed = text.len().min((h / 3).max(1));
@@ -454,7 +600,7 @@ impl Chat {
             put(&mut buf, y, 1, text, *style);
         }
 
-        let sending = if self.sending.is_some() { "  (sending)" } else { "" };
+        let sending = if self.sending.contains_key(&self.agent) { "  (sending)" } else { "" };
         let more = if self.up > 0 { format!(" {} more below ─", self.up) } else { String::new() };
         let head = clip(&format!("── {}{sending} ", self.heading()), room.saturating_sub(width(&more)));
         let fill = (w - 1).saturating_sub(width(&head) + width(&more));
@@ -497,10 +643,12 @@ fn lines_of(feed: &Feed, room: usize) -> Vec<(String, Style)> {
                 let mine = event.from_agent.as_deref() == Some(feed.agent.as_str());
                 if !mine {
                     head += &format!("  {}", clip(&line(&sender(event, name)), 24));
+                } else if let Some(to) = &event.to_agent {
+                    head += &format!("  → {}", clip(&line(&name(to)), 24));
                 }
                 head += &format!("  {}", clock(*at, feed.at));
                 event.tasks.iter().for_each(|t| head += &format!("  #{t}"));
-                if event.to_agent.as_deref() == Some(feed.agent.as_str()) && event.delivery.as_ref().is_some_and(|d| d.presented_at.is_none()) {
+                if event.delivery.as_ref().is_some_and(|d| d.agent_id == feed.agent && d.presented_at.is_none()) {
                     head += match state {
                         Some(AgentState::Stopped | AgentState::Failed | AgentState::Unknown) => "  保存済み・再開待ち",
                         _ if !feed.manager => "  保存済み・実行待ち",

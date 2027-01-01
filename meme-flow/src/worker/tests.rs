@@ -35,7 +35,10 @@ struct Running {
 fn reserve(workers: &Workers, store: &mut Store, caller: &Caller, order: &Order) -> Result<(Dispatch, bool)> {
     match workers.plan(store, caller, order)? {
         Planned::Before(d) => Ok((*d, false)),
-        Planned::New(plan) => workers.book(store, caller, order, &plan),
+        Planned::New(plan) => {
+            workers.book(store, caller, order, &plan, false)?;
+            workers.book(store, caller, order, &plan, true)
+        }
     }
 }
 
@@ -306,11 +309,13 @@ fn commands_carry_only_what_the_worker_needs() {
     assert_eq!((command.get_program().to_str(), command.get_current_dir(), inputs.len()), (Some("claude"), Some(nested.as_path()), 0));
     assert!(!args(&command).iter().any(|a| a.contains("work") || a.contains(TOKEN))); // 依頼と資格は引数に出さない
     assert_eq!((env(&command, DISPATCH_ENV), env(&command, TOKEN_ENV)), (Some(Some(d.id.clone())), Some(Some(TOKEN.into()))));
-    assert_eq!(env(&command, "CLAUDE_CODE_SESSION_ID"), Some(None)); // 親の会話のものは渡さない
+    // 挙げたものだけを渡す。cargo がこの試験に渡した変数は、担当には渡らない
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && env(&command, "CARGO_MANIFEST_DIR").is_none() && env(&command, "PATH").is_some());
+    assert!(format!("{command:?}").contains("env -i"), "{command:?}");
 
     let watcher = p.workers.supervisor(&d).unwrap();
     assert_eq!((watcher.get_program().to_str(), args(&watcher)), (Some("/none/meme-flow"), vec!["worker".into(), "supervise".into(), d.id.clone()]));
-    assert_eq!((env(&watcher, TOKEN_ENV), env(&watcher, "MEME_FLOW_STATE_DIR").flatten()), (Some(None), Some(p.workers.paths.state.to_string_lossy().into())));
+    assert_eq!(env(&watcher, "MEME_FLOW_STATE_DIR").flatten(), Some(p.workers.paths.state.to_string_lossy().into()));
 
     // 前に付けるコマンドは、実行できるファイルかだけを確かめる
     p.configure(json!({"command_prefix": {"claude": ["/usr/bin/env", "--"]}}));
@@ -538,21 +543,27 @@ fn reading(p: &Place, offset: &str, change: Value) -> String {
 #[test]
 fn linked_edit_needs_a_fresh_readback() {
     let mut p = Place::new();
-    let base = Order { mode: "edit".into(), ..p.order("t") };
+    let early = reading(&p, "+0 seconds", json!({}));
+    thread::sleep(Duration::from_millis(5));
+    let (event, request) = p.ask(&p.parent.clone(), "仕事");
+    let base = Order { mode: "edit".into(), for_id: Some(event), ..p.order("t") };
     let with = |number, report: &str| Order { task_next: vec![number], task_report: vec![report.into()], ..base.clone() };
     assert_eq!(code(p.reserve(&Order { tasks: vec![7], ..base.clone() })), "invalid"); // 照合が無い
     for wrong in [json!({"confirmed": false}), json!({"after": "open"}), json!({"phase": "end"}), json!({"before": "done"}), json!({"read_at": "now"})] {
         let report = reading(&p, "+0 seconds", wrong.clone());
         assert_eq!(code(p.reserve(&with(7, &report))), "invalid", "{wrong}");
     }
-    let ahead = reading(&p, "+1 hour", json!({}));
-    assert_eq!(code(p.reserve(&with(7, &ahead))), "invalid");
+    let ahead = reading(&p, "+30 seconds", json!({}));
+    assert!(p.reserve(&with(7, &ahead)).unwrap_err().message.contains("in the future"));
+    // 依頼を受ける前に読んだものと、どの依頼のためか分からないものは使えない
+    assert!(p.reserve(&with(7, &early)).unwrap_err().message.contains("before the request"));
     let report = reading(&p, "+0 seconds", json!({"issuer": "human", "version": 3}));
     assert_eq!(code(p.reserve(&with(8, &report))), "conflict"); // 番号が違う
     assert_eq!(code(p.reserve(&Order { mode: "read-only".into(), ..with(7, &report) })), "conflict");
     assert_eq!(code(p.reserve(&Order { task_next: vec![], ..with(7, &report) })), "conflict");
     assert_eq!(code(p.reserve(&Order { tasks: vec![9], ..with(7, &report) })), "invalid"); // 9 の照合が無い
-    assert_eq!(code(p.reserve_as(&program(None), &with(7, &report))), "forbidden"); // 誰が読んだか分からない
+    assert!(p.reserve(&Order { for_id: None, ..with(7, &report) }).unwrap_err().message.contains("--for"));
+    assert_eq!(code(p.reserve_as(&program(None), &Order { for_id: None, ..with(7, &report) })), "forbidden"); // 誰が読んだか分からない
     let left: i64 = p.db.query_row("SELECT (SELECT count(*) FROM dispatches)+(SELECT count(*) FROM dispatch_tasks)", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0); // 断ったものは、何も残さない
 
@@ -568,12 +579,25 @@ fn linked_edit_needs_a_fresh_readback() {
     let again = |key: &str, report: &str| Order { worker_id: Some(d.worker.id.clone()), request_id: key.into(), ..with(7, report) };
     assert!(p.reserve(&again("again", &report)).unwrap_err().message.contains("again"));
     let other = p.another_parent();
-    assert_eq!(code(p.reserve_as(&other, &with(7, &report))), "conflict");
+    let (theirs, _) = p.ask(other.owner.as_ref().unwrap().id(),"別の仕事");
+    assert_eq!(code(p.reserve_as(&other, &Order { for_id: Some(theirs), ..with(7, &report) })), "conflict");
     // 続きは Task を引き継ぐので、付けなくても照合が要る
     assert_eq!(code(p.reserve(&Order { task_next: vec![], task_report: vec![], ..again("bare", "") })), "invalid");
     thread::sleep(Duration::from_millis(5));
     let fresh = reading(&p, "+0 seconds", json!({}));
-    assert_eq!(p.reserve(&again("again", &fresh)).unwrap().0.tasks, [7]);
+    let (next, _) = p.reserve(&again("again", &fresh)).unwrap();
+    assert_eq!(next.tasks, [7]);
+    p.end(&next);
+    // 前の親が読んだものは、引き継いだ親には使えない
+    let unused = reading(&p, "+0 seconds", json!({}));
+    thread::sleep(Duration::from_millis(5));
+    let new = other.owner.as_ref().unwrap().id().to_string();
+    p.store.transfer(&Principal::Human, &p.parent.clone(), &new).unwrap();
+    let taken = |report: &str| Order { for_id: Some(request.clone()), ..again("taken", report) };
+    assert!(p.reserve_as(&other, &taken(&unused)).unwrap_err().message.contains("before the request"));
+    thread::sleep(Duration::from_millis(5));
+    let own = reading(&p, "+0 seconds", json!({}));
+    assert!(p.reserve_as(&other, &taken(&own)).unwrap().1);
 }
 
 #[test]
@@ -609,6 +633,96 @@ fn caller_is_only_who_the_connection_shows() {
     assert_eq!(made(Principal::Human, None, &claude).unwrap().owner, None);
     assert_eq!(made(Principal::Human, Some(me), &[]).unwrap().owner, Some(Owner::Agent(me.into())));
     assert_eq!(made(Principal::Human, Some(own), &[]).unwrap().owner, session(own));
+}
+
+/// 環境変数が無くても、担当を見届けるプロセスの下から呼ばれれば、担当の中。ここでは、試験を起動した側をそのプロセスとして記録する。
+#[test]
+fn caller_under_a_supervisor_is_nested() {
+    let mut p = Place::new();
+    let nested = |p: &Place| Caller::from_env(&p.store, Principal::Human, None).unwrap().nested;
+    let (d, _) = p.reserve(&p.order("one")).unwrap();
+    assert!(!nested(&p));
+    p.store.claim_dispatch(&d.id, std::os::unix::process::parent_id(), "").unwrap().unwrap();
+    assert!(nested(&p));
+}
+
+/// 空きがあるかを試すだけなら、何も残らない。空いていなければ、製品を確かめる前に分かる。
+#[test]
+fn trying_for_room_leaves_nothing() {
+    let mut p = Place::new();
+    let count = |p: &Place| -> i64 {
+        p.db.query_row("SELECT (SELECT count(*) FROM dispatches)+(SELECT count(*) FROM workers)+(SELECT count(*) FROM agents)+(SELECT count(*) FROM events)", [], |r| r.get(0)).unwrap()
+    };
+    let (before, caller, order) = (count(&p), p.caller(), p.order("try"));
+    let Planned::New(plan) = p.workers.plan(&mut p.store, &caller, &order).unwrap() else { panic!("already planned") };
+    assert!(p.workers.book(&mut p.store, &caller, &order, &plan, false).unwrap().1);
+    assert_eq!(count(&p), before);
+    for key in ["a", "b"] {
+        p.reserve(&p.order(key)).unwrap();
+    }
+    assert_eq!(code(p.workers.book(&mut p.store, &caller, &order, &plan, false)), "busy");
+}
+
+/// 書く操作に承認が要る親は、どの道からも、ファイルを変える担当を動かせない。本人が担当に直接頼んだものは動く。
+#[test]
+fn parent_without_write_cannot_continue_an_editor() {
+    let mut p = Place::new();
+    let me = p.parent.clone();
+    p.ask(&me, "仕事");
+    let claim = p.begin(&me);
+    let mut input = work();
+    input["mode"] = json!("edit");
+    let d = p.employ(&claim, "worker_start", input.clone()).unwrap();
+    let running = p.run(&d);
+    p.finish(running, answer("done"));
+    p.store.take_in(&claim).unwrap();
+    p.db.execute("UPDATE agents SET permissions='[\"read\",\"write:approval\"]' WHERE id=?", [&me]).unwrap();
+    assert_eq!(code(p.employ(&claim, "worker_start", input)), "forbidden");
+    assert_eq!(code(p.employ(&claim, "worker_send", json!({"worker_id": d.worker.id, "prompt": "続き"}))), "forbidden");
+    p.act(&claim, Op::Request { to: d.worker.id.clone(), request: None, text: "続き".into(), corrects: None, tasks: vec![] });
+    assert!(p.go_on().is_empty());
+    let told = p.told().pop().unwrap();
+    assert!(told.kind == EventKind::Failed && told.body.contains("cannot write"), "{}", told.body);
+    p.ask(&d.worker.id, "本人から");
+    assert_eq!(p.go_on().len(), 1);
+}
+
+/// 終わりを記録できないまま落ちても、依頼や接続の設定は残らず、結果は後から記録される。
+#[test]
+fn working_files_go_before_the_end_is_recorded() {
+    let mut p = Place::new();
+    let (d, _) = p.reserve(&p.order("one")).unwrap();
+    let (running, folder) = (p.run(&d), p.workers.folder(&d.id));
+    fs::write(folder.join("mcp.json"), "secret").unwrap();
+    p.db.execute_batch("CREATE TRIGGER broken BEFORE UPDATE ON dispatches BEGIN SELECT RAISE(ABORT,'broken'); END").unwrap();
+    assert!(run::conclude(&mut p.store, &running.d, &folder, &answer("done"), Some(0)).is_err());
+    assert!(!folder.join("mcp.json").exists() && !folder.join("prompt.txt").exists());
+    p.db.execute_batch("DROP TRIGGER broken").unwrap();
+    drop(running.lock);
+    assert_eq!(p.result(&d)["result"], "done");
+}
+
+/// 止めるよう頼んだときに、もう終わりまで出力していれば、止めた記録と一緒に結果も残り、親に届く。
+#[test]
+fn result_that_crossed_a_stop_is_kept() {
+    for cancelled in [false, true] {
+        let mut p = Place::new();
+        let me = p.parent.clone();
+        p.ask(&me, "仕事");
+        let claim = p.begin(&me);
+        let d = p.employ(&claim, "worker_start", work()).unwrap();
+        let running = p.run(&d);
+        if cancelled {
+            let asked = p.store.requests(&d.worker.id).unwrap().remove(0).id;
+            p.store.cancel(&Principal::Human, Channel::Cli, &asked, "c", "やめる").unwrap();
+        } else {
+            p.workers.stop(&mut p.store, &human(), &d.id).unwrap();
+        }
+        let done = p.finish(running, answer("できた"));
+        assert_eq!((done.state, done.result.as_deref(), done.error), (DispatchState::Cancelled, Some("できた"), None));
+        let told = p.told().pop().unwrap();
+        assert!(told.kind == EventKind::Monitor && told.body.contains("できた"), "{}", told.body);
+    }
 }
 
 #[test]

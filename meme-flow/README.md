@@ -188,9 +188,11 @@ meme-flow skills get orchestration --reference delegation
 
 ### 担当の worktree
 
+担当の CLI に渡す環境変数は、`src/worker/environment.rs` に挙げたものだけ。`worker.command_prefix` のコマンドがほかの変数を使うなら、そのコマンドの中で用意する。
+
 書く権限のある親は、ツール `worktree_add` で、編集する担当のための worktree を作る。場所は `.claude/worktrees/名前`、ブランチは `名前`、始まりは本体の checkout がいま出している commit。依頼ごとに1つで、続きの修正も同じものを使う。
 
-使った親(交代先と引き継ぎ先も含む)が全部止まって1分たつと、管理プロセスが片付ける。コミットしていない変更・未追跡・ignored のファイルがあれば、worktree ごと `MEME_FLOW_STATE_DIR` の `worktrees/` へ移す。commit だけなら消し、commit を `refs/meme-flow/saved/ID` で残す。ブランチは消さない。親を再開するか、その場所で担当を動かすと、元の場所に戻る。
+使った親(交代先と引き継ぎ先も含む)が全部止まって1分たつと、管理プロセスが片付ける。worktree ごと `MEME_FLOW_STATE_DIR` の `worktrees/` へ移し、中身は消さない(`target` や `node_modules` も残り、その分の容量を使う)。そのときの commit は `refs/meme-flow/saved/ID` でも残す。ブランチは消さない。親を再開するか、その場所で担当を動かすと、元の場所に戻る。片付けている間にブランチが進んでいれば、片付けたときの commit のまま、ブランチを外した状態で戻る。
 
 次のものは片付けない。理由は管理プロセスのログに出て、間を空けてやり直す。
 
@@ -198,7 +200,7 @@ meme-flow skills get orchestration --reference delegation
 - 担当が動いているか、meme-flow の外の会話が担当を動かした
 - 中を使っているプロセスがある(`lsof` で調べる)
 - Project のフォルダ、`git worktree lock` したもの、中に別のリポジトリや submodule があるもの
-- `MEME_FLOW_STATE_DIR` と別のボリュームにあり、移す必要がある
+- `MEME_FLOW_STATE_DIR` と別のボリュームにある
 
 ### 画面
 

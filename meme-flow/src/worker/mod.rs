@@ -3,6 +3,7 @@
 //! 試行ごとに、見届けるプロセス(run::supervise)を切り離して動かす。管理プロセスが止まっていても、終わりまで動く。
 //! 製品の出力はファイルに直接書かせるので、見届けるプロセスが落ちても製品は動き続け、後から reconcile が結果を拾う。
 
+mod environment;
 mod process;
 pub mod providers;
 pub mod run;
@@ -24,9 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::cli::MARKS;
 use crate::config::{Config, Paths, Project, expand, normalize};
-use crate::external::command::{AGENT_ENV, OTHERS, RUN_ENV};
 use crate::store::worker::{Dispatch, DispatchState, Ending, Owner, Pending, Reservation, STOPPED, call_key};
 use crate::store::{Call, Sent, Store};
 use crate::types::*;
@@ -54,10 +53,6 @@ struct Patience {
 }
 
 const PATIENCE: Patience = Patience { starting: 30, unknown: 15, stopped: 60 };
-/// 呼んだ側の会話のもの。担当に渡すと、担当が親の会話の一部として動く。
-fn not_inherited() -> impl Iterator<Item = &'static str> {
-    MARKS.into_iter().chain(OTHERS).chain([AGENT_ENV, RUN_ENV, "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "TMUX_PANE"])
-}
 
 /// 失敗したときに、親が次に何をすればよいか。
 pub fn hint(error: &str) -> Option<&'static str> {
@@ -91,7 +86,11 @@ impl Caller {
     /// explicit(--parent-session)は、本人がどの親のために頼むかを選ぶもの。それ以外の主体では、自分と違えば断る。
     pub fn from_env(store: &Store, principal: Principal, explicit: Option<&str>) -> Result<Caller> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        Self::new(store, principal, explicit, &var)
+        let mut caller = Self::new(store, principal, explicit, &var)?;
+        // 環境変数を外して呼んでも、先祖に担当を見届けるプロセスがいれば、担当の中
+        let watchers: Vec<i64> = store.active_dispatches()?.iter().filter_map(|(d, _)| d.pid).collect();
+        caller.nested |= !watchers.is_empty() && process::ancestors().iter().any(|pid| watchers.contains(pid));
+        Ok(caller)
     }
 
     fn new(store: &Store, principal: Principal, explicit: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<Caller> {
@@ -314,8 +313,10 @@ impl Workers {
         match self.plan(store, caller, order)? {
             Planned::Before(d) => Ok((*d, false)),
             Planned::New(plan) => {
+                // 製品を動かして確かめるのは、空きがあるときだけ。空きを待つ間、管理プロセスは毎秒ここを通る
+                self.book(store, caller, order, &plan, false)?;
                 usable(&plan, order.worker_id.is_some())?;
-                self.book(store, caller, order, &plan)
+                self.book(store, caller, order, &plan, true)
             }
         }
     }
@@ -410,11 +411,12 @@ impl Workers {
         })))
     }
 
-    /// 確かめ終わった依頼を予約する。
-    fn book(&self, store: &mut Store, caller: &Caller, order: &Order, plan: &Plan) -> Result<(Dispatch, bool)> {
+    /// 確かめ終わった依頼を予約する。keep が偽なら、予約できるかを試すだけで、何も残さない。
+    fn book(&self, store: &mut Store, caller: &Caller, order: &Order, plan: &Plan, keep: bool) -> Result<(Dispatch, bool)> {
         self.reconcile(store)?;
         let project_id = store.project_id(&plan.project)?;
-        store.reserve(&Reservation {
+        let title = text::headline(order.title.as_deref(), &order.prompt);
+        let reservation = Reservation {
             by: &caller.principal,
             sender: &plan.sender,
             owner: plan.owner.as_ref(),
@@ -428,7 +430,7 @@ impl Workers {
             request_id: &order.request_id,
             digest: &plan.digest,
             prompt: &order.prompt,
-            title: text::headline(order.title.as_deref(), &order.prompt).as_deref(),
+            title: title.as_deref(),
             for_id: order.for_id.as_deref(),
             pending: order.pending.as_deref(),
             tasks: &plan.tasks,
@@ -436,7 +438,8 @@ impl Workers {
             // 会話の分からないプログラムは、誰が読み直したかも分からない
             issuer: (caller.principal == Principal::Human || caller.owner.is_some()).then_some(plan.sender.as_str()),
             limit: plan.limit,
-        })
+        };
+        store.reserve(&reservation, keep)
     }
 
     /// 見届けるプロセスを、呼んだ側から切り離して起動する。予約した側が、1回だけ呼ぶ。
@@ -459,9 +462,6 @@ impl Workers {
         let mut command = Command::new(&self.program);
         command.args(["worker", "supervise", &d.id]).current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
         command.envs(self.paths.env()?);
-        for name in not_inherited() {
-            command.env_remove(name);
-        }
         Ok(command)
     }
 
@@ -624,8 +624,8 @@ fn usable(plan: &Plan, resumes: bool) -> Result<()> {
     if probe.path.is_none() {
         return Err(Error::unavailable(format!("Install {}", plan.provider.name)));
     }
-    if plan.mode == "task" && !plan.provider.has_task_server(&plan.cwd) {
-        return Err(Error::unavailable(format!("Task workers need the meme-gtd MCP server registered in {}", plan.provider.name)));
+    if plan.mode == "task" {
+        plan.provider.check_task_server(&plan.cwd).map_err(Error::unavailable)?;
     }
     if !probe.modes.contains(&plan.mode.as_str()) || (resumes && !probe.resume) {
         return Err(Error::new("unsupported", "CLI does not advertise required execution or permission flags"));

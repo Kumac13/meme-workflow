@@ -1,5 +1,6 @@
 //! 編集する担当のための worktree。使う git リポジトリは、試験ごとの一時フォルダの中だけで、終わったら消える。
 
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use super::*;
@@ -125,7 +126,7 @@ fn changes_survive_the_end_of_the_parent() {
     p.workers.patience.stopped = 0;
     assert_eq!(p.tidy(), "");
     let t = p.tree(&top);
-    assert!(t.state == TreeState::Saved && t.kept && !top.exists() && p.parked(&t).join("new.txt").exists());
+    assert!(t.state == TreeState::Saved && !top.exists() && p.parked(&t).join("new.txt").exists());
     // ブランチは残り、ほかで出せる
     assert!(!git(&p.root, &["worktree", "list", "--porcelain"]).contains("branch refs/heads/直す"));
     assert_eq!(git(&p.root, &["rev-parse", "直す"]), before[1]);
@@ -136,21 +137,37 @@ fn changes_survive_the_end_of_the_parent() {
     assert!(!p.parked(&t).exists() && git(&p.root, &["for-each-ref", "refs/meme-flow"]).is_empty());
 }
 
-/// commit だけなら中身は持たず、そこで担当を動かすときに作り直す。作り直せる node_modules は数えない。
+/// git には commit だけに見えても、中身ごと残す。reflog にしか無い commit、フィルターや設定で見えない変更、書けないフォルダも戻る。
 #[test]
-fn committed_work_is_made_again_when_a_worker_needs_it() {
+fn what_git_does_not_show_survives() {
     let (mut p, claim) = Place::with_repository();
     let top = p.add(&claim, "fix");
+    git(&p.root, &["config", "core.fileMode", "false"]);
+    git(&p.root, &["config", "filter.hide.clean", "sed s/stain/fixed/"]);
+    fs::write(top.join(".gitattributes"), "kept.txt filter=hide\n").unwrap();
     fs::write(top.join("kept.txt"), "fixed\n").unwrap();
-    git(&top, &["commit", "-q", "-am", "fix"]);
+    git(&top, &["add", "."]);
+    git(&top, &["commit", "-q", "-m", "fix"]);
+    // ブランチを外して作った commit。元のブランチに戻ると、reflog にしか無い
+    git(&top, &["checkout", "-q", "--detach"]);
+    git(&top, &["commit", "-q", "--allow-empty", "-m", "aside"]);
+    let aside = git(&top, &["rev-parse", "HEAD"]);
+    git(&top, &["checkout", "-q", "fix"]);
+    fs::write(top.join("kept.txt"), "stain\n").unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let permit = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    permit(&top.join("package.json"), 0o755);
+    let closed = top.join("node_modules/some");
+    fs::create_dir_all(&closed).unwrap();
+    fs::write(closed.join("index.js"), "x").unwrap();
+    permit(&closed, 0o555);
+    permit(&top, 0o555);
     let before = look(&top);
-    fs::create_dir_all(top.join("node_modules/some")).unwrap();
-    fs::write(top.join("node_modules/some/index.js"), "x").unwrap();
+    assert_eq!(before[2], "!! node_modules/some/index.js");
     p.stop_parent();
     assert_eq!(p.tidy(), "");
     let t = p.tree(&top);
-    assert!(t.state == TreeState::Saved && !t.kept && !top.exists() && !p.parked(&t).exists());
-    assert_eq!(git(&p.root, &["worktree", "list"]).lines().count(), 1);
+    assert!(t.state == TreeState::Saved && !top.exists() && mode(&p.parked(&t)) == 0o555);
     assert_eq!(git(&p.root, &["rev-parse", &format!("refs/meme-flow/saved/{}", t.id)]), before[1]);
 
     // 人がブランチを消していても、commit から戻る
@@ -158,22 +175,27 @@ fn committed_work_is_made_again_when_a_worker_needs_it() {
     let order = Order { mode: "edit".into(), cwd: top.to_string_lossy().into(), ..p.order("more") };
     let (d, _) = p.reserve_as(&human(), &order).unwrap();
     assert_eq!(look(&top), before);
+    assert_eq!((mode(&top), mode(&closed), mode(&top.join("package.json"))), (0o555, 0o555, 0o755));
+    assert_eq!(fs::read_to_string(top.join("kept.txt")).unwrap(), "stain\n");
+    assert!(git(&top, &["reflog", "--format=%H"]).contains(&aside));
+    permit(&top, 0o755); // 一時フォルダを消せるように
+    permit(&closed, 0o755);
     assert_eq!(p.tidy(), "");
     assert!(top.exists()); // 担当が動いている
     p.end(&d);
     p.db.execute("DELETE FROM dispatches", []).unwrap();
-    // 片付けている間にブランチが先へ進んだら、その先端を出す。別の所へ動いたら、片付けたときの commit を失わずに出す
+    // 片付けている間にブランチが動いたら、ブランチには触らず、片付けたときの commit のまま戻す
+    assert_eq!(p.tidy(), "");
     let ahead = git(&p.root, &["commit-tree", "-p", &before[1], "-m", "ahead", "main^{tree}"]);
-    for (to, shown) in [(ahead.as_str(), &ahead), ("main", &ahead)] {
-        assert_eq!(p.tidy(), "");
-        assert!(!top.exists());
-        git(&p.root, &["branch", "-q", "-f", "fix", to]);
-        p.resume_parent();
-        assert_eq!(p.tidy(), "");
-        assert_eq!(&git(&top, &["rev-parse", "HEAD"]), shown);
-        assert_eq!(git(&p.root, &["rev-parse", "fix"]), git(&p.root, &["rev-parse", to]));
-        p.stop_parent();
-    }
+    git(&p.root, &["branch", "-q", "-f", "fix", &ahead]);
+    p.resume_parent();
+    let me = p.parent.clone();
+    p.ask(&me, "続き");
+    let claim = p.begin(&me);
+    let back = p.tool(&claim, "worktree_add", json!({"name": "fix", "request_id": t.request_id})).unwrap();
+    assert_eq!((&back["path"], &back["branch"]), (&json!(top), &json!("")));
+    assert_eq!((git(&top, &["rev-parse", "HEAD"]), git(&p.root, &["rev-parse", "fix"])), (before[1].clone(), ahead));
+    assert_eq!(fs::read_to_string(top.join("kept.txt")).unwrap(), "stain\n");
 }
 
 /// 使っているもの、残すと決めてあるもの、meme-flow が作っていないものには触らない。
@@ -251,14 +273,17 @@ fn what_is_in_use_or_not_ours_stays() {
 /// 作る途中のどこで落ちても、worktree とブランチは1つ。作れていないものを、作れたとは言わない。
 #[test]
 fn crash_while_making_leaves_one_worktree() {
-    for stage in ["reserved", "branch", "half", "made"] {
+    for stage in ["reserved", "branch", "half", "marked", "made"] {
         let (mut p, claim) = Place::with_repository();
         let (call, t) = p.reserved(&claim, "fix");
         match stage {
             "branch" => drop(git(&p.root, &["branch", "fix"])),
-            "half" => {
+            "half" | "marked" => {
                 let why = format!("meme-flow is making this ({})", t.id);
                 git(&p.root, &["worktree", "add", "-q", "--lock", "--reason", &why, "-b", "fix", &t.path]);
+                if stage == "marked" {
+                    fs::write(p.root.join(".git/worktrees/fix/meme-flow"), &t.id).unwrap(); // ロックを外す前に落ちた
+                }
             }
             "made" => p.workers.tidy(&mut p.store).unwrap(), // 結果を残す前に落ちた
             _ => {}

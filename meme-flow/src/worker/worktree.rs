@@ -1,15 +1,15 @@
 //! 編集する担当のための git の worktree。親の依頼ごとに1つ作り、使った親が全部止まったら片付け、再開したら元に戻す。
 //!
 //! 触るのは、ここで作ったものだけ。git の側の置き場に書いた印(MARK)で見分けるので、同じ場所に人が作り直したものは別のものになる。
-//! 片付けは、worktree を丸ごと状態の保存先へ移す(git worktree move)。中身は写さないので、変更・未追跡・index・途中の merge がそのまま残る。
+//! 片付けは、worktree を丸ごと状態の保存先へ移す(git worktree move)。中身は写さないので、変更・未追跡・index・reflog・途中の merge がそのまま残る。
+//! commit だけに見えても消さない。git の知らせない変更(フィルターを通すファイル、実行権限など)や、reflog にしか無い commit があるため。
 //! 移した後はパスを使う書き込みが入らない。中を使っているプロセスがあれば、元の場所に戻す。
-//! 中身が commit だけなら、移した後に消して、commit を参照(REF)で残す。ブランチは残し、ほかで出せるように、移したものからは外す。
+//! ブランチは残し、ほかで出せるように、移したものからは外す。そのときの commit は、参照(REF)でも残す。
 //!
 //! git を動かす間は、worktree ごとのロックを子のプロセスにも持たせる。ロックを取れれば、途中で落ちた処理も、その git も、もういない。
 
-use std::collections::HashSet;
-use std::fs::{self, DirBuilder, File};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -28,13 +28,6 @@ const MARK: &str = "meme-flow";
 const REF: &str = "refs/meme-flow/saved/";
 /// ほかの処理を待つ上限。
 const WAIT: Duration = Duration::from_secs(60);
-/// git の置き場に、commit だけの worktree でもあるもの。ほかのものがあれば、途中の merge や rebase とみなして中身ごと残す。
-const PLAIN: [&str; 11] =
-    ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "index", "gitdir", "commondir", "logs", "refs", "locked", MARK];
-// ignored のうち、中身を見て作り直せると分かるもの。名前だけでは決めない
-const VENV: [&str; 10] = ["bin", "lib", "lib64", "include", "share", "Scripts", "Lib", "Include", "pyvenv.cfg", ".gitignore"];
-const NODE_MODULES: [&str; 7] = [".bin", ".package-lock.json", ".modules.yaml", ".pnpm", ".yarn-state.yml", ".yarn-integrity", ".cache"];
-const EGG_INFO: [&str; 7] = ["PKG-INFO", "SOURCES.txt", "top_level.txt", "dependency_links.txt", "requires.txt", "entry_points.txt", "not-zip-safe"];
 
 impl Workers {
     /// 親の依頼のための worktree。もうあれば、それを返す。
@@ -131,11 +124,6 @@ impl Workers {
         match (t.state, store.tree_use(t, self.patience.stopped)?) {
             (TreeState::Making | TreeState::Saving, _) | (TreeState::Saved, Use::Open) => self.ready(store, &t.id, Duration::ZERO).map(drop),
             (TreeState::Ready, Use::Over) => self.put_away(store, &t.id),
-            (TreeState::Saved, _) if !t.kept && self.parked(t).exists() => {
-                let lock = self.lock(t, Duration::ZERO)?;
-                let t = store.tree(&t.id)?;
-                if t.state == TreeState::Saved && !t.kept { self.discard(&t, &lock) } else { Ok(()) }
-            }
             _ => Ok(()),
         }
     }
@@ -204,10 +192,7 @@ impl Workers {
             return Ok(()); // 調べている間に使われ始めた
         }
         match self.park(&t, &lock) {
-            Ok(kept) => {
-                store.tree_saved(id, kept)?;
-                if kept { Ok(()) } else { self.discard(&t, &lock) }
-            }
+            Ok(()) => store.tree_saved(id),
             Err(e) => self.bring_back(store, &t, &lock).and(Err(e)),
         }
     }
@@ -217,29 +202,16 @@ impl Workers {
         if using.is_empty() { Ok(()) } else { Err(Error::unavailable(format!("Processes are using it: {}", using[..using.len().min(5)].join("; ")))) }
     }
 
-    /// 状態の保存先へ移す。中身を残しておく必要があるかを返す。
-    fn park(&self, t: &Tree, lock: &File) -> Result<bool> {
-        let (main, parked, lock) = (Path::new(&t.main), self.parked(t), Some(lock));
-        need(main, lock, &["update-ref", &format!("{REF}{}", t.id), &t.head])?;
+    /// 状態の保存先へ移す。
+    fn park(&self, t: &Tree, lock: &File) -> Result<()> {
+        let (main, parked) = (Path::new(&t.main), self.parked(t));
+        need(main, Some(lock), &["update-ref", &format!("{REF}{}", t.id), &t.head])?;
         DirBuilder::new().recursive(true).mode(0o700).create(parked.parent().unwrap_or(&parked))?;
-        need(main, lock, &["worktree", "move", &t.path, &parked.to_string_lossy()])?;
+        relocate(main, lock, Path::new(&t.path), &parked)?;
         // 相対パスや開いたファイルへの書き込みは、移した後も届く
         self.unused(&parked)?;
         if !t.branch.is_empty() {
-            need(&parked, lock, &["update-ref", "--no-deref", "HEAD", &t.head])?;
-        }
-        Ok(!only_commits(&parked, t, lock)?)
-    }
-
-    /// commit だけだと確かめた worktree を消す。途中で落ちたら、tidy がやり直す。
-    fn discard(&self, t: &Tree, lock: &File) -> Result<()> {
-        let parked = self.parked(t);
-        if parked.exists() {
-            fs::remove_dir_all(&parked)?;
-        }
-        let path = parked.to_string_lossy();
-        if listed(Path::new(&t.main), Some(lock))?.iter().any(|e| e.path == path) {
-            need(Path::new(&t.main), Some(lock), &["worktree", "remove", "--force", &path])?;
+            need(&parked, Some(lock), &["update-ref", "--no-deref", "HEAD", &t.head])?;
         }
         Ok(())
     }
@@ -248,19 +220,13 @@ impl Workers {
     fn bring_back(&self, store: &mut Store, t: &Tree, lock: &File) -> Result<()> {
         let (top, main, parked) = (Path::new(&t.path), Path::new(&t.main), self.parked(t));
         if !marked(t) {
-            if t.kept {
-                if fs::symlink_metadata(top).is_ok() {
-                    return Err(Error::conflict(format!("Another folder is at {}", t.path)));
-                }
-                let from = parked.to_string_lossy();
-                // 移している途中で落ちていれば、git の記録は前の場所を指している
-                need(main, Some(lock), &["worktree", "repair", &from])?;
-                fs::create_dir_all(top.parent().unwrap_or(top))?;
-                need(main, Some(lock), &["worktree", "move", &from, &t.path])?;
-            } else {
-                self.discard(t, lock)?;
-                checkout(t, lock, false)?;
+            if fs::symlink_metadata(top).is_ok() {
+                return Err(Error::conflict(format!("Another folder is at {}", t.path)));
             }
+            // 移している途中で落ちていれば、git の記録は前の場所を指している
+            need(main, Some(lock), &["worktree", "repair", &parked.to_string_lossy()])?;
+            fs::create_dir_all(top.parent().unwrap_or(top))?;
+            relocate(main, lock, &parked, top)?;
         }
         // ブランチが、先に進まず、ほかで出されてもいなければ、また出す。違えば、変更を元の commit の上に置いたままにする
         if !t.branch.is_empty() && branch(top, Some(lock))?.is_empty() && need(top, Some(lock), &["rev-parse", "--verify", "HEAD"])? == t.head {
@@ -281,8 +247,24 @@ impl Workers {
     }
 }
 
+/// branch は、いま出しているもの。片付けている間にブランチが進んでいれば、外したまま戻るので空になる。
 fn shown(t: &Tree, created: bool) -> Value {
-    json!({"path": t.path, "branch": t.branch.trim_start_matches("refs/heads/"), "main": t.main, "created": created})
+    let branch = branch(Path::new(&t.path), None).unwrap_or_default();
+    json!({"path": t.path, "branch": branch.trim_start_matches("refs/heads/"), "main": t.main, "created": created})
+}
+
+/// git worktree move。書けないフォルダは別の親の下へ移せないので、その間だけ、一番上のフォルダを書けるようにする。中の権限には触らない。
+fn relocate(main: &Path, lock: &File, from: &Path, to: &Path) -> Result<()> {
+    let mode = fs::metadata(from)?.permissions().mode();
+    let closed = mode & 0o700 != 0o700;
+    if closed {
+        fs::set_permissions(from, Permissions::from_mode(mode | 0o700))?;
+    }
+    let moved = need(main, Some(lock), &["worktree", "move", &from.to_string_lossy(), &to.to_string_lossy()]);
+    if closed {
+        fs::set_permissions(if to.exists() { to } else { from }, Permissions::from_mode(mode))?;
+    }
+    moved.map(drop)
 }
 
 // ---------- git ----------
@@ -375,19 +357,18 @@ fn half_made(t: &Tree, lock: &File) -> Result<bool> {
 }
 
 fn make(t: &Tree, lock: &File) -> Result<()> {
+    let (top, main) = (Path::new(&t.path), Path::new(&t.main));
+    let unlock = || need(main, Some(lock), &["worktree", "unlock", &t.path]).map(drop);
     if marked(t) {
-        return Ok(());
+        // 印を書いた後、ロックを外す前に落ちていた
+        return if half_made(t, lock)? { unlock() } else { Ok(()) };
     }
     // ブランチは、作り始めた commit のままなら、途中で落ちた前の回のもの
-    if tip(Path::new(&t.main), Some(lock), &t.branch)?.is_some_and(|tip| tip != t.head) {
+    let branch = tip(main, Some(lock), &t.branch)?;
+    if branch.as_ref().is_some_and(|tip| *tip != t.head) {
         return Err(Error::conflict("A branch with this name was made by someone else. Choose another name"));
     }
-    checkout(t, lock, true)
-}
-
-/// t の場所に出して、印を付ける。作りかけが残っていれば、作り直す。まだ誰にも渡していないので、中にあるのは git が出したものだけ。
-fn checkout(t: &Tree, lock: &File, hooks: bool) -> Result<()> {
-    let (top, main) = (Path::new(&t.path), Path::new(&t.main));
+    // 作りかけが残っていれば、作り直す。まだ誰にも渡していないので、中にあるのは git が出したものだけ
     if half_made(t, lock)? {
         let _ = fs::remove_dir(top); // 空のフォルダまでしか作れていなかった
         need(main, Some(lock), &["worktree", "remove", "--force", "--force", &t.path])?;
@@ -396,55 +377,17 @@ fn checkout(t: &Tree, lock: &File, hooks: bool) -> Result<()> {
         return Err(Error::conflict(format!("Another folder is at {}", t.path)));
     }
     let name = t.branch.trim_start_matches("refs/heads/");
-    let now = tip(main, Some(lock), &t.branch)?;
-    // ブランチが先へ進んでいれば、その先端を出す。t.head を含まない所へ動いていれば、t.head を失わないように、ブランチ無しで出す
-    let ahead = |now: &String| git(main, Some(lock), &["merge-base", "--is-ancestor", &t.head, now]).map(|o| o.status.success());
-    let left = !now.as_ref().map_or(Ok(true), ahead)?;
-    let taken = left || name.is_empty() || listed(main, Some(lock))?.iter().any(|e| e.branch == t.branch);
-    let what: &[&str] = match now {
-        _ if taken => &["--detach", &t.path, &t.head],
-        None => &["-b", name, &t.path, &t.head],
-        Some(_) => &[&t.path, name],
-    };
+    let what: &[&str] = if branch.is_none() { &["-b", name, &t.path, &t.head] } else { &[&t.path, name] };
     let reason = reason(t);
     let add = ["worktree", "add", "--quiet", "--lock", "--reason", &reason];
-    let mut command = command(main, Some(lock))?;
-    // 新しく作るときは、手で作るときと同じく、利用者の hook を動かす
-    if !hooks {
-        command.args(["-c", "core.hooksPath=/dev/null"]);
-    }
-    output(&finish(command.args(add).args(what))?, &add)?;
+    // 手で作るときと同じく、利用者の hook を動かす
+    output(&finish(command(main, Some(lock))?.args(add).args(what))?, &add)?;
     let admin = admin(top).ok_or_else(|| Error::unavailable("git made no worktree"))?;
     fs::write(admin.join(MARK), &t.id)?;
-    need(main, Some(lock), &["worktree", "unlock", &t.path]).map(drop)
+    unlock()
 }
 
 // ---------- 中身 ----------
-
-/// 消しても、commit から同じものを作り直せるか。分からなければ偽(中身ごと残す)。
-fn only_commits(top: &Path, t: &Tree, lock: Option<&File>) -> Result<bool> {
-    let Some(admin) = admin(top).filter(|_| !t.branch.is_empty()) else { return Ok(false) };
-    for entry in fs::read_dir(&admin)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if !PLAIN.iter().any(|p| name == *p) || (name == "refs" && fs::read_dir(entry.path())?.next().is_some()) {
-            return Ok(false);
-        }
-    }
-    // git status は、変更を見ないよう印を付けたファイルを出さない
-    if need(top, lock, &["ls-files", "-v", "-z"])?.split('\0').any(|e| !e.is_empty() && !e.starts_with("H ")) {
-        return Ok(false);
-    }
-    let status = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=none"];
-    let mut skip = HashSet::from([top.join(".git")]);
-    for entry in need(top, lock, &status)?.split('\0').filter(|e| !e.is_empty()) {
-        match entry.strip_prefix("!! ").map(|name| top.join(name.trim_end_matches('/'))) {
-            Some(path) if disposable(&path) => skip.insert(path),
-            _ => return Ok(false),
-        };
-    }
-    Ok(!hollow(top, &skip)?)
-}
 
 /// 下のフォルダにある別のリポジトリか worktree。パスで結ばれているので、移すと、そちらの git の記録が壊れる。
 fn repository_in(folder: &Path) -> Result<Option<PathBuf>> {
@@ -462,50 +405,6 @@ fn repository_in(folder: &Path) -> Result<Option<PathBuf>> {
         }
     }
     Ok(None)
-}
-
-/// git が知らせないもの(空のフォルダ、ソケットなど)があるか。
-fn hollow(folder: &Path, skip: &HashSet<PathBuf>) -> Result<bool> {
-    let mut empty = true;
-    for entry in fs::read_dir(folder)? {
-        let (entry, kind) = entry.and_then(|e| Ok((e.path(), e.file_type()?)))?;
-        empty = false;
-        if skip.contains(&entry) {
-            continue;
-        }
-        if kind.is_socket() || kind.is_fifo() || kind.is_block_device() || kind.is_char_device() || (kind.is_dir() && hollow(&entry, skip)?) {
-            return Ok(true);
-        }
-    }
-    Ok(empty)
-}
-
-/// ignored の1つが、中身まで見て、消しても作り直せると分かるか。
-fn disposable(path: &Path) -> bool {
-    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let base = name(path);
-    let compiled = |n: &str| n.ends_with(".pyc") || n.ends_with(".pyo");
-    let Ok(kind) = fs::symlink_metadata(path).map(|m| m.file_type()) else { return false };
-    if kind.is_file() {
-        return base == ".DS_Store" || (compiled(&base) && path.parent().is_some_and(|p| name(p) == "__pycache__"));
-    }
-    let Ok(Ok(inside)) = fs::read_dir(path).map(|all| all.map(|e| e.and_then(|e| Ok((name(&e.path()), e.file_type()?)))).collect::<std::io::Result<Vec<_>>>()) else {
-        return false;
-    };
-    if !kind.is_dir() {
-        return false;
-    }
-    let has = |wanted: &str| inside.iter().any(|(n, _)| n == wanted);
-    let only = |known: &[&str]| inside.iter().all(|(n, _)| known.contains(&n.as_str()));
-    match base.as_str() {
-        "__pycache__" => inside.iter().all(|(n, kind)| compiled(n) && kind.is_file()),
-        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => has("CACHEDIR.TAG"),
-        ".venv" | "venv" => has("pyvenv.cfg") && only(&VENV),
-        "node_modules" => {
-            path.parent().is_some_and(|p| p.join("package.json").is_file()) && inside.iter().all(|(n, kind)| NODE_MODULES.contains(&n.as_str()) || kind.is_dir())
-        }
-        other => other.ends_with(".egg-info") && has("PKG-INFO") && only(&EGG_INFO),
-    }
 }
 
 /// top の中を開いているプロセス(`pid コマンド: パス`)。作業フォルダと実行中のプログラムも含む。

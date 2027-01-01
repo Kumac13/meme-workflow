@@ -60,6 +60,8 @@ impl Response {
 pub struct Connection {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// 登録が名前で参照している環境変数。値は、利用者の環境から渡す
+    pub wanted: Vec<String>,
 }
 
 pub struct Provider {
@@ -152,9 +154,10 @@ impl Provider {
         (modes, help.replace(',', " ").split_whitespace().any(|w| w == self.resume))
     }
 
-    /// Task の担当が使う meme-gtd が、利用者の設定に登録されているか。
-    pub fn has_task_server(&self, cwd: &Path) -> bool {
-        (self.task_server)(cwd).is_some()
+    /// Task の担当が使う meme-gtd が、利用者の設定に登録されていて、そのまま渡せるか。渡せなければ、その理由。
+    pub fn check_task_server(&self, cwd: &Path) -> Result<(), String> {
+        let server = (self.task_server)(cwd).ok_or_else(|| format!("Task workers need the meme-gtd MCP server registered in {}", self.name))?;
+        if self.name == "codex" { check_url(&server).map_err(String::from) } else { Ok(()) }
     }
 
     /// folder には、担当が終わったら消すファイルを置く。
@@ -271,7 +274,19 @@ fn claude_connect(server: &Value, folder: &Path) -> io::Result<Connection> {
     let path = folder.join("mcp.json");
     let servers = json!({"mcpServers": {GTD: server}});
     io::Write::write_all(&mut process::private(&path)?, servers.to_string().as_bytes())?;
-    Ok(Connection { args: vec!["--mcp-config".into(), path.to_string_lossy().into()], env: BTreeMap::new() })
+    let mut wanted = vec![];
+    references(server, &mut wanted);
+    Ok(Connection { args: vec!["--mcp-config".into(), path.to_string_lossy().into()], env: BTreeMap::new(), wanted })
+}
+
+/// 登録の中の `${NAME}` と `${NAME:-既定}`。Claude Code が、自分の環境変数から埋める。
+fn references(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::String(text) => found.extend(text.split("${").skip(1).filter_map(|rest| Some(rest.split_once('}')?.0.split(":-").next()?.to_string()))),
+        Value::Array(all) => all.iter().for_each(|v| references(v, found)),
+        Value::Object(all) => all.values().for_each(|v| references(v, found)),
+        _ => {}
+    }
 }
 
 // ---------- Codex ----------
@@ -337,20 +352,41 @@ fn codex_task_server(cwd: &Path) -> Option<Value> {
     usable.then(|| transport.clone())
 }
 
-fn codex_connect(server: &Value, _: &Path) -> io::Result<Connection> {
+/// Codex には、接続の設定を引数でしか渡せない。資格を含みうる形の URL は、ほかの利用者のプロセスからも見えるので渡さない。
+fn check_url(server: &Value) -> Result<(), &'static str> {
+    let url = server["url"].as_str().unwrap_or_default();
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or_default();
+    if host.contains('@') || url.contains(['?', '#']) {
+        return Err("The URL of the meme-gtd MCP server in codex may carry a credential (user info or a query), and it would show in the process list. Use bearer_token_env_var or env_http_headers instead");
+    }
+    Ok(())
+}
+
+fn codex_connect(server: &Value, folder: &Path) -> io::Result<Connection> {
+    check_url(server).map_err(io::Error::other)?;
     let object = |key: &str| server[key].as_object().cloned().unwrap_or_default();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let filled = |key: &str| server[key].as_str().filter(|v| !v.is_empty());
     let mut env: BTreeMap<String, String> = object("env").iter().map(|(k, v)| (k.clone(), text(v))).collect();
+    let mut wanted: Vec<String> = object("env_http_headers").values().map(text).collect();
+    wanted.extend(filled("bearer_token_env_var").map(String::from));
     let mut values = Map::new();
-    for key in ["command", "args", "cwd", "url", "bearer_token_env_var"] {
-        let empty = |v: &Value| v.is_null() || v == "" || v.as_array().is_some_and(Vec::is_empty);
-        if let Some(value) = server.get(key).filter(|v| !empty(v)) {
-            values.insert(key.into(), value.clone());
+    for key in ["cwd", "url", "bearer_token_env_var"] {
+        if let Some(value) = filled(key) {
+            values.insert(key.into(), json!(value));
         }
     }
-    if values.contains_key("command") {
-        let given = server["env_vars"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from);
-        values.insert("env_vars".into(), json!(given.chain(env.keys().cloned()).collect::<Vec<_>>()));
+    if let Some(command) = filled("command") {
+        // コマンドの引数にも資格が入りうるので、利用者だけが読めるファイルに書いて、そのファイルを動かす
+        let path = folder.join("mcp.sh");
+        let words = [command].into_iter().chain(server["args"].as_array().into_iter().flatten().filter_map(Value::as_str)).map(super::text::quote);
+        io::Write::write_all(&mut process::private(&path)?, format!("exec {}\n", words.collect::<Vec<_>>().join(" ")).as_bytes())?;
+        values.insert("command".into(), json!("/bin/sh"));
+        values.insert("args".into(), json!([path.to_string_lossy()]));
+        // 名前だけか、{"name": 名前, …} の形
+        let given = server["env_vars"].as_array().into_iter().flatten().filter_map(|v| v.as_str().or(v["name"].as_str())).map(String::from);
+        wanted.extend(given);
+        values.insert("env_vars".into(), json!(wanted.iter().chain(env.keys()).collect::<Vec<_>>()));
     }
     values.insert("enabled_tools".into(), json!(GTD_TOOLS));
     values.insert("default_tools_approval_mode".into(), json!("approve"));
@@ -367,7 +403,7 @@ fn codex_connect(server: &Value, _: &Path) -> io::Result<Connection> {
     for (name, variable) in &headers {
         args.extend(["--config".into(), format!("mcp_servers.{GTD}.env_http_headers.{name}={variable}")]);
     }
-    Ok(Connection { args, env })
+    Ok(Connection { args, env, wanted })
 }
 
 #[cfg(test)]
@@ -417,15 +453,25 @@ mod tests {
 
     #[test]
     fn task_connection_keeps_secrets_out_of_arguments() {
-        let server = json!({"command": "gtd", "env": {"KEY": "secret-1"}, "http_headers": {"X-Auth": "secret-2"}});
-        let codex = codex_connect(&server, Path::new("/")).unwrap();
-        assert!(!codex.args.join(" ").contains("secret"));
-        assert!(codex.args.contains(&"mcp_servers.meme-gtd.env_vars=[\"KEY\"]".into()));
-        assert_eq!((codex.env["KEY"].as_str(), codex.env["MEME_FLOW_GTD_HEADER_0"].as_str()), ("secret-1", "secret-2"));
+        let server = json!({"command": "gtd", "args": ["--key", "secret 3", "${A:-x}"], "env": {"KEY": "secret-1", "B": "${B}"}, "env_vars": ["C"], "http_headers": {"X-Auth": "secret-2"}});
         let folder = tempfile::tempdir().unwrap();
+        let codex = codex_connect(&server, folder.path()).unwrap();
+        assert!(!codex.args.join(" ").contains("secret"));
+        assert!(codex.args.contains(&"mcp_servers.meme-gtd.env_vars=[\"C\",\"B\",\"KEY\"]".into()), "{:?}", codex.args);
+        assert_eq!((codex.env["KEY"].as_str(), codex.env["MEME_FLOW_GTD_HEADER_0"].as_str(), &codex.wanted), ("secret-1", "secret-2", &strings(&["C"])));
+        // 引数は、利用者だけが読めるファイルに入る
+        let script = folder.path().join("mcp.sh");
+        assert!(codex.args.contains(&format!("mcp_servers.meme-gtd.args={}", json!([script]))) && codex.args.contains(&"mcp_servers.meme-gtd.command=\"/bin/sh\"".into()));
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "exec gtd --key 'secret 3' '${A:-x}'\n");
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&script).unwrap().permissions()) & 0o777, 0o600);
+        for (url, fine) in [("http://127.0.0.1:1/mcp", true), ("https://u:secret@host/mcp", false), ("https://host/mcp?key=secret", false)] {
+            assert_eq!(codex_connect(&json!({"url": url}), folder.path()).is_ok(), fine, "{url}");
+        }
+
         let claude = claude_connect(&server, folder.path()).unwrap();
         assert!(!claude.args.join(" ").contains("secret"));
         assert!(std::fs::read_to_string(&claude.args[1]).unwrap().contains("secret-1"));
+        assert_eq!(claude.wanted, ["A", "B"]);
 
         let settings = json!({"mcpServers": {"meme-gtd": {"url": "user"}}, "projects": {"/a": {"mcpServers": {"meme-gtd": {"url": "project"}}}}});
         assert_eq!(registered(&settings, Path::new("/a/b")).unwrap()["url"], "project");

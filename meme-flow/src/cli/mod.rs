@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 pub use args::command;
 use args::{Agent, Cli, Command, Events, EventsAction, Manager, Master, Parent, Project, Session, Skills, USAGE};
-pub(crate) use caller::{MARKS, tool};
+pub(crate) use caller::tool;
 pub(crate) use view::{Look, Sessions};
 
 use crate::config::{self, Auth, Config, Paths};

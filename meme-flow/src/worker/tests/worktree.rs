@@ -223,7 +223,7 @@ fn what_git_does_not_show_survives() {
     assert_eq!(p.tidy(), "");
     assert!(top.exists()); // 担当が動いている
     p.end(&d);
-    p.db.execute("DELETE FROM dispatches", []).unwrap();
+    p.db.execute_batch("DELETE FROM dispatch_launches; DELETE FROM dispatches;").unwrap();
     // 片付けている間にブランチが動いたら、ブランチには触らず、片付けたときの commit のまま戻す
     assert_eq!(p.tidy(), "");
     let ahead = git(&p.root, &["commit-tree", "-p", &before[1], "-m", "ahead", "main^{tree}"]);
@@ -283,7 +283,7 @@ fn what_is_in_use_or_not_ours_stays() {
     let (d, _) = p.reserve_as(&program(Some("abcdef12")), &order).unwrap();
     p.end(&d);
     assert!(p.tidy().is_empty() && top.exists());
-    p.db.execute("DELETE FROM dispatches", []).unwrap();
+    p.db.execute_batch("DELETE FROM dispatch_launches; DELETE FROM dispatches;").unwrap();
 
     // 交代先が動いていれば、まだ使う
     let next = p.another_parent().owner.unwrap().id().to_string();

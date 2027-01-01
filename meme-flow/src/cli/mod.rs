@@ -3,12 +3,12 @@
 mod args;
 mod caller;
 mod screen;
+mod skills;
 mod view;
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write, stderr, stdin, stdout};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,11 +19,15 @@ use serde_json::{Value, json};
 
 pub use args::command;
 use args::{Agent, Cli, Command, Events, EventsAction, Handoff, Manager, Master, Parent, Project, Session, Skills, USAGE};
+pub(crate) use caller::MARKS;
+use view::Look;
 
 use crate::config::{self, Auth, Config, Paths};
+use crate::external::command::{launch, which};
+use crate::external::{self, Open, Opened, Provider, Which};
 use crate::manager::{self, Status};
-use crate::store::{Agent as Found, Send, Store};
 use crate::model;
+use crate::store::{Agent as Found, Send, Store};
 use crate::types::*;
 
 /// 新しい親ができること。作業場所は Project のフォルダに限られる(tools::check)。
@@ -107,7 +111,7 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
         Command::Project(action) => project(paths, action),
         Command::Manager(action) => manage(paths, action),
         Command::Master(Master::Open) => Err(not_yet("master open")),
-        Command::Parent(Parent::Open { project, new, model }) => open_parent(paths, &project, new, model.as_deref()),
+        Command::Parent(Parent::Open { project, new, provider, model }) => open_parent(paths, &project, provider, new, model.as_deref()),
         Command::Agent(action) => agent(paths, action),
         Command::Events(action) => events(paths, &action),
         Command::Session(action) => session(paths, action),
@@ -116,10 +120,10 @@ fn run(paths: &Paths, command: Command) -> Result<Out> {
             drop(rest);
             Err(not_yet("Delegated work"))
         }
-        Command::Skills(Skills::List) => Ok(Out::Data(json!({"skills": {"operations": "meme-flow"}, "references": []}))),
-        Command::Skills(Skills::Get { .. }) => {
-            let text = include_str!("../../skills/operations.md");
-            Ok(Out::Text(text.into(), text.into()))
+        Command::Skills(Skills::List) => Ok(Out::Data(skills::list())),
+        Command::Skills(Skills::Get { name, full, reference, current_project }) => {
+            let text = skills::get(paths, &name, full, reference.as_deref(), current_project)?;
+            Ok(Out::Text(text.clone(), text.into()))
         }
         Command::Doctor => doctor(paths),
         Command::Reload => screen::reload(paths).map(|()| Out::Silent),
@@ -138,10 +142,19 @@ fn status(paths: &Paths, store: &Store) -> Result<Status> {
     if paths.lock().try_exists()? { manager::status(paths, store) } else { Ok(Status { state: "stopped", pid: None, started_at: None }) }
 }
 
-fn read(paths: &Paths) -> Result<(Store, Status)> {
+fn look(paths: &Paths, store: &Store) -> Result<Look> {
+    Ok(Look { manager: status(paths, store)?, sessions: external::observe(store)? })
+}
+
+fn read(paths: &Paths) -> Result<(Store, Look)> {
     let store = Store::open_to_read(paths)?;
-    let status = status(paths, &store)?;
-    Ok((store, status))
+    let look = look(paths, &store)?;
+    Ok((store, look))
+}
+
+/// 記録を変えた後の姿。製品で動く親の状態も、記録に写す。
+fn settled(paths: &Paths, store: &mut Store) -> Result<Look> {
+    Ok(Look { sessions: external::sync(store)?, manager: status(paths, store)? })
 }
 
 /// 本文を、引数か UTF-8 のファイル(- は標準入力)から読む。
@@ -176,7 +189,7 @@ fn shown<'a>(config: &'a Config, shown: &std::collections::BTreeMap<String, Stri
 fn list(paths: &Paths) -> Result<Out> {
     let config = Config::load(paths);
     warn(&config);
-    let (store, status) = read(paths)?;
+    let (store, look) = read(paths)?;
     let (agents, moved) = (store.agents()?, store.shown_under()?);
     let (mut text, mut groups) = (String::new(), vec![]);
     for name in config.projects.iter().map(|p| Some(p.name.as_str())).chain([None]) {
@@ -185,13 +198,13 @@ fn list(paths: &Paths) -> Result<Out> {
         for top in agents.iter().filter(|a| a.owner_id.is_none() && shown(&config, &moved, a) == name) {
             for (agent, indent) in tree(&agents, top, 3) {
                 let title = if agent.title.is_empty() { agent.id.chars().take(8).collect() } else { view::line(&agent.title) };
-                text += &format!("{:indent$}{title}  {}  [{}]\n", "", agent.state, agent.id);
-                inside.push(view::agent(agent, &status)?);
+                text += &format!("{:indent$}{title}  {}  [{}]\n", "", look.state(agent), agent.id);
+                inside.push(view::agent(agent, &look)?);
             }
         }
         groups.push(json!({"name": name, "agents": inside}));
     }
-    Ok(Out::Text(text, json!({"projects": groups, "manager": status.state, "warnings": config.warnings})))
+    Ok(Out::Text(text, json!({"projects": groups, "manager": look.manager.state, "warnings": config.warnings})))
 }
 
 /// 担当を、任せた親の下に置く。
@@ -219,7 +232,15 @@ fn project(paths: &Paths, action: Project) -> Result<Out> {
             Ok(Out::Data(json!({"projects": projects, "warnings": config.warnings})))
         }
         Project::Show { name } => found(Config::load(paths).project(&name)?, "name"),
-        Project::Current => found(here(&Config::load(paths))?, "cwd"),
+        Project::Current => {
+            let config = Config::load(paths);
+            let Principal::Agent { id } = caller::identify(paths).principal else { return found(here(&config)?, "cwd") };
+            let store = Store::open_to_read(paths)?;
+            let mut value = project_view(&store, config.project(&store.agent(&id)?.project)?)?;
+            value["reason"] = "parent".into();
+            value["parent_id"] = id.into();
+            Ok(Out::Data(value))
+        }
         Project::Add { path, name } => {
             if name.as_deref().is_some_and(|n| n.trim().is_empty()) {
                 return Err(Error::invalid("Empty project name"));
@@ -254,7 +275,7 @@ fn assign(paths: &Paths, id: &str, name: Option<&str>) -> Result<Out> {
         return Err(Error::invalid("Delegated work is shown under its parent. Assign the parent instead"));
     }
     let needed = name.filter(|n| *n != agent.project);
-    Store::open(paths)?.show_under(&caller::identify().principal, id, needed)?;
+    Store::open(paths)?.show_under(&caller::identify(paths).principal, id, needed)?;
     let text = match (needed, name) {
         (Some(name), _) => format!("Session {id} is now shown under \"{name}\"\n"),
         (None, Some(name)) => format!("Session {id} is already under \"{name}\" by its directory; no override is needed\n"),
@@ -278,13 +299,13 @@ fn manage(paths: &Paths, action: Manager) -> Result<Out> {
         Ok(Out::Data(value))
     };
     match action {
-        Manager::Status => Ok(Out::Data(serde_json::to_value(read(paths)?.1)?)),
+        Manager::Status => Ok(Out::Data(serde_json::to_value(status(paths, &Store::open_to_read(paths)?)?)?)),
         Manager::Start => {
             let (status, started) = manager::start(paths, &Store::open(paths)?)?;
             with(status, "started", started)
         }
         Manager::Stop => {
-            let now = read(paths)?.1;
+            let now = status(paths, &Store::open_to_read(paths)?)?;
             if !now.running() {
                 return with(now, "stopped", false);
             }
@@ -306,12 +327,26 @@ fn manage(paths: &Paths, action: Manager) -> Result<Out> {
 
 // ---------- エージェント ----------
 
-fn open_parent(paths: &Paths, name: &str, new: bool, asked: Option<&str>) -> Result<Out> {
+fn open_parent(paths: &Paths, name: &str, provider: Option<Provider>, new: bool, asked: Option<&str>) -> Result<Out> {
+    if caller::delegated() {
+        return Err(Error::forbidden("Workers cannot open a parent"));
+    }
     let config = Config::load(paths);
     let project = config.project(name)?;
-    let by = caller::identify().principal;
+    let by = caller::identify(paths).principal;
     let mut store = Store::open(paths)?;
-    let last = if new { None } else { store.last_parent(project)? };
+    if let Some(provider) = provider {
+        let ask = Open { project, provider, which: if new { Which::New } else { Which::Last }, model: asked };
+        let opened = open_session(paths, &mut store, &by, &ask)?;
+        let look = look(paths, &store)?;
+        let mut value = view::agent(&opened.agent, &look)?;
+        value["created"] = opened.created.into();
+        value["launched"] = opened.launched.into();
+        value["manager"] = look.manager.state.into();
+        return Ok(Out::Data(value));
+    }
+    // 製品で動く親は、製品を指定したときだけ選ぶ
+    let last = if new { None } else { store.last_parent_on(&project.root, "native")? };
     let (agent, created) = match last {
         Some(last) => {
             if let Some(asked) = asked.filter(|m| *m != last.model) {
@@ -328,15 +363,26 @@ fn open_parent(paths: &Paths, name: &str, new: bool, asked: Option<&str>) -> Res
             (store.create_parent(&by, project, &model, &project.root, &PARENT_PERMISSIONS)?, true)
         }
     };
-    let status = status(paths, &store)?;
-    let mut value = view::agent(&agent, &status)?;
+    let look = look(paths, &store)?;
+    let mut value = view::agent(&agent, &look)?;
     value["created"] = created.into();
-    value["manager"] = status.state.into();
+    value["manager"] = look.manager.state.into();
     Ok(Out::Data(value))
 }
 
+/// 製品の CLI で開く。起動してすぐ終わったものは、開けたことにしない。
+fn open_session(paths: &Paths, store: &mut Store, by: &Principal, ask: &Open) -> Result<Opened> {
+    let opened = external::open(store, by, ask, &|start| launch(paths, ask.project, start))?;
+    if opened.seen.status.open() || opened.seen.status == external::Status::Unknown {
+        return Ok(opened);
+    }
+    let exit = opened.seen.exit.map(|n| format!(" with status {n}")).unwrap_or_default();
+    let output = opened.seen.place.map(|p| format!(". Its output is in tmux pane {} ({})", p.pane, p.socket)).unwrap_or_default();
+    Err(Error::unavailable(format!("{} ended{exit} right after it started{output}. The parent is {}", ask.provider.as_str(), opened.agent.id)))
+}
+
 fn agent(paths: &Paths, action: Agent) -> Result<Out> {
-    let by = || caller::identify().principal;
+    let by = || caller::identify(paths).principal;
     // 無い ID を指定しても、記録の置き場は作らない
     let change = |id: &str| -> Result<Store> {
         Store::open_to_read(paths)?.agent(id)?;
@@ -344,49 +390,74 @@ fn agent(paths: &Paths, action: Agent) -> Result<Out> {
     };
     match action {
         Agent::List => {
-            let (store, status) = read(paths)?;
-            let agents = store.agents()?.iter().map(|a| view::agent(a, &status)).collect::<Result<Vec<_>>>()?;
-            Ok(Out::Data(json!({"agents": agents, "manager": status.state})))
+            let (store, look) = read(paths)?;
+            let agents = store.agents()?.iter().map(|a| view::agent(a, &look)).collect::<Result<Vec<_>>>()?;
+            Ok(Out::Data(json!({"agents": agents, "manager": look.manager.state})))
         }
         Agent::Show { id } => {
-            let (store, status) = read(paths)?;
-            Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &status)?))
+            let (store, look) = read(paths)?;
+            Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look)?))
         }
         Agent::Stop { id } => {
             let mut store = change(&id)?;
-            let agent = store.stop(&by(), &id)?;
-            Ok(Out::Data(view::agent_detail(&store, &agent, &status(paths, &store)?)?))
+            match store.external(&id)? {
+                Some(_) => external::stop(&mut store, &by(), &id)?,
+                None => drop(store.stop(&by(), &id)?),
+            }
+            Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look(paths, &store)?)?))
         }
         Agent::Resume { id } => {
             let mut store = change(&id)?;
-            let agent = store.resume(&by(), &id)?;
-            Ok(Out::Data(view::agent_detail(&store, &agent, &status(paths, &store)?)?))
+            if let Some(external) = store.external(&id)? {
+                let config = Config::load(paths);
+                let project = config.project(&store.agent(&id)?.project)?;
+                let ask = Open { project, provider: external.provider, which: Which::Agent(&id), model: None };
+                let opened = open_session(paths, &mut store, &by(), &ask)?;
+                if !opened.launched {
+                    return Err(Error::conflict(format!("The {} session is {}. Only one that has ended can be resumed", external.provider.as_str(), opened.seen.status.as_str())));
+                }
+            } else {
+                store.resume(&by(), &id)?;
+            }
+            Ok(Out::Data(view::agent_detail(&store, &store.agent(&id)?, &look(paths, &store)?)?))
         }
         Agent::Send { to, request_id, corrects, body } => {
             let text = read_body(body.file.as_deref(), body.text)?;
             let mut store = change(&to)?;
             let sent = store.send(&by(), Channel::Cli, &Send { to, key: request_id, text, corrects, tasks: vec![] })?;
-            Ok(Out::Data(view::sent(&store, &sent, &status(paths, &store)?)?))
+            let look = settled(paths, &mut store)?;
+            Ok(Out::Data(view::sent(&store, &sent, &look)?))
         }
         Agent::Reply { in_reply_to, request_id, body } => {
             let text = read_body(body.file.as_deref(), body.text)?;
             Store::open_to_read(paths)?.event(&in_reply_to)?;
             let mut store = Store::open(paths)?;
-            let sent = store.reply(&by(), Channel::Cli, &in_reply_to, &request_id, &text)?;
-            Ok(Out::Data(view::sent(&store, &sent, &status(paths, &store)?)?))
+            let by = by();
+            let sent = store.reply(&by, Channel::Cli, &in_reply_to, &request_id, &text)?;
+            if let Principal::Agent { id } = &by {
+                store.external_answered(id)?;
+            }
+            let look = settled(paths, &mut store)?;
+            Ok(Out::Data(view::sent(&store, &sent, &look)?))
         }
     }
 }
 
 fn events(paths: &Paths, args: &Events) -> Result<Out> {
-    let reader = caller::identify().principal;
+    let reader = caller::identify(paths).principal;
     let (action, id) = (args.action, args.agent.as_str());
     if let Some(EventsAction::Ack) = action {
         let Some(through) = args.through.filter(|n| *n >= 0 && args.after.is_none() && args.timeout.is_none()) else {
             return Err(Error::invalid("events ack requires --through N only"));
         };
         Store::open_to_read(paths)?.agent(id)?;
-        return Ok(Out::Data(json!({"ack": Store::open(paths)?.ack(&reader, id, through)?})));
+        let mut store = Store::open(paths)?;
+        let ack = store.ack(&reader, id, through)?;
+        if matches!(&reader, Principal::Agent { id: me } if me == id) {
+            store.external_read(id, ack)?;
+            external::sync(&mut store)?;
+        }
+        return Ok(Out::Data(json!({"ack": ack})));
     }
     if args.through.is_some() || args.after.is_some_and(|n| n < 0) {
         return Err(Error::invalid("Use --after N to read or events ack --through N to acknowledge"));
@@ -402,7 +473,7 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
     let began = Instant::now();
     loop {
         // 毎回開き直す。待っている間に、記録が初めて作られることがある
-        let (store, status) = read(paths)?;
+        let store = Store::open_to_read(paths)?;
         let ack = store.cursor(&reader, id)?;
         let found = store.events(id, args.after.unwrap_or(ack))?;
         let left = wait.map(|w| w.saturating_sub(began.elapsed()));
@@ -410,8 +481,9 @@ fn events(paths: &Paths, args: &Events) -> Result<Out> {
             std::thread::sleep(left.min(POLL));
             continue;
         }
-        let events = found.iter().map(|e| view::event(&store, e, &status)).collect::<Result<Vec<_>>>()?;
-        let mut value = json!({"ack": ack, "events": events, "manager": status.state});
+        let look = look(paths, &store)?;
+        let events = found.iter().map(|e| view::event(&store, e, &look)).collect::<Result<Vec<_>>>()?;
+        let mut value = json!({"ack": ack, "events": events, "manager": look.manager.state});
         if wait.is_some() {
             value["timed_out"] = events.is_empty().into();
         }
@@ -424,16 +496,16 @@ fn session(paths: &Paths, action: Session) -> Result<Out> {
         Session::List { project } => {
             let config = Config::load(paths);
             config.project(&project)?;
-            let (store, status) = read(paths)?;
+            let (store, look) = read(paths)?;
             let (agents, moved) = (store.agents()?, store.shown_under()?);
             let tops = agents.iter().filter(|a| a.owner_id.is_none() && shown(&config, &moved, a) == Some(&project));
-            let sessions = tops.flat_map(|top| tree(&agents, top, 0)).map(|(a, _)| view::agent(a, &status)).collect::<Result<Vec<_>>>()?;
+            let sessions = tops.flat_map(|top| tree(&agents, top, 0)).map(|(a, _)| view::agent(a, &look)).collect::<Result<Vec<_>>>()?;
             Ok(Out::Data(json!({"sessions": sessions})))
         }
         Session::Show { id } => {
-            let (store, status) = read(paths)?;
+            let (store, look) = read(paths)?;
             let agent = store.agent(&id).map_err(|e| if e.code == "not_found" { Error::not_found("Unknown session") } else { e })?;
-            Ok(Out::Data(view::agent_detail(&store, &agent, &status)?))
+            Ok(Out::Data(view::agent_detail(&store, &agent, &look)?))
         }
         Session::Handoff(args) => handoff(paths, args),
     }
@@ -465,8 +537,8 @@ fn handoff(paths: &Paths, args: Handoff) -> Result<Out> {
 
 fn doctor(paths: &Paths) -> Result<Out> {
     let config = Config::load(paths);
-    let (store, status) = read(paths)?;
-    let caller = caller::identify();
+    let (store, look) = read(paths)?;
+    let caller = caller::identify(paths);
     let models: serde_json::Map<String, Value> = config
         .models
         .iter()
@@ -482,26 +554,15 @@ fn doctor(paths: &Paths) -> Result<Out> {
     let agents = store.agents()?;
     let stuck: Vec<Value> = agents
         .iter()
-        .filter(|a| matches!(a.state, AgentState::Unknown | AgentState::Failed))
-        .map(|a| json!({"id": a.id, "state": a.state, "failure": a.failure}))
+        .filter(|a| matches!(look.state(a), AgentState::Unknown | AgentState::Failed))
+        .map(|a| json!({"id": a.id, "state": look.state(a), "failure": a.failure}))
         .collect();
     Ok(Out::Data(json!({
-        "state_dir": paths.state, "config_file": paths.config_file(), "log": paths.log(), "manager": status,
+        "state_dir": paths.state, "config_file": paths.config_file(), "log": paths.log(), "manager": look.manager,
         "caller": {"origin": caller.principal.origin(), "reason": caller.reason},
         "default_model": config.default_model, "models": models, "warnings": config.warnings,
         "tmux": {"path": which("tmux")},
         "providers": {"claude": {"path": which("claude")}, "codex": {"path": which("codex")}},
         "agents": stuck, "unknown": store.unknown_calls()?,
     })))
-}
-
-/// PATH の中の場所。見つけるだけで、動かさない。
-fn which(name: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| executable(p)).map(|p| p.display().to_string())
-}
-
-fn executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }

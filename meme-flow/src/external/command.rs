@@ -1,0 +1,166 @@
+//! 製品の CLI を起動するコマンドの組み立て。ここでは何も動かさない。
+
+use std::path::{Path, PathBuf};
+
+use super::{Provider, product};
+use crate::config::{Paths, Project};
+use crate::store::write_whole;
+use crate::types::{Error, Result, digest};
+
+/// 起動した製品と、その中のコマンドに渡す、エージェントの ID。
+pub const AGENT_ENV: &str = "MEME_FLOW_AGENT";
+
+/// 何を起動するか。
+#[derive(Debug, Clone)]
+pub struct Start {
+    pub agent: String,
+    pub provider: Provider,
+    /// 製品の会話の ID。Codex の新しい会話では、まだ無い
+    pub conversation: Option<String>,
+    /// 前の会話を続ける
+    pub resume: bool,
+    /// 空なら、製品の設定のまま
+    pub model: String,
+}
+
+/// 利用者のシェルを通す。認証や指示を足す関数を、シェルに定義していることがあるため。
+pub fn launch(paths: &Paths, project: &Project, start: &Start) -> Result<Vec<String>> {
+    let name = start.provider.as_str();
+    if which(name).is_none() {
+        let product = if start.provider == Provider::Codex { "Codex CLI" } else { "Claude Code" };
+        return Err(Error::unavailable(format!("{product} executable not found")));
+    }
+    let guide = match start.provider {
+        Provider::Claude => Some(guide(paths)?),
+        Provider::Codex => None,
+    };
+    let env = [
+        (AGENT_ENV, start.agent.clone()),
+        ("MEME_FLOW_STATE_DIR", std::path::absolute(&paths.state)?.to_string_lossy().into_owned()),
+        ("MEME_FLOW_CONFIG_DIR", std::path::absolute(&paths.config)?.to_string_lossy().into_owned()),
+    ];
+    Ok(through_shell(&std::env::var("SHELL").unwrap_or_default(), &line(&env, &argv(project, start, guide.as_deref()))))
+}
+
+fn argv(project: &Project, start: &Start, guide: Option<&Path>) -> Vec<String> {
+    let mut out = vec![start.provider.as_str().to_string()];
+    let mut add = |words: &[&str]| out.extend(words.iter().map(|w| w.to_string()));
+    match start.provider {
+        Provider::Claude => {
+            if let Some(id) = &start.conversation {
+                add(&[if start.resume { "--resume" } else { "--session-id" }, id]);
+            }
+            if let Some(guide) = guide {
+                add(&["--append-system-prompt-file", &guide.to_string_lossy()]);
+            }
+        }
+        Provider::Codex => {
+            if let Some(id) = start.conversation.as_ref().filter(|_| start.resume) {
+                add(&["resume", id]);
+            }
+            // 会話の ID と状態を、ペインの題に出させる。ファイルは書けず、範囲の外で動かすものは人が承認する
+            add(&["-c", product::CODEX_TITLE, "--sandbox", "read-only", "--ask-for-approval", "on-request", "-c", "approvals_reviewer=\"user\""]);
+        }
+    }
+    if !start.model.is_empty() {
+        add(&["--model", &start.model]);
+    }
+    if start.provider == Provider::Claude {
+        // メインの外に登録したフォルダ。Codex の読むだけの範囲は、どのフォルダも読める
+        for folder in project.scope().iter().skip(1) {
+            add(&["--add-dir", &folder.to_string_lossy()]);
+        }
+    }
+    out
+}
+
+/// 環境変数は行の前に置く。tmux に渡すと、そのセッションで後から開くシェルまで、この親に結び付く。
+fn line(env: &[(&str, String)], argv: &[String]) -> String {
+    let env = env.iter().map(|(name, value)| format!("{name}={}", quote(value)));
+    env.chain(argv.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ")
+}
+
+/// sh と fish のどちらでも、同じ1つの語になる書き方。fish は '' の中の \ も読むので、外に出す。
+fn quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_string();
+    }
+    let mut out = String::from("'");
+    for c in word.chars() {
+        match c {
+            '\'' => out += "'\\''",
+            '\\' => out += "'\\\\'",
+            c => out.push(c),
+        }
+    }
+    out + "'"
+}
+
+fn through_shell(shell: &str, line: &str) -> Vec<String> {
+    let name = shell.rsplit('/').next().unwrap_or_default();
+    // 書き方の分からないシェルは使わない
+    let shell = if shell.starts_with('/') && ["fish", "zsh", "bash"].contains(&name) { shell } else { "/bin/sh" };
+    [shell, "-l", "-i", "-c", line].map(String::from).to_vec()
+}
+
+/// 起動時に渡す、親としての案内。名前に中身のハッシュを入れ、別の版が、開いている親のものを書き換えないようにする。
+fn guide(paths: &Paths) -> Result<PathBuf> {
+    let text = include_str!("guide.md").replace("{command}", &std::env::current_exe()?.to_string_lossy());
+    let folder = std::path::absolute(&paths.state)?.join("external");
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join(format!("guide-{}.md", &digest(text.as_bytes())[..16]));
+    if !path.is_file() {
+        write_whole(&path, text.as_bytes())?;
+    }
+    Ok(path)
+}
+
+/// PATH の中の場所。見つけるだけで、動かさない。
+pub fn which(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    let runs = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    std::env::split_paths(&path).map(|dir| dir.join(name)).find(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(root: &Path) -> Project {
+        Project { name: "demo".into(), root: root.into(), subdirs: vec!["in".into(), "../out".into()], default_model: String::new(), description: String::new(), skills: vec![] }
+    }
+
+    fn words(provider: Provider, conversation: Option<&str>, resume: bool, model: &str) -> String {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("demo");
+        for folder in ["in", "../out"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let start = Start { agent: "a".into(), provider, conversation: conversation.map(String::from), resume, model: model.into() };
+        argv(&project(&root), &start, Some(Path::new("/g"))).join(" ").replace(&*root.parent().unwrap().to_string_lossy(), "")
+    }
+
+    #[test]
+    fn product_arguments() {
+        assert_eq!(words(Provider::Claude, Some("id"), false, ""), "claude --session-id id --append-system-prompt-file /g --add-dir /out");
+        assert_eq!(words(Provider::Claude, Some("id"), true, "m"), "claude --resume id --append-system-prompt-file /g --model m --add-dir /out");
+        let access = "-c tui.terminal_title=[\"thread-id\",\"run-state\",\"activity\"] --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=\"user\"";
+        assert_eq!(words(Provider::Codex, None, false, "m"), format!("codex {access} --model m"));
+        assert_eq!(words(Provider::Codex, Some("id"), true, ""), format!("codex resume id {access}"));
+    }
+
+    /// 本物のシェルが、元の語に戻す。
+    #[test]
+    fn shells_read_back_the_same_words() {
+        let given = ["a b", "it's", "back\\slash\\", "$HOME `x` \"q\"", "日本語;", "", "x=[\"y\"]"].map(String::from);
+        let argv = [vec!["printf".to_string(), "%s|".into()], given.to_vec()].concat();
+        let line = line(&[("X", "1 2".into())], &argv);
+        for shell in ["/bin/sh", "/bin/zsh", "/opt/homebrew/bin/fish"].into_iter().filter(|s| Path::new(s).exists()) {
+            let out = std::process::Command::new(shell).args(["-c", &line]).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), given.join("|") + "|", "{shell}");
+        }
+        assert_eq!(through_shell("/usr/local/bin/nu", "x")[0], "/bin/sh");
+    }
+}

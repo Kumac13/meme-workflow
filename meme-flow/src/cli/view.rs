@@ -1,43 +1,82 @@
 //! 記録を、CLI の出力の形にする。受付 ID・対象・状態・保留理由・実行 ID は、どの出力でも同じ名前にする。
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use serde::Serialize;
 use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Value, json};
 
+use crate::external::{Seen, Status as Session};
 use crate::manager::Status;
+use crate::store::external::External;
 use crate::store::{Agent, Event, Sent, Store};
 use crate::types::*;
 
 /// 終わった依頼と、実行と、ツールの履歴を出す数。残りの数も出す。
 const RECENT: usize = 20;
 
-/// 進むために要ること。manager は管理プロセスの起動、resume は agent resume、run は順番(待てば進む)、reply は返事。
-fn waiting_for(state: AgentState, manager: &Status) -> Vec<&'static str> {
-    let mut out = vec![];
-    match state {
-        AgentState::Stopped | AgentState::Failed | AgentState::Unknown => out.push("resume"),
-        AgentState::Runnable if manager.running() => out.push("run"),
-        AgentState::Runnable | AgentState::Running | AgentState::Idle => {}
-    }
-    if !manager.running() && state != AgentState::Idle {
-        out.push("manager");
-    }
-    out
+/// 記録の外で、いま見えるもの。
+pub struct Look {
+    pub manager: Status,
+    /// 製品の CLI で動く親
+    pub sessions: HashMap<String, (External, Seen)>,
 }
 
-/// waiting_for を、次にすることの文にする。
-fn note(agent: &Agent, manager: &Status) -> String {
-    let steps: Vec<String> = waiting_for(agent.state, manager)
-        .into_iter()
-        .filter_map(|what| match what {
-            "manager" => Some("the manager is stopped. Start it with: meme-flow manager start".to_string()),
-            "resume" => Some(format!("the agent is {}. Resume it with: meme-flow agent resume {}", agent.state, agent.id)),
-            _ => None,
-        })
-        .collect();
-    if steps.is_empty() { String::new() } else { format!("Stored and waiting to run: {}", steps.join("; ")) }
+impl Look {
+    fn session(&self, agent: &Agent) -> Option<&(External, Seen)> {
+        self.sessions.get(&agent.id)
+    }
+
+    /// 製品で動く親は、記録より、いま見える状態を優先する。
+    pub fn state(&self, agent: &Agent) -> AgentState {
+        match self.session(agent).map(|(_, seen)| seen.status.agent()) {
+            Some(AgentState::Idle) if agent.state == AgentState::Runnable => AgentState::Runnable,
+            Some(state) => state,
+            None => agent.state,
+        }
+    }
+
+    /// 進むために要ること。manager は管理プロセスの起動、resume は agent resume、run は順番(待てば進む)、reply は返事、
+    /// next_input は製品の画面での次の入力、observe は製品の状態の確認。
+    fn waiting_for(&self, agent: &Agent) -> Vec<&'static str> {
+        let state = self.state(agent);
+        if let Some((_, seen)) = self.session(agent) {
+            return match seen.status {
+                Session::Ended | Session::Gone => vec!["resume"],
+                Session::Unknown => vec!["observe"],
+                _ if state == AgentState::Runnable => vec!["next_input"],
+                _ => vec![],
+            };
+        }
+        let mut out = vec![];
+        match state {
+            AgentState::Stopped | AgentState::Failed | AgentState::Unknown => out.push("resume"),
+            AgentState::Runnable if self.manager.running() => out.push("run"),
+            AgentState::Runnable | AgentState::Running | AgentState::Idle => {}
+        }
+        if !self.manager.running() && state != AgentState::Idle {
+            out.push("manager");
+        }
+        out
+    }
+
+    /// waiting_for を、次にすることの文にする。
+    fn note(&self, agent: &Agent, waiting: &[&str]) -> String {
+        let (id, state) = (&agent.id, self.state(agent));
+        let steps: Vec<String> = waiting
+            .iter()
+            .filter_map(|what| match *what {
+                "manager" => Some("the manager is stopped. Start it with: meme-flow manager start".to_string()),
+                "resume" if self.session(agent).is_some() => Some(format!("the {} session is not open. Resume it with: meme-flow agent resume {id}", agent.runner)),
+                "resume" => Some(format!("the agent is {state}. Resume it with: meme-flow agent resume {id}")),
+                "next_input" => Some(format!("{} reads it at its next input, when it runs meme-flow events. Nothing is typed into its screen", agent.runner)),
+                "observe" => Some(format!("whether the {} session is open cannot be observed now", agent.runner)),
+                _ => None,
+            })
+            .collect();
+        if steps.is_empty() { String::new() } else { format!("Stored and waiting to run: {}", steps.join("; ")) }
+    }
 }
 
 fn with(base: impl Serialize, more: Value) -> Result<Value> {
@@ -48,11 +87,22 @@ fn with(base: impl Serialize, more: Value) -> Result<Value> {
     Ok(base)
 }
 
-pub fn agent(agent: &Agent, manager: &Status) -> Result<Value> {
-    with(agent, json!({"waiting_for": waiting_for(agent.state, manager)}))
+pub fn agent(agent: &Agent, look: &Look) -> Result<Value> {
+    let mut value = with(agent, json!({"state": look.state(agent), "waiting_for": look.waiting_for(agent)}))?;
+    if let Some((external, seen)) = look.session(agent) {
+        value["session"] = json!({
+            "provider": external.provider, "conversation_id": external.conversation, "status": seen.status,
+            "exit_status": seen.exit, "place": seen.place,
+        });
+        // 製品の中で、ほかの親の会話に切り替えている
+        if seen.conversation.is_some() && seen.conversation != external.conversation {
+            value["session"]["open_conversation"] = json!(seen.conversation);
+        }
+    }
+    Ok(value)
 }
 
-pub fn agent_detail(store: &Store, found: &Agent, manager: &Status) -> Result<Value> {
+pub fn agent_detail(store: &Store, found: &Agent, look: &Look) -> Result<Value> {
     let questions = store.open_questions(&found.id)?;
     let all = store.requests(&found.id)?;
     let finished = all.iter().filter(|r| r.state.finished()).count();
@@ -66,57 +116,70 @@ pub fn agent_detail(store: &Store, found: &Agent, manager: &Status) -> Result<Va
         let waiting = match request.state {
             RequestState::WaitingReply => vec!["reply"],
             state if state.finished() => vec![],
-            _ => waiting_for(found.state, manager),
+            _ => look.waiting_for(found),
         };
         let asked: Vec<&str> = questions.iter().filter(|q| q.request_id == request.id).map(|q| q.event_id.as_str()).collect();
         requests.push(with(request, json!({"waiting_for": waiting, "questions": asked}))?);
     }
     let more = json!({
-        "manager": manager.state,
-        "note": if found.state == AgentState::Idle { String::new() } else { note(found, manager) },
+        "manager": look.manager.state,
+        "note": if look.state(found) == AgentState::Idle { String::new() } else { look.note(found, &look.waiting_for(found)) },
         "requests": requests,
         "omitted_requests": finished.saturating_sub(RECENT),
         "questions": questions,
         "runs": store.runs(&found.id, RECENT as i64)?,
         "calls": store.calls(&found.id, RECENT as i64)?,
     });
-    with(agent(found, manager)?, more)
+    with(agent(found, look)?, more)
 }
 
 /// 配送がどこまで進んだか。読んだ位置(ack)とも、依頼の完了とも別。
-fn delivery(event: &Event, agent: Option<&Agent>, manager: &Status) -> Value {
-    let (Some(d), Some(agent)) = (&event.delivery, agent) else { return json!({}) };
+fn delivery(event: &Event, agent: Option<&Agent>, look: &Look) -> (&'static str, Vec<&'static str>) {
+    let (Some(d), Some(agent)) = (&event.delivery, agent) else { return ("", vec![]) };
     let status = match d {
         _ if d.handled_at.is_some() => "handled",
         _ if d.received_at.is_some() => "received",
-        _ if d.presented_run.is_some() => "presented",
+        _ if d.presented_at.is_some() => "presented",
         _ => "stored",
     };
-    let mut waiting = if status == "stored" { waiting_for(agent.state, manager) } else { vec![] };
+    let mut waiting = if status == "stored" { look.waiting_for(agent) } else { vec![] };
     if status == "stored" && waiting.is_empty() {
-        waiting.push("run");
+        waiting.push(if look.session(agent).is_some() { "next_input" } else { "run" });
     }
-    json!({"status": status, "waiting_for": waiting, "run_id": d.presented_run})
+    (status, waiting)
 }
 
-pub fn event(store: &Store, event: &Event, manager: &Status) -> Result<Value> {
+fn progress(event: &Event, status: &str, waiting: &[&str]) -> Value {
+    match &event.delivery {
+        Some(d) => json!({"status": status, "waiting_for": waiting, "run_id": d.presented_run}),
+        None => json!({}),
+    }
+}
+
+pub fn event(store: &Store, event: &Event, look: &Look) -> Result<Value> {
     let to = event.to_agent.as_deref().map(|id| store.agent(id)).transpose()?;
-    with(event, delivery(event, to.as_ref(), manager))
+    let (status, waiting) = delivery(event, to.as_ref(), look);
+    with(event, progress(event, status, &waiting))
 }
 
 /// 受け付けた結果。同じキーで送り直したときも、いまの状態を返す。
-pub fn sent(store: &Store, sent: &Sent, manager: &Status) -> Result<Value> {
+pub fn sent(store: &Store, sent: &Sent, look: &Look) -> Result<Value> {
     let event = &sent.event;
     let to = event.to_agent.as_deref().map(|id| store.agent(id)).transpose()?;
-    let progress = delivery(event, to.as_ref(), manager);
-    let stored = progress["status"] == "stored";
+    let (status, waiting) = delivery(event, to.as_ref(), look);
+    // 製品の画面では、途中の実行に割り込ませない
+    let applies = match to.as_ref().and_then(|a| look.session(a)) {
+        Some((_, seen)) if matches!(seen.status, Session::Ended | Session::Gone) => Some(Applies::WaitingResume),
+        Some(_) => Some(Applies::NextInput),
+        None => sent.applies,
+    };
     let base = json!({
         "event_id": event.id, "seq": event.seq, "request_id": event.request_id, "kind": event.kind, "origin": event.origin,
-        "to": event.to_agent, "corrects": event.corrects, "reply_to": event.reply_to, "duplicate": sent.duplicate,
-        "applies": sent.applies, "agent_state": to.as_ref().map(|a| a.state), "manager": manager.state,
+        "from": event.from_agent, "to": event.to_agent, "corrects": event.corrects, "reply_to": event.reply_to, "duplicate": sent.duplicate,
+        "applies": applies, "agent_state": to.as_ref().map(|a| look.state(a)), "manager": look.manager.state,
     });
-    let text = to.as_ref().filter(|_| stored).map(|a| note(a, manager)).unwrap_or_default();
-    with(with(base, progress)?, json!({"note": text}))
+    let text = to.as_ref().filter(|_| status == "stored").map(|a| look.note(a, &waiting)).unwrap_or_default();
+    with(with(base, progress(event, status, &waiting))?, json!({"note": text}))
 }
 
 /// 一覧の1行に出す文。制御文字は端末に渡さない。

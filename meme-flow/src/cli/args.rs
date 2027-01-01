@@ -1,7 +1,11 @@
 //! 引数の形と、合わなかったときの文。文は、現行(Python の argparse)に合わせる。
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::builder::PossibleValue;
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+
+use super::skills::GUIDES;
+use crate::external::Provider;
 
 /// 現行に合わせて、--help と、知らないコマンドのときに標準エラーへ出す。
 pub const USAGE: &str = "Usage:
@@ -18,7 +22,8 @@ pub const USAGE: &str = "Usage:
   meme-flow manager start | status | stop
                               the process that runs agents; without it, messages are only stored
   meme-flow master open
-  meme-flow parent open --project NAME [--new] [--model MODEL]
+  meme-flow parent open --project NAME [--provider claude|codex] [--new] [--model MODEL]
+                              --provider opens it in the CLI of that product, in tmux
   meme-flow agent list | show ID | stop ID | resume ID
   meme-flow agent send --to ID --request-id KEY --text TEXT [--corrects EVENT_ID]
   meme-flow agent reply --in-reply-to EVENT_ID --request-id KEY --text TEXT
@@ -28,7 +33,7 @@ pub const USAGE: &str = "Usage:
   meme-flow session list --project NAME | show ID
   meme-flow session handoff --title TITLE --prompt-file FILE --request-id KEY
   meme-flow worker ... | report ... | ask ...
-  meme-flow skills list | get NAME
+  meme-flow skills list | get NAME [--full | --reference GUIDE]
   meme-flow doctor
   meme-flow reload            restart the manager screen in place
 
@@ -142,10 +147,23 @@ pub enum Parent {
         /// Always make a new parent
         #[arg(long)]
         new: bool,
-        /// Name in models of config.json
+        /// Open it in the CLI of this product, in tmux. Without it, the manager runs the parent
+        #[arg(long)]
+        provider: Option<Provider>,
+        /// Name in models of config.json. With --provider, a model name of that product
         #[arg(long)]
         model: Option<String>,
     },
+}
+
+impl ValueEnum for Provider {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Claude, Self::Codex]
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        Some(PossibleValue::new(self.as_str()))
+    }
 }
 
 #[derive(Subcommand)]
@@ -260,8 +278,17 @@ pub struct Handoff {
 pub enum Skills {
     List,
     Get {
-        #[arg(value_parser = ["operations"])]
+        #[arg(value_parser = ["operations", "orchestration"])]
         name: String,
+        /// Add every reference
+        #[arg(long)]
+        full: bool,
+        /// Only this reference
+        #[arg(long, value_parser = GUIDES.map(|(name, _)| name))]
+        reference: Option<String>,
+        /// Print nothing outside registered projects and in delegated work
+        #[arg(long)]
+        current_project: bool,
     },
 }
 

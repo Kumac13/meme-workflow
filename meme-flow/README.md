@@ -54,9 +54,39 @@ meme-flow events wait --agent AGENT_ID --after SEQ --timeout 60
 meme-flow agent show AGENT_ID
 ```
 
-使い方の一覧は `meme-flow --help`、それぞれの引数は `meme-flow agent send --help` のように見る。AI に渡す操作の手順は `meme-flow skills get operations`。
+使い方の一覧は `meme-flow --help`、それぞれの引数は `meme-flow agent send --help` のように見る。
 
-親は、Project のフォルダの中を読み書きできる(権限は `read` と `write`)。
+`parent open` で開いた親は管理プロセスが動かし、Project のフォルダの中を読み書きできる(権限は `read` と `write`)。
+
+### 製品の CLI で親を開く
+
+```sh
+meme-flow parent open --project demo --provider claude
+meme-flow parent open --project demo --provider codex --model MODEL
+```
+
+Claude Code か Codex を、tmux のセッション `mflow-PROJECT名` で開く。meme-workflow の tmux のセッションとは別。画面の場所は、応答の `session.place`(tmux のソケットとペイン)。
+
+- 開いたものがあれば、それを選ぶ。終わっていれば、同じ会話を続ける。別に開くときは `--new`
+- `--model` は製品のモデル名。省けば、前と同じか、製品の設定のまま
+- 利用者のシェルを通して起動する。シェルの関数で認証や指示を足しているときも、それを通る
+- Codex は、ファイルを読むだけの範囲で始め、外で動かすものは画面で人が承認する。Claude Code の許可は、製品の設定のまま
+- `agent stop ID` で画面を閉じる。会話は製品の記録に残り、`agent resume ID` で続けられる
+- 別の tmux サーバー(`tmux -L` の名前)で動かすときは `MEME_FLOW_TMUX_SOCKET`
+
+送ったものは保存するだけで、**製品の画面には何も打ち込まず、知らせも出ない**。中の親が、次に入力があったときに `meme-flow events` で読む。Claude Code には、起動時にその案内を渡す。Codex には渡していないので、画面で頼む。
+
+`session.status` は、`starting`、`idle`、`busy`、`approval`(画面で人の承認か返事を待っている)、`ended`(終わった)、`gone`(見届ける前にペインが消えた)、`unknown`(確かめられない。終わったとは限らない)。製品が自分で書く記録とペインの題から読むので、製品の版が変わると `unknown` になることがある。
+
+### AI に渡す手順
+
+```sh
+meme-flow skills get operations
+meme-flow skills get orchestration --current-project
+meme-flow skills get orchestration --reference delegation
+```
+
+`orchestration` は、作業を頼まれた親が担当に任せて進める手順。`--full` で参照文書も全部出す。`--current-project` は、登録した Project の外と担当の中では何も出さない。製品に入れる `skills install` は無い。
 
 ### 出力
 
@@ -68,13 +98,15 @@ meme-flow agent show AGENT_ID
 | --- | --- |
 | `stored` | 保存済み。まだ読まれていない |
 | `presented` | 実行 `run_id` の入力に入れた |
-| `received` | それを読んだモデルの答えが返った |
+| `received` | それを読んだモデルの答えが返った。製品で動く親では、その親が `events ack` した |
 | `handled` | 処理を終えた |
 
 | `waiting_for` | 進むために要ること |
 | --- | --- |
 | `manager` | 管理プロセスが止まっている。保存済みで、実行を待っている。`manager start` で始まる |
-| `resume` | 止めてあるか、失敗している。`agent resume ID` で続ける |
+| `resume` | 止めてあるか、失敗しているか、製品が終わっている。`agent resume ID` で続ける |
+| `next_input` | 製品の画面で、次に入力があったときに読まれる |
+| `observe` | 製品が開いているかを確かめられない |
 | `run` | 順番か、次の区切りを待っている。することは無い |
 | `reply` | 質問への返事を待っている |
 
@@ -85,7 +117,8 @@ meme-flow agent show AGENT_ID
 送った人は、コマンドの接続元から決まる。本文や引数で名乗っても変わらない。
 
 - **human(本人)**: 標準エラーが端末につながっていて、AI の道具から呼ばれていないとき
-- **program**: それ以外。スクリプトと、Claude Code や Codex などから動かしたコマンドが入る
+- **agent(親)**: `parent open --provider` で開いた製品の中から動かしたとき。起動時に渡した ID(`MEME_FLOW_AGENT`)と、呼び出し元のプロセスが記録したペインの中にあることの両方で確かめる
+- **program**: それ以外。スクリプトと、meme-flow が開いていない Claude Code や Codex などから動かしたコマンドが入る。親と名乗っても確かめられなければ、ここに入る
 
 AI の道具かは、その道具が渡す環境変数と、呼び出し元のプロセスの名前で見分ける。確かめられなければ program として扱う。いまの判定は `meme-flow doctor` の `caller` に理由と一緒に出る。本人宛ての質問には、program からは答えられない。
 
@@ -105,4 +138,4 @@ meme-flow に持たせるかが決まっていないもの: `adopt`、`context`�
 cargo test --locked -- --test-threads=1
 ```
 
-一時の置き場で動かす。モデルと製品の CLI は呼ばない。
+一時の置き場で動かす。モデルと製品の CLI は呼ばない。`tests/external.rs` は tmux が要る。専用のサーバーで `sleep` とシェルだけを動かし、終わりに止める。

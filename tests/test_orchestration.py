@@ -150,7 +150,7 @@ class Workflow(unittest.TestCase):
             self.assertEqual(tui.reload_manager()["pane"], "%17")
             stop.assert_called_with(42)
             ok.assert_called_with(*respawn)
-            record.assert_called_once_with("@mw_source", tui.source_version())
+            record.assert_called_once_with("@mw_source", data.source_version())
 
             stop.reset_mock()
             tmux.return_value = "meme-workflow %17 1 42 " + command            # 落ちている一覧は、止めずに起動する

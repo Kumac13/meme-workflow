@@ -7,6 +7,8 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -319,6 +321,43 @@ class Cleaning(Case):
             row, new = workers.reserve(self.db, args, "続き", B)
         self.assertEqual((new, row["worktree"], (self.top / "f").read_text()), (True, worktrees.identity(str(self.top)), "2\n"))
 
+
+    def test_a_changed_source_gives_up_the_lock_for_good(self):
+        version, rounds = "old", []
+
+        def waited(check):
+            until = time.monotonic() + 5
+            while not check() and time.monotonic() < until:
+                time.sleep(.01)
+            self.assertTrue(check())
+        with patch.object(data, "source_version", lambda: version), patch.object(watch, "EVERY", .01), \
+                patch.object(watch.Keeper, "once", lambda keeper: rounds.append(keeper)):
+            keeper = watch.Keeper()
+            threads = [threading.Thread(target=target, daemon=True) for target in (keeper.run, lambda: watch.linger(keeper))]
+            threads[0].start()
+            waited(lambda: len(rounds) > 5)
+            threads[1].start()
+            self.assertIsNone(watch.acquire())                          # 変わらなければ持ち続ける
+            self.assertTrue(keeper.mine and threads[1].is_alive())
+            version = "new"
+            for thread in threads:                                      # busy のままでも linger は終わる
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            version = "old"
+            count = len(rounds)
+            keeper.run()                                                # 元に戻っても、もう取らない
+            self.assertEqual((len(rounds), keeper.mine, keeper.busy), (count, False, True))
+            version = "new"
+            threading.Thread(target=watch.Keeper().run, daemon=True).start()        # 新しいコードのものが受け持つ
+            waited(lambda: len(rounds) > count)
+            version = "end"
+            waited(lambda: self.free())
+
+    def free(self):
+        lock = watch.acquire()
+        if lock:
+            lock.close()
+        return bool(lock)
 
     def test_one_round_sweeps_before_removing(self):
         self.worker(A)

@@ -4,6 +4,7 @@
 data.guide_args() が --settings で渡す設定から、写しを guard_start.py が動かす。`python3 -I` で単体でも動く。
 担当や、meme-workflow を通さずに開いた会話では動かない。標準ライブラリだけを使い、ほかのモジュールを import しない。
 `--codex` を付けると Codex 用に動く(judge_codex)。こちらは利用者が登録し、Codex のすべての会話に効く。
+`--worker` を付けると Claude の担当用に動き、シミュレータの直接の作成だけを断る(data.worker_settings)。
 
 - シェル   : meme-workflow・git・gh だけを通す。つないだコマンドは1つずつ見る。解釈できない形は止める
 - 閲覧     : 文書、Note、保存された出力は通す。ほかは、担当の報告・変更の差分・ユーザの発言に出てきたものだけ通す
@@ -320,6 +321,45 @@ def unwrap(words, stdin, bare_form, inner=lambda text, shell: loose(text, True))
         at = next((i for i, w in enumerate(words) if re.fullmatch(r"-[A-Za-z]*c", w)), None)
         return inner((words[at + 1:] or [""])[0] if at else stdin or "", True)
     return []
+
+
+SIMULATOR = ("シミュレータは simctl で直接作らない。会話が終わっても残るため。代わりに "
+             "`meme-workflow simulator create 名前 機種 [OS]` か `meme-workflow simulator clone 元 新しい名前` を使う。"
+             "同じく UDID だけが標準出力に出るので、以後は UDID で指定する。")
+_READERS = {"grep", "egrep", "fgrep", "rg", "ag", "echo", "printf", "sed", "awk", "cat", "git", "gh"}
+
+
+def makes_simulator(text):
+    """実際に動く simctl create / clone があるか。引数の中の文字列は、sh -c と eval に渡すもののほかは読まない。"""
+    for step in steps(text, True):
+        if step in ("(", ")"):
+            continue
+        words = step[0].words
+        while words and (words[0] in _KEYWORDS or re.match(r"[A-Za-z_]\w*=", words[0])):
+            words = words[1:]
+        names = [os.path.basename(w) for w in words]
+        if names and names[0] in _WRAPPERS:
+            at = next((i for i, name in enumerate(names) if i and name in _SHELLS | _READERS | {"xcrun", "simctl", "eval"}), len(words))
+            words, names = words[at:], names[at:]
+        if not words:
+            continue
+        if names[0] == "eval" or names[0] in _SHELLS:
+            at = next((i for i, w in enumerate(words) if re.fullmatch(r"-[A-Za-z]*c", w)), None)
+            inner = " ".join(words[1:]) if names[0] == "eval" else (words[at + 1:] or [""])[0] if at else step[0].stdin or ""
+            if makes_simulator(inner):
+                return True
+        if names[0] in ("xcrun", "simctl"):
+            called = positional(words[names[0] == "xcrun":], ("--sdk", "-sdk", "--toolchain", "-toolchain", "--set"))
+            if os.path.basename("".join(called[:1])) == "simctl" and called[1:2] in (["create"], ["clone"]) and \
+                    not {"-f", "--find", "-find"} & set(words):
+                return True
+    return False
+
+
+def judge_worker(payload):
+    """Claude の担当で断る理由。無ければ None。親向けの制限は掛けない。"""
+    text = (payload.get("tool_input") or {}).get("command")
+    return SIMULATOR if payload.get("tool_name") == "Bash" and isinstance(text, str) and makes_simulator(text) else None
 
 
 # 値を付けても別のものを動かさない環境変数。ほかは git や gh の動きを変えられるので通さない
@@ -1785,6 +1825,8 @@ def judge_codex(payload, rules):
     text = (payload.get("tool_input") or {}).get("command")
     if payload.get("tool_name") != "Bash" or not isinstance(text, str):
         return None
+    if makes_simulator(text):
+        return SIMULATOR
     place, readable = Walk(str(payload.get("cwd") or os.getcwd()), "CDPATH" in text), plain(text)
     alone = sum(step not in ("(", ")") and bool(step[0].words) for step in steps(text, False)) == 1
     for words, stdin, bare_form in walk(text, place):
@@ -1851,9 +1893,22 @@ def settings(start, script=__file__):
                                       "hooks": [hook]}]}}
 
 
+def worker_settings(start, script=__file__):
+    """Claude の担当に --settings で渡す設定。親と同じ入口から動かす。hook が動かなくても担当は止めないので、onFailure は付けない。"""
+    hook = {"type": "command", "command": sys.executable,
+            "args": ["-I", "-S", os.path.realpath(start), os.path.realpath(script), "--worker"], "timeout": 10}
+    return {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}
+
+
 def main(argv=()):
     if argv[:1] == ["--codex"]:
         decision, reason = codex(sys.stdin.read(), argv[1] if argv[1:] else RULES)
+    elif argv[:1] == ["--worker"]:
+        try:
+            reason = judge_worker(json.load(sys.stdin))
+        except Exception:                       # 判定の失敗で、担当の作業を止めない
+            reason = None
+        decision = "deny" if reason else None
     else:
         try:
             decision, reason = judge(json.load(sys.stdin))

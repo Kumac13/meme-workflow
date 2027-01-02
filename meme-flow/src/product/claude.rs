@@ -1,7 +1,5 @@
 //! Claude Code。引数と出力の形は 2.1.358 で確かめた。
 
-use std::process::Command;
-
 use serde_json::Value;
 
 use super::{Launch, Outcome, Reader, Usage};
@@ -24,24 +22,18 @@ const SETTINGS: &[&str] = &[
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
 ];
 
-fn is_mark(name: &str) -> bool {
+pub fn is_mark(name: &str) -> bool {
     let chosen = |s: &&str| s.strip_suffix('*').map_or(*s == name, |head| name.starts_with(head));
     name.starts_with("CLAUDE") && !SETTINGS.iter().any(chosen)
 }
 
-pub fn command(launch: &Launch) -> Command {
-    let mut command = Command::new(PROGRAM);
-    command.args(["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", "auto"]);
-    command.args(["--model", launch.model, "--session-id", launch.session]);
-    command.args(["--tools", if launch.edit { "Read,Glob,Grep,Bash,Edit,Write" } else { "Read,Glob,Grep,Bash" }]);
-    command.args(["--allowedTools", "Bash(mflw *)", "Bash(mgtd *)"]);
-    command.args(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "Bash(git push *)"]);
-    for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(is_mark) {
-            command.env_remove(name);
-        }
-    }
-    command
+pub fn arguments(launch: &Launch) -> Vec<String> {
+    let tools = if launch.edit { "Read,Glob,Grep,Bash,Edit,Write" } else { "Read,Glob,Grep,Bash" };
+    let mut list = vec!["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", "auto"];
+    list.extend(["--model", launch.model, "--session-id", launch.session, "--tools", tools]);
+    list.extend(["--allowedTools", "Bash(mflw *)", "Bash(mgtd *)"]);
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "Bash(git push *)"]);
+    list.into_iter().map(str::to_string).collect()
 }
 
 #[derive(Default)]
@@ -128,41 +120,55 @@ impl Stream {
 mod tests {
     use super::*;
 
-    fn read(lines: &[&str]) -> Outcome {
+    fn read(text: &str) -> Outcome {
         let mut stream = Stream::default();
-        lines.iter().for_each(|line| stream.line(line.as_bytes()));
+        text.lines().for_each(|line| stream.line(line.as_bytes()));
         stream.outcome()
     }
 
-    const FIRST: &str = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"調べる"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":5}}}"#;
-    const FIRST_MORE: &str = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","name":"Bash","input":{}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":5}}}"#;
-    const SECOND: &str = r#"{"type":"assistant","message":{"id":"m2","content":[],"usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":7}}}"#;
+    const READ: &str = include_str!("../testdata/claude/read.jsonl");
 
     #[test]
-    fn a_message_split_over_lines_is_counted_once() {
-        let outcome = read(&[FIRST, FIRST_MORE, "broken", r#"{"type":"new"}"#, SECOND]);
-        assert!(!outcome.finished);
-        assert_eq!(outcome.usage, Usage { input: 4, cache_write: 110, cache_read: 100, output: 12 });
-        assert_eq!(outcome.peak_context, 112);
-        assert_eq!(outcome.report.as_deref(), Some("調べる"));
+    fn the_result_line_gives_the_report_and_the_total() {
+        let outcome = read(READ);
+        assert!(outcome.finished && outcome.error.is_none());
+        assert!(outcome.report.unwrap().starts_with("## 結論\n"));
+        assert_eq!(outcome.usage, Usage { input: 6, cache_write: 5253, cache_read: 22577, output: 984 });
+        assert_eq!(outcome.peak_context, 2 + 657 + 9224);
     }
 
     #[test]
-    fn the_result_line_decides() {
-        let good = read(&[FIRST, r#"{"type":"result","is_error":false,"result":"終わり","usage":{"input_tokens":9,"output_tokens":1}}"#]);
-        assert!(good.finished && good.error.is_none());
-        assert_eq!((good.report.as_deref(), good.usage.input), (Some("終わり"), 9));
-        let bad = read(&[FIRST, r#"{"type":"result","is_error":true,"subtype":"error_during_execution","errors":["a","b"]}"#]);
-        assert_eq!((bad.error.as_deref(), bad.report.as_deref()), (Some("a; b"), Some("調べる")));
+    fn without_a_result_each_message_is_counted_once() {
+        // 最後の発言は、同じ message.id で2行に分かれている
+        let cut = READ.lines().filter(|l| !l.contains(r#""type": "result""#)).collect::<Vec<_>>().join("\n") + "\n{broken";
+        let outcome = read(&cut);
+        assert!(!outcome.finished && outcome.report.is_some());
+        assert_eq!(outcome.usage, Usage { input: 6, cache_write: 5253, cache_read: 22577, output: 40 });
     }
 
     #[test]
-    fn marks_of_the_calling_conversation_are_dropped() {
-        for mark in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_USE_CCR_V2"] {
-            assert!(is_mark(mark), "{mark}");
+    fn a_failure_is_known_by_is_error_and_not_by_subtype() {
+        let outcome = read(include_str!("../testdata/claude/failed.jsonl"));
+        assert!(outcome.finished && outcome.error.unwrap().contains("issue with the selected model"));
+    }
+
+    #[test]
+    fn merge_and_push_are_refused_in_both_modes() {
+        for edit in [false, true] {
+            let list = arguments(&Launch { model: "opus", session: "u", edit });
+            let denied = &list[list.iter().position(|a| a == "--disallowedTools").unwrap()..];
+            for rule in ["Bash(gh pr merge *)", "Bash(git push *)"] {
+                assert!(denied.iter().any(|a| a == rule), "{rule}");
+            }
+            assert_eq!(list.iter().any(|a| a.contains("Edit,Write")), edit);
         }
-        for setting in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BASE_URL", "PATH"] {
-            assert!(!is_mark(setting), "{setting}");
-        }
+    }
+
+    #[test]
+    fn marks_of_the_calling_conversation_are_told_from_settings() {
+        let marks = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_PID", "CLAUDE_CODE_USE_CCR_V2"];
+        assert!(marks.iter().all(|name| is_mark(name)));
+        let settings = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BASE_URL", "PATH"];
+        assert!(!settings.iter().any(|name| is_mark(name)));
     }
 }

@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::cli::{Mode, Start};
+use crate::config::{self, Config};
 use crate::error::{At, Result, failed, misuse};
+use crate::git::{self, Place};
+use crate::process::{self, Process};
 use crate::product::Product;
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, config, git, process, supervise};
+use crate::{clock, supervise};
 
 const COMMON: &str = include_str!("../prompts/common.md");
 const ROLE: &str = include_str!("../prompts/sub.md");
@@ -22,74 +25,28 @@ const FILES: usize = 50;
 const LARGE_CONTEXT: u64 = 100_000;
 
 pub fn start(args: Start, json: bool) -> Result<()> {
-    let title = args.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.is_empty() {
-        return Err(misuse("--title is empty."));
-    }
     let request = read_request(&args.file)?;
-    if !request.lines().any(|line| line.starts_with(DONE)) {
-        return Err(misuse(format!("The request has no line that starts with \"{DONE}\". Write what must be true for the work to be done.")));
-    }
-    let cwd = args.cwd.unwrap_or_else(|| PathBuf::from("."));
+    let cwd = args.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
     let cwd = cwd.canonicalize().map_err(|e| misuse(format!("{}: {e}", cwd.display())))?;
-    if !cwd.is_dir() {
-        return Err(misuse(format!("Not a folder: {}", cwd.display())));
-    }
     let config = config::load()?;
-    let product = config.sub.product.as_deref().map_or(Ok(Product::DEFAULT), Product::parse)?;
-    if process::find(product.program()).is_none() {
-        return Err(failed(format!("{} is not in PATH. Check: mflw doctor", product.program())));
-    }
-    let place = git::place(&cwd);
-    if let (Mode::Edit, Some(git::Place { linked: false, top, .. })) = (args.mode, &place) {
-        let name = top.file_name().unwrap_or_default().to_string_lossy();
-        return Err(misuse(format!(
-            "{0} is the main checkout. Edit in a worktree: git -C {0} worktree add ../{name}-BRANCH -b BRANCH\nThen add: --cwd {1}-BRANCH",
-            top.display(),
-            top.display()
-        )));
-    }
+    let facts = Facts {
+        place: git::place(&cwd),
+        head: git::head(&cwd),
+        cwd,
+        id: session::new_id(),
+        product_session: uuid::Uuid::new_v4().to_string(),
+        now: clock::now(),
+        parent: state::env("MEME_FLOW_PARENT"),
+        parent_session: state::env("MEME_FLOW_SESSION"),
+    };
+    let meta = draft(&args, &request, &config, facts)?;
+    let program = Product::parse(&meta.product)?.program();
+    process::find(program).ok_or_else(|| failed(format!("{program} is not in PATH. Check: mflw doctor")))?;
 
     let state = State::locate()?;
     // 同じ場所での二重の起動を、調べてから記録するまでの間にも防ぐ
     let lock = state.lock("sub.lock")?;
-    if matches!(args.mode, Mode::Edit)
-        && let Some(other) = editing(&state, &workspace(&cwd))
-    {
-        return Err(failed(format!("{other} is already editing {}. Wait: mflw sub wait {other}", cwd.display())));
-    }
-    let (branch, head) = if place.is_some() { git::head(&cwd) } else { (None, None) };
-    let env = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let meta = Meta {
-        v: 1,
-        id: session::new_id(),
-        kind: "sub".into(),
-        parent: env("MEME_FLOW_PARENT"),
-        parent_session: env("MEME_FLOW_SESSION"),
-        project: config.project_at(&cwd).map(|(name, _)| name.to_string()),
-        task: args.task,
-        title,
-        product: product.name().into(),
-        model: args.model.or(config.sub.model).unwrap_or_else(|| product.default_model().into()),
-        mode: if matches!(args.mode, Mode::Edit) { "edit" } else { "read" }.into(),
-        cwd,
-        product_session: uuid::Uuid::new_v4().to_string(),
-        repo: place.map(|p| p.main.unwrap_or(p.common)),
-        branch,
-        head_before: head,
-        head_after: None,
-        pid: None,
-        pid_started: None,
-        state: Status::Starting,
-        exit_code: None,
-        error: None,
-        started_at: clock::rfc3339(clock::now()),
-        ended_at: None,
-        usage: None,
-        peak_context: 0,
-        received_at: None,
-        seen_at: None,
-    };
+    may_start(&meta, &workspace(&meta.cwd), &edits(&state))?;
     let dir = state.dir(Path::new("sessions").join(&meta.id))?;
     state::replace(&dir.join("request.md"), request.as_bytes())?;
     state::replace(&dir.join("context.md"), context(&meta, &request).as_bytes())?;
@@ -107,6 +64,98 @@ pub fn start(args: Start, json: bool) -> Result<()> {
         println!("{}", meta.id);
     }
     Ok(())
+}
+
+/// 引数のほかに、起動のときに調べておくこと。
+struct Facts {
+    cwd: PathBuf,
+    place: Option<Place>,
+    head: (Option<String>, Option<String>),
+    id: String,
+    product_session: String,
+    now: i64,
+    parent: Option<String>,
+    parent_session: Option<String>,
+}
+
+/// 引数と依頼を確かめ、始める前の記録を作る。
+fn draft(args: &Start, request: &str, config: &Config, facts: Facts) -> Result<Meta> {
+    let title = args.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err(misuse("--title is empty."));
+    }
+    if !request.lines().any(|line| line.starts_with(DONE)) {
+        return Err(misuse(format!("The request has no line that starts with \"{DONE}\". Write what must be true for the work to be done.")));
+    }
+    if !facts.cwd.is_dir() {
+        return Err(misuse(format!("Not a folder: {}", facts.cwd.display())));
+    }
+    if let (Mode::Edit, Some(Place { linked: false, top, .. })) = (args.mode, &facts.place) {
+        let (root, name) = (top.display(), top.file_name().unwrap_or_default().to_string_lossy());
+        return Err(misuse(format!(
+            "{root} is the main checkout. Edit in a worktree: git -C {root} worktree add ../{name}-BRANCH -b BRANCH\nThen add: --cwd {root}-BRANCH"
+        )));
+    }
+    let product = config.sub.product.as_deref().map_or(Ok(Product::DEFAULT), Product::parse)?;
+    let project = config.project_at(&facts.cwd, facts.place.as_ref()).map(|(name, _)| name.to_string());
+    let (branch, head_before) = facts.head;
+    Ok(Meta {
+        v: 1,
+        id: facts.id,
+        kind: "sub".into(),
+        parent: facts.parent,
+        parent_session: facts.parent_session,
+        project,
+        task: args.task,
+        title,
+        product: product.name().into(),
+        model: args.model.as_ref().or(config.sub.model.as_ref()).map_or(product.default_model(), String::as_str).into(),
+        mode: if matches!(args.mode, Mode::Edit) { "edit" } else { "read" }.into(),
+        cwd: facts.cwd,
+        product_session: facts.product_session,
+        repo: facts.place.map(|p| p.main.unwrap_or(p.common)),
+        branch,
+        head_before,
+        head_after: None,
+        pid: None,
+        pid_started: None,
+        state: Status::Starting,
+        exit_code: None,
+        error: None,
+        started_at: clock::rfc3339(facts.now),
+        ended_at: None,
+        usage: None,
+        peak_context: 0,
+        received_at: None,
+        seen_at: None,
+    })
+}
+
+/// 変更がぶつかる範囲。git の作業場所ならその一番上、そうでなければそのフォルダ。
+fn workspace(cwd: &Path) -> PathBuf {
+    git::place(cwd).map_or_else(|| cwd.to_path_buf(), |place| place.top)
+}
+
+/// 今、変更をしているセッションと、その範囲。
+fn edits(state: &State) -> Vec<(String, PathBuf)> {
+    let processes = process::table();
+    let busy = state.sessions().into_iter().filter(|meta| is_editing(meta, &processes));
+    busy.map(|meta| (meta.id, workspace(&meta.cwd))).collect()
+}
+
+/// 見届けるプロセスが落ちても、製品が残っていれば、変更をしているとみなす。
+fn is_editing(meta: &Meta, processes: &[Process]) -> bool {
+    let orphaned = || meta.pid.is_some_and(|pid| !process::left_behind(processes, pid).is_empty());
+    meta.mode == "edit" && (meta.state.is_live() || (meta.state == Status::Lost && orphaned()))
+}
+
+/// 同じ場所(または、その中か外)を変更しているセッションがあれば断る。
+fn may_start(meta: &Meta, place: &Path, edits: &[(String, PathBuf)]) -> Result<()> {
+    let overlaps = |other: &Path| other.starts_with(place) || place.starts_with(other);
+    match edits.iter().find(|(_, other)| meta.mode == "edit" && overlaps(other)) {
+        Some((other, _)) => Err(failed(format!("{other} is already editing {}. Check: mflw sub show {other}", place.display()))),
+        None => Ok(()),
+    }
 }
 
 fn read_request(path: &Path) -> Result<String> {
@@ -134,56 +183,31 @@ fn context(meta: &Meta, request: &str) -> String {
     text
 }
 
-/// 変更がぶつかる範囲。git の作業場所ならその一番上、そうでなければそのフォルダ。
-fn workspace(cwd: &Path) -> PathBuf {
-    git::place(cwd).and_then(|p| p.top.canonicalize().ok()).unwrap_or_else(|| cwd.to_path_buf())
-}
-
-/// 同じ場所(または、その中か外)を変更しているセッション。見届けるプロセスが落ちても、製品が残っていれば数える。
-fn editing(state: &State, place: &Path) -> Option<String> {
-    let overlaps = |other: PathBuf| other.starts_with(place) || place.starts_with(other);
-    let busy = |meta: &Meta| match meta.state {
-        Status::Lost => meta.pid.is_some_and(|pid| !process::left_behind(pid).is_empty()),
-        status => status.is_live(),
-    };
-    state.sessions().into_iter().find(|m| m.mode == "edit" && busy(m) && overlaps(workspace(&m.cwd))).map(|m| m.id)
-}
-
 pub fn wait(ids: &[String], timeout: u64, json: bool) -> Result<()> {
     let state = State::locate()?;
-    for id in ids {
-        state.session(id)?;
-    }
+    let limit = Duration::from_secs(timeout);
     let since = Instant::now();
-    let mut ended: Vec<Option<Meta>> = vec![None; ids.len()];
-    loop {
-        for (id, slot) in ids.iter().zip(&mut ended).filter(|(_, slot)| slot.is_none()) {
-            *slot = Some(state.load(id)?).filter(|meta| !meta.state.is_live());
-        }
-        if ended.iter().all(Option::is_some) || since.elapsed() >= Duration::from_secs(timeout) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
+    let load = || ids.iter().map(|id| state.load(id)).collect::<Result<Vec<_>>>();
+    let mut metas = load()?;
+    while keeps_waiting(&metas, since.elapsed(), limit) {
+        process::pause(Duration::from_millis(250));
+        metas = load()?;
     }
-    let metas = ids.iter().zip(ended).map(|(id, meta)| meta.map_or_else(|| state.load(id), Ok)).collect::<Result<Vec<_>>>()?;
     if json {
-        println!("{}", metas.iter().map(|meta| facts(&state, meta)).collect::<Value>());
+        println!("{}", metas.iter().map(|meta| facts(&state, meta, changed(meta))).collect::<Value>());
         return Ok(());
     }
-    for (at, meta) in metas.iter().enumerate() {
-        if at > 0 {
-            println!();
-        }
-        println!("{}", row(meta));
-        if !meta.state.is_live() {
-            print_result(&state, meta);
-        }
-    }
+    let parts = metas.iter().map(|meta| format!("{}\n{}", meta.row(), outcome(meta, report(&state, meta).as_deref())));
+    print!("{}", parts.collect::<Vec<_>>().join("\n"));
     let left = metas.iter().filter(|m| m.state.is_live()).count();
     if left > 0 {
         println!("\n{left} still running after {timeout}s. Wait again: mflw sub wait ID...");
     }
     Ok(())
+}
+
+fn keeps_waiting(metas: &[Meta], waited: Duration, limit: Duration) -> bool {
+    waited < limit && metas.iter().any(|m| m.state.is_live())
 }
 
 pub fn show(id: &str, request: bool, json: bool) -> Result<()> {
@@ -200,114 +224,135 @@ pub fn show(id: &str, request: bool, json: bool) -> Result<()> {
         }
         return Ok(());
     }
+    let files = changed(&meta);
     if json {
-        println!("{}", facts(&state, &meta));
-        return Ok(());
+        println!("{}", facts(&state, &meta, files));
+    } else {
+        print!("{}", details(&meta, &files));
+        print!("{}--- records\n{}\n", outcome(&meta, report(&state, &meta).as_deref()), dir.display());
     }
-    println!("{}", row(&meta));
-    let project = meta.project.as_deref().unwrap_or("none");
-    println!("mode: {} | project: {project} | branch: {}", meta.mode, meta.branch.as_deref().unwrap_or("none"));
-    println!("cwd: {}", meta.cwd.display());
-    if let Some(usage) = meta.usage {
-        println!(
-            "tokens: input {}, cache write {}, cache read {}, output {} | peak context {}",
-            usage.input, usage.cache_write, usage.cache_read, usage.output, meta.peak_context
-        );
+    Ok(())
+}
+
+/// 状態、場所、トークン、変更したファイル。
+fn details(meta: &Meta, files: &[String]) -> String {
+    let (project, branch) = (meta.project.as_deref().unwrap_or("none"), meta.branch.as_deref().unwrap_or("none"));
+    let mut lines = vec![
+        meta.row(),
+        format!("mode: {} | project: {project} | branch: {branch}", meta.mode),
+        format!("cwd: {}", meta.cwd.display()),
+    ];
+    if let Some(u) = meta.usage {
+        let peak = meta.peak_context;
+        lines.push(format!("tokens: input {}, cache write {}, cache read {}, output {} | peak context {peak}", u.input, u.cache_write, u.cache_read, u.output));
     }
     if let (Some(before), Some(after)) = (&meta.head_before, &meta.head_after)
         && before != after
     {
-        println!("HEAD moved: {before} -> {after}");
+        lines.push(format!("HEAD moved: {before} -> {after}"));
     }
-    if let Some(files) = changed(&meta) {
-        println!("--- uncommitted files now ({})", files.len());
-        files.iter().take(FILES).for_each(|file| println!("{file}"));
-        if files.len() > FILES {
-            println!("{FILES} of {} shown. All: git -C {} status --porcelain", files.len(), meta.cwd.display());
-        }
+    if meta.mode == "edit" {
+        lines.push(format!("--- uncommitted files now ({})", files.len()));
+        lines.extend(files.iter().take(FILES).cloned());
     }
-    print_result(&state, &meta);
-    println!("--- records\n{}", dir.display());
-    Ok(())
+    if files.len() > FILES {
+        lines.push(format!("{FILES} of {} shown. All: git -C {} status --porcelain", files.len(), meta.cwd.display()));
+    }
+    lines.join("\n") + "\n"
 }
 
 pub fn list(all: bool, json: bool) -> Result<()> {
     let subs: Vec<_> = State::locate()?.sessions().into_iter().filter(|m| m.kind == "sub").collect();
-    let total = subs.len();
-    let mut ended = 0;
-    let shown = subs.iter().filter(|meta| {
-        let live = meta.state.is_live();
-        ended += usize::from(!live);
-        all || live || ended <= RECENT
-    });
-    let shown: Vec<_> = shown.collect();
+    let shown = recent(&subs, all);
     if json {
-        println!("{}", shown.iter().map(|meta| json!(meta)).collect::<Value>());
+        println!("{}", json!(shown));
         return Ok(());
     }
-    shown.iter().for_each(|meta| println!("{}", row(meta)));
-    if total == 0 {
+    shown.iter().for_each(|meta| println!("{}", meta.row()));
+    if subs.is_empty() {
         println!("No subs. Start one: mflw sub start --title TITLE --mode read --file PATH");
-    } else if shown.len() < total {
-        println!("{} of {total} shown. Next: --all", shown.len());
+    } else if shown.len() < subs.len() {
+        println!("{} of {} shown. Next: --all", shown.len(), subs.len());
     }
     Ok(())
+}
+
+/// 動いているものと、終わったもののうち新しい RECENT 件。subs は新しい順。
+fn recent(subs: &[Meta], all: bool) -> Vec<&Meta> {
+    let oldest = subs.iter().filter(|m| !m.state.is_live()).nth(RECENT).map(|m| &m.id);
+    let cut = subs.iter().position(|m| Some(&m.id) == oldest).unwrap_or(subs.len());
+    subs.iter().enumerate().filter(|(at, m)| all || *at < cut || m.state.is_live()).map(|(_, m)| m).collect()
+}
+
+/// sub stop が、次にすること。
+#[derive(Debug, PartialEq)]
+enum Stop {
+    /// 見届けるプロセスに、止めるよう伝える
+    Ask(i32),
+    Wait,
+    /// 見届けるプロセスがいないので、残った製品を止め、代わりに記録を閉じる
+    Close,
+    Done,
+    GiveUp,
+}
+
+fn stopping(meta: &Meta, asked: bool, waited: Duration) -> Stop {
+    match (meta.state, meta.pid) {
+        (Status::Lost, _) => Stop::Close,
+        (state, _) if !state.is_live() => Stop::Done,
+        _ if waited > Duration::from_secs(30) => Stop::GiveUp,
+        (_, Some(pid)) if !asked => Stop::Ask(pid),
+        _ => Stop::Wait,
+    }
 }
 
 pub fn stop(id: &str, json: bool) -> Result<()> {
     let state = State::locate()?;
     let since = Instant::now();
     let mut asked = false;
-    let (meta, changed_now) = loop {
-        let mut meta = state.load(id)?;
-        match (meta.state, meta.pid) {
-            (Status::Lost, pid) => {
-                // 見届けるプロセスが落ちて残った製品を止め、代わりに記録を閉じる
-                process::end(&pid.map(process::left_behind).unwrap_or_default(), Duration::from_secs(7));
-                (meta.state, meta.ended_at) = (Status::Stopped, Some(clock::rfc3339(clock::now())));
-                state.save(&meta)?;
-                break (meta, true);
+    let mut meta = state.load(id)?;
+    let ended_before = !meta.state.is_live() && meta.state != Status::Lost;
+    loop {
+        match stopping(&meta, asked, since.elapsed()) {
+            Stop::Ask(pid) => {
+                process::signal(pid, libc::SIGTERM);
+                asked = true;
             }
-            (status, Some(pid)) if status.is_live() && !asked => asked = process::signal(pid, libc::SIGTERM),
-            (status, _) if !status.is_live() => break (meta, asked),
-            _ => {}
+            Stop::Wait => process::pause(Duration::from_millis(100)),
+            Stop::Close => {
+                let left = process::left_behind(&process::table(), meta.pid.unwrap_or(0));
+                process::end(&left, Duration::from_secs(7));
+                state.save(&Meta { state: Status::Stopped, ended_at: Some(clock::rfc3339(clock::now())), ..meta })?;
+            }
+            Stop::Done => break,
+            Stop::GiveUp => return Err(failed(format!("{id} did not stop in 30s. Check: mflw sub show {id}"))),
         }
-        if since.elapsed() > Duration::from_secs(30) {
-            return Err(failed(format!("{id} did not stop in 30s. Check: mflw sub show {id}")));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+        meta = state.load(id)?;
+    }
     if json {
         println!("{}", json!(meta));
-    } else if changed_now {
-        println!("{}", row(&meta));
     } else {
-        println!("Already ended.\n{}", row(&meta));
+        println!("{}{}", if ended_before { "Already ended.\n" } else { "" }, meta.row());
     }
     Ok(())
 }
 
-/// 1行に1つ。
-fn row(meta: &Meta) -> String {
-    let task = meta.task.map(|id| format!("  #{id}")).unwrap_or_default();
-    format!("{}  {}  {}  {}/{}{task}  {}", meta.id, meta.state.name(), clock::span(meta.took()), meta.product, meta.model, meta.title)
-}
-
-fn print_result(state: &State, meta: &Meta) {
+/// 注意、失敗の理由、報告。
+fn outcome(meta: &Meta, report: Option<&str>) -> String {
+    let mut lines = Vec::new();
     if meta.peak_context > LARGE_CONTEXT {
-        println!("Large context: {} tokens at the peak. Split the request into smaller ones.", meta.peak_context);
+        lines.push(format!("Large context: {} tokens at the peak. Split the request into smaller ones.", meta.peak_context));
     }
     if meta.state == Status::Lost {
-        println!("The supervisor is gone. Close the record: mflw sub stop {}", meta.id);
+        lines.push(format!("The supervisor is gone. Close the record: mflw sub stop {}", meta.id));
     }
-    if let Some(error) = &meta.error {
-        println!("error: {error}");
-    }
-    match report(state, meta) {
-        Some(report) => println!("--- report\n{}", report.trim_end()),
-        None if meta.state.is_live() => println!("No report yet."),
-        None => println!("No report."),
-    }
+    lines.extend(meta.error.as_ref().map(|error| format!("error: {error}")));
+    lines.push(match report {
+        Some(report) => format!("--- report\n{}", report.trim_end()),
+        None if meta.state.is_live() => "No report yet.".into(),
+        None => "No report.".into(),
+    });
+    lines.join("\n") + "\n"
 }
 
 fn report(state: &State, meta: &Meta) -> Option<String> {
@@ -315,16 +360,116 @@ fn report(state: &State, meta: &Meta) -> Option<String> {
 }
 
 /// edit の作業場所で、commit されていないファイル。
-fn changed(meta: &Meta) -> Option<Vec<String>> {
-    let text = (meta.mode == "edit").then(|| git::ask(&meta.cwd, &["status", "--porcelain"]))??;
-    Some(text.lines().map(str::to_string).collect())
+fn changed(meta: &Meta) -> Vec<String> {
+    let text = (meta.mode == "edit").then(|| git::ask(&meta.cwd, &["status", "--porcelain"])).flatten();
+    text.unwrap_or_default().lines().map(str::to_string).collect()
 }
 
-fn facts(state: &State, meta: &Meta) -> Value {
+fn facts(state: &State, meta: &Meta, files: Vec<String>) -> Value {
     let mut value = json!(meta);
     value["report"] = json!(report(state, meta));
-    value["changed_files"] = json!(changed(meta));
+    value["changed_files"] = json!(files);
     value["large_context"] = json!(meta.peak_context > LARGE_CONTEXT);
     value["records"] = json!(state.session(&meta.id).ok());
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::sample;
+
+    const REQUEST: &str = "# 目的\n原因を調べる\n# 完了条件\n分かったら終わり\n";
+
+    fn args(mode: Mode) -> Start {
+        Start { title: "原因を\n 調べる".into(), mode, cwd: None, task: Some(2377), model: None, file: "-".into() }
+    }
+
+    fn facts_at(cwd: &Path, place: Option<Place>) -> Facts {
+        let head = (Some("fix".into()), Some("abc".into()));
+        Facts { cwd: cwd.into(), place, head, id: "s-1".into(), product_session: "u".into(), now: 0, parent: None, parent_session: None }
+    }
+
+    fn place(top: &Path, linked: bool) -> Option<Place> {
+        Some(Place { top: top.into(), main: Some("/work/app".into()), common: "/work/app/.git".into(), linked })
+    }
+
+    #[test]
+    fn a_request_must_say_when_it_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let refused = draft(&args(Mode::Read), "# 目的\n完了条件は無い\n", &config, facts_at(dir.path(), None)).unwrap_err();
+        assert!(refused.code == 2 && refused.message.contains(DONE));
+        let meta = draft(&args(Mode::Read), REQUEST, &config, facts_at(dir.path(), None)).unwrap();
+        assert_eq!((meta.title.as_str(), meta.model.as_str(), meta.repo), ("原因を 調べる", "opus", None));
+    }
+
+    #[test]
+    fn edits_are_refused_in_the_main_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let try_in = |mode, place| draft(&args(mode), REQUEST, &config, facts_at(dir.path(), place));
+        assert!(try_in(Mode::Edit, place(dir.path(), false)).unwrap_err().message.contains("worktree add"));
+        assert!(try_in(Mode::Read, place(dir.path(), false)).is_ok());
+        assert!(try_in(Mode::Edit, None).is_ok());
+        let meta = try_in(Mode::Edit, place(dir.path(), true)).unwrap();
+        assert_eq!((meta.repo, meta.branch), (Some("/work/app".into()), Some("fix".into())));
+    }
+
+    #[test]
+    fn only_one_edit_runs_in_a_place() {
+        let busy = [("s-0".to_string(), PathBuf::from("/trees/fix"))];
+        let edit = Meta { mode: "edit".into(), ..sample("s-1") };
+        assert!(may_start(&edit, Path::new("/trees/fix"), &busy).unwrap_err().message.contains("s-0"));
+        assert!(may_start(&edit, Path::new("/trees"), &busy).is_err());
+        assert!(may_start(&edit, Path::new("/trees/fix-2"), &busy).is_ok());
+        assert!(may_start(&sample("s-1"), Path::new("/trees/fix"), &busy).is_ok());
+    }
+
+    #[test]
+    fn the_context_goes_from_stable_to_changing() {
+        let meta = Meta { task: Some(2377), ..sample("s-20270102-153012-4f2a") };
+        let text = context(&meta, REQUEST);
+        let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at(COMMON) < at(ROLE) && at(ROLE) < at(REQUEST.trim_end()) && at(REQUEST.trim_end()) < at("mgtd task view 2377"));
+        assert!(at("mgtd task view 2377") < at(&meta.id));
+    }
+
+    #[test]
+    fn waiting_ends_at_the_limit_or_when_all_ended() {
+        let running = Meta { state: Status::Running, ..sample("s-2") };
+        let second = Duration::from_secs(1);
+        assert!(keeps_waiting(&[sample("s-1"), running.clone()], second, 2 * second));
+        assert!(!keeps_waiting(&[running], second, second));
+        assert!(!keeps_waiting(&[sample("s-1"), Meta { state: Status::Lost, ..sample("s-2") }], second, 2 * second));
+    }
+
+    #[test]
+    fn stopping_asks_once_and_closes_lost_records() {
+        let (now, late) = (Duration::ZERO, Duration::from_secs(31));
+        let running = Meta { state: Status::Running, pid: Some(9), ..sample("s-1") };
+        assert_eq!(stopping(&running, false, now), Stop::Ask(9));
+        assert_eq!(stopping(&running, true, now), Stop::Wait);
+        assert_eq!(stopping(&running, true, late), Stop::GiveUp);
+        assert_eq!(stopping(&Meta { state: Status::Starting, pid: None, ..running.clone() }, false, now), Stop::Wait);
+        assert_eq!(stopping(&Meta { state: Status::Lost, ..running }, false, now), Stop::Close);
+        assert_eq!(stopping(&sample("s-1"), true, late), Stop::Done);
+    }
+
+    #[test]
+    fn the_list_keeps_every_running_sub() {
+        let mut subs: Vec<_> = (0..30).map(|n| sample(&format!("s-{n}"))).collect();
+        subs[29].state = Status::Running;
+        let shown = recent(&subs, false);
+        assert_eq!((shown.len(), shown[20].id.as_str()), (21, "s-29"));
+        assert_eq!(recent(&subs, true).len(), 30);
+    }
+
+    #[test]
+    fn a_large_context_and_a_failure_are_pointed_out() {
+        let meta = Meta { peak_context: 100_001, error: Some("API Error".into()), ..sample("s-1") };
+        let text = outcome(&meta, Some("分かったこと\n\n"));
+        assert!(text.contains("Split the request") && text.ends_with("error: API Error\n--- report\n分かったこと\n"), "{text}");
+        assert_eq!(outcome(&sample("s-1"), None), "No report.\n");
+    }
 }

@@ -2,8 +2,6 @@
 
 mod claude;
 
-use std::process::Command;
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, misuse};
@@ -89,10 +87,17 @@ impl Product {
         }
     }
 
-    /// 1回だけ動かすコマンド。呼んだ側の会話の印は外してある。
-    pub fn command(&self, launch: &Launch) -> Command {
+    /// 1回だけ動かすときの引数。
+    pub fn arguments(&self, launch: &Launch) -> Vec<String> {
         match self {
-            Product::Claude => claude::command(launch),
+            Product::Claude => claude::arguments(launch),
+        }
+    }
+
+    /// 呼んだ側の会話が、子のプロセスに付けた環境変数か。
+    pub fn is_mark(&self, name: &str) -> bool {
+        match self {
+            Product::Claude => claude::is_mark(name),
         }
     }
 

@@ -141,3 +141,16 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
     }
     Ok(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn arguments_are_consistent() {
+        Cli::command().debug_assert();
+        assert!(Cli::try_parse_from(["mflw", "run", "test", "--json", "--", "--json"]).is_ok_and(|cli| cli.json));
+        assert!(Cli::try_parse_from(["mflw", "run", "test", "extra"]).is_err());
+    }
+}

@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use crate::process::command, which refuses to run in tests" },
+    { path = "std::thread::sleep", reason = "use crate::process::pause, which refuses to run in tests" },
+]

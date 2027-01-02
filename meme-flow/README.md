@@ -123,4 +123,4 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-テストは一時フォルダだけを使い、製品は呼ばない。
+テストは `src/` の中に書き、外部のプログラムを1つも起動しない。子プロセスは `src/process.rs` だけが作り、テストの中で呼ばれると panic する。外部を呼ぶ所は、merge の前に実物で確かめ、結果を PR に書く。

@@ -1,13 +1,13 @@
 //! セッションの記録(sessions/<ID>/meta.json)。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Result, failed, misuse};
 use crate::product::Usage;
-use crate::state::{self, State};
+use crate::state::{self, Fresh, State};
 use crate::{clock, process};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -144,6 +144,30 @@ impl State {
         Ok(Meta { state, ..meta })
     }
 
+    /// すべてのセッション。新しい順。前に読んだものは、変わったときだけ読み直す。画面が1秒ごとに呼ぶ。
+    pub fn refreshed(&self, seen: &mut Fresh<Meta>) -> Vec<Meta> {
+        let entries = std::fs::read_dir(self.root.join("sessions")).into_iter().flatten().flatten();
+        let mut read = |path: &Path| seen.get(path, |bytes| serde_json::from_slice(bytes).ok()).cloned();
+        let mut all: Vec<Meta> = entries.filter_map(|e| read(&e.path().join("meta.json"))).collect();
+        if all.iter().any(|m| m.state.is_live()) {
+            let (table, now) = (process::table(), clock::now());
+            let started = |meta: &Meta| table.iter().find(|p| Some(p.pid) == meta.pid).map(|p| p.identity().1);
+            for meta in all.iter_mut().filter(|m| m.is_lost(started(m).as_deref(), now)) {
+                // 読んでから調べるまでの間に、普通に終わったのかもしれない
+                *meta = read(&self.root.join("sessions").join(&meta.id).join("meta.json")).unwrap_or(meta.clone());
+                meta.state = if meta.state.is_live() && !table.is_empty() { Status::Lost } else { meta.state };
+            }
+        }
+        sort(&mut all);
+        all
+    }
+
+    /// 人が報告を読んだ時刻を付ける。前に読んでいれば変えない。
+    pub fn see(&self, id: &str, at: &str) -> Result<()> {
+        let meta = self.read(id)?;
+        if meta.seen_at.is_some() { Ok(()) } else { self.save(&Meta { seen_at: Some(at.into()), ..meta }) }
+    }
+
     fn read(&self, id: &str) -> Result<Meta> {
         let path = self.session(id)?.join("meta.json");
         let bytes = std::fs::read(&path).at(&path)?;
@@ -167,10 +191,14 @@ impl State {
     pub fn sessions(&self) -> Vec<Meta> {
         let entries = std::fs::read_dir(self.root.join("sessions")).into_iter().flatten().flatten();
         let mut all: Vec<Meta> = entries.filter_map(|e| self.load(e.file_name().to_str()?).ok()).collect();
-        // ID はローカル時刻なので、時差が変わっても順番が狂わないよう、開始時刻で並べる
-        all.sort_by_cached_key(|m| std::cmp::Reverse((clock::parse(&m.started_at), m.id.clone())));
+        sort(&mut all);
         all
     }
+}
+
+/// 新しい順。ID はローカル時刻なので、時差が変わっても順番が狂わないよう、開始時刻で並べる。
+fn sort(all: &mut [Meta]) {
+    all.sort_by_cached_key(|m| std::cmp::Reverse((clock::parse(&m.started_at), m.id.clone())));
 }
 
 /// テストで使う、終わったセッション。
@@ -209,6 +237,12 @@ mod tests {
         }
         state.dir("sessions/s-broken").unwrap();
         assert_eq!(state.sessions().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["s-new", "s-old"]);
+        let mut seen = Fresh::default();
+        state.refreshed(&mut seen);
+        state.see("s-old", "a").unwrap();
+        state.see("s-old", "b").unwrap();
+        let again: Vec<_> = state.refreshed(&mut seen).into_iter().map(|m| (m.id, m.seen_at)).collect();
+        assert_eq!(again, [("s-new".to_string(), None), ("s-old".to_string(), Some("a".to_string()))]);
         assert!(state.load("s-old").unwrap().row().starts_with("s-old  succeeded  "));
         assert_eq!((state.load("../x").unwrap_err().code, state.load("s-none").unwrap_err().code), (2, 1));
     }

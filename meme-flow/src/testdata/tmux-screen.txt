@@ -1,0 +1,5 @@
+%3 0 1 0 list %2Fhome%2Fuser%2Fmeme-workflow%2Fmeme-flow%2Ftarget%2Fdebug%2Fmflw%3A1798881376056%3Asource   1 1798881432 meme-flow
+%1 1 0 0   web  1 1798881432 meme-flow
+%2 0 1 0    app/dev 0  meme-flow-server
+%0 1 1 0   api  0  mf-api
+%4 1 1 0 blank    0  mf-web

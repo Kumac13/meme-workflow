@@ -9,10 +9,13 @@ use serde_json::{Value, json};
 use crate::config::{self, Config};
 use crate::context::{self, Parts, head};
 use crate::error::{At, Failure, Result, failed, misuse};
-use crate::product::Product;
+use crate::product::{Product, Usage};
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
 use crate::{clock, events, git, gtd, process, sub, supervise, tmux};
+
+/// 人が見る必要があるときの状態
+pub const NEEDS_YOU: &str = "needs you";
 
 /// 人の依頼が無いまま、報告で続けて起きる回数の上限
 const HOPS: u32 = 10;
@@ -47,7 +50,7 @@ struct Item {
 
 /// parents/<名前>.json
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-struct Parent {
+pub struct Parent {
     /// 動いているセッション
     session: Option<String>,
     queue: Vec<Item>,
@@ -157,19 +160,64 @@ impl Parent {
         self.queue.iter_mut().for_each(|item| item.hops = 0);
     }
 
-    /// 一覧に出す状態。sessions は新しい順。
+    /// 一覧に出す状態。sessions は新しい順。動いているものがある間は、それを先に出す。
     fn status(&self, sessions: &[Meta]) -> &'static str {
         let last = sessions.iter().find(|m| !is_sub(m)).map(|m| m.state);
         let broken = matches!(last, Some(Status::Failed | Status::Lost)) || self.error.is_some();
         match self.next(sessions) {
             _ if self.running(sessions).is_some_and(Meta::is_talk) => "talking",
             _ if self.busy(sessions) => "running",
-            Next::NeedsYou => "needs you",
-            _ if broken => "needs you",
+            Next::NeedsYou => NEEDS_YOU,
+            _ if broken => NEEDS_YOU,
             _ if sessions.iter().any(|m| is_sub(m) && m.state.is_live()) => "waiting",
+            _ if !unread(sessions).is_empty() => NEEDS_YOU,
             _ => "idle",
         }
     }
+}
+
+/// 人がまだ読んでいない報告。新しい順。
+/// 対話は、人がその場で読んでいる。sub に頼んで終わったものは、報告で起きた次のセッションに続くので数えない。
+fn unread(sessions: &[Meta]) -> Vec<&Meta> {
+    let continued = |meta: &Meta| sessions.iter().any(|m| !is_sub(m) && m.parent_session.as_ref() == Some(&meta.id));
+    sessions.iter().filter(|m| !is_sub(m) && !m.is_talk() && m.state == Status::Succeeded && m.seen_at.is_none() && !continued(m)).collect()
+}
+
+/// 画面に出す、parent の今の姿。
+#[derive(Clone, Debug)]
+pub struct Glance {
+    pub status: &'static str,
+    /// その状態になった時刻
+    pub since: Option<i64>,
+    pub reasons: Vec<String>,
+    /// 最後のセッションの Task
+    pub task: Option<u64>,
+    pub waiting: usize,
+    /// トークンの分かる、最後のセッション
+    pub usage: Option<Usage>,
+    pub pane: Option<String>,
+    pub subs: Vec<Meta>,
+}
+
+/// sessions は、この parent のもの。新しい順。
+pub fn glance(parent: &Parent, sessions: &[Meta]) -> Glance {
+    let last = sessions.iter().find(|m| !is_sub(m));
+    let time = |meta: &Meta| clock::parse(if meta.state.is_live() { &meta.started_at } else { meta.ended_at.as_ref().unwrap_or(&meta.started_at) });
+    Glance {
+        status: parent.status(sessions),
+        since: last.and_then(time),
+        reasons: reasons(parent, sessions),
+        task: last.and_then(|m| m.task),
+        waiting: parent.queue.len(),
+        usage: sessions.iter().filter(|m| !is_sub(m)).find_map(|m| m.usage),
+        pane: parent.pane.clone(),
+        subs: sessions.iter().filter(|m| is_sub(m)).cloned().collect(),
+    }
+}
+
+/// 記録のファイル。画面が、変わったときだけ読む。
+pub fn record(state: &State, name: &str) -> PathBuf {
+    state.root.join("parents").join(format!("{name}.json"))
 }
 
 fn file(state: &State, name: &str) -> Result<PathBuf> {
@@ -619,6 +667,8 @@ fn reasons(parent: &Parent, sessions: &[Meta]) -> Vec<String> {
     }
     let last = sessions.iter().find(|m| !is_sub(m)).filter(|m| !m.state.is_live());
     lines.extend(last.and_then(|m| Some(format!("{}: {}", m.id, head(m.error.as_ref()?, 200)))));
+    let unread = unread(sessions);
+    lines.extend(unread.first().map(|m| format!("{} unread: {}", unread.len(), m.title)));
     lines
 }
 
@@ -651,9 +701,20 @@ pub fn show(name: &str, session: Option<&str>, json: bool) -> Result<()> {
         let task = item.task.map(|id| format!("  #{id}")).unwrap_or_default();
         println!("{}{task}  {}", item.id, titled(item));
     }
-    match chosen {
-        None => println!("No session has ended yet."),
-        Some(meta) => print!("--- last session\n{}\n{}", meta.row(), sub::outcome(meta, report.as_deref())),
+    // まだ読んでいないものが前にもあれば、続けて出す
+    let older = unread(&sessions).into_iter().filter(|m| session.is_none() && chosen.is_some_and(|c| c.id != m.id));
+    let shown: Vec<_> = chosen.into_iter().chain(older).collect();
+    for (at, meta) in shown.iter().enumerate() {
+        let heading = if at == 0 { "last session" } else { "\n--- also unread" };
+        print!("--- {heading}\n{}\n{}", meta.row(), sub::outcome(meta, sub::report(&state, meta).as_deref()));
+    }
+    if shown.is_empty() {
+        println!("No session has ended yet.");
+    }
+    // AI が読んでも、人が読んだことにはならない
+    if state::env("MEME_FLOW_SESSION").is_none() {
+        let now = clock::rfc3339(clock::now());
+        shown.iter().filter(|m| !m.state.is_live() && m.state != Status::Lost).try_for_each(|meta| state.see(&meta.id, &now))?;
     }
     Ok(())
 }
@@ -688,7 +749,7 @@ mod tests {
     }
 
     fn own(state: Status) -> Meta {
-        Meta { kind: "parent".into(), task: Some(7), parent: Some("web".into()), state, ..sample("s-p") }
+        Meta { kind: "parent".into(), task: Some(7), parent: Some("web".into()), state, seen_at: Some("now".into()), ..sample("s-p") }
     }
 
     fn request(hops: u32) -> Item {
@@ -781,6 +842,27 @@ mod tests {
         let stuck = Parent { error: Some("mgtd failed".into()), ..idle };
         assert_eq!(status(&stuck, Status::Succeeded), "needs you");
         assert!(reasons(&stuck, &[own(Status::Succeeded)])[0].ends_with("mgtd failed"));
+    }
+
+    #[test]
+    fn an_unread_report_asks_for_a_person_once_nothing_is_running() {
+        let parent = Parent::default();
+        let new = |id: &str| Meta { id: id.into(), seen_at: None, ..own(Status::Succeeded) };
+        let ids = |sessions: &[Meta]| unread(sessions).iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!((parent.status(&[new("s-1")]), parent.status(&[own(Status::Succeeded)])), ("needs you", "idle"));
+        assert_eq!(parent.status(&[sub("s-2", Status::Running), new("s-p")]), "waiting");
+
+        // sub に頼んで終わり、報告で起きた続きがある
+        let next = Meta { parent_session: Some("s-p".into()), ..new("s-3") };
+        assert_eq!(ids(&[next.clone(), sub("s-2", Status::Succeeded), new("s-p")]), ["s-3"]);
+        // 別の依頼の報告は、どちらも残る
+        assert_eq!(ids(&[new("s-2"), new("s-1")]), ["s-2", "s-1"]);
+        let talk = Meta { mode: session::TALK.into(), ..new("s-1") };
+        assert!(ids(&[talk, Meta { state: Status::Stopped, ..new("s-1") }]).is_empty());
+
+        let seen = glance(&parent, &[next, sub("s-2", Status::Succeeded)]);
+        assert_eq!((seen.status, seen.subs.len(), seen.task, seen.reasons.len()), ("needs you", 1, Some(7), 1));
+        assert_eq!(seen.since, clock::parse("2027-01-02T06:10:51Z"));
     }
 
     #[test]

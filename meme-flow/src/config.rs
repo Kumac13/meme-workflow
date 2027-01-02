@@ -262,19 +262,58 @@ fn with_server(text: &str, path: &Path, project: &str, name: &str, server: &Serv
         return Err(misuse(format!("Server already exists: {project}/{name}. Change it in {}", path.display())));
     }
     let mut table = Table::new();
-    table["command"] = value(server.command.iter().collect::<toml_edit::Array>());
-    if let Some(port) = server.port {
-        table["port"] = value(i64::from(port.get()));
-    }
-    if let Some(cwd) = &server.cwd {
-        table["cwd"] = value(cwd.to_str().ok_or_else(|| misuse(format!("Path is not UTF-8: {}", cwd.display())))?);
-    }
+    fill(&mut table, server)?;
     let mut document = document(text, path)?;
     let projects = section_of(document.as_table_mut(), path, "projects")?;
     section_of(section_of(projects, path, project)?, path, "servers")?.insert(name, Item::Table(table));
     let text = document.to_string();
     parse(&text, path)?;
     Ok(text)
+}
+
+pub fn set_server(project: &str, name: &str, server: &Server) -> Result<()> {
+    let path = path()?;
+    let text = with_changed_server(&read(&path)?, &path, project, name, server)?;
+    state::replace(&path, text.as_bytes())
+}
+
+/// server の登録を書き換えた後の、設定の全文。
+fn with_changed_server(text: &str, path: &Path, project: &str, name: &str, server: &Server) -> Result<String> {
+    let mut document = document(text, path)?;
+    let projects = section_of(document.as_table_mut(), path, "projects")?;
+    let servers = section_of(section_of(projects, path, project)?, path, "servers")?;
+    let table = servers.get_mut(name).and_then(Item::as_table_mut).ok_or_else(|| misuse(format!("Server not found: {project}/{name}")))?;
+    fill(table, server)?;
+    let text = document.to_string();
+    parse(&text, path)?;
+    Ok(text)
+}
+
+/// 変わらない項目には触らない。行の後ろのコメントを残すため。
+fn fill(table: &mut Table, server: &Server) -> Result<()> {
+    let cwd = server.cwd.as_ref().map(|cwd| cwd.to_str().ok_or_else(|| misuse(format!("Path is not UTF-8: {}", cwd.display())))).transpose()?;
+    let wanted: [(&str, Option<toml_edit::Value>); 3] = [
+        ("command", Some(server.command.iter().collect::<toml_edit::Array>().into())),
+        ("port", server.port.map(|port| i64::from(port.get()).into())),
+        ("cwd", cwd.map(Into::into)),
+    ];
+    for (key, wanted) in wanted {
+        let same = |now: &toml_edit::Value, new: &toml_edit::Value| plain(now) == plain(new);
+        match (table.get(key).and_then(Item::as_value), wanted) {
+            (Some(now), Some(new)) if same(now, &new) => {}
+            (_, Some(new)) => table[key] = value(new),
+            (_, None) => {
+                table.remove(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 書き方の違いを除いた値。
+fn plain(value: &toml_edit::Value) -> Vec<String> {
+    let one = |value: &toml_edit::Value| value.as_str().map(str::to_string).or_else(|| value.as_integer().map(|n| n.to_string())).unwrap_or_default();
+    value.as_array().map_or_else(|| vec![one(value)], |all| all.iter().map(one).collect())
 }
 
 pub fn remove_server(project: &str, name: &str) -> Result<()> {
@@ -425,6 +464,12 @@ mod tests {
         assert_eq!(config.projects["z"].folder(&server), Path::new("/z/packages/mcp"));
         assert!(with_server(&after, path, "z", "api", &server).unwrap_err().message.contains("already exists"));
         assert!(with_server(before, path, "x", "api", &server).is_err() && with_server(before, path, "z", "a b", &server).is_err());
+
+        let web = Server { command: vec!["pnpm".into(), "dev".into()], port: NonZeroU16::new(5), cwd: None };
+        let changed = with_changed_server(&before.replace("\"dev\"]", "\"dev\"] # 開発"), path, "z", "web", &web).unwrap();
+        assert!(changed.contains("command = [\"pnpm\", \"dev\"] # 開発\nport = 5\n"), "{changed}");
+        let changed = with_changed_server(&changed, path, "z", "web", &Server { command: vec!["x".into()], ..Server { port: None, ..web } }).unwrap();
+        assert!(changed.contains("command = [\"x\"]") && !changed.contains("port"), "{changed}");
 
         let removed = without_server(&without_server(&after, path, "z", "api").unwrap(), path, "a", "db").unwrap();
         assert_eq!(removed, before);

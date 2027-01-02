@@ -121,6 +121,12 @@ pub fn terminal(all: &[Process], pid: i32) -> Vec<Process> {
     descend(std::iter::once(first).chain(beside).cloned().collect(), all)
 }
 
+/// pid が、ancestor から始まったものか。
+pub fn is_under(all: &[Process], pid: i32, ancestor: i32) -> bool {
+    let parent = |pid: i32| all.iter().find(|p| p.pid == pid).map(|p| p.parent);
+    std::iter::successors(Some(pid), |pid| parent(*pid)).take(all.len() + 1).any(|pid| pid == ancestor)
+}
+
 /// 先頭のプロセスが終わった後の、グループの残りと、その子孫。先頭と同じ番号のプロセスがいれば、番号を使い回した別のものなので空。
 pub fn left_behind(all: &[Process], group: i32) -> Vec<Process> {
     if all.iter().any(|p| p.pid == group) {
@@ -229,6 +235,7 @@ mod tests {
         assert_eq!(pids(tree(&all, 32574)), [32574, 32577, 32578, 32579]);
         assert_eq!(pids(tree(&all, 32573)), [32573]);
         assert_eq!(tree(&all, 1), []);
+        assert_eq!([is_under(&all, 32579, 32574), is_under(&all, 32573, 32574)], [true, false]);
     }
 
     #[test]

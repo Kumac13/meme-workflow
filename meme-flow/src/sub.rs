@@ -11,7 +11,8 @@ use crate::config::{self, Config};
 use crate::error::{At, Result, failed, misuse};
 use crate::git::{self, Place};
 use crate::process::{self, Process};
-use crate::product::Product;
+use crate::events::Kind;
+use crate::product::{Content, Product};
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
 use crate::{clock, context, gtd, parent, supervise};
@@ -290,6 +291,49 @@ fn recent(subs: &[Meta], all: bool) -> Vec<&Meta> {
     subs.iter().enumerate().filter(|(at, m)| all || *at < cut || m.state.is_live()).map(|(_, m)| m).collect()
 }
 
+/// 発言と道具の呼び出しを、起きた順に流す。終わったら報告を出す。終わったものにも使える。
+pub fn watch(id: &str) -> Result<()> {
+    let state = State::locate()?;
+    let meta = state.load(id)?;
+    let raw = state.session(id)?.join("raw.jsonl");
+    let mut narrator = Product::parse(&meta.product)?.narrator();
+    println!("{}", meta.row());
+    let (mut file, mut rest, mut last) = (None, Vec::new(), None);
+    loop {
+        // 終わったかを先に調べる。後に調べると、その間に書かれた最後の行を読み落とす
+        let meta = state.load(id)?;
+        if file.is_none() {
+            file = std::fs::File::open(&raw).ok();
+        }
+        if let Some(file) = &mut file {
+            file.read_to_end(&mut rest).at(&raw)?;
+        }
+        for line in complete(&mut rest).split_inclusive(|b| *b == b'\n') {
+            for said in narrator.line(line) {
+                if let (Kind::Assistant, Content::Text(text)) = (said.kind, &said.content) {
+                    last = Some(text.trim().to_string());
+                }
+                supervise::told(said).iter().for_each(|text| println!("{text}"));
+            }
+        }
+        if !meta.state.is_live() {
+            let report = report(&state, &meta);
+            // 最後の発言が報告なので、今出したばかりなら繰り返さない
+            let again = report.as_ref().is_some_and(|report| last.as_deref() == Some(report.trim()));
+            println!("\n{}", meta.row());
+            print!("{}", if again { "The report is the last message above.\n".into() } else { outcome(&meta, report.as_deref()) });
+            return Ok(());
+        }
+        process::pause(Duration::from_millis(300));
+    }
+}
+
+/// 改行まで届いた分を取り出す。書きかけの行は残す。
+fn complete(rest: &mut Vec<u8>) -> Vec<u8> {
+    let end = rest.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+    rest.drain(..end).collect()
+}
+
 /// sub stop が、次にすること。
 #[derive(Debug, PartialEq)]
 enum Stop {
@@ -422,6 +466,15 @@ mod tests {
 
     fn place(top: &Path, linked: bool) -> Option<Place> {
         Some(Place { top: top.into(), main: Some("/work/app".into()), common: "/work/app/.git".into(), linked })
+    }
+
+    #[test]
+    fn a_line_is_read_only_after_it_is_complete() {
+        let mut rest = b"{\"a\":1}\n{\"b\":".to_vec();
+        assert_eq!((complete(&mut rest), rest.clone()), (b"{\"a\":1}\n".to_vec(), b"{\"b\":".to_vec()));
+        assert_eq!((complete(&mut rest), rest.len()), (Vec::new(), 5));
+        rest.extend(b"2}\n");
+        assert_eq!((complete(&mut rest), rest.len()), (b"{\"b\":2}\n".to_vec(), 0));
     }
 
     #[test]

@@ -227,7 +227,7 @@ fn say(text: &str) {
 }
 
 /// 進み具合の1件。うまくいった道具の結果は出さない。
-fn told(said: Said) -> Option<String> {
+pub fn told(said: Said) -> Option<String> {
     let text = match said.content {
         Content::Text(text) => text,
         Content::Input(value) => value.to_string(),

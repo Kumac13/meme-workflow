@@ -1,5 +1,7 @@
-//! コンテクスト(セッションの最初の発言)の組み立て。要約はせず、機械的に抜き出して、原文の場所を添える。
-//! 変わりにくいものを前に置く。
+//! コンテクスト(続きから始めるための記録)の組み立て。要約はせず、機械的に抜き出して、原文の場所を添える。
+//! 事実だけを出す。どう進めるかの指示は書かない。
+
+use std::path::Path;
 
 use crate::config::Project;
 use crate::events::{Event, Kind};
@@ -7,48 +9,70 @@ use crate::gtd::{Premises, Work};
 use crate::product::{Product, Touch};
 use crate::session::{Meta, Status};
 
-pub const COMMON: &str = include_str!("../prompts/common.md");
-const PARENT: &str = include_str!("../prompts/parent.md");
-
 /// これを超えたら警告する(文字数)
 pub const LARGE: usize = 60_000;
 const BODY: usize = 8_000;
 const PLACE: usize = 4_000;
 const SESSIONS: usize = 20;
 
-/// parent のコンテクストの材料。
-pub struct Parts<'a> {
-    pub name: &'a str,
-    /// 役割の文章
-    pub role: Option<&'a str>,
-    pub project: (&'a str, &'a Project),
-    pub premises: &'a Premises,
-    /// `2027-01-02`
-    pub today: &'a str,
-    pub work: Option<&'a Work>,
-    pub last: Option<(&'a Meta, &'a [Event])>,
-    /// この parent の終わったセッション。新しい順
-    pub past: &'a [&'a Meta],
-    pub arrived: &'a str,
+/// 今の場所。
+pub struct Spot<'a> {
+    pub folder: &'a Path,
+    /// worktree か。そうでなければ本体
+    pub worktree: bool,
+    pub branch: Option<&'a str>,
+    /// commit されていないファイルの数。git の管理外なら None
+    pub changed: Option<usize>,
 }
 
-pub fn parent(parts: &Parts) -> String {
-    let mut sections = vec![COMMON.trim_end().to_string(), PARENT.trim_end().to_string()];
-    sections.extend(parts.role.map(|role| role.trim().to_string()));
-    sections.push(ground(parts.project, parts.premises));
-    sections.push(format!("# あなた\n\n- 宛先の名前: {}\n- 今日の日付: {}", parts.name, parts.today));
-    sections.push(parts.work.map_or_else(|| "# Task\n\n今回の依頼に Task は付いていない。".into(), task));
-    sections.push(parts.last.map_or_else(|| "# 直前のセッション\n\n無い。".into(), |(meta, events)| last(meta, events)));
-    sections.push(past(parts.past));
-    sections.push(format!("# 届いたもの\n\n{}", parts.arrived.trim()));
+/// slot のコンテクストの材料。
+pub struct Parts<'a> {
+    pub name: &'a str,
+    pub project: (&'a str, &'a Project),
+    pub premises: &'a Premises,
+    pub work: Option<&'a Work>,
+    pub spot: Spot<'a>,
+    pub last: Option<(&'a Meta, &'a [Event])>,
+    /// 起動したのに、結果を読んでいない sub。新しい順
+    pub unread: &'a [&'a Meta],
+    /// この slot の終わったセッション。新しい順
+    pub past: &'a [&'a Meta],
+}
+
+/// 無いものは、見出しごと出さない。
+pub fn slot(parts: &Parts) -> String {
+    let mut sections = vec![format!("# slot {}", parts.name), ground(parts.project, parts.premises), spot(&parts.spot)];
+    sections.extend(parts.work.map(task));
+    sections.extend(parts.last.map(|(meta, events)| last(meta, events)));
+    if !parts.unread.is_empty() {
+        let rows: Vec<_> = parts.unread.iter().map(|m| format!("- {}: {}({})", m.id, m.title, result(m.state))).collect();
+        sections.push(format!("# 結果を読んでいない sub(報告は `mflw sub wait ID`)\n\n{}", rows.join("\n")));
+    }
+    if !parts.past.is_empty() {
+        sections.push(past(parts.past));
+    }
     sections.join("\n\n") + "\n"
+}
+
+fn spot(spot: &Spot) -> String {
+    let what = match (spot.worktree, spot.changed) {
+        (true, _) => format!("- worktree: {}", spot.folder.display()),
+        (false, Some(_)) => format!("- 本体の checkout: {}\n- worktree: 付いていない", spot.folder.display()),
+        (false, None) => format!("- フォルダ: {}(git の管理外)", spot.folder.display()),
+    };
+    let branch = spot.branch.map(|branch| format!("\n- ブランチ: {branch}")).unwrap_or_default();
+    let changed = spot.changed.map(|count| format!("\n- commit していないファイル: {count} 件")).unwrap_or_default();
+    format!("# 今の場所\n\n{what}{branch}{changed}")
 }
 
 /// Project と前提。
 fn ground((name, project): (&str, &Project), premises: &Premises) -> String {
     let names: Vec<_> = project.run.keys().map(|name| format!("`{name}`")).collect();
     let names = if names.is_empty() { "無い".into() } else { names.join("、") };
-    let mut text = format!("# Project\n\n- 名前: {name}\n- 場所: {}\n- `mflw run` で使える名前: {names}\n\n# 前提(Article)", project.root.display());
+    let mut text = format!("# Project\n\n- 名前: {name}\n- 場所: {}\n- `mflw run` で使える名前: {names}", project.root.display());
+    if !premises.full.is_empty() || !premises.listed.data.is_empty() {
+        text.push_str("\n\n# 前提(Article)");
+    }
     for article in &premises.full {
         text.push_str(&format!("\n\n## Article {}: {}\n\n{}", article.id, title(&article.title), article.body_md.trim()));
     }
@@ -60,9 +84,6 @@ fn ground((name, project): (&str, &Project), premises: &Premises) -> String {
         if shown < total {
             text.push_str(&format!("\n- ほかに {} 件。続きは `mgtd article list --project {} --offset {shown}`", total - shown, project.gtd_project.unwrap_or(0)));
         }
-    }
-    if premises.full.is_empty() && listed.is_empty() {
-        text.push_str("\n\n無い。");
     }
     text
 }
@@ -124,7 +145,7 @@ fn distinct(lines: impl Iterator<Item = String>, count: usize) -> Vec<String> {
 
 fn past(metas: &[&Meta]) -> String {
     let rows: Vec<_> = metas.iter().take(SESSIONS).map(|meta| row(meta)).collect();
-    format!("# これまでのセッション\n\n{}", if rows.is_empty() { "無い。".into() } else { rows.join("\n") })
+    format!("# これまでのセッション\n\n{}", rows.join("\n"))
 }
 
 fn row(meta: &Meta) -> String {
@@ -135,7 +156,7 @@ fn row(meta: &Meta) -> String {
 fn result(state: Status) -> &'static str {
     match state {
         Status::Starting | Status::Running => "動いている",
-        Status::Succeeded => "報告あり",
+        Status::Succeeded => "終わった",
         Status::Failed => "失敗",
         Status::Stopped => "止めた",
         Status::Lost => "途中でいなくなった",
@@ -169,7 +190,7 @@ pub fn first_line(text: &str) -> String {
 /// 長すぎるときの警告。
 pub fn warning(context: &str) -> Option<String> {
     let chars = context.chars().count();
-    (chars > LARGE).then(|| format!("Large context: {chars} characters. Shorten the articles or the role in the config."))
+    (chars > LARGE).then(|| format!("Large context: {chars} characters. Shorten the articles in the config."))
 }
 
 #[cfg(test)]
@@ -179,7 +200,7 @@ mod tests {
     use crate::session::sample;
 
     fn project() -> Project {
-        Project { root: "/work/app".into(), gtd_project: Some(1), articles: vec![3], run: [("test".to_string(), "x".to_string())].into(), servers: Default::default() }
+        Project { root: "/work/app".into(), gtd_project: Some(1), articles: vec![3], run: [("test".to_string(), "x".to_string())].into(), product: None, models: Default::default(), servers: Default::default() }
     }
 
     fn event(n: usize, kind: Kind, tool: Option<&str>, text: &str) -> Event {
@@ -187,42 +208,46 @@ mod tests {
     }
 
     #[test]
-    fn the_context_goes_from_stable_to_changing() {
+    fn the_context_has_what_is_needed_to_go_on() {
         let (work, premises) = gtd();
         let project = project();
         let meta = Meta { task: Some(1), ..sample("s-1") };
+        let left = Meta { title: "ログを読む".into(), ..sample("s-9") };
         let events = [event(1, Kind::User, None, "前の依頼"), event(2, Kind::Assistant, None, "前の答え")];
         let parts = Parts {
             name: "web",
-            role: Some("画面の担当。\n"),
             project: ("app", &project),
             premises: &premises,
-            today: "2027-01-03",
             work: Some(&work),
             last: Some((&meta, &events)),
             past: &[&meta],
-            arrived: "今回の依頼\n",
+            spot: Spot { folder: Path::new("/work/app/.claude/worktrees/fix"), worktree: true, branch: Some("fix"), changed: Some(2) },
+            unread: &[&left],
         };
-        let text = parent(&parts);
+        let text = slot(&parts);
         let order = [
-            COMMON.trim_end(),
-            PARENT.trim_end(),
-            "画面の担当。",
-            "# Project\n\n- 名前: app",
+            "# slot web\n\n# Project\n\n- 名前: app",
             "## Article 3: 開発の原則\n\n- 変更は小さくする",
             "\n- 4: 別の記事",
-            "# あなた\n\n- 宛先の名前: web\n- 今日の日付: 2027-01-03",
+            "# 今の場所\n\n- worktree: /work/app/.claude/worktrees/fix\n- ブランチ: fix\n- commit していないファイル: 2 件\n",
             "- 番号: 1\n- 題: 集計の合計がずれる\n- 状態: inbox\n\n## 本文\n\ncalc.py",
             "## 現在地\n\n方針はA\n残りは調査",
             "\n- 1: human: 通知は要らない",
-            "# 直前のセッション\n\n- 2027-01-02  Task 1  題  報告あり  s-1\n\n依頼:\n\n- 前の依頼\n\n答え:\n\n- 前の答え",
+            "# 直前のセッション\n\n- 2027-01-02  Task 1  題  終わった  s-1\n\n依頼:\n\n- 前の依頼\n\n答え:\n\n- 前の答え",
             "`mflw log around s-1:2`",
+            "# 結果を読んでいない sub(報告は `mflw sub wait ID`)\n\n- s-9: ログを読む(終わった)",
             "# これまでのセッション\n\n- 2027-01-02",
-            "# 届いたもの\n\n今回の依頼\n",
         ];
         let places: Vec<_> = order.iter().map(|part| text.find(part).unwrap_or_else(|| panic!("{part}\n---\n{text}"))).collect();
         assert!(places.is_sorted(), "{places:?}");
-        assert!(text.ends_with(order[13]) && !text.contains("- 3: 開発の原則"));
+        assert!(!text.contains("- 3: 開発の原則"));
+    }
+
+    #[test]
+    fn the_place_says_whether_it_is_a_worktree() {
+        let at = |changed| spot(&Spot { folder: Path::new("/work/app"), worktree: false, branch: None, changed });
+        assert!(at(Some(0)).contains("- worktree: 付いていない\n") && at(Some(0)).ends_with("0 件"));
+        assert!(at(None).ends_with("(git の管理外)"));
     }
 
     #[test]
@@ -262,6 +287,6 @@ mod tests {
         let article = |id| Article { id, title: Some("題".into()), body_md: String::new() };
         let premises = Premises { full: Vec::new(), listed: Articles { data: vec![article(8), article(9)], total: 5 } };
         assert!(ground(("app", &project()), &premises).ends_with("- 9: 題\n- ほかに 3 件。続きは `mgtd article list --project 1 --offset 2`"));
-        assert!(ground(("app", &project()), &Premises::default()).ends_with("# 前提(Article)\n\n無い。"));
+        assert!(ground(("app", &project()), &Premises::default()).ends_with("使える名前: `test`"));
     }
 }

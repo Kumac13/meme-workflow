@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::Result;
 use crate::state::{self, State};
-use crate::{autostart, doctor, log, parent, project, runner, server, sub, supervise};
+use crate::{autostart, doctor, log, project, runner, server, slot, sub, supervise};
 
 #[derive(Parser)]
 #[command(name = "mflw", version, about = "Run AI work in short sessions and keep long output out of them")]
@@ -41,10 +41,10 @@ enum Command {
     /// Start short-lived AI sessions that do one request and report back
     #[command(subcommand)]
     Sub(SubCommand),
-    /// Named parents that take requests and work in short sessions, one after another
+    /// Named places where you talk with an AI. The place stays, the conversations are replaced
     #[command(subcommand)]
-    Parent(ParentCommand),
-    /// Show what a parent is told at the start of a session
+    Slot(SlotCommand),
+    /// Show what is needed to go on in a slot
     #[command(subcommand)]
     Context(ContextCommand),
     /// Search and read what past sessions did
@@ -110,11 +110,11 @@ pub struct Scope {
     /// Only sessions of this meme-gtd Task
     #[arg(long, value_name = "ID")]
     pub task: Option<u64>,
-    /// Only this parent and its subs. Inside a parent, that parent is the default
+    /// Only this slot and its subs. Inside a slot, that slot is the default
     #[arg(long, value_name = "NAME")]
-    pub parent: Option<String>,
-    /// Every parent, also when called inside one
-    #[arg(long, conflicts_with = "parent")]
+    pub slot: Option<String>,
+    /// Every slot, also when called inside one
+    #[arg(long, conflicts_with = "slot")]
     pub all: bool,
 }
 
@@ -214,62 +214,52 @@ enum SubCommand {
 }
 
 #[derive(Subcommand)]
-enum ParentCommand {
-    /// Add a parent to the config and make its tmux session, mf-NAME
-    Add {
+enum SlotCommand {
+    /// Make a slot, start a conversation in it and enter it
+    New {
         name: String,
         #[arg(long, value_name = "NAME")]
         project: String,
-        /// Defaults to claude
-        #[arg(long)]
-        product: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// List parents with their state, Task, waiting requests and the tokens of the last session
-    List,
-    /// Show the last report in full and what is waiting
-    Show {
-        name: String,
-        /// Show this session instead of the last one that ended
-        #[arg(long, value_name = "ID")]
-        session: Option<String>,
-    },
-    /// Hand over a request. It starts at once, or after the session that is running
-    Run {
-        name: String,
         /// Task ID in meme-gtd
         #[arg(long, value_name = "ID")]
         task: Option<u64>,
-        /// The request, or - for standard input
-        #[arg(long, value_name = "PATH")]
-        file: PathBuf,
     },
-    /// Talk with the parent in its tmux session. Enters the conversation if one is running
-    Open {
-        name: String,
-        /// Task ID in meme-gtd. Ignored when a conversation is running
-        #[arg(long, value_name = "ID")]
-        task: Option<u64>,
-    },
+    /// Enter the conversation. Starts one if none is running
+    Open { name: String },
     /// End the conversation, record it and start a new one in the same pane
-    New {
+    Renew { name: String },
+    /// Change the Task, and go to the worktree that Task used last. Renews a running conversation
+    Task {
         name: String,
-        /// Task ID in meme-gtd
-        #[arg(long, value_name = "ID")]
-        task: Option<u64>,
+        /// Task ID in meme-gtd. 0 for none
+        #[arg(value_name = "ID")]
+        task: u64,
     },
-    /// Stop the running session. The parent and what is waiting stay
+    /// Give the slot a worktree for a branch. Called by the AI inside the conversation
+    Worktree {
+        #[arg(required_unless_present = "off", conflicts_with = "off")]
+        branch: Option<String>,
+        /// Go back to the main checkout. The worktree stays
+        #[arg(long)]
+        off: bool,
+    },
+    /// End the conversation. The slot stays
     Stop { name: String },
+    /// Remove the slot and its pane. Its records and worktree stay
+    Close { name: String },
+    /// List slots with their state, Task, branch and running subs
+    List,
+    /// Show one slot in detail, with the last words of the conversation before
+    Show { name: String },
 }
 
 #[derive(Subcommand)]
 enum ContextCommand {
-    /// Print the text for the next session of a parent without starting it
+    /// Print the Task, the place and what happened before
     Show {
-        /// Name of the parent
-        name: String,
-        /// Task ID in meme-gtd. Defaults to that of the first waiting request
+        /// Name of the slot. Not needed inside its conversation
+        name: Option<String>,
+        /// Task ID in meme-gtd. Defaults to that of the slot
         #[arg(long, value_name = "ID")]
         task: Option<u64>,
     },
@@ -375,14 +365,16 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Sub(SubCommand::Show { id, request }) => sub::show(&id, request, json)?,
         Command::Sub(SubCommand::List { all }) => sub::list(all, json)?,
         Command::Sub(SubCommand::Stop { id }) => sub::stop(&id, json)?,
-        Command::Parent(ParentCommand::Add { name, project, product, model }) => parent::add(&name, &project, product.as_deref(), model.as_deref(), json)?,
-        Command::Parent(ParentCommand::List) => parent::list(json)?,
-        Command::Parent(ParentCommand::Show { name, session }) => parent::show(&name, session.as_deref(), json)?,
-        Command::Parent(ParentCommand::Run { name, task, file }) => parent::run(&name, task, &file, json)?,
-        Command::Parent(ParentCommand::Open { name, task }) => parent::talk(&name, task, false, json)?,
-        Command::Parent(ParentCommand::New { name, task }) => parent::talk(&name, task, true, json)?,
-        Command::Parent(ParentCommand::Stop { name }) => parent::stop(&name, json)?,
-        Command::Context(ContextCommand::Show { name, task }) => parent::preview(&name, task, json)?,
+        Command::Slot(SlotCommand::New { name, project, task }) => slot::new(&name, &project, task, json)?,
+        Command::Slot(SlotCommand::Open { name }) => slot::open(&name, false, json)?,
+        Command::Slot(SlotCommand::Renew { name }) => slot::open(&name, true, json)?,
+        Command::Slot(SlotCommand::Task { name, task }) => slot::task(&name, task, json)?,
+        Command::Slot(SlotCommand::Worktree { branch, .. }) => slot::worktree(branch.as_deref(), json)?,
+        Command::Slot(SlotCommand::Stop { name }) => slot::stop(&name, json)?,
+        Command::Slot(SlotCommand::Close { name }) => slot::close(&name, json)?,
+        Command::Slot(SlotCommand::List) => slot::list(json)?,
+        Command::Slot(SlotCommand::Show { name }) => slot::show(&name, json)?,
+        Command::Context(ContextCommand::Show { name, task }) => slot::context(name.as_deref(), task, json)?,
         Command::Server(command) => serve(command, json)?,
         Command::Project(ProjectCommand::Add { path, name, gtd_project }) => project::add(&path, name, gtd_project, json)?,
         Command::Project(ProjectCommand::List) => project::list(json)?,
@@ -408,7 +400,7 @@ fn serve(command: ServerCommand, json: bool) -> Result<()> {
 
 fn history(command: LogCommand, json: bool) -> Result<String> {
     let state = State::locate()?;
-    let inside = state::env("MEME_FLOW_PARENT");
+    let inside = state::env("MEME_FLOW_SLOT");
     match command {
         LogCommand::Search(search) => log::search(&state, &search, inside.as_deref(), json),
         LogCommand::Show { id, lines } => log::show(&state, &id, lines.as_deref(), json),
@@ -428,6 +420,8 @@ mod tests {
         Cli::command().debug_assert();
         assert!(Cli::try_parse_from(["mflw", "run", "test", "--json", "--", "--json"]).is_ok_and(|cli| cli.json));
         assert!(Cli::try_parse_from(["mflw", "run", "test", "extra"]).is_err());
+        let worktree = |args: &[&str]| Cli::try_parse_from([&["mflw", "slot", "worktree"], args].concat()).is_ok();
+        assert!(worktree(&["fix"]) && worktree(&["--off"]) && !worktree(&[]) && !worktree(&["fix", "--off"]));
         // 依頼は、引数かファイルのどちらか1つ
         let start = |args: &[&str]| Cli::try_parse_from([&["mflw", "sub", "start"], args].concat()).is_ok();
         assert!(start(&["調べる"]) && start(&["--file", "-"]) && !start(&[]) && !start(&["調べる", "--file", "-"]));

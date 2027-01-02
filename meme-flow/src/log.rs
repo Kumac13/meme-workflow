@@ -17,10 +17,10 @@ const LINES: usize = 200;
 const WIDTH: usize = 2000;
 
 impl Scope {
-    /// inside は、呼んだ側の親の名前。既定の範囲は、その親と、その親が起動した sub。
+    /// inside は、呼んだ側の slot の名前。既定の範囲は、その slot の対話と、そこから起動した sub。
     fn holds(&self, meta: &Meta, inside: Option<&str>) -> bool {
-        let parent = self.parent.as_deref().or(inside.filter(|_| !self.all));
-        self.task.is_none_or(|task| meta.task == Some(task)) && parent.is_none_or(|parent| meta.parent.as_deref() == Some(parent))
+        let slot = self.slot.as_deref().or(inside.filter(|_| !self.all));
+        self.task.is_none_or(|task| meta.task == Some(task)) && slot.is_none_or(|slot| meta.slot.as_deref() == Some(slot))
     }
 }
 
@@ -267,7 +267,7 @@ mod tests {
         }
 
         fn search(&self, inside: Option<&str>, change: impl FnOnce(&mut Search)) -> String {
-            let scope = Scope { task: None, parent: None, all: false };
+            let scope = Scope { task: None, slot: None, all: false };
             let page = Page { limit: 20, offset: 0 };
             let mut args = Search { words: vec!["needle".into()], scope, tool: None, error: false, since: None, page };
             change(&mut args);
@@ -302,10 +302,10 @@ mod tests {
     }
 
     #[test]
-    fn inside_a_parent_only_its_own_sessions_are_seen() {
-        let scope = |parent: Option<&str>, all| Scope { task: None, parent: parent.map(str::to_string), all };
-        let mine = Meta { parent: Some("a".into()), task: Some(1), ..sample("s-1") };
-        let other = Meta { parent: Some("b".into()), ..sample("s-2") };
+    fn inside_a_slot_only_its_own_sessions_are_seen() {
+        let scope = |slot: Option<&str>, all| Scope { task: None, slot: slot.map(str::to_string), all };
+        let mine = Meta { slot: Some("a".into()), task: Some(1), ..sample("s-1") };
+        let other = Meta { slot: Some("b".into()), ..sample("s-2") };
         assert!(scope(None, false).holds(&mine, Some("a")) && !scope(None, false).holds(&other, Some("a")));
         assert!(scope(Some("b"), false).holds(&other, Some("a")) && scope(None, true).holds(&other, Some("a")));
         assert!(!Scope { task: Some(1), ..scope(None, true) }.holds(&other, None));

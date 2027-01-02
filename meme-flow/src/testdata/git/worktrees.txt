@@ -1,0 +1,17 @@
+worktree /work/app
+HEAD 443ef7848ec7fe8c9c2c39b9246f070f55c332b9
+branch refs/heads/main
+
+worktree /work/app/.claude/worktrees/fix/agg
+HEAD 443ef7848ec7fe8c9c2c39b9246f070f55c332b9
+branch refs/heads/fix/agg
+
+worktree /work/gone
+HEAD 443ef7848ec7fe8c9c2c39b9246f070f55c332b9
+branch refs/heads/gone
+prunable gitdir file points to non-existent location
+
+worktree /work/loose
+HEAD 443ef7848ec7fe8c9c2c39b9246f070f55c332b9
+detached
+

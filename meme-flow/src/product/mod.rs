@@ -2,7 +2,8 @@
 
 mod claude;
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,8 +25,14 @@ pub enum Access {
     Read,
     /// sub。ファイルを変える
     Edit,
-    /// parent。ファイルは変えないが、push はする
-    Parent,
+}
+
+/// 対話が、今していること。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Activity {
+    Busy,
+    /// 人の入力を待っている
+    Idle,
 }
 
 /// 道具の入力から分かる、触れたもの。
@@ -35,12 +42,11 @@ pub enum Touch {
     Command(String),
 }
 
-/// 1回の起動に要るもの。コンテクストは標準入力で渡す。
+/// 1回の起動に要るもの。
 pub struct Launch<'a> {
     pub model: &'a str,
     /// 製品の側の会話の ID(UUID)
     pub session: &'a str,
-    pub access: Access,
 }
 
 /// トークン。単価が違うので、合算しない。
@@ -126,23 +132,24 @@ impl Product {
         }
     }
 
-    pub fn default_model(&self) -> &'static str {
+    /// 1回だけ動かすときの引数。依頼は標準入力で渡す。
+    pub fn arguments(&self, launch: &Launch, access: Access) -> Vec<String> {
         match self {
-            Product::Claude => "opus",
+            Product::Claude => claude::arguments(launch, access),
         }
     }
 
-    /// 1回だけ動かすときの引数。
-    pub fn arguments(&self, launch: &Launch) -> Vec<String> {
+    /// 対話で始めるときの引数。最初の発言は渡さない。skills は、この対話だけで使える Skill のフォルダ。
+    pub fn talk_arguments(&self, launch: &Launch, skills: Option<&Path>) -> Vec<OsString> {
         match self {
-            Product::Claude => claude::arguments(launch),
+            Product::Claude => claude::talk_arguments(launch, skills),
         }
     }
 
-    /// 対話で始めるときの引数。prompt が最初の発言になる。
-    pub fn talk_arguments(&self, launch: &Launch, prompt: &str) -> Vec<String> {
+    /// 動いている対話が、今していること。分からなければ None。
+    pub fn activity(&self, session: &str) -> Option<Activity> {
         match self {
-            Product::Claude => claude::talk_arguments(launch, prompt),
+            Product::Claude => claude::activity(session),
         }
     }
 
@@ -160,7 +167,7 @@ impl Product {
         }
     }
 
-    /// 会話記録を、会話の中身として読む。最初の発言(コンテクスト)は含めない。
+    /// 会話記録を、会話の中身として読む。
     pub fn record_narrator(&self) -> Box<dyn Narrator> {
         match self {
             Product::Claude => Box::new(claude::Talk::of_people()),

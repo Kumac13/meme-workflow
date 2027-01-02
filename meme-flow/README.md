@@ -20,7 +20,7 @@ cargo install --path meme-flow --locked
 mflw doctor
 ```
 
-`doctor` は、設定の誤り、`git`・`tmux`・`mgtd`・`claude` が見つかるか、記録の大きさを出す。直すことがあれば終了コードは 1。
+`doctor` は、設定の誤り、`git`・`tmux`・`mgtd`・`claude` が見つかるか、Skill の置き場所、記録の大きさを出す。直すことがあれば終了コードは 1。
 
 ## Project の登録
 
@@ -86,7 +86,8 @@ mflw sub wait s-20270102-153012-4f2a
 - 長い依頼は `--file PATH`、標準入力からは `--file -` で渡す。
 - `--title` を省くと、依頼の最初の行(見出しは除く)が題になる。
 - 既定は `--mode read`。難しいものは `--model opus` のように、強いモデルを指定する。
-- 渡すのは共通の決まりと依頼だけ。Article は渡さないので、要ることは依頼に書く。
+- 渡すのは依頼の文だけ。決まりや前提は足さないので、要ることは依頼に書く。
+- sub は commit、push、merge と、別の sub の起動ができない。
 - `--mode edit` は、git の本体の checkout では断る。`git worktree add` で作った場所を `--cwd` で指定する。同じ場所では、同時に1つだけ動かす。
 - 続きは、前の報告を添えて新しい sub に頼む。
 - 状態の `succeeded` は「報告が返った」という意味で、内容の正しさは示さない。`lost` は、見届けるプロセスがいなくなったもの。`sub stop` で、残った製品を止めて記録を閉じる。
@@ -101,64 +102,72 @@ product = "claude"           # --product を省いたとき。無ければ claud
 claude = "haiku"
 ```
 
-記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`context.md` が実際に渡した全文、`raw.jsonl` が製品の出力。
+記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`request.md` が渡した依頼、`raw.jsonl` が製品の出力。
 
-## parent: 同じ宛先に頼み続ける
+## slot: 人と話す居場所
 
 ```bash
-mflw parent add gtd-web --project meme-gtd
+mflw slot new gtd-web --project meme-gtd --task 2377
+```
+
+slot(枠)を作り、tmux の中で対話を始めて入る。離れるときは tmux の detach(既定は `Ctrl-b` `d`)。対話は動き続ける。
+
+slot は長く残り、中の会話は短く入れ替える。会話の最初には何も渡さない。続きから始めるための事実(Task、現在地、今の場所、直前のセッションなど)は `mflw context show` が返すので、AI が読みに行く。
+
+`mflw` は道具で、仕事の進め方は持たない。進め方は Skill [`skills/mflw/SKILL.md`](skills/mflw/SKILL.md) に書いてある。設定ファイルの隣の `skills/` に置くと、**slot の対話だけ**が使える。sub と、`mflw` を通さない会話には渡らない。文章を変えても `mflw` を入れ直さなくてよい。変えた文章は、次に始める対話から使われる。
+
+```bash
+mkdir -p ~/.config/meme-flow/skills
 ```
 
 ```bash
-mflw parent run gtd-web --task 2377 --file request.md
+ln -s "$PWD/meme-flow/skills/mflw" ~/.config/meme-flow/skills/mflw
 ```
 
-頼むたびに新しいセッションで動く。話は、最初に渡すコンテクスト(Project、Article、Task、現在地、直前のセッション)でつながる。parent は調査や実装を sub に頼み、報告を待って続ける。sub が終わっても、自動では起きない。
+```bash
+mflw slot renew gtd-web
+```
+
+動いている対話を終わらせて記録し、同じペインで新しく始める。**会話の入れ替えはこれで行う。** 製品の中で `/clear` すると、別の会話記録になり、次の対話に伝わらない。
 
 | コマンド | 動き |
 |---|---|
-| `mflw parent list` | 状態、Task、待っている数、最後のセッションのトークン |
-| `mflw parent show NAME` | 直近の報告の全文と、待っているもの。`--session ID` で前のもの |
-| `mflw parent stop NAME` | 動いているセッションを止める。待っているものは、次に頼んだときに始まる |
-| `mflw context show NAME` | 次に渡すコンテクストを出す。起動しない |
+| `mflw slot open NAME` | 対話に入る。無ければ始める |
+| `mflw slot task NAME ID` | Task を替える。`0` で外す。動いている対話は入れ替わる |
+| `mflw slot stop NAME` | 対話を止める。slot は残る |
+| `mflw slot close NAME` | slot とペインを消す。対話が動いていれば断る。記録と worktree は残る |
+| `mflw slot list` | 状態、Task、ブランチ、動いている sub の数。本体に commit していないファイルがあれば `main dirty` |
+| `mflw slot show NAME` | 詳しい状態と、前の対話の最後の発言 |
+| `mflw context show [NAME]` | 続きから始めるための事実を出す。対話の中では名前を省ける |
 
-- 同時に動くセッションは、1つの parent に1つ。動いている間に頼んだものは待ち、順に始まる。
-- 状態は `running`、`waiting`(parent は終わり、sub がまだ動いている)、`needs you`(人が見る必要がある)、`idle`。AI どうしの依頼が10回続くと、`needs you` で止まる。次に頼むと続く。
-- 進み具合は `tmux attach -t mf-NAME` で見える。
-- `mgtd` が失敗したら起動しない。頼んだときなら、依頼を預からずに理由を出す。待っていたものなら、残して `parent list` に理由を出し、次に頼んだときにやり直す。
-- parent はファイルを変える道具を持たない。commit、push、PR の作成は行い、merge は行わない。
-
-### 対話
-
-```bash
-mflw parent open gtd-web --task 2377
-```
-
-同じコンテクストで対話を始め、tmux に入る。動いている対話があれば、そこに入る。離れるときは tmux の detach(既定は `Ctrl-b` `d`)。対話は動き続ける。
-
-```bash
-mflw parent new gtd-web --task 2377
-```
-
-動いている対話を終わらせて記録し、同じペインで新しく始める。話した内容は、次のコンテクストの「直前のセッション」に入る。
-
-- **会話の入れ替えは `parent new` で行う。** 製品の中で `/clear` すると、別の会話記録になり、コンテクストも入らない。
-- 1回だけ動かすセッション(`parent run`)が動いている間は、`open` も `new` も断る。待つか、`parent stop` で止める。
-- 対話の間に届いた依頼は待ち、製品を終わらせると始まる。`parent stop` か tmux を閉じて終わらせたときは、次に頼むまで始まらない。
+- 状態は `busy`(AI が作業中)、`idle`(人の入力待ち)、`open`(動いているが、どちらか分からない)、`stopped`、`failed`(理由も出す)。`busy` と `idle` は製品の内部の記録から読むので、製品の版が変わると `open` になることがある。
+- これらは人が使う。AI の対話の中からは断る。
+- 始められなければ理由を出し、`slot list` にも残す。
 - 初めてのフォルダでは、製品がそのフォルダを信頼するかを尋ねる。
 - 会話記録は製品の内部の形式なので、製品の版が変わると読めなくなることがある。写しは残り、`mflw doctor` に出る。
 
+### worktree
+
+編集すると決まったら、AI が対話の中で `mflw slot worktree ブランチ名` を呼ぶ。本体の `.claude/worktrees/` に worktree を作り(もうあれば、それを使う)、slot に付ける。会話は続いたまま、そこで編集する。次の対話は、最初からそこで始まる。
+
+- 新しいブランチは、`origin` の既定のブランチから作る。`fetch` はしない。
+- `--off` で外し、本体に戻る。外した worktree は消さない。
+- Task を替えると、その Task で最後に使った worktree に移る。無ければ本体に戻る。
+- 1つの worktree を使えるのは1つの slot だけ。編集する sub が動いている間も、対話は始められない。逆に、対話が動いている worktree では、編集する sub を断る。
+- 対話の中で本体のファイルが変わると、次に `mflw run` か `mflw slot worktree` を動かしたときに警告が出る。
+
+### 設定
+
 ```toml
 [projects.meme-gtd]
-articles = [2377]            # parent に、全文を渡す Article
+articles = [2377]            # context show に全文を出す Article
+product = "claude"           # 無くてもよい。既定は claude
 
-[parents.gtd-web]
-project = "meme-gtd"
-model = "opus"
-role = "roles/web.md"        # 役割の文章。config.toml からの相対パス。無くてもよい
+[projects.meme-gtd.models]
+claude = "opus"              # 製品ごとの、対話に使うモデル。無いと始まらない
 ```
 
-`gtd_project` があれば、その Project の Article の題も渡す(100件まで)。
+`gtd_project` があれば、その Project の Article の題も出す(100件まで)。
 
 ## server: 裏で動かしておくもの
 
@@ -205,14 +214,14 @@ mflw log search 索引 --error --since 2027-01-01
 
 | コマンド | 動き |
 |---|---|
-| `mflw log search 語...` | すべての語を含むもの。新しい順に20件。`--task`、`--parent`、`--tool`、`--error`、`--since` で絞り、`--offset` で続きを出す |
+| `mflw log search 語...` | すべての語を含むもの。新しい順に20件。`--task`、`--slot`、`--tool`、`--error`、`--since` で絞り、`--offset` で続きを出す |
 | `mflw log show ID` | 1件の全文。`ID` は検索の結果に出る `セッションID:n`。200行まで出し、続きは `--lines A-B` |
 | `mflw log around ID` | 同じセッションの前後。`-n` で件数 |
 | `mflw log sessions` | セッションの一覧 |
 | `mflw log rebuild [ID]` | 履歴を製品の出力から作り直す |
 
 - 4,000文字を超える結果は、先頭の1,000文字だけを検索する。全文は `log show` で読める。
-- 親の中(`MEME_FLOW_PARENT` があるとき)から呼ぶと、その親と、その親が起動した sub だけを探す。`--all` で全体。
+- slot の中(`MEME_FLOW_SLOT` があるとき)から呼ぶと、その slot の対話と、そこから起動した sub だけを探す。`--all` で全体。
 - 履歴と、退避した出力(`outputs/`)では、鍵やパスワードの形をした値を `[redacted]` に替える。製品の出力の写し(`raw.jsonl`)と、セッションの外で使った `run` の出力は替えない。
 
 ## 共通

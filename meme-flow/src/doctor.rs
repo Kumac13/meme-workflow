@@ -26,6 +26,9 @@ pub fn run(json: bool) -> Result<i32> {
         }
         Err(error) => checks.push((false, "config".into(), error.message)),
     }
+    let skills = config::skills()?;
+    let note = if skills.is_dir() { "" } else { " (not created yet)" };
+    checks.push((true, "skills".into(), format!("{}{note}", skills.display())));
     for tool in TOOLS.into_iter().chain(product::ALL.iter().map(|p| p.program())) {
         let found = find(tool);
         checks.push((found.is_some(), tool.into(), found.map_or("not found in PATH".into(), |p| p.display().to_string())));

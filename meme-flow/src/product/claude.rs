@@ -1,11 +1,12 @@
 //! Claude Code。引数と出力の形は 2.1.358 で確かめた。
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Access, Content, Launch, Narrator, Outcome, Reader, Said, Touch, Usage};
+use super::{Access, Activity, Content, Launch, Narrator, Outcome, Reader, Said, Touch, Usage};
 use crate::config;
 use crate::error::Result;
 use crate::events::Kind;
@@ -34,28 +35,50 @@ pub fn is_mark(name: &str) -> bool {
     name.starts_with("CLAUDE") && !SETTINGS.iter().any(chosen)
 }
 
-pub fn arguments(launch: &Launch) -> Vec<String> {
-    let tools = if launch.access == Access::Edit { "Read,Glob,Grep,Bash,Edit,Write" } else { "Read,Glob,Grep,Bash" };
+pub fn arguments(launch: &Launch, access: Access) -> Vec<String> {
+    let tools = if access == Access::Edit { "Read,Glob,Grep,Bash,Edit,Write" } else { "Read,Glob,Grep,Bash" };
     let mut list = vec!["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", "auto"];
     list.extend(["--model", launch.model, "--session-id", launch.session, "--tools", tools]);
     list.extend(["--allowedTools", "Bash(mflw *)", "Bash(mgtd *)"]);
-    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)"]);
-    // commit、push、PR の作成は parent が行う
-    list.extend((launch.access != Access::Parent).then_some("Bash(git push *)"));
+    // commit、push、PR の作成は slot の対話が行う
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "Bash(git push *)", "Bash(git commit *)"]);
     list.into_iter().map(str::to_string).collect()
 }
 
 /// 許可の確認は、利用者の設定のとおりに人へ出る。
-pub fn talk_arguments(launch: &Launch, prompt: &str) -> Vec<String> {
-    let mut list = vec!["--session-id", launch.session, "--model", launch.model, "--strict-mcp-config"];
-    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "--", prompt]);
-    list.into_iter().map(str::to_string).collect()
+pub fn talk_arguments(launch: &Launch, skills: Option<&Path>) -> Vec<OsString> {
+    let mut list: Vec<OsString> = ["--session-id", launch.session, "--model", launch.model, "--strict-mcp-config"].map(Into::into).into();
+    // プラグインのフォルダとして渡す。製品は、その中の skills/ を読む
+    if let Some(folder) = skills.and_then(Path::parent) {
+        list.extend(["--plugin-dir".into(), folder.into()]);
+    }
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)"].map(Into::into));
+    list
 }
 
 /// `projects/<場所>/<会話の ID>.jsonl`。場所の名前の付け方には頼らず、ID で探す。
 pub fn record(session: &str) -> Result<Option<PathBuf>> {
-    let root = state::env("CLAUDE_CONFIG_DIR").map_or_else(|| config::home().map(|home| home.join(".claude")), |dir| Ok(dir.into()))?;
-    Ok(find_record(&root, session))
+    Ok(find_record(&folder()?, session))
+}
+
+fn folder() -> Result<PathBuf> {
+    state::env("CLAUDE_CONFIG_DIR").map_or_else(|| config::home().map(|home| home.join(".claude")), |dir| Ok(dir.into()))
+}
+
+/// `sessions/<pid>.json` の status。製品の内部の形式なので、読めなければ None。
+pub fn activity(session: &str) -> Option<Activity> {
+    let files = std::fs::read_dir(folder().ok()?.join("sessions")).ok()?.flatten().map(|file| file.path());
+    files.filter(|file| file.extension().is_some_and(|e| e == "json")).find_map(|file| read_activity(&std::fs::read(file).ok()?, session))
+}
+
+fn read_activity(text: &[u8], session: &str) -> Option<Activity> {
+    let value: Value = serde_json::from_slice(text).ok()?;
+    match value["status"].as_str().filter(|_| value["sessionId"] == session)? {
+        "busy" => Some(Activity::Busy),
+        // waiting は許可の確認など。shell は、裏のコマンドだけが動いている
+        "idle" | "waiting" | "shell" => Some(Activity::Idle),
+        _ => None,
+    }
 }
 
 fn find_record(root: &Path, session: &str) -> Option<PathBuf> {
@@ -193,8 +216,6 @@ pub struct Talk {
     tools: HashMap<String, String>,
     /// 人の発言がある会話(対話)か
     people: bool,
-    /// 最初の発言(コンテクスト)を読んだか
-    opened: bool,
 }
 
 impl Talk {
@@ -202,16 +223,15 @@ impl Talk {
         Talk { people: true, ..Talk::default() }
     }
 
-    /// 人が打った文章。コンテクストと、製品が user の行に書く印や出力は除く。
-    fn typed(&mut self, value: &Value) -> Option<String> {
+    /// 人が打った文章。製品が user の行に書く印や出力は除く。
+    fn typed(&self, value: &Value) -> Option<String> {
         const MADE: [&str; 7] = ["<command-", "<local-command-", "<bash-stdout", "<bash-stderr", "<task-notification", "<system-reminder", "[Request interrupted"];
         if !self.people || value["type"] != "user" {
             return None;
         }
         let message = &value["message"];
         let text = message["content"].as_str().map(str::to_string).or_else(|| spoken(message))?;
-        let first = !std::mem::replace(&mut self.opened, true);
-        (!first && !MADE.iter().any(|mark| text.trim_start().starts_with(mark))).then_some(text)
+        (!MADE.iter().any(|mark| text.trim_start().starts_with(mark))).then_some(text)
     }
 }
 
@@ -321,24 +341,31 @@ mod tests {
     }
 
     #[test]
-    fn nobody_merges_and_only_a_parent_pushes() {
-        for access in [Access::Read, Access::Edit, Access::Parent] {
-            let list = arguments(&Launch { model: "opus", session: "u", access });
+    fn a_sub_neither_commits_nor_pushes_nor_merges() {
+        for access in [Access::Read, Access::Edit] {
+            let list = arguments(&Launch { model: "opus", session: "u" }, access);
             let denied = &list[list.iter().position(|a| a == "--disallowedTools").unwrap()..];
-            assert!(denied.iter().any(|a| a == "Bash(gh pr merge *)"), "{access:?}");
-            assert_eq!(denied.iter().any(|a| a == "Bash(git push *)"), access != Access::Parent);
+            assert!(["Bash(gh pr merge *)", "Bash(git push *)", "Bash(git commit *)"].iter().all(|tool| denied.iter().any(|a| a == tool)), "{access:?}");
             assert_eq!(list.iter().any(|a| a.contains("Edit,Write")), access == Access::Edit);
         }
     }
 
     #[test]
-    fn a_talk_hides_the_tools_of_others_and_refuses_merges() {
-        let list = talk_arguments(&Launch { model: "opus", session: "u", access: Access::Parent }, "- 文脈");
-        assert!(list.iter().any(|a| a == "Bash(gh pr merge *)") && list.ends_with(&["--".to_string(), "- 文脈".to_string()]));
+    fn a_talk_starts_without_a_message_and_refuses_merges() {
+        let list = talk_arguments(&Launch { model: "opus", session: "u" }, None);
+        assert!(list.ends_with(&["Bash(gh pr merge *)".into()]) && !list.contains(&"--plugin-dir".into()), "{list:?}");
     }
 
     #[test]
-    fn a_record_has_what_people_typed_but_not_the_context_or_what_the_product_wrote() {
+    fn skills_are_given_to_talks_and_not_to_subs() {
+        let launch = Launch { model: "opus", session: "u" };
+        let list = talk_arguments(&launch, Some(Path::new("/c/meme-flow/skills")));
+        assert!(list.windows(2).any(|pair| pair == ["--plugin-dir", "/c/meme-flow"]), "{list:?}");
+        assert!(!arguments(&launch, Access::Read).contains(&"--plugin-dir".to_string()));
+    }
+
+    #[test]
+    fn a_record_has_what_people_typed_but_not_what_the_product_wrote() {
         let text = include_str!("../testdata/claude/talk.jsonl");
         let mut talk = Talk::of_people();
         let said: Vec<_> = text.lines().flat_map(|line| talk.line(line.as_bytes())).collect();
@@ -353,6 +380,14 @@ mod tests {
         assert_eq!(outcome.usage, Usage { input: 6, cache_write: 120, cache_read: 1500, output: 60 });
         assert_eq!((outcome.report.as_deref(), outcome.peak_context, outcome.finished), (Some("読めませんでした"), 602, true));
         assert!(!Record::default().outcome().finished);
+    }
+
+    #[test]
+    fn what_a_talk_is_doing_is_read_only_when_it_is_known() {
+        let text = include_str!("../testdata/claude/session.json");
+        let read = |status: &str, session| read_activity(text.replace("busy", status).as_bytes(), session);
+        assert_eq!([read("busy", "u"), read("idle", "u"), read("waiting", "u")], [Some(Activity::Busy), Some(Activity::Idle), Some(Activity::Idle)]);
+        assert_eq!([read("new", "u"), read("busy", "other"), read_activity(b"{broken", "u")], [None, None, None]);
     }
 
     #[test]

@@ -3,11 +3,66 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::error::{Result, failed};
 use crate::process;
 
 pub fn ask(dir: &Path, args: &[&str]) -> Option<String> {
     let output = process::command("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 失敗したら、git の言う理由を返す。
+pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
+    let fail = |reason: &str| failed(format!("git {} failed: {reason}", args.join(" ")));
+    let output = process::command("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).output().map_err(|e| fail(&e.to_string()))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    let reason = text.lines().find(|line| line.starts_with("fatal:") || line.starts_with("error:")).or(text.lines().last());
+    Err(fail(reason.unwrap_or("no reason given")))
+}
+
+/// worktree を作る、リポジトリの中の場所
+pub const TREES: &str = ".claude/worktrees";
+
+/// commit されていないファイル。中に作った worktree は数えない。top は作業場所の一番上。git に聞けなければ None。
+pub fn changed(top: &Path) -> Option<Vec<String>> {
+    let exclude = format!(":(exclude){TREES}");
+    let text = ask(top, &["status", "--porcelain", "--untracked-files=all", "--", ".", &exclude])?;
+    Some(read_changed(&text))
+}
+
+/// 状態の2文字を除いた、ファイルの名前。
+fn read_changed(text: &str) -> Vec<String> {
+    text.lines().filter_map(|line| line.get(3..)).map(str::to_string).collect()
+}
+
+/// `git worktree list` の1件。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    /// フォルダが無くなっている
+    pub gone: bool,
+}
+
+/// 本体と、すべての worktree。
+pub fn trees(dir: &Path) -> Result<Vec<Tree>> {
+    run(dir, &["worktree", "list", "--porcelain"]).map(|text| read_trees(&text))
+}
+
+fn read_trees(text: &str) -> Vec<Tree> {
+    let one = |part: &str| {
+        let field = |name: &str| part.lines().find_map(|line| line.strip_prefix(name));
+        let branch = field("branch refs/heads/").map(str::to_string);
+        Some(Tree { path: field("worktree ")?.into(), branch, gone: field("prunable").is_some() })
+    };
+    text.split("\n\n").filter_map(one).collect()
+}
+
+pub fn has(dir: &Path, reference: &str) -> bool {
+    ask(dir, &["rev-parse", "-q", "--verify", reference]).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +127,15 @@ mod tests {
         ($name:literal) => {
             read_place(include_str!(concat!("testdata/git/", $name, ".place")), include_str!(concat!("testdata/git/", $name, ".core"))).unwrap()
         };
+    }
+
+    #[test]
+    fn worktrees_and_changes_are_read() {
+        let trees = read_trees(include_str!("testdata/git/worktrees.txt"));
+        let all: Vec<_> = trees.iter().map(|t| (t.path.to_str().unwrap(), t.branch.as_deref(), t.gone)).collect();
+        let tree = "/work/app/.claude/worktrees/fix/agg";
+        assert_eq!(all, [("/work/app", Some("main"), false), (tree, Some("fix/agg"), false), ("/work/gone", Some("gone"), true), ("/work/loose", None, false)]);
+        assert_eq!(read_changed(" M a.rs\n?? 新しい/b\n"), ["a.rs", "新しい/b"]);
     }
 
     #[test]

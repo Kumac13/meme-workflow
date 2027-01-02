@@ -1,5 +1,4 @@
 {"type": "mode", "sessionId": "u"}
-{"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "# 共通の決まり\n\nコンテクスト"}}
 {"type": "assistant", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "待ちます"}], "id": "m1", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 500, "output_tokens": 10}}}
 {"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "<local-command-caveat>x</local-command-caveat>"}, "isMeta": true}
 {"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "<command-name>/model</command-name>"}}

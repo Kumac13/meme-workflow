@@ -1,8 +1,9 @@
 //! 製品が自分で書く記録から、会話の ID と状態を読む。形は製品の版で変わりうるので、読めなければ「分からない」にする。
 
-use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use crate::types::{Error, Result};
 pub const CODEX_TITLE: &str = "tui.terminal_title=[\"thread-id\",\"run-state\",\"activity\"]";
 
 /// 製品の記録の置き場。
+#[derive(Clone)]
 pub struct Homes {
     pub claude: PathBuf,
     pub codex: PathBuf,
@@ -115,6 +117,49 @@ impl Homes {
         path.is_file().then_some(path)
     }
 
+    /// 動いている Claude Code が付けた、会話の名前。
+    pub fn claude_name(&self, id: &str) -> Option<String> {
+        let last = self.claude_sessions().ok()?.into_iter().filter(|s| s["sessionId"] == id).max_by_key(|s| s["updatedAt"].as_i64().unwrap_or(0))?;
+        Some(last["name"].as_str()?.to_string())
+    }
+
+    /// その会話を動かしている Claude Code が起動した時刻。動いていなければ None。
+    pub fn claude_started(&self, id: &str) -> Option<i64> {
+        let alive = |s: &Value| {
+            let Some(pid) = s["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0) else { return false };
+            // 信号 0 は、居るかを調べるだけで何も送らない
+            let found = unsafe { libc::kill(pid, 0) };
+            found == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
+        let last = self.claude_sessions().ok()?.into_iter().filter(|s| s["sessionId"] == id && alive(s)).max_by_key(|s| s["updatedAt"].as_i64().unwrap_or(0))?;
+        Some(last["startedAt"].as_i64().unwrap_or(0))
+    }
+
+    /// ids のうち、ロックのファイルが開かれている会話。共有のデーモンが開いているものも数える。調べられなければ None。
+    pub fn codex_held(&self, ids: &[String]) -> Option<HashSet<String>> {
+        let folder = self.codex.join("thread-writer-locks");
+        let locks: Vec<PathBuf> = ids.iter().map(|id| folder.join(format!("{id}.lock"))).filter(|p| p.is_file()).collect();
+        if locks.is_empty() {
+            return Some(HashSet::new());
+        }
+        let mut lsof = Command::new(which("lsof").unwrap_or_else(|| "/usr/sbin/lsof".into()));
+        lsof.args(["-nP", "-w", "-Fn", "--"]).args(&locks);
+        let (_, out, error) = output(lsof)?;
+        if out.trim().is_empty() && !error.trim().is_empty() {
+            return None;
+        }
+        let names = out.lines().filter_map(|l| l.strip_prefix('n')?.strip_suffix(".lock")?.rsplit('/').next());
+        Some(names.map(String::from).collect())
+    }
+
+    /// Codex の会話の名前、モデル、記録のファイル。名前が無ければ、title(最初の発言の全文)の先頭だけを使う。
+    pub fn codex_thread(&self, id: &str) -> Option<(String, String, Option<PathBuf>)> {
+        let db = open_read_only(&self.codex.join("state_5.sqlite"))?;
+        let text = |r: &rusqlite::Row, at| r.get::<_, Option<String>>(at).map(Option::unwrap_or_default);
+        let (name, model, path) = db.query_row("SELECT coalesce(nullif(trim(name),''),substr(title,1,200)),model,rollout_path FROM threads WHERE id=?", [id], |r| Ok((text(r, 0)?, text(r, 1)?, text(r, 2)?))).ok()?;
+        Some((name, model, Some(path).filter(|p| !p.is_empty()).map(PathBuf::from)))
+    }
+
     /// 新しい会話で選べる Codex のモデル。製品が保存している一覧の、系統(sol など)ごとに一番上のもの。読めなければ空。
     pub fn codex_models(&self) -> Vec<String> {
         let text = fs::read_to_string(self.codex.join("models_cache.json")).unwrap_or_default();
@@ -178,6 +223,19 @@ impl Homes {
         // g は、ID に使われるどの文字よりも後ろ
         query.query_map(params![start, format!("{start}g")], |r| r.get(0))?.collect()
     }
+}
+
+/// 読むだけで開く。無いファイルは作らず、ロック中は長く待たない。
+/// 誰も開いていない WAL の DB は、読み取り専用でも普通に開くと -wal と -shm ができる。中身は全部このファイルにあるので、そのまま読む。
+pub fn open_read_only(path: &Path) -> Option<Connection> {
+    let mut head = [0; 20];
+    File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let closed = head[18] == 2 && !PathBuf::from(format!("{}-wal", path.display())).exists();
+    let name = path.to_str()?.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    let db = Connection::open_with_flags(format!("file:{name}?mode=ro{}", if closed { "&immutable=1" } else { "" }), flags).ok()?;
+    db.busy_timeout(Duration::from_millis(50)).ok()?;
+    Some(db)
 }
 
 /// モデルの系統。gpt-6.2-sol なら sol。系統の名前が無ければ、そのまま。

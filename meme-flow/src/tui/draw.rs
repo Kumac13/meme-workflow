@@ -9,6 +9,7 @@ use super::app::{App, Ask, Detail, Level, MOVE_KEYS, STARTS, start_name};
 use super::canvas::{BOLD, DIM, PLAIN, REVERSE, canvas, put};
 use super::list::{Group, Key, Kind, Records, Row, Tone, join, project_lines, wait_name};
 use super::text::{clean, clip, clock, elapsed, line, pack, pad, tail, width, wrap};
+use super::transcript::format_tokens;
 use crate::config::short_path;
 use crate::store::Event;
 use crate::store::view::{Said, Seen};
@@ -206,13 +207,16 @@ fn draw_list(app: &mut App, buf: &mut Buffer, height: usize, w: usize) {
     app.top = top;
 }
 
-/// 一覧と下段の間の区切り線。Task の番号・状態・行の位置をこの1行に入れる。
-fn rule(w: usize, title: &str, tags: &[String], position: &str) -> String {
+/// 一覧と下段の間の区切り線。Task の番号・状態・行の位置をこの1行に入れる。コンテキスト量は、幅に余りがあるときだけ。
+fn rule(w: usize, title: &str, tags: &[String], context: &str, position: &str) -> String {
     let mut head = format!("─ {title}");
     for tag in tags.iter().filter(|t| !t.is_empty()) {
         head += &format!("  {}", clip(tag, 13));
     }
     let end = if position.is_empty() { String::new() } else { format!(" {position} ─") };
+    if !context.is_empty() && width(&head) + width(&end) + 4 + width(context) <= w {
+        head += &format!("  {context}");
+    }
     head.push(' ');
     let fill = w.saturating_sub(width(&head) + width(&end));
     clip(&(head + &"─".repeat(fill) + &end), w)
@@ -222,6 +226,8 @@ fn rule(w: usize, title: &str, tags: &[String], position: &str) -> String {
 pub struct Note {
     pub title: &'static str,
     pub tags: Vec<String>,
+    /// モデルとコンテキスト量(fable 214k)
+    pub context: String,
     pub lines: Vec<String>,
     /// 記録ではなく、案内の文
     pub hint: bool,
@@ -243,7 +249,7 @@ fn draw_note(app: &mut App, buf: &mut Buffer, y: usize, w: usize, height: usize)
     app.note_top = app.note_top.min(lines.len().saturating_sub(height));
     let top = app.note_top;
     let position = if lines.len() > height && height > 0 { format!("{}-{}/{}", top + 1, (top + height).min(lines.len()), lines.len()) } else { String::new() };
-    put(buf, y, 0, &rule(w, note.title, &note.tags, &position), PLAIN);
+    put(buf, y, 0, &rule(w, note.title, &note.tags, &note.context, &position), PLAIN);
     for (i, text) in lines.iter().skip(top).take(height).enumerate() {
         put(buf, y + 1 + i, 1, text, if note.hint { DIM } else if text.starts_with('#') { BOLD } else { PLAIN });
     }
@@ -259,13 +265,13 @@ fn first_steps(records: &Records) -> Vec<String> {
 }
 
 fn note_of(app: &App, room: usize) -> Note {
-    let hint = |title, text: &str| Note { title, tags: vec![], lines: if text.is_empty() { vec![] } else { vec![text.to_string()] }, hint: true };
+    let hint = |title, text: &str| Note { title, tags: vec![], context: String::new(), lines: if text.is_empty() { vec![] } else { vec![text.to_string()] }, hint: true };
     if app.level == Level::Projects {
         let lines = match app.records.as_ref().filter(|r| r.config.projects.is_empty()) {
             Some(records) => first_steps(records),
             None => app.group().map(|g| project_lines(g, room)).unwrap_or_default(),
         };
-        return Note { title: "PROJECT", tags: vec![], lines, hint: false };
+        return Note { title: "PROJECT", tags: vec![], context: String::new(), lines, hint: false };
     }
     let Some(row) = app.current() else {
         return hint("NOTE", if app.records.is_some() && app.project.is_some() { "No sessions here. Press n to start one." } else { "" });
@@ -306,7 +312,7 @@ fn taken(event: &Event, name: impl Fn(&str) -> String) -> String {
 /// 下段。Task・依頼と発信者・未処理の承認と質問・待っている相手・担当・次の操作を、記録から出す。
 pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool) -> Note {
     let (a, now) = (&seen.agent, records.at);
-    let Some(s) = &detail.situation else { return Note { title: "NOTE", tags: vec![], lines: vec![], hint: true } };
+    let Some(s) = &detail.situation else { return Note { title: "NOTE", tags: vec![], context: String::new(), lines: vec![], hint: true } };
     let name = |id: &str| records.title(id);
     let tasks = s.request.as_ref().map(|(_, e)| e.tasks.clone()).unwrap_or_default();
     let state = s.request.as_ref().map(|(r, _)| r.as_str().to_string()).unwrap_or_default();
@@ -415,7 +421,12 @@ pub fn session_note(seen: &Seen, records: &Records, detail: &Detail, full: bool)
             }
         }
     }
-    Note { title: "NOTE", tags, lines: out, hint: false }
+    // 止まった会話の量は、一覧と同じく出さない
+    let context = match records.products.get(&a.id) {
+        Some(product) if a.state != AgentState::Stopped => [product.info.model.clone(), format_tokens(product.info.tokens)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "),
+        _ => String::new(),
+    };
+    Note { title: "NOTE", tags, context, lines: out, hint: false }
 }
 
 /// 届いたものが、どこまで進んだか。

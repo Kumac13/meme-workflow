@@ -1,5 +1,7 @@
 //! 画面を文字の格子に描き、meme-workflow の記録(contract/tui.json)と比べる。続けて、遅い応答と着信で、操作の対象がずれないことを確かめる。
 
+use std::collections::HashMap;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
@@ -7,18 +9,21 @@ use super::app::{App, Ask, Detail, Did, Do, Level, Machine};
 use super::canvas::plain;
 use super::chat::{self, Chat, Feed, Mode};
 use super::list::{Key, Product, Records};
+use super::subs::{self, Sub};
 use super::text::{pad, width};
 use super::tmux::{Layout, Pane, SESSION};
-use super::{draw, follow, read_detail, read_feed, read_records, rotate, send};
+use super::transcript::{Info, Reader};
+use super::{Readers, draw, follow, read_detail, read_feed, read_records, rotate, send};
 use crate::cli::{Look, show_under};
 use crate::config::{Config, ModelConfig, Paths, Project};
 use crate::external::tmux::Place;
+use crate::external::product::Homes;
 use crate::external::{self, Provider, Status};
 use crate::manager;
 use crate::store::view::{Seen, Situation, Talk};
 use crate::store::{Agent, Approval, Call, Claim, NewSub, Op, Store};
 use crate::store::external::{External, Reserve};
-use crate::types::{AgentState, Block, Error, Principal, RequestState, Role};
+use crate::types::{AgentState, Block, Error, Principal, RequestState, Role, now_ms};
 
 const HOUR: i64 = 90 * 60 * 1000;
 const NOW: i64 = 1_800_000_000_000;
@@ -208,6 +213,12 @@ fn the_screen_matches_the_recorded_one() {
     assert_eq!(compared, 7);
 }
 
+/// 左の幅は、狭い画面でも右の会話を残す。右が 20 桁を切ると、会話は描けない(chat.rs)。
+#[test]
+fn a_narrow_window_leaves_room_for_the_chat() {
+    assert_eq!([50, 80, 200, 400].map(super::tmux::list_width), [24, 39, 50, 72]);
+}
+
 /// 現行と違う文にしたもの。(開始の位置, キー, meme-flow の文)
 const SAID: [(&str, &str, &str); 12] = [
     ("project", "p", "Starting Claude Code"),
@@ -358,7 +369,7 @@ fn starting_asks_what_it_asked() {
 }
 
 fn open(provider: Provider, conversation: Option<&str>) -> Product {
-    Product { provider, closed: false, approval: false, place: Some(Place { socket: "s".into(), pane: "%7".into() }), conversation: conversation.map(String::from), mismatch: false, waiting: vec!["next_input"], note: String::new() }
+    Product { provider, closed: false, approval: false, place: Some(Place { socket: "s".into(), pane: "%7".into() }), conversation: conversation.map(String::from), mismatch: false, waiting: vec!["next_input"], note: String::new(), info: Info::default() }
 }
 
 /// a1 を製品で動く親にし、そのペインが tmux にある画面。その行を選んである。
@@ -893,6 +904,11 @@ fn only_the_approval_on_the_screen_is_answered() {
     assert_eq!(answers(&mut chat), [("e2".to_string(), false)]);
 }
 
+/// 会話の記録を、一時フォルダの中だけから読む。
+fn no_files(paths: &Paths) -> Readers {
+    Readers::new(Homes { claude: paths.state.join("claude"), codex: paths.state.join("codex") }, paths.state.join("workflow.db"))
+}
+
 /// 一時フォルダの DB と、その画面。
 struct Desk {
     _temp: tempfile::TempDir,
@@ -957,7 +973,7 @@ impl Desk {
     /// 一覧と下段。id の行を選ぶ。
     fn screen(&self, id: &str) -> String {
         let mut app = App::new(self.paths.clone(), None);
-        app.on_records(read_records(&self.paths, &self.store).unwrap());
+        app.on_records(read_records(&self.paths, &self.store, &mut no_files(&self.paths)).unwrap());
         app.todo.clear();
         press(&mut app, &["h", "g"]);
         while app.current().and_then(|r| r.agent()) != Some(id) || app.level != Level::Sessions {
@@ -1036,7 +1052,7 @@ fn a_session_is_moved_to_another_project() {
     let mut at = 1;
     let mut reload = |app: &mut App, desk: &Desk| {
         at += 1;
-        app.on_records(Records { at, ..read_records(&desk.paths, &desk.store).unwrap() });
+        app.on_records(Records { at, ..read_records(&desk.paths, &desk.store, &mut no_files(&desk.paths)).unwrap() });
     };
     reload(&mut app, &desk);
     let place = |app: &App| app.groups.iter().find(|g| g.find(&Key::Agent(id.clone())).is_some()).unwrap().name.clone();
@@ -1120,7 +1136,7 @@ fn a_run_nobody_watches_is_unknown() {
     assert!(row(&shown).contains("unknown") && shown.contains("保存済み・実行待ち") && !shown.lines().any(|l| l == "   r: resume"), "{shown}");
     has(&desk.talk(&id), &["保存済み・実行待ち (manager not running)"]);
     let mut app = App::new(desk.paths.clone(), None);
-    app.on_records(read_records(&desk.paths, &desk.store).unwrap());
+    app.on_records(read_records(&desk.paths, &desk.store, &mut no_files(&desk.paths)).unwrap());
     let mut keys = vec!["h", "g"];
     keys.extend(["j"; 3]);
     press(&mut app, &keys);
@@ -1141,7 +1157,7 @@ fn what_the_user_sends_is_recorded_and_shown() {
     let id = store.create_parent(&me, &project, "demo", &root, &["read"]).unwrap().id;
     let screen = |store: &Store| {
         let mut app = App::new(paths.clone(), None);
-        app.on_records(read_records(&paths, store).unwrap());
+        app.on_records(read_records(&paths, store, &mut no_files(&paths)).unwrap());
         app.todo.clear();
         press(&mut app, &["j"]);
         app.on_detail(id.clone(), read_detail(store, &id, true).unwrap());
@@ -1186,4 +1202,230 @@ fn what_the_user_sends_is_recorded_and_shown() {
     // 止めた相手への依頼は、再開を待つ
     store.stop(&me, &id).unwrap();
     assert!(send(&paths, &mut store, &id, "k3", &Mode::Request, "続き").unwrap().starts_with("保存済み・再開待ち"));
+}
+
+/// 名前・モデル・コンテキスト量は、Claude Code と Codex の記録から読む。読めない記録は空になる。
+#[test]
+fn names_and_tokens_come_from_the_records_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let homes = Homes { claude: temp.path().join("claude"), codex: temp.path().join("codex") };
+    let (sessions, folder) = (homes.claude.join("sessions"), homes.claude.join("projects/p"));
+    for dir in [&sessions, &folder, &homes.codex] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(sessions.join("1.json"), r#"{"sessionId":"c1","name":"前の名前","updatedAt":1}"#).unwrap();
+    std::fs::write(sessions.join("2.json"), r#"{"sessionId":"c1","name":"画面の\n 相談","updatedAt":2}"#).unwrap();
+    std::fs::write(sessions.join("3.json"), "{壊れた").unwrap();
+    let said = |tokens: u64, side: bool| format!(r#"{{"type":"assistant","isSidechain":{side},"message":{{"model":"claude-fable-5-2","usage":{{"input_tokens":{tokens},"cache_creation_input_tokens":1000,"cache_read_input_tokens":3000}}}}}}"#);
+    // 最後の発言の後に、末尾の読み取り幅(128KB)より大きい結果が続く。subs の行と、書きかけの行は数えない
+    let big = format!(r#"{{"type":"user","text":"{}"}}"#, "x".repeat(300 * 1024));
+    let log = folder.join("c1.jsonl");
+    std::fs::write(&log, [said(1, false), said(40_000, false), big, said(900_000, true), r#"{"type":"assistant","mess"#.into()].join("\n")).unwrap();
+    std::fs::write(folder.join("c2.jsonl"), "[]\nnot json\n{\"type\":\"assistant\"}\n").unwrap();
+
+    let rollout = homes.codex.join("r1.jsonl");
+    let count = |last: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{last}}}}}"#);
+    std::fs::write(&rollout, [count(r#"{"total_token_usage":{"input_tokens":9000000},"last_token_usage":{"input_tokens":81200}}"#), count("null")].join("\n")).unwrap();
+    let db = rusqlite::Connection::open(homes.codex.join("state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT, name TEXT, title TEXT, model TEXT, rollout_path TEXT)").unwrap();
+    db.execute("INSERT INTO threads VALUES('x1','集計','最初の発言の全文','gpt-6.2-sol',?)", [rollout.to_str().unwrap()]).unwrap();
+    db.execute("INSERT INTO threads VALUES('x2',NULL,'最初の発言の全文',NULL,'/nonexistent')", []).unwrap();
+
+    let mut reader = Reader::new(homes);
+    let info = |name: &str, model: &str, tokens| Info { name: name.into(), model: model.into(), tokens };
+    assert_eq!(reader.read(Provider::Claude, "c1"), info("画面の 相談", "fable", 44_000));
+    assert_eq!(reader.read(Provider::Codex, "x1"), info("集計", "sol", 81_200));
+    assert_eq!(reader.read(Provider::Codex, "x2"), info("最初の発言の全文", "", 0));
+    for (provider, id) in [(Provider::Claude, "c2"), (Provider::Claude, "none"), (Provider::Codex, "none")] {
+        assert_eq!(reader.read(provider, id), Info::default(), "{id}");
+    }
+    // 閉じた会話は、記録に残った題。自分で付けた題が先
+    let titles = [r#"{"type":"custom-title","customTitle":"付けた題"}"#, r#"{"type":"ai-title","aiTitle":"自動の題"}"#];
+    std::fs::write(folder.join("c3.jsonl"), titles.join("\n")).unwrap();
+    std::fs::write(folder.join("c4.jsonl"), titles[1]).unwrap();
+    assert_eq!((reader.read(Provider::Claude, "c3").name, reader.read(Provider::Claude, "c4").name), ("付けた題".into(), "自動の題".into()));
+    // 増えた記録は読み直す
+    std::fs::write(&log, said(210_000, false)).unwrap();
+    assert_eq!(reader.read(Provider::Claude, "c1").tokens, 214_000);
+}
+
+/// 題のある親はその題、無い親は会話の名前、それも無ければ ID の先頭。モデルとコンテキスト量は、幅に合わせて縮めて省く。
+#[test]
+fn parents_are_told_apart_by_name_and_tokens() {
+    let mut records = records();
+    let named = |name: &str, model: &str, tokens| Product { info: Info { name: name.into(), model: model.into(), tokens }, ..open(Provider::Claude, Some("c")) };
+    records.seen = vec![agent("a1", "付けた題", AgentState::Running), agent("a2", "", AgentState::Idle), agent("0123456789", "", AgentState::Idle), agent("old", "終わった親", AgentState::Stopped)];
+    records.products = [("a1", named("使わない名前", "fable", 214_000)), ("a2", named("会話の名前", "sol", 81_200)), ("0123456789", named("", "", 0)), ("old", named("", "opus", 50_000))].map(|(id, p)| (id.to_string(), p)).into();
+    let mut app = app();
+    app.on_records(Records { at: NOW + 1, ..records });
+    press(&mut app, &["h", "g"]);
+    let row = |shown: &[String], word: &str| shown.iter().find(|l| l.contains(word)).cloned().unwrap_or_else(|| panic!("{word}: {shown:#?}"));
+
+    let wide = lines(&mut app, 72, 30);
+    println!("{}", wide.join("\n"));
+    assert!(row(&wide, "Parent 付けた題").contains("F:214k  running"));
+    assert!(row(&wide, "Parent 会話の名前").contains("S:81k  idle"));
+    assert!(row(&wide, "Parent 01234567").ends_with("    idle   1h") && !wide.iter().any(|l| l.contains("012345678") || l.contains("50k") || l.contains("使わない名前")));
+    while app.current().and_then(|r| r.agent()) != Some("a1") || app.level != Level::Sessions {
+        press(&mut app, &["j"]);
+        assert_ne!(app.message, "No more rows");
+    }
+    let chosen = lines(&mut app, 72, 30);
+    println!("{}", chosen.join("\n"));
+    let rule = row(&chosen, "─ NOTE");
+    assert!(rule.contains("  fable 214k ─"), "{rule}");
+
+    // 50桁の画面の一覧は24桁
+    let narrow = lines(&mut app, 24, 30);
+    println!("{}", narrow.join("\n"));
+    assert!(narrow.iter().all(|l| width(l) <= 24) && narrow.iter().any(|l| l.contains("running")), "{narrow:#?}");
+}
+
+/// 親のすぐ下に、meme-flow、meme-workflow、内蔵の順で subs が並ぶ。終わったものは合わせて直近3件で、h で全部出る。行は選べない。
+#[test]
+fn subs_are_listed_under_their_parent() {
+    let mut records = records();
+    let mut owned = |id: &str, title: &str, state: AgentState, since: i64| {
+        let mut sub = agent(id, title, state);
+        (sub.agent.role, sub.agent.owner_id, sub.agent.state_since) = (Role::Sub, Some("a1".into()), since);
+        records.seen.push(sub);
+    };
+    owned("s2", "失敗した読み取り", AgentState::Failed, NOW - 2);
+    owned("s3", "古い下調べの担当", AgentState::Stopped, 1);
+    let sub = |title: &str, state: &str, finished: bool, at: i64| Sub { title: title.into(), state: state.into(), finished, at };
+    records.subs.insert("a1".into(), vec![
+        sub("一覧の表示を直す", "succeeded", true, 40),
+        sub("配色の案を比べる", "waiting_input", false, 2),
+        sub("結果の集計を待つ", "unknown", false, 3),
+        sub("説明の文を整える", "interrupted", true, 2),
+        sub("余白の幅を調べる", "done", true, 30),
+        sub("記録の形を調べる", "running", false, 5),
+        sub("呼び出し元を探す", "done", true, 50),
+    ]);
+    records.subs.insert("a2".into(), vec![sub("別の親の下調べ", "running", false, 1)]);
+    let mut app = app();
+    app.on_records(Records { at: NOW + 1, ..records });
+    let under = |app: &App, title: &str| -> Vec<(String, String)> {
+        let rows = &app.groups.iter().find(|g| g.name == "main").unwrap().rows;
+        let at = rows.iter().position(|r| r.left.contains(title)).unwrap();
+        rows[at + 1..].iter().take_while(|r| !r.selectable()).map(|r| (format!("{}{}", r.tree, r.title), r.right[0][0].0.clone())).collect()
+    };
+    let expect = |rows: &[(&str, &str)]| rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    press(&mut app, &["g"]);
+    let recent = [
+        ("├ helper detail", "running"), ("├ 失敗した読み取り", "failed"), ("├ 一覧の表示を直す", "succeeded"), ("├ 配色の案を比べる", "waiting_input"),
+        ("├ 結果の集計を待つ", "unknown"), ("├ 余白の幅を調べる", "done"), ("├ 記録の形を調べる", "running"), ("└ 呼び出し元を探す", "done"),
+    ];
+    assert_eq!(under(&app, "架空の画面を直す"), expect(&recent));
+    assert_eq!(under(&app, "Review"), expect(&[("└ 別の親の下調べ", "running")]));
+    for w in [49, 24] {
+        let shown = lines(&mut app, w, 60);
+        println!("{w}:\n{}", shown.join("\n"));
+        assert!(shown.iter().all(|l| width(l) <= w as usize), "{shown:#?}");
+        for (_, state) in recent {
+            assert!(shown.iter().any(|l| l.ends_with(state) && (l.contains('├') || l.contains('└'))), "{w} {state}: {shown:#?}");
+        }
+    }
+
+    // 選べるのは親だけで、subs の行は飛ばす
+    for _ in 0..12 {
+        press(&mut app, &["j"]);
+        assert!(app.current().is_none_or(|r| r.selectable()));
+    }
+
+    press(&mut app, &["h"]);
+    let all = under(&app, "架空の画面を直す");
+    assert_eq!(all.len(), 10);
+    assert!(all.contains(&("├ 説明の文を整える".into(), "interrupted".into())) && all.iter().any(|(t, _)| t == "├ 古い下調べの担当"), "{all:?}");
+    println!("h:\n{}", lines(&mut app, 49, 60).join("\n"));
+    press(&mut app, &["h"]);
+    assert_eq!(under(&app, "架空の画面を直す"), expect(&recent));
+}
+
+/// subs は、親の会話の ID で3つの記録から読む。無い・形が違う・ロック中の記録は、その subs だけが出ない。
+#[test]
+fn subs_come_from_the_records_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let homes = Homes { claude: temp.path().join("claude"), codex: temp.path().join("codex") };
+    let (sessions, folder, locks) = (homes.claude.join("sessions"), homes.claude.join("projects/p/c1/subagents"), homes.codex.join("thread-writer-locks"));
+    for dir in [&sessions, &folder, &locks] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let parents = [("a1".to_string(), Provider::Claude, "c1".to_string()), ("a2".to_string(), Provider::Codex, "e1".to_string())];
+    let shown = |found: &HashMap<String, Vec<Sub>>, agent: &str| -> Vec<String> { found.get(agent).into_iter().flatten().map(|s| format!("{} {} {}", s.title, s.state, s.finished)).collect() };
+    let path = temp.path().join("workflow.db");
+
+    // どの記録も無い。ファイルも作らない
+    assert!(subs::Reader::new(homes.clone(), path.clone()).read(&parents).is_empty());
+    assert!(!path.exists());
+
+    // 親は、このテスト自身が動かしていることにする
+    std::fs::write(sessions.join("1.json"), format!(r#"{{"sessionId":"c1","pid":{},"startedAt":1,"updatedAt":1}}"#, std::process::id())).unwrap();
+    let spawn = |id: &str, age: u64, meta: &str, log: &str| {
+        let meta_path = folder.join(format!("agent-{id}.meta.json"));
+        std::fs::write(&meta_path, meta).unwrap();
+        std::fs::File::open(&meta_path).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        std::fs::write(folder.join(format!("agent-{id}.jsonl")), log).unwrap();
+    };
+    let (busy, end) = (r#"{"type":"assistant","message":{"stop_reason":"tool_use"}}"#, r#"{"type":"assistant","message":{"stop_reason":"end_turn"}}"#);
+    spawn("0123456789", 10, "{}", busy);
+    spawn("b", 30, r#"{"description":"形を\n調べる","name":"使わない"}"#, &format!("{busy}\n{end}\n"));
+    spawn("c", 20, r#"{"name":"付けた名前"}"#, r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#);
+    spawn("d", 5, r#"{"description":"孫","spawnDepth":2}"#, busy);
+
+    let threads = rusqlite::Connection::open(homes.codex.join("state_5.sqlite")).unwrap();
+    threads.execute_batch("CREATE TABLE threads(id TEXT, source TEXT, updated_at_ms INTEGER, name TEXT, title TEXT, model TEXT, rollout_path TEXT)").unwrap();
+    let turns = rusqlite::Connection::open(homes.codex.join("thread_history_1.sqlite")).unwrap();
+    turns.execute_batch("CREATE TABLE thread_turns(thread_id TEXT, status TEXT, rollout_ordinal INTEGER)").unwrap();
+    for (id, parent, path, status) in [("t1", "e1", r#""/root/count""#, "inProgress"), ("t2-0123456789", "e1", "null", "completed"), ("t3", "e1", r#""/root/left""#, "inProgress"), ("t4", "other", r#""/root/other""#, "inProgress")] {
+        let source = format!(r#"{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent}","depth":1,"agent_path":{path}}}}}}}"#);
+        threads.execute("INSERT INTO threads VALUES(?,?,?,'付けた題','','gpt-6.2-sol','')", rusqlite::params![id, source, now_ms()]).unwrap();
+        turns.execute("INSERT INTO thread_turns VALUES(?,?,1)", [id, status]).unwrap();
+    }
+    let _held = std::fs::File::create(locks.join("t1.lock")).unwrap();
+    // 誰も開いていない WAL の DB を読んでも、横にファイルを作らない
+    for db in [threads, turns] {
+        db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    }
+    let beside = || ["state_5", "thread_history_1"].iter().flat_map(|n| ["wal", "shm"].map(|end| homes.codex.join(format!("{n}.sqlite-{end}")))).filter(|p| p.exists()).count();
+    assert_eq!(beside(), 0);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE dispatches(id TEXT, worker_id TEXT, title TEXT, state TEXT, parent_session TEXT, created_at TEXT, updated_at TEXT);
+        INSERT INTO dispatches VALUES('w0','w2','前の依頼','succeeded','c1','2027-01-01T00:00:00+00:00','2027-01-01T00:00:01+00:00');
+        INSERT INTO dispatches VALUES('w5','w4','別の親に移る前の依頼','succeeded','c1','2027-01-01T00:00:00+00:00','2027-01-01T00:00:01+00:00');
+        INSERT INTO dispatches VALUES('w2','w2','後の依頼','waiting_input','c1','2027-01-01T00:00:02+00:00','2027-01-01T00:00:03+00:00');
+        INSERT INTO dispatches VALUES('w1-0123456789','w1','','failed','c1','2027-01-01T00:00:01+00:00','2027-01-01T00:00:09+00:00');
+        INSERT INTO dispatches VALUES('w3','w3','別の親','running','zz','2027-01-01T00:00:01+00:00','2027-01-01T00:00:01+00:00');
+        INSERT INTO dispatches VALUES('w4','w4','集計の依頼','running','e1','2027-01-01T00:00:01+00:00','2027-01-01T00:00:01+00:00');").unwrap();
+
+    // w0 と w5 は、同じ担当に続きを頼んだので出ない
+    let built_in = ["形を 調べる done true", "付けた名前 done true", "01234567 running false"];
+    let mut reader = subs::Reader::new(homes.clone(), path.clone());
+    let found = reader.read(&parents);
+    assert_eq!(shown(&found, "a1"), [&["w1-01234 failed true", "後の依頼 waiting_input false"][..], &built_in].concat());
+    assert_eq!(found["a1"][0].at, 1_798_761_609_000);
+    // t3 は、ロックを開いているものが居ないので終わっている
+    assert_eq!(shown(&found, "a2"), ["集計の依頼 running false", "count running false", "t2-01234 done true", "left done true"]);
+
+    assert_eq!(homes.codex_thread("t1").unwrap().0, "付けた題");
+    assert_eq!(beside(), 0);
+
+    // 終わった記録は読み直し、親が終われば、終わりの印が無くても終わり
+    std::fs::write(folder.join("agent-0123456789.jsonl"), format!("{busy}\n{end}\n")).unwrap();
+    assert_eq!(shown(&reader.read(&parents), "a1")[4], "01234567 done true");
+    std::fs::write(folder.join("agent-0123456789.jsonl"), busy).unwrap();
+    std::fs::remove_file(sessions.join("1.json")).unwrap();
+    assert_eq!(shown(&reader.read(&parents), "a1")[4], "01234567 done true");
+
+    // ロック中、形が違う、DB でない
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert_eq!(shown(&reader.read(&parents), "a1").len(), 3);
+    db.execute_batch("ROLLBACK; ALTER TABLE dispatches RENAME COLUMN parent_session TO parent").unwrap();
+    assert_eq!(shown(&reader.read(&parents), "a1").len(), 3);
+    drop(db);
+    std::fs::write(&path, "x".repeat(5000)).unwrap();
+    rusqlite::Connection::open(homes.codex.join("state_5.sqlite")).unwrap().execute_batch("DROP TABLE threads").unwrap();
+    let found = reader.read(&parents);
+    assert_eq!((shown(&found, "a1").len(), shown(&found, "a2").len()), (3, 0));
 }

@@ -222,9 +222,9 @@ fn unavailable(what: &str) -> Error {
     Error::unavailable(what.to_string())
 }
 
-/// 左の幅。画面の 1/4 で、44〜72 桁。
+/// 左の幅。画面の 1/4 で、44〜72 桁。狭い画面では右の会話にも残すため、半分までにする(一覧を描ける 24 桁は下回らない)。
 pub fn list_width(window: usize) -> usize {
-    (window / 4).clamp(44, 72)
+    (window / 4).clamp(44, 72).min(window.saturating_sub(1) / 2).max(24)
 }
 
 /// tmux の外から打たれたか。under は、自分がそのサーバーから始まったか(読めなければ None)。

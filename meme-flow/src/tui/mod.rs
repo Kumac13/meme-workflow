@@ -9,8 +9,10 @@ mod chat;
 mod draw;
 mod form;
 mod list;
+mod subs;
 mod text;
 mod tmux;
+mod transcript;
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +20,7 @@ mod tests;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +46,7 @@ use canvas::{Paper, Terminal};
 use chat::{Chat, Feed, Mode};
 use list::{Product, Records};
 use tmux::{Focus, Layout, Target, Tmux};
+use transcript::Reader;
 
 /// DB が変わったかを見に行く間隔。見るのは変更の番号だけで、変わっていなければ読まない。
 const WATCH: Duration = Duration::from_millis(50);
@@ -280,14 +284,33 @@ fn read_keys(out: Sender<Msg>) {
     }
 }
 
-fn read_records(paths: &Paths, store: &Store) -> Result<Records> {
+/// 会話の名前などと、subs を、記録から読むもの。
+struct Readers {
+    info: Reader,
+    subs: subs::Reader,
+}
+
+impl Readers {
+    fn new(homes: Homes, workflow: PathBuf) -> Readers {
+        Readers { info: Reader::new(homes.clone()), subs: subs::Reader::new(homes, workflow) }
+    }
+}
+
+fn read_records(paths: &Paths, store: &Store, reader: &mut Readers) -> Result<Records> {
     let at = now_ms();
     let look = Look { manager: manager::status(paths, store)?, sessions: external::observe(store)?, states: HashMap::new() };
     let mut seen = store.overview()?;
-    let products = seen.iter_mut().filter_map(|s| Some((s.agent.id.clone(), as_seen(s, &look)?))).collect();
+    let mut products: HashMap<String, Product> = seen.iter_mut().filter_map(|s| Some((s.agent.id.clone(), as_seen(s, &look)?))).collect();
+    for product in products.values_mut() {
+        if let Some(id) = &product.conversation {
+            product.info = reader.info.read(product.provider, id);
+        }
+    }
+    let parents: Vec<_> = products.iter().filter_map(|(agent, p)| Some((agent.clone(), p.provider, p.conversation.clone()?))).collect();
+    let subs = reader.subs.read(&parents);
     let master = seen.iter().find(|s| s.agent.role == Role::Master && s.agent.transferred_to.is_none());
     let calls = master.map(|m| store.called(&m.agent.id)).transpose()?.unwrap_or_default();
-    Ok(Records { calls, products, moved: store.shown_under()?, seen, config: Config::load(paths), manager: look.manager.running(), waits: store.waits()?, holders: store.holders()?, from: tmux::read_from(paths), at })
+    Ok(Records { calls, products, subs, moved: store.shown_under()?, seen, config: Config::load(paths), manager: look.manager.running(), waits: store.waits()?, holders: store.holders()?, from: tmux::read_from(paths), at })
 }
 
 /// 製品の CLI で動く親なら、記録の状態を、いま見えた状態に替える。管理プロセスが居なくても、分からなくはならない。
@@ -306,6 +329,7 @@ fn watch_records(paths: &Paths, out: &Sender<Msg>, wants: &Receiver<Want>) {
     let mut store: Option<Store> = None;
     let (mut version, mut read, mut detail): (i64, Option<Instant>, Option<(String, bool)>) = (0, None, None);
     let (mut alone, mut kept) = (false, Instant::now());
+    let mut reader = Readers::new(Homes::from_env(), subs::workflow_db());
     loop {
         let (mut now, mut asked) = (false, false);
         let first = match wants.recv_timeout(WATCH) {
@@ -332,7 +356,7 @@ fn watch_records(paths: &Paths, out: &Sender<Msg>, wants: &Receiver<Want>) {
             let seen = store.version()?;
             let changed = seen != version;
             if now || changed || read.is_none_or(|r| r.elapsed() >= RELOAD) {
-                let records = read_records(paths, store)?;
+                let records = read_records(paths, store, &mut reader)?;
                 alone = !records.manager;
                 (version, read) = (seen, Some(Instant::now()));
                 let _ = out.send(Msg::Records(Box::new(records)));
@@ -352,6 +376,7 @@ fn watch_records(paths: &Paths, out: &Sender<Msg>, wants: &Receiver<Want>) {
 /// 記録を変える操作。頼まれた順に行い、済んだら、変わった後の一覧を結果より先に渡す。
 fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<Do>) {
     let (mut store, me) = (None, Principal::Human);
+    let mut reader = Readers::new(Homes::from_env(), subs::workflow_db());
     for job in jobs.iter() {
         let mut work = || -> Result<Option<Did>> {
             if store.is_none() {
@@ -452,7 +477,7 @@ fn write_records(paths: &Paths, tmux: &Tmux, out: &Sender<Msg>, jobs: &Receiver<
         let opening = matches!(job, Do::Create { .. } | Do::Parent(_) | Do::Master | Do::Fork { .. } | Do::Rotate { .. } | Do::Resume { .. });
         let did = work().unwrap_or_else(|e| Some(if opening { Did::NotOpened(e.message) } else { Did::Said(e.message) }));
         if let Some(did) = did {
-            if let Some(records) = store.as_ref().and_then(|s| read_records(paths, s).ok()) {
+            if let Some(records) = store.as_ref().and_then(|s| read_records(paths, s, &mut reader).ok()) {
                 let _ = out.send(Msg::Records(Box::new(records)));
             }
             let _ = out.send(Msg::Done(did));

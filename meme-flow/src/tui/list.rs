@@ -5,8 +5,10 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::subs::Sub;
 use super::text::{clip, elapsed, line, width};
 use super::tmux::Pane;
+use super::transcript::{Info, format_tokens};
 use crate::cli::{Look, product};
 use crate::config::{Config, Project, normalize, short_path};
 use crate::external::tmux::Place;
@@ -19,8 +21,13 @@ use crate::types::{AgentState, RequestState, Role};
 pub const MASTER: &str = "(master)";
 /// どの Project にも入らないもののまとまり。
 pub const OTHER: &str = "(other)";
-/// Project ごとに、既定で出す終了済みの数。
+/// Project ごと、親ごとに、既定で出す終了済みの数。
 pub const RECENT_ENDED: usize = 3;
+/// 稼働に関係なく、肥大化として知らせるコンテキスト量。
+const WARN_TOKENS: u64 = 200_000;
+/// 入力を待ったままこの時間が過ぎると、プロンプトキャッシュが切れている。次の発言で、この量から大きな書き込みになる。
+const WARN_IDLE_MS: i64 = 3_600_000;
+const WARN_IDLE_TOKENS: u64 = 100_000;
 
 /// 一覧に出す記録。
 #[derive(Debug, Clone, Default)]
@@ -37,6 +44,8 @@ pub struct Records {
     pub calls: Vec<Called>,
     /// 製品の CLI で動く親の、いま見えた様子
     pub products: HashMap<String, Product>,
+    /// 親のエージェントの ID → meme-workflow と内蔵の subs。並びは出す順
+    pub subs: HashMap<String, Vec<Sub>>,
     /// 一覧での所属を変えたエージェントの ID → Project の名前
     pub moved: BTreeMap<String, String>,
     /// 画面を開いたフォルダ
@@ -58,6 +67,8 @@ pub struct Product {
     /// 届いたものが、いつ読まれるか。言葉は CLI と同じ
     pub waiting: Vec<&'static str>,
     pub note: String,
+    /// 会話の記録から読んだ名前・モデル・コンテキスト量。読めなければ空
+    pub info: Info,
 }
 
 impl Product {
@@ -79,6 +90,7 @@ impl Product {
             mismatch,
             note: look.note(agent, &waiting),
             waiting,
+            info: Info::default(),
         })
     }
 }
@@ -99,8 +111,11 @@ impl Records {
     pub fn before(&self, id: &str) -> Option<&Seen> {
         self.seen.iter().find(|s| s.agent.transferred_to.as_deref() == Some(id))
     }
+    /// 付けた題。無ければ会話の名前、それも無ければ ID の先頭。
     pub fn title(&self, id: &str) -> String {
-        self.seen(id).map(|s| line(&s.agent.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| id.chars().take(8).collect())
+        let given = self.seen(id).map(|s| line(&s.agent.title)).filter(|t| !t.is_empty());
+        let named = || self.products.get(id).map(|p| line(&p.info.name)).filter(|t| !t.is_empty());
+        given.or_else(named).unwrap_or_else(|| id.chars().take(8).collect())
     }
     /// いちばん先に伝える待ち。並びは、異常から順。
     fn wait(&self, agent: &str) -> Option<&Wait> {
@@ -256,6 +271,12 @@ pub fn plural(n: i64, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
+/// コンテキスト量を警告の色で出すか。
+fn heavy(agent: &Agent, tokens: u64, now: i64) -> bool {
+    let cold = agent.state == AgentState::Idle && agent.state_since != 0 && now - agent.state_since >= WARN_IDLE_MS;
+    tokens >= WARN_TOKENS || (cold && tokens >= WARN_IDLE_TOKENS)
+}
+
 fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Option<&Pane>) -> Row {
     let (a, now) = (&seen.agent, records.at);
     let ended = a.state == AgentState::Stopped;
@@ -286,6 +307,16 @@ fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Opti
     };
     let waits: Vec<Segment> = wait.iter().map(|w| (format!("waits: {}", on(w)), if stuck(w) { Tone::Bad } else { Tone::Plain })).collect();
     let bad: Vec<Segment> = wait.iter().filter(|w| stuck(w)).map(|w| (wait_name(w.state).to_string(), Tone::Bad)).collect();
+    // モデルの頭文字とコンテキスト量(F:214k)。狭ければ量だけにする
+    let info = product.filter(|_| !ended).map(|p| &p.info).filter(|i| i.tokens > 0);
+    let context = |compact: bool| -> Vec<Segment> {
+        let tag = |i: &Info| match i.model.chars().next().filter(|_| !compact) {
+            Some(c) => format!("{}:{}", c.to_ascii_uppercase(), format_tokens(i.tokens)),
+            None => format_tokens(i.tokens),
+        };
+        info.iter().map(|i| (tag(i), if heavy(a, i.tokens, now) { Tone::Bad } else { Tone::Plain })).collect()
+    };
+    let (model, amount) = (context(false), context(true));
     let with = |parts: &[&[Segment]]| parts.iter().flat_map(|p| p.iter().cloned()).chain([state.clone()]).collect::<Vec<_>>();
     let role = if a.role == Role::Master { "Master " } else { "Parent " };
     let title = records.title(&a.id);
@@ -299,7 +330,15 @@ fn session(seen: &Seen, records: &Records, project: Option<&Project>, pane: Opti
         left: format!("{role}{fork}{}{name}", if name.is_empty() { String::new() } else { label(&a.cwd, project) }).trim_end().to_string(),
         title,
         tree: "",
-        right: vec![with(&[&tags, &counts, &waits]), with(&[&counts, &waits]), with(&[&short, &bad]), with(&[&short]), with(&[])],
+        right: vec![
+            with(&[&tags, &counts, &waits, &model]),
+            with(&[&tags, &counts, &waits, &amount]),
+            with(&[&counts, &waits, &amount]),
+            with(&[&short, &bad, &amount]),
+            with(&[&short, &bad]),
+            with(&[&short]),
+            with(&[]),
+        ],
         tone: tone_of(a.state),
         state: Some(a.state),
         ended,
@@ -369,6 +408,14 @@ fn calls(records: &Records, all_ended: bool) -> Vec<Row> {
     rows
 }
 
+/// 終わったものを新しい順に RECENT_ENDED 件だけ残す。並びは変えない。
+fn recent(rows: Vec<(Row, i64)>) -> Vec<Row> {
+    let mut ended: Vec<(i64, usize)> = rows.iter().enumerate().filter(|(_, (r, _))| r.ended).map(|(i, (_, at))| (*at, i)).collect();
+    ended.sort_by(|a, b| b.cmp(a));
+    ended.truncate(RECENT_ENDED);
+    rows.into_iter().enumerate().filter(|(i, (r, _))| !r.ended || ended.iter().any(|(_, k)| k == i)).map(|(_, (r, _))| r).collect()
+}
+
 fn branches(rows: &mut [Row]) {
     let last = rows.len().saturating_sub(1);
     rows.iter_mut().enumerate().for_each(|(i, r)| r.tree = if i == last { "└ " } else { "├ " });
@@ -435,15 +482,20 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
     }
     let mut orphans: Vec<&Seen> = records.seen.iter().filter(|s| s.agent.role == Role::Sub).collect();
     let mut take = |owner: &str| {
-        let mut rows: Vec<Row> = vec![];
+        // 行と、終わった順を比べる時刻
+        let mut rows: Vec<(Row, i64)> = vec![];
         orphans.retain(|s| {
             let mine = s.agent.owner_id.as_deref() == Some(owner);
             if mine {
-                rows.push(sub(s, records));
+                rows.push((sub(s, records), s.agent.state_since));
             }
             !mine
         });
-        rows.retain(|r| all_ended || !r.ended);
+        for s in records.subs.get(owner).into_iter().flatten() {
+            let tone = if s.state == "running" { Tone::Busy } else { Tone::Dim };
+            rows.push((beneath(owner, s.title.clone(), &s.state, tone, s.finished), s.at));
+        }
+        let mut rows = if all_ended { rows.into_iter().map(|(r, _)| r).collect() } else { recent(rows) };
         branches(&mut rows);
         rows
     };

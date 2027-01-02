@@ -83,13 +83,12 @@ pub fn build(state: &State, meta: &Meta) -> Result<()> {
         Ok(())
     };
 
-    // コンテクストの全文は入れない。同じ前提が、検索に何度も当たるため
-    let request = dir.join("request.md");
-    let request = String::from_utf8_lossy(&fs::read(&request).at(&request)?).into_owned();
     let asked_by = if meta.launched_by.is_some() { "agent" } else { "human" };
     let mut at = meta.started_at.clone();
     // 対話の依頼は、人の発言として会話の中にある
     if !meta.is_talk() {
+        let request = dir.join("request.md");
+        let request = String::from_utf8_lossy(&fs::read(&request).at(&request)?).into_owned();
         add(&at, Kind::User, asked_by, None, Content::Text(request))?;
     }
 

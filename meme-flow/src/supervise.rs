@@ -2,7 +2,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -100,11 +99,9 @@ fn prepare(product: Product, meta: &Meta) -> Command {
 /// 対話。端末をそのまま製品に渡し、終わったら会話記録を写す。
 fn attend(state: &State, meta: &mut Meta) -> Result<()> {
     let product = Product::parse(&meta.product)?;
-    let path = state.session(&meta.id)?.join("context.md");
-    let context = fs::read_to_string(&path).at(&path)?;
     let launch = Launch { model: &meta.model, session: &meta.product_session };
     let mut command = prepare(product, meta);
-    command.args(product.talk_arguments(&launch, &opening(context, &path)));
+    command.args(product.talk_arguments(&launch));
     let mut child = command.spawn().map_err(|e| failed(format!("Cannot start {}: {e}", product.program())))?;
     // Ctrl-C は製品への操作。見届ける側が止まる合図にしない
     let (status, stopped) = wait(&mut child, TALK_GRACE, |signal| signal != libc::SIGINT)?;
@@ -122,21 +119,11 @@ fn attend(state: &State, meta: &mut Meta) -> Result<()> {
     Ok(())
 }
 
-/// 引数で渡せる長さ(バイト)を超えたら、場所だけを渡して読ませる。
-fn opening(context: String, path: &Path) -> String {
-    const ARGUMENT: usize = 100_000;
-    if context.len() <= ARGUMENT {
-        return context;
-    }
-    format!("{} を最初から最後まで読み、そこに書かれた役割と決まりに従う。読み終えたら、ユーザの発言を待つ。", path.display())
-}
-
-/// 対話の会話記録を raw.jsonl に写し、最後の発言とトークンを取り出す。
+/// 対話の会話記録を raw.jsonl に写し、最後の発言とトークンを取り出す。何も話さずに終われば、記録は無い。
 pub fn transcribe(state: &State, meta: &mut Meta) -> Result<()> {
     let dir = state.session(&meta.id)?;
     let product = Product::parse(&meta.product)?;
-    let found = product.record(&meta.product_session)?;
-    let record = found.ok_or_else(|| failed("No conversation record was found. The conversation may have ended before it began."))?;
+    let Some(record) = product.record(&meta.product_session)? else { return Ok(()) };
     let bytes = fs::read(&record).at(&record)?;
     state::replace(&dir.join("raw.jsonl"), &bytes)?;
     let mut reader = product.record_reader();
@@ -162,12 +149,12 @@ pub fn salvage(state: &State, meta: &mut Meta) {
 
 fn follow(state: &State, meta: &mut Meta) -> Result<()> {
     let dir = state.session(&meta.id)?;
-    let (stderr, context, raw) = (dir.join("stderr.log"), dir.join("context.md"), dir.join("raw.jsonl"));
+    let (stderr, request, raw) = (dir.join("stderr.log"), dir.join("request.md"), dir.join("raw.jsonl"));
     let product = Product::parse(&meta.product)?;
     let launch = Launch { model: &meta.model, session: &meta.product_session };
     let mut command = prepare(product, meta);
     command.args(product.arguments(&launch, access(meta)));
-    command.stdin(File::open(&context).at(&context)?).stdout(Stdio::piped());
+    command.stdin(File::open(&request).at(&request)?).stdout(Stdio::piped());
     command.stderr(OpenOptions::new().append(true).open(&stderr).at(&stderr)?);
 
     let copy = state::create_private(&raw).at(&raw)?;
@@ -296,15 +283,6 @@ mod tests {
         assert!(closing(&meta, "web", true).contains("Its subs are still running: mflw sub list"));
         let failed = Meta { state: Status::Failed, error: Some("API Error".into()), ..meta };
         assert!(closing(&failed, "web", false).contains("The conversation failed. Nothing is running here now. ==\nReason: API Error\n"));
-    }
-
-    #[test]
-    fn a_long_context_is_read_from_its_file() {
-        let path = Path::new("/s/context.md");
-        assert_eq!(opening("短い".into(), path), "短い");
-        // 文字数ではなく、バイト数で決まる
-        let long = opening("あ".repeat(33_334), path);
-        assert!(long.starts_with("/s/context.md を") && long.ends_with("ユーザの発言を待つ。") && !long.contains('\n'));
     }
 
     #[test]

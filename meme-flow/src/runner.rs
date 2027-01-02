@@ -237,8 +237,7 @@ fn render(digest: &Digest, label: &str, code: i32, took: Duration, path: &Path, 
             lines.extend(scan.errors.iter().map(|(line, text)| format!("{line}: {text}")));
             lines.push(format!("--- last {} lines", scan.tail.len()));
             lines.extend(scan.tail.iter().cloned());
-            lines.push(format!("full output: {}", path.display()));
-            lines.push("Use grep or read a range when you need a detail. Do not guess.\n".into());
+            lines.push(format!("full output: {}\n", path.display()));
             lines.join("\n")
         }
     }

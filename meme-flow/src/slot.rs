@@ -77,8 +77,7 @@ impl Slot {
             return (talk, None);
         }
         let last = sessions.iter().find(|m| Some(&m.id) == self.session.as_ref());
-        // 製品が普通に終わっても、話が始まらなかったときは error がある(フォルダを信頼しなかったときなど)
-        let broken = last.filter(|m| matches!(m.state, Status::Failed | Status::Lost) || (m.state == Status::Succeeded && m.error.is_some()));
+        let broken = last.filter(|m| matches!(m.state, Status::Failed | Status::Lost));
         let reason = broken.map(|m| m.error.clone().unwrap_or_else(|| "The conversation was cut off.".into()));
         match self.error.clone().or(reason) {
             Some(reason) => (Talk::Failed, Some(reason)),
@@ -221,33 +220,33 @@ fn leave_missing(name: &str, slot: &mut Slot) {
     }
 }
 
-/// 次のコンテクスト。sessions は新しい順。
+/// 続きから始めるための記録。sessions は新しい順。
 fn build(state: &State, config: &Config, name: &str, slot: &Slot, sessions: &[Meta]) -> Result<String> {
     let project = (slot.project.as_str(), config.project(&slot.project)?);
-    let role = project.1.role.as_ref().map(|path| std::fs::read_to_string(path).map_err(|e| misuse(format!("{}: {e}", path.display()))));
-    let role = role.transpose()?;
     let premises = gtd::premises(project.1)?;
     let work = slot.task.map(gtd::work).transpose()?;
-    let past: Vec<&Meta> = sessions.iter().filter(|m| m.is_talk() && !m.state.is_live()).collect();
+    let past: Vec<&Meta> = sessions.iter().filter(|m| was_talked(m)).collect();
     let last = latest(&past, slot.task);
     let history = last.map(|meta| history(state, meta)).transpose()?;
-    let today = clock::minute(clock::now());
     let folder = slot.worktree.as_deref().unwrap_or(&project.1.root);
     let place = git::place(folder);
     let changed = place.as_ref().and_then(|place| git::changed(&place.top));
     let branch = git::head(folder).0;
     Ok(context::slot(&Parts {
         name,
-        role: role.as_deref(),
         project,
         premises: &premises,
-        today: &today[..10],
         work: work.as_ref(),
         spot: Spot { folder, worktree: slot.worktree.is_some(), branch: branch.as_deref(), changed: changed.map(|files| files.len()) },
         last: last.zip(history.as_deref()),
         unread: &unread(sessions),
         past: &past,
     }))
+}
+
+/// 終わった対話。何も話さずに終わったものは除く。
+fn was_talked(meta: &Meta) -> bool {
+    meta.is_talk() && !meta.state.is_live() && meta.usage.is_some()
 }
 
 /// 起動したのに、結果を読んでいない sub。自分で止めたものは除く。
@@ -273,14 +272,14 @@ fn history(state: &State, meta: &Meta) -> Result<Vec<events::Event>> {
 }
 
 /// 新しいセッションを始める。始められなければ、理由を記録に残す。slot の鍵をかけて呼ぶ。
-fn start(state: &State, config: &Config, name: &str, slot: &mut Slot, sessions: &[Meta]) -> Result<String> {
-    begin(state, config, name, slot, sessions).inspect_err(|error| {
+fn start(state: &State, config: &Config, name: &str, slot: &mut Slot) -> Result<String> {
+    begin(state, config, name, slot).inspect_err(|error| {
         slot.error = Some(error.message.clone());
         let _ = save(state, name, slot);
     })
 }
 
-fn begin(state: &State, config: &Config, name: &str, slot: &mut Slot, sessions: &[Meta]) -> Result<String> {
+fn begin(state: &State, config: &Config, name: &str, slot: &mut Slot) -> Result<String> {
     let project = config.project(&slot.project)?;
     if !project.root.is_dir() {
         return Err(misuse(format!("Not a folder: {}. Fix projects.{}.root in the config.", project.root.display(), slot.project)));
@@ -294,7 +293,6 @@ fn begin(state: &State, config: &Config, name: &str, slot: &mut Slot, sessions: 
     leave_missing(name, slot);
     let main = main_of(project);
     let cwd = slot.worktree.as_ref().map_or_else(|| project.root.clone(), |worktree| inside(worktree, main.as_deref(), &project.root));
-    let context = build(state, config, name, slot, sessions)?;
     let pane = tmux::pane(name, slot.pane.as_deref(), &cwd)?;
 
     // sub start も同じ鍵を取るので、同時に始めても、片方だけが始まる
@@ -331,8 +329,6 @@ fn begin(state: &State, config: &Config, name: &str, slot: &mut Slot, sessions: 
         seen_at: None,
     };
     let dir = state.dir(Path::new("sessions").join(&meta.id))?;
-    state::replace(&dir.join("request.md"), "対話\n".as_bytes())?;
-    state::replace(&dir.join("context.md"), context.as_bytes())?;
     state::replace(&dir.join("stderr.log"), b"")?;
     if let Some((top, files)) = main.and_then(|main| git::changed(&main).map(|files| (main, files))) {
         state::replace(&dir.join(MAIN), json!(Main { top, files }).to_string().as_bytes())?;
@@ -374,6 +370,7 @@ pub fn new(name: &str, project: &str, task: Option<u64>, json: bool) -> Result<(
     process::find("tmux").ok_or_else(|| failed("tmux is not in PATH. Check: mflw doctor"))?;
     let config = config::load()?;
     config.project(project)?;
+    task.map(gtd::work).transpose()?;
     let state = State::locate()?;
     let lock = lock(&state, name)?;
     if file(&state, name)?.exists() {
@@ -383,8 +380,8 @@ pub fn new(name: &str, project: &str, task: Option<u64>, json: bool) -> Result<(
     check_free(&state, name, worktree.as_deref())?;
     let mut slot = Slot { project: project.into(), task, worktree, ..Slot::default() };
     // 前に同じ名前で使ったものがあれば、話は続きになる
-    let sessions = settled(&state, name)?;
-    let started = begin(&state, &config, name, &mut slot, &sessions).inspect_err(|_| {
+    settled(&state, name)?;
+    let started = begin(&state, &config, name, &mut slot).inspect_err(|_| {
         let _ = tmux::close_slot(name, None);
         let _ = file(&state, name).map(std::fs::remove_file);
     })?;
@@ -399,7 +396,7 @@ pub fn open(name: &str, renew: bool, json: bool) -> Result<()> {
     let state = State::locate()?;
     let lock = lock(&state, name)?;
     let mut slot = load(&state, name)?;
-    let mut sessions = settled(&state, name)?;
+    let sessions = settled(&state, name)?;
     let running = slot.running(&sessions).map(|m| m.id.clone());
     let started = match running {
         Some(_) if !renew => None,
@@ -408,9 +405,8 @@ pub fn open(name: &str, renew: bool, json: bool) -> Result<()> {
             check_free(&state, name, slot.worktree.as_deref())?;
             if let Some(id) = running {
                 sub::halt(&state, &id)?;
-                sessions = settled(&state, name)?;
             }
-            Some(start(&state, &config, name, &mut slot, &sessions)?)
+            Some(start(&state, &config, name, &mut slot)?)
         }
     };
     drop(lock);
@@ -423,7 +419,7 @@ pub fn task(name: &str, task: u64, json: bool) -> Result<()> {
     let task = Some(task).filter(|id| *id != 0);
     let config = config::load()?;
     let state = State::locate()?;
-    // 誤りが分かってから、今の対話を終わらせることが無いように
+    // 番号の誤りで、今の対話を終わらせない
     task.map(gtd::work).transpose()?;
     let lock = lock(&state, name)?;
     let mut slot = load(&state, name)?;
@@ -440,7 +436,7 @@ pub fn task(name: &str, task: u64, json: bool) -> Result<()> {
     save(&state, name, &slot)?;
     drop(place);
     let started = match running {
-        Some(_) => Some(start(&state, &config, name, &mut slot, &settled(&state, name)?)?),
+        Some(_) => Some(start(&state, &config, name, &mut slot)?),
         None => None,
     };
     drop(lock);
@@ -510,7 +506,7 @@ pub fn worktree(branch: Option<&str>, json: bool) -> Result<()> {
         if json {
             println!("{}", json!({"worktree": null, "main": main}));
         } else {
-            println!("No worktree now. The next session starts in {}. Do not edit files there.", project.root.display());
+            println!("No worktree now. The next session starts in {}.", project.root.display());
         }
         return Ok(());
     };
@@ -534,8 +530,8 @@ pub fn worktree(branch: Option<&str>, json: bool) -> Result<()> {
         println!("{}", json!({"worktree": path, "branch": branch, "main": main}));
     } else {
         println!("worktree: {}  (branch {branch})", path.display());
-        println!("In this session, use this absolute path for every Read, Edit and Write, and cd there before running commands.");
-        println!("Do not edit files under {} outside it. The next session starts there.", main.display());
+        println!("main checkout: {}", main.display());
+        println!("The next session starts in the worktree.");
     }
     warn_about_main();
     Ok(())
@@ -569,7 +565,7 @@ fn appeared(before: &[String], now: &[String], top: &Path) -> Option<String> {
     let new: Vec<_> = now.iter().filter(|file| !before.contains(file)).map(String::as_str).collect();
     let more = if new.len() > SHOWN { format!(" and {} more", new.len() - SHOWN) } else { String::new() };
     let names = new.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
-    (!new.is_empty()).then(|| format!("Warning: files changed in the main checkout {} since this session began: {names}{more}. Edit in a worktree: mflw slot worktree BRANCH", top.display()))
+    (!new.is_empty()).then(|| format!("Warning: files changed in the main checkout {} since this session began: {names}{more}. To make a worktree: mflw slot worktree BRANCH", top.display()))
 }
 
 pub fn stop(name: &str, json: bool) -> Result<()> {
@@ -696,7 +692,7 @@ pub fn show(name: &str, json: bool) -> Result<()> {
     let row = rows.iter().find(|row| row.name == name).ok_or_else(|| failed(format!("Slot not found: {name}. List: mflw slot list")))?;
     let sessions = sessions_of(&state.sessions(), name);
     let (live, unread) = (sessions.iter().filter(|m| m.state.is_live()).collect::<Vec<_>>(), unread(&sessions));
-    let last = sessions.iter().find(|m| m.is_talk() && !m.state.is_live());
+    let last = sessions.iter().find(|m| was_talked(m));
     let report = last.and_then(|meta| sub::report(&state, meta));
     if json {
         let mut value: Value = json!(row);
@@ -720,10 +716,12 @@ pub fn show(name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// 次に渡すコンテクスト。task があれば、その Task のときのもの。
-pub fn preview(name: &str, task: Option<u64>, json: bool) -> Result<()> {
+/// 続きから始めるための記録を出す。対話の中では名前を省ける。task があれば、その Task のときのもの。
+pub fn context(name: Option<&str>, task: Option<u64>, json: bool) -> Result<()> {
     let config = config::load()?;
     let state = State::locate()?;
+    let here = state::env("MEME_FLOW_SLOT");
+    let name = name.or(here.as_deref()).ok_or_else(|| misuse("Which slot? Write its name. List: mflw slot list"))?;
     let mut slot = load(&state, name)?;
     if let Some(task) = task {
         (slot.worktree, slot.task) = (recall(&state, &slot.project, Some(task))?, Some(task));
@@ -763,8 +761,6 @@ mod tests {
         assert_eq!([Status::Succeeded, Status::Stopped, Status::Failed, Status::Lost].map(|state| of(state, None)), [Talk::Stopped, Talk::Stopped, Talk::Failed, Talk::Failed]);
         let stuck = Slot { error: Some("mgtd failed".into()), ..slot("s-1") };
         assert_eq!(stuck.status(&[talk("s-1", Status::Stopped)], None), (Talk::Failed, Some("mgtd failed".into())));
-        let unread = Meta { error: Some("No conversation record".into()), ..talk("s-1", Status::Succeeded) };
-        assert_eq!(slot("s-1").status(&[unread], None), (Talk::Failed, Some("No conversation record".into())));
         // 始め直せば、前の失敗は残らない
         assert_eq!(slot("s-2").status(&[talk("s-2", Status::Stopped), talk("s-1", Status::Failed)], None).0, Talk::Stopped);
     }
@@ -825,7 +821,7 @@ mod tests {
         let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let warn = |now: &[&str]| appeared(&files(&["mine"]), &files(now), Path::new("/work/app"));
         assert_eq!([warn(&["mine"]), warn(&[])], [None, None]);
-        assert!(warn(&["mine", "a"]).unwrap().contains("since this session began: a. Edit in a worktree"));
+        assert!(warn(&["mine", "a"]).unwrap().contains("since this session began: a. To make a worktree"));
         assert!(warn(&["a", "b", "c", "d"]).unwrap().contains(": a, b, c and 1 more."));
     }
 

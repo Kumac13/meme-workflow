@@ -40,14 +40,14 @@ pub fn arguments(launch: &Launch, access: Access) -> Vec<String> {
     list.extend(["--model", launch.model, "--session-id", launch.session, "--tools", tools]);
     list.extend(["--allowedTools", "Bash(mflw *)", "Bash(mgtd *)"]);
     // commit、push、PR の作成は slot の対話が行う
-    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "Bash(git push *)"]);
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "Bash(git push *)", "Bash(git commit *)"]);
     list.into_iter().map(str::to_string).collect()
 }
 
 /// 許可の確認は、利用者の設定のとおりに人へ出る。
-pub fn talk_arguments(launch: &Launch, prompt: &str) -> Vec<String> {
+pub fn talk_arguments(launch: &Launch) -> Vec<String> {
     let mut list = vec!["--session-id", launch.session, "--model", launch.model, "--strict-mcp-config"];
-    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "--", prompt]);
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)"]);
     list.into_iter().map(str::to_string).collect()
 }
 
@@ -211,8 +211,6 @@ pub struct Talk {
     tools: HashMap<String, String>,
     /// 人の発言がある会話(対話)か
     people: bool,
-    /// 最初の発言(コンテクスト)を読んだか
-    opened: bool,
 }
 
 impl Talk {
@@ -220,16 +218,15 @@ impl Talk {
         Talk { people: true, ..Talk::default() }
     }
 
-    /// 人が打った文章。コンテクストと、製品が user の行に書く印や出力は除く。
-    fn typed(&mut self, value: &Value) -> Option<String> {
+    /// 人が打った文章。製品が user の行に書く印や出力は除く。
+    fn typed(&self, value: &Value) -> Option<String> {
         const MADE: [&str; 7] = ["<command-", "<local-command-", "<bash-stdout", "<bash-stderr", "<task-notification", "<system-reminder", "[Request interrupted"];
         if !self.people || value["type"] != "user" {
             return None;
         }
         let message = &value["message"];
         let text = message["content"].as_str().map(str::to_string).or_else(|| spoken(message))?;
-        let first = !std::mem::replace(&mut self.opened, true);
-        (!first && !MADE.iter().any(|mark| text.trim_start().starts_with(mark))).then_some(text)
+        (!MADE.iter().any(|mark| text.trim_start().starts_with(mark))).then_some(text)
     }
 }
 
@@ -339,23 +336,23 @@ mod tests {
     }
 
     #[test]
-    fn a_sub_neither_merges_nor_pushes() {
+    fn a_sub_neither_commits_nor_pushes_nor_merges() {
         for access in [Access::Read, Access::Edit] {
             let list = arguments(&Launch { model: "opus", session: "u" }, access);
             let denied = &list[list.iter().position(|a| a == "--disallowedTools").unwrap()..];
-            assert!(["Bash(gh pr merge *)", "Bash(git push *)"].iter().all(|tool| denied.iter().any(|a| a == tool)), "{access:?}");
+            assert!(["Bash(gh pr merge *)", "Bash(git push *)", "Bash(git commit *)"].iter().all(|tool| denied.iter().any(|a| a == tool)), "{access:?}");
             assert_eq!(list.iter().any(|a| a.contains("Edit,Write")), access == Access::Edit);
         }
     }
 
     #[test]
-    fn a_talk_hides_the_tools_of_others_and_refuses_merges() {
-        let list = talk_arguments(&Launch { model: "opus", session: "u" }, "- 文脈");
-        assert!(list.iter().any(|a| a == "Bash(gh pr merge *)") && list.ends_with(&["--".to_string(), "- 文脈".to_string()]));
+    fn a_talk_starts_without_a_message_and_refuses_merges() {
+        let list = talk_arguments(&Launch { model: "opus", session: "u" });
+        assert!(list.ends_with(&["Bash(gh pr merge *)".to_string()]), "{list:?}");
     }
 
     #[test]
-    fn a_record_has_what_people_typed_but_not_the_context_or_what_the_product_wrote() {
+    fn a_record_has_what_people_typed_but_not_what_the_product_wrote() {
         let text = include_str!("../testdata/claude/talk.jsonl");
         let mut talk = Talk::of_people();
         let said: Vec<_> = text.lines().flat_map(|line| talk.line(line.as_bytes())).collect();

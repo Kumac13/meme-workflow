@@ -36,8 +36,6 @@ pub struct Project {
     /// 製品の名前と、slot の対話に使うモデル
     #[serde(default)]
     pub models: BTreeMap<String, String>,
-    /// slot の役割の文章。読み込んだ後は絶対パス
-    pub role: Option<PathBuf>,
     #[serde(default)]
     pub servers: BTreeMap<String, Server>,
 }
@@ -106,7 +104,6 @@ pub fn parse(text: &str, path: &Path) -> Result<Config> {
         if !project.root.is_absolute() {
             return Err(misuse(format!("{}: projects.{name}.root must be an absolute path or start with ~/", path.display())));
         }
-        project.role = project.role.take().map(|role| path.parent().unwrap_or(Path::new("")).join(role));
         for (server, settings) in &project.servers {
             check_server(server)?;
             if settings.command.is_empty() {
@@ -308,7 +305,6 @@ mod tests {
             gtd_project = 3
             articles = [2377]
             product = "claude"
-            role = "roles/ios.md"
             [projects.meme-gtd.models]
             claude = "opus"
             [projects.meme-gtd.run]
@@ -321,8 +317,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.projects["meme-gtd"].root, home().unwrap().join("work/meme-gtd"));
-        let config = parse("[projects.a]\nroot = \"/a\"\nrole = \"roles/ios.md\"\n", Path::new("/etc/mf/config.toml")).unwrap();
-        assert_eq!(config.projects["a"].role, Some("/etc/mf/roles/ios.md".into()));
     }
 
     #[test]

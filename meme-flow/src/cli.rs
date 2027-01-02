@@ -44,7 +44,7 @@ enum Command {
     /// Named places where you talk with an AI. The place stays, the conversations are replaced
     #[command(subcommand)]
     Slot(SlotCommand),
-    /// Show what a slot is told at the start of a session
+    /// Show what is needed to go on in a slot
     #[command(subcommand)]
     Context(ContextCommand),
     /// Search and read what past sessions did
@@ -255,10 +255,10 @@ enum SlotCommand {
 
 #[derive(Subcommand)]
 enum ContextCommand {
-    /// Print the text for the next session of a slot without starting it
+    /// Print the Task, the place and what happened before
     Show {
-        /// Name of the slot
-        name: String,
+        /// Name of the slot. Not needed inside its conversation
+        name: Option<String>,
         /// Task ID in meme-gtd. Defaults to that of the slot
         #[arg(long, value_name = "ID")]
         task: Option<u64>,
@@ -374,7 +374,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Slot(SlotCommand::Close { name }) => slot::close(&name, json)?,
         Command::Slot(SlotCommand::List) => slot::list(json)?,
         Command::Slot(SlotCommand::Show { name }) => slot::show(&name, json)?,
-        Command::Context(ContextCommand::Show { name, task }) => slot::preview(&name, task, json)?,
+        Command::Context(ContextCommand::Show { name, task }) => slot::context(name.as_deref(), task, json)?,
         Command::Server(command) => serve(command, json)?,
         Command::Project(ProjectCommand::Add { path, name, gtd_project }) => project::add(&path, name, gtd_project, json)?,
         Command::Project(ProjectCommand::List) => project::list(json)?,

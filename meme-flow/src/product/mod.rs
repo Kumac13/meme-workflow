@@ -41,7 +41,7 @@ pub enum Touch {
     Command(String),
 }
 
-/// 1回の起動に要るもの。コンテクストは標準入力で渡す。
+/// 1回の起動に要るもの。
 pub struct Launch<'a> {
     pub model: &'a str,
     /// 製品の側の会話の ID(UUID)
@@ -131,17 +131,17 @@ impl Product {
         }
     }
 
-    /// 1回だけ動かすときの引数。
+    /// 1回だけ動かすときの引数。依頼は標準入力で渡す。
     pub fn arguments(&self, launch: &Launch, access: Access) -> Vec<String> {
         match self {
             Product::Claude => claude::arguments(launch, access),
         }
     }
 
-    /// 対話で始めるときの引数。prompt が最初の発言になる。
-    pub fn talk_arguments(&self, launch: &Launch, prompt: &str) -> Vec<String> {
+    /// 対話で始めるときの引数。最初の発言は渡さない。
+    pub fn talk_arguments(&self, launch: &Launch) -> Vec<String> {
         match self {
-            Product::Claude => claude::talk_arguments(launch, prompt),
+            Product::Claude => claude::talk_arguments(launch),
         }
     }
 
@@ -166,7 +166,7 @@ impl Product {
         }
     }
 
-    /// 会話記録を、会話の中身として読む。最初の発言(コンテクスト)は含めない。
+    /// 会話記録を、会話の中身として読む。
     pub fn record_narrator(&self) -> Box<dyn Narrator> {
         match self {
             Product::Claude => Box::new(claude::Talk::of_people()),

@@ -86,7 +86,8 @@ mflw sub wait s-20270102-153012-4f2a
 - 長い依頼は `--file PATH`、標準入力からは `--file -` で渡す。
 - `--title` を省くと、依頼の最初の行(見出しは除く)が題になる。
 - 既定は `--mode read`。難しいものは `--model opus` のように、強いモデルを指定する。
-- 渡すのは共通の決まりと依頼だけ。Article は渡さないので、要ることは依頼に書く。
+- 渡すのは依頼の文だけ。決まりや前提は足さないので、要ることは依頼に書く。
+- sub は commit、push、merge と、別の sub の起動ができない。
 - `--mode edit` は、git の本体の checkout では断る。`git worktree add` で作った場所を `--cwd` で指定する。同じ場所では、同時に1つだけ動かす。
 - 続きは、前の報告を添えて新しい sub に頼む。
 - 状態の `succeeded` は「報告が返った」という意味で、内容の正しさは示さない。`lost` は、見届けるプロセスがいなくなったもの。`sub stop` で、残った製品を止めて記録を閉じる。
@@ -101,7 +102,7 @@ product = "claude"           # --product を省いたとき。無ければ claud
 claude = "haiku"
 ```
 
-記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`context.md` が実際に渡した全文、`raw.jsonl` が製品の出力。
+記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`request.md` が渡した依頼、`raw.jsonl` が製品の出力。
 
 ## slot: 人と話す居場所
 
@@ -111,13 +112,19 @@ mflw slot new gtd-web --project meme-gtd --task 2377
 
 slot(枠)を作り、tmux の中で対話を始めて入る。離れるときは tmux の detach(既定は `Ctrl-b` `d`)。対話は動き続ける。
 
-slot は長く残り、中の会話は短く入れ替える。話は、最初に渡すコンテクスト(Project、Article、Task、現在地、今の場所、直前のセッション)でつながる。AI は自分で調べ、編集し、テストする。
+slot は長く残り、中の会話は短く入れ替える。会話の最初には何も渡さない。続きから始めるための事実(Task、現在地、今の場所、直前のセッションなど)は `mflw context show` が返すので、AI が読みに行く。
+
+`mflw` は道具で、仕事の進め方は持たない。進め方は Skill [`skills/mflw/SKILL.md`](skills/mflw/SKILL.md) に書いてある。製品が Skill を読む場所に置くと、AI が使う。文章を変えても `mflw` を入れ直さなくてよい。
+
+```bash
+ln -s "$PWD/meme-flow/skills/mflw" ~/.claude/skills/mflw
+```
 
 ```bash
 mflw slot renew gtd-web
 ```
 
-動いている対話を終わらせて記録し、同じペインで新しく始める。**会話の入れ替えはこれで行う。** 製品の中で `/clear` すると、別の会話記録になり、コンテクストも入らない。
+動いている対話を終わらせて記録し、同じペインで新しく始める。**会話の入れ替えはこれで行う。** 製品の中で `/clear` すると、別の会話記録になり、次の対話に伝わらない。
 
 | コマンド | 動き |
 |---|---|
@@ -127,11 +134,11 @@ mflw slot renew gtd-web
 | `mflw slot close NAME` | slot とペインを消す。対話が動いていれば断る。記録と worktree は残る |
 | `mflw slot list` | 状態、Task、ブランチ、動いている sub の数。本体に commit していないファイルがあれば `main dirty` |
 | `mflw slot show NAME` | 詳しい状態と、前の対話の最後の発言 |
-| `mflw context show NAME` | 次に渡すコンテクストを出す。起動しない |
+| `mflw context show [NAME]` | 続きから始めるための事実を出す。対話の中では名前を省ける |
 
 - 状態は `busy`(AI が作業中)、`idle`(人の入力待ち)、`open`(動いているが、どちらか分からない)、`stopped`、`failed`(理由も出す)。`busy` と `idle` は製品の内部の記録から読むので、製品の版が変わると `open` になることがある。
 - これらは人が使う。AI の対話の中からは断る。
-- `mgtd` が失敗したら始めない。理由を出し、`slot list` にも残す。
+- 始められなければ理由を出し、`slot list` にも残す。
 - 初めてのフォルダでは、製品がそのフォルダを信頼するかを尋ねる。
 - 会話記録は製品の内部の形式なので、製品の版が変わると読めなくなることがある。写しは残り、`mflw doctor` に出る。
 
@@ -149,15 +156,14 @@ mflw slot renew gtd-web
 
 ```toml
 [projects.meme-gtd]
-articles = [2377]            # slot に、全文を渡す Article
+articles = [2377]            # context show に全文を出す Article
 product = "claude"           # 無くてもよい。既定は claude
-role = "roles/web.md"        # 役割の文章。config.toml からの相対パス。無くてもよい
 
 [projects.meme-gtd.models]
 claude = "opus"              # 製品ごとの、対話に使うモデル。無いと始まらない
 ```
 
-`gtd_project` があれば、その Project の Article の題も渡す(100件まで)。
+`gtd_project` があれば、その Project の Article の題も出す(100件まで)。
 
 ## server: 裏で動かしておくもの
 

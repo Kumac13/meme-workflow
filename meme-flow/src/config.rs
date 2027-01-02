@@ -7,7 +7,8 @@ use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::error::{At, Result, failed, misuse};
-use crate::{git, state};
+use crate::git::{self, Place};
+use crate::state;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -110,27 +111,28 @@ impl Config {
     }
 
     /// 名前の指定があればそれを、無ければ dir から決める。
-    pub fn choose<'a>(&'a self, name: Option<&'a str>, dir: &Path) -> Result<(&'a str, &'a Project)> {
+    pub fn choose<'a>(&'a self, name: Option<&'a str>, dir: &Path, place: Option<&Place>) -> Result<(&'a str, &'a Project)> {
         match name {
             Some(name) => Ok((name, self.project(name)?)),
-            None => self.project_at(dir).ok_or_else(|| {
+            None => self.project_at(dir, place).ok_or_else(|| {
                 misuse(format!("No project contains {}. Use --project NAME, or register it: mflw project add PATH", dir.display()))
             }),
         }
     }
 
     /// dir を含む Project。複数あれば一番深いもの。worktree なら、本体の同じ場所で比べる。
-    pub fn project_at(&self, dir: &Path) -> Option<(&str, &Project)> {
-        let dir = dir.canonicalize().ok()?;
-        self.containing(&dir).or_else(|| {
-            let place = git::place(&dir)?;
-            let inside = dir.strip_prefix(place.top.canonicalize().ok()?).ok()?;
-            self.containing(&place.main?.canonicalize().ok()?.join(inside))
+    pub fn project_at(&self, dir: &Path, place: Option<&Place>) -> Option<(&str, &Project)> {
+        self.containing(dir).or_else(|| {
+            let place = place?;
+            let inside = dir.strip_prefix(&place.top).ok()?;
+            self.containing(&place.main.as_ref()?.join(inside))
         })
     }
 
     fn containing(&self, dir: &Path) -> Option<(&str, &Project)> {
-        let roots = self.projects.iter().filter_map(|(name, project)| Some((project.root.canonicalize().ok()?, name, project)));
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let dir = real(dir);
+        let roots = self.projects.iter().map(|(name, project)| (real(&project.root), name, project));
         let best = roots.filter(|(root, ..)| dir.starts_with(root)).max_by_key(|(root, ..)| root.components().count())?;
         Some((best.1, best.2))
     }
@@ -138,18 +140,25 @@ impl Config {
 
 pub fn add_project(dir: &Path, name: Option<String>, gtd_project: Option<u64>) -> Result<(String, PathBuf)> {
     let root = dir.canonicalize().map_err(|e| misuse(format!("{}: {e}", dir.display())))?;
+    let path = path()?;
+    let (name, text) = added(&read(&path)?, &path, &root, git::place(&root).as_ref(), name, gtd_project)?;
+    let folder = path.parent().ok_or_else(|| failed("The config path has no folder."))?;
+    std::fs::create_dir_all(folder).at(folder)?;
+    state::replace(&path, text.as_bytes())?;
+    Ok((name, root))
+}
+
+/// Project を足した後の、名前と設定の全文。
+fn added(text: &str, path: &Path, root: &Path, place: Option<&Place>, name: Option<String>, gtd_project: Option<u64>) -> Result<(String, String)> {
     if !root.is_dir() {
         return Err(misuse(format!("Not a folder: {}", root.display())));
     }
-    if let Some(git::Place { linked: true, main: Some(main), .. }) = git::place(&root) {
+    if let Some(Place { linked: true, main: Some(main), .. }) = place {
         return Err(misuse(format!("{} is a worktree. Register the main checkout: mflw project add {}", root.display(), main.display())));
     }
     let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
     check_name(&name)?;
-
-    let path = path()?;
-    let text = read(&path)?;
-    let config = parse(&text, &path)?;
+    let config = parse(text, path)?;
     if config.projects.contains_key(&name) {
         return Err(misuse(format!("Project already exists: {name}. Show: mflw project show {name}")));
     }
@@ -166,7 +175,7 @@ pub fn add_project(dir: &Path, name: Option<String>, gtd_project: Option<u64>) -
     let projects = projects.as_table_mut().ok_or_else(|| misuse(format!("{}: write projects as [projects.NAME] tables", path.display())))?;
     let shown = match root.strip_prefix(home()?.canonicalize().unwrap_or_default()) {
         Ok(rest) if !rest.as_os_str().is_empty() => Path::new("~").join(rest),
-        _ => root.clone(),
+        _ => root.to_path_buf(),
     };
     let shown = shown.to_str().ok_or_else(|| misuse(format!("Path is not UTF-8: {}", root.display())))?;
     let mut project = Table::new();
@@ -175,11 +184,7 @@ pub fn add_project(dir: &Path, name: Option<String>, gtd_project: Option<u64>) -
         project["gtd_project"] = value(i64::try_from(id).map_err(|_| misuse("--gtd-project is too large"))?);
     }
     projects.insert(&name, Item::Table(project));
-
-    let folder = path.parent().ok_or_else(|| failed("The config path has no folder."))?;
-    std::fs::create_dir_all(folder).at(folder)?;
-    state::replace(&path, document.to_string().as_bytes())?;
-    Ok((name, root))
+    Ok((name, document.to_string()))
 }
 
 #[cfg(test)]
@@ -225,5 +230,46 @@ mod tests {
     fn relative_roots_and_unknown_projects_are_refused() {
         assert!(parsed("[projects.a]\nroot = \"a\"\n").unwrap_err().message.contains("projects.a.root"));
         assert!(parsed("[parents.p]\nproject = \"x\"\n").unwrap_err().message.contains("not registered: x"));
+    }
+
+    fn two() -> Config {
+        parsed("[projects.a]\nroot = \"/work/app/deep\"\n[projects.z]\nroot = \"/work/app\"\n").unwrap()
+    }
+
+    #[test]
+    fn the_deepest_project_wins() {
+        let config = two();
+        let at = |dir: &str| config.project_at(Path::new(dir), None).map(|(name, _)| name);
+        assert_eq!([at("/work/app/deep/x"), at("/work/app/other"), at("/work/application")], [Some("a"), Some("z"), None]);
+        assert_eq!(config.choose(None, Path::new("/else"), None).unwrap_err().code, 2);
+        assert_eq!(config.choose(Some("z"), Path::new("/else"), None).unwrap().0, "z");
+    }
+
+    #[test]
+    fn a_worktree_belongs_to_the_project_of_the_same_folder_in_the_main_checkout() {
+        let config = two();
+        let place = Place { top: "/trees/fix".into(), main: Some("/work/app".into()), linked: true };
+        let at = |dir: &str| config.project_at(Path::new(dir), Some(&place)).map(|(name, _)| name);
+        assert_eq!([at("/trees/fix"), at("/trees/fix/deep")], [Some("z"), Some("a")]);
+    }
+
+    #[test]
+    fn adding_keeps_comments_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir(&root).unwrap();
+        let add = |text: &str, place: Option<&Place>, name: Option<&str>| added(text, Path::new("config.toml"), &root, place, name.map(str::to_string), Some(3));
+        let before = "# 私の設定\n[sub]\nmodel = \"opus\" # 既定\n\n[projects.old]\nroot = \"/old\"\n";
+        let (name, after) = add(before, None, None).unwrap();
+        assert_eq!(name, "app");
+        assert!(after.starts_with(before) && after.contains("[projects.app]\nroot = ") && after.ends_with("gtd_project = 3\n"), "{after}");
+        assert_eq!(parsed(&after).unwrap().projects["app"].root, root);
+
+        // 同じ名前、同じ場所、使えない名前、worktree は断る
+        assert!(add(&after, None, None).is_err());
+        assert!(add(&after, None, Some("other")).is_err());
+        assert!(add("", None, Some("a/b")).is_err());
+        let tree = Place { top: root.clone(), main: Some("/main".into()), linked: true };
+        assert!(add("", Some(&tree), None).unwrap_err().message.ends_with("mflw project add /main"));
     }
 }

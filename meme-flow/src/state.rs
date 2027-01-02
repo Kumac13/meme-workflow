@@ -32,13 +32,18 @@ impl State {
     }
 
     /// 退避した出力の置き場。セッションの中なら、そのセッションの下。
-    pub fn outputs(&self) -> Result<PathBuf> {
-        match std::env::var("MEME_FLOW_SESSION").ok().filter(|id| !id.is_empty()) {
-            Some(id) if is_plain_name(&id) => self.dir(Path::new("sessions").join(id).join("outputs")),
+    pub fn outputs(&self, session: Option<&str>) -> Result<PathBuf> {
+        match session {
+            Some(id) if is_plain_name(id) => self.dir(Path::new("sessions").join(id).join("outputs")),
             Some(id) => Err(misuse(format!("MEME_FLOW_SESSION is not a session ID: {id:?}"))),
             None => self.dir("outputs"),
         }
     }
+}
+
+/// 環境変数。空なら、無いものとして扱う。
+pub fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 /// フォルダの外を指さない、1つの名前か。
@@ -95,4 +100,38 @@ pub fn usage(dir: &Path) -> (u64, u64) {
         }
     }
     (files, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn records_are_private_and_stay_inside_the_state_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State { root: dir.path().join("new/state") };
+        assert_eq!(state.outputs(None).unwrap(), state.root.join("outputs"));
+        let inside = state.outputs(Some("s-1")).unwrap();
+        assert_eq!(inside, state.root.join("sessions/s-1/outputs"));
+        assert_eq!((mode(&state.root), mode(&inside)), (0o700, 0o700));
+        assert_eq!(state.outputs(Some("../x")).unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn replacing_keeps_the_mode_and_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        replace(&real, b"a").unwrap();
+        assert_eq!(mode(&real), 0o600);
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        replace(&link, b"b").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!((fs::read(&real).unwrap(), mode(&real)), (b"b".to_vec(), 0o644));
+        assert_eq!(usage(dir.path()).0, 2);
+    }
 }

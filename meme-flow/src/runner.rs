@@ -1,20 +1,20 @@
 //! run コマンド。出力をファイルに保存し、長ければ要点と場所だけを返す。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::json;
 
 use crate::error::{At, Result, failed, misuse};
+use crate::process::Ending;
 use crate::state::{self, State};
-use crate::{clock, config, signals};
+use crate::{clock, config, git, process, signals};
 
 /// これより長い出力は退避する(文字数)
 const WHOLE: usize = 2000;
@@ -26,61 +26,66 @@ const LINE_BYTES: usize = 64 * 1024;
 const ERRORS: &str = "(?i)error|fatal|fail(ed|ure|s)|exception|traceback|panic|undefined reference|no such file|not found|permission denied|cannot|unable to|assert|timed out";
 /// 止める合図を送ってから、強制終了するまで
 const GRACE: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_millis(50);
 
 pub fn run(name: Option<&str>, project: Option<&str>, args: &[String], json: bool) -> Result<i32> {
-    let (label, mut command) = prepare(name, project, args)?;
-    let outputs = State::locate()?.outputs()?;
+    let plan = match name {
+        Some(name) => {
+            let here = std::env::current_dir().map_err(|e| failed(format!("Cannot read the current folder: {e}")))?;
+            let config = config::load()?;
+            let (project_name, project) = config.choose(project, &here, git::place(&here).as_ref())?;
+            registered(name, project_name, &project.run, args)?
+        }
+        None => given(args)?,
+    };
+    let outputs = State::locate()?.outputs(state::env("MEME_FLOW_SESSION").as_deref())?;
     let path = outputs.join(format!("{}.txt", state::stamp()));
     let file = state::create_private(&path).at(&path)?;
 
+    let mut command = process::command(&plan.program);
     // 追記で開いた同じファイルを両方に渡すので、書いた順に並ぶ
-    command.stdin(Stdio::null()).stdout(file.try_clone().at(&path)?).stderr(file);
-    // SAFETY: setsid は、fork の後に呼んでよい。端末から離れるので、/dev/tty での質問もできなくなる
-    unsafe {
-        command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
-    }
+    command.args(&plan.args).stdin(Stdio::null()).stdout(file.try_clone().at(&path)?).stderr(file);
+    process::detach(&mut command);
     signals::watch();
     let started = Instant::now();
     let child = command.spawn().map_err(|e| {
         let _ = fs::remove_file(&path);
-        failed(format!("Cannot run {label}: {e}"))
+        failed(format!("Cannot run {}: {e}", plan.label))
     })?;
     drop(command);
-    let status = wait(child)?;
-    let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    report(&label, code, started.elapsed(), &path, json)?;
+    let code = process::exit_code(wait(child)?);
+    let digest = digest(&path, code).at(&path)?;
+    if let Digest::Whole { .. } = digest {
+        fs::remove_file(&path).at(&path)?;
+    }
+    print!("{}", render(&digest, &plan.label, code, started.elapsed(), &path, json));
     Ok(code)
 }
 
-fn prepare(name: Option<&str>, project: Option<&str>, args: &[String]) -> Result<(String, Command)> {
-    let Some(name) = name else {
-        let Some((program, rest)) = args.split_first() else {
-            return Err(misuse("Nothing to run. Use: mflw run NAME, or mflw run -- COMMAND"));
-        };
-        let mut command = Command::new(program);
-        command.args(rest);
-        return Ok((clip(&args.join(" ").replace('\n', " "), 80), command));
-    };
-    let config = config::load()?;
-    let here = std::env::current_dir().map_err(|e| failed(format!("Cannot read the current folder: {e}")))?;
-    let (project_name, project) = config.choose(project, &here)?;
-    let Some(script) = project.run.get(name) else {
-        let names: Vec<_> = project.run.keys().map(String::as_str).collect();
-        let names = if names.is_empty() { "none".to_string() } else { names.join(", ") };
-        return Err(misuse(format!("No command named {name} in project {project_name}. Available: {names}. To run a command as is: mflw run -- COMMAND")));
-    };
-    let mut script = script.trim_end().to_string();
-    for arg in args {
-        script.push(' ');
-        script.push_str(&quote(arg));
-    }
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(script);
-    Ok((name.to_string(), command))
+/// 動かすもの。label は、結果の1行目に出す名前。
+#[derive(Debug, PartialEq)]
+struct Plan {
+    label: String,
+    program: String,
+    args: Vec<String>,
 }
 
-fn quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', r"'\''"))
+/// 書かれたコマンドを、そのまま動かす。
+fn given(args: &[String]) -> Result<Plan> {
+    let (program, rest) = args.split_first().ok_or_else(|| misuse("Nothing to run. Use: mflw run NAME, or mflw run -- COMMAND"))?;
+    Ok(Plan { label: clip(&args.join(" ").replace('\n', " "), 80), program: program.clone(), args: rest.to_vec() })
+}
+
+/// 登録したコマンドを、追加の引数を付けて、シェルで動かす。
+fn registered(name: &str, project: &str, known: &BTreeMap<String, String>, args: &[String]) -> Result<Plan> {
+    let script = known.get(name).ok_or_else(|| {
+        let names: Vec<_> = known.keys().map(String::as_str).collect();
+        let names = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+        misuse(format!("No command named {name} in project {project}. Available: {names}. To run a command as is: mflw run -- COMMAND"))
+    })?;
+    let quoted = args.iter().map(|arg| format!(" '{}'", arg.replace('\'', r"'\''")));
+    let script = script.trim_end().to_string() + &quoted.collect::<String>();
+    Ok(Plan { label: name.into(), program: "sh".into(), args: vec!["-c".into(), script] })
 }
 
 /// 終わるのを待つ。止める合図を受けたら、子のプロセスグループごと止める。
@@ -88,41 +93,34 @@ fn wait(mut child: Child) -> Result<ExitStatus> {
     let group = child.id() as i32;
     let (send, done) = channel();
     std::thread::spawn(move || send.send(child.wait()));
-    let mut stopping: Option<Instant> = None;
-    let status = loop {
-        match done.recv_timeout(Duration::from_millis(50)) {
-            Ok(status) => break status.map_err(|e| failed(format!("Cannot wait for the command: {e}")))?,
-            Err(RecvTimeoutError::Disconnected) => return Err(failed("Cannot wait for the command.")),
-            Err(RecvTimeoutError::Timeout) => {}
+    let result = loop {
+        if let Ok(result) = done.recv_timeout(TICK) {
+            break result;
         }
-        match (stopping, signals::received()) {
-            (None, Some(signal)) => {
-                signal_group(group, signal);
-                stopping = Some(Instant::now());
-            }
-            (Some(since), _) if since.elapsed() > GRACE => {
-                signal_group(group, libc::SIGKILL);
-            }
-            _ => {}
+        if let Some(signal) = signals::received() {
+            process::signal_group(group, signal);
+            end_group(group);
+            break done.recv().unwrap_or_else(|e| Err(std::io::Error::other(e)));
         }
     };
-    // 先頭のプロセスが終わっても、残りがいれば待ち、終わらなければ強制終了する
-    if let Some(since) = stopping {
-        while signal_group(group, 0) && since.elapsed() < GRACE {
-            std::thread::sleep(Duration::from_millis(50));
+    result.map_err(|e| failed(format!("Cannot wait for the command: {e}")))
+}
+
+fn end_group(group: i32) {
+    let since = Instant::now();
+    loop {
+        match process::ending(process::signal_group(group, 0), since.elapsed(), GRACE) {
+            Ending::Wait => process::pause(TICK),
+            Ending::Kill => {
+                process::signal_group(group, libc::SIGKILL);
+                return;
+            }
+            Ending::Done => return,
         }
-        signal_group(group, libc::SIGKILL);
     }
-    Ok(status)
 }
 
-/// 送れたら true。signal が 0 なら、残っているかを調べるだけ。
-fn signal_group(group: i32, signal: i32) -> bool {
-    // SAFETY: 自分が setsid で作ったグループにだけ送る
-    unsafe { libc::killpg(group, signal) == 0 }
-}
-
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Scan {
     lines: usize,
     bytes: u64,
@@ -193,64 +191,107 @@ fn around(text: &str, start: usize, end: usize) -> String {
     format!("...{}", clip(&text[from..], ERROR_WIDTH - 3))
 }
 
-fn report(label: &str, code: i32, took: Duration, path: &Path, json: bool) -> Result<()> {
-    let size = fs::metadata(path).at(path)?.len();
-    // 1文字は4バイトまで。それより長ければ、数えるまでもなく超えている
-    let whole = if size <= 4 * WHOLE as u64 { Some(String::from_utf8_lossy(&fs::read(path).at(path)?).into_owned()) } else { None };
-    if let Some(text) = whole.filter(|text| text.chars().count() <= WHOLE) {
-        fs::remove_file(path).at(path)?;
-        if json {
-            println!("{}", json!({"name": label, "exit_code": code, "seconds": took.as_secs(), "lines": text.lines().count(), "bytes": size, "output": text}));
-        } else if text.is_empty() {
-            println!("exit {code} | {} | no output | {label}", clock::span(took));
-        } else {
-            print!("{text}{}", if text.ends_with('\n') { "" } else { "\n" });
-        }
-        return Ok(());
-    }
+/// 会話に返すもの。
+#[derive(Debug)]
+enum Digest {
+    Whole { text: String, bytes: u64 },
+    Key(Scan),
+}
 
+fn digest(path: &Path, code: i32) -> std::io::Result<Digest> {
+    let bytes = fs::metadata(path)?.len();
+    // 1文字は4バイトまで。それより長ければ、数えるまでもなく超えている
+    if bytes <= 4 * WHOLE as u64 {
+        let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+        if text.chars().count() <= WHOLE {
+            return Ok(Digest::Whole { text, bytes });
+        }
+    }
     let errors = (code != 0).then(|| Regex::new(ERRORS).expect("valid pattern"));
-    let scan = scan(path, if code == 0 { 5 } else { 15 }, errors.as_ref()).at(path)?;
-    if json {
-        let errors: Vec<_> = scan.errors.iter().map(|(line, text)| json!({"line": line, "text": text})).collect();
-        println!(
-            "{}",
-            json!({"name": label, "exit_code": code, "seconds": took.as_secs(), "lines": scan.lines, "bytes": scan.bytes,
-                "error_count": scan.error_count, "errors": errors, "tail": scan.tail, "full_output": path})
-        );
-        return Ok(());
+    Ok(Digest::Key(scan(path, if code == 0 { 5 } else { 15 }, errors.as_ref())?))
+}
+
+fn render(digest: &Digest, label: &str, code: i32, took: Duration, path: &Path, json: bool) -> String {
+    let seconds = took.as_secs();
+    let span = clock::span(took);
+    match digest {
+        Digest::Whole { text, bytes } if json => {
+            let lines = text.lines().count();
+            format!("{}\n", json!({"name": label, "exit_code": code, "seconds": seconds, "lines": lines, "bytes": bytes, "output": text}))
+        }
+        Digest::Whole { text, .. } if text.is_empty() => format!("exit {code} | {span} | no output | {label}\n"),
+        Digest::Whole { text, .. } if text.ends_with('\n') => text.clone(),
+        Digest::Whole { text, .. } => format!("{text}\n"),
+        Digest::Key(scan) if json => {
+            let errors: Vec<_> = scan.errors.iter().map(|(line, text)| json!({"line": line, "text": text})).collect();
+            let value = json!({"name": label, "exit_code": code, "seconds": seconds, "lines": scan.lines, "bytes": scan.bytes,
+                "error_count": scan.error_count, "errors": errors, "tail": scan.tail, "full_output": path});
+            format!("{value}\n")
+        }
+        Digest::Key(scan) => {
+            let mut lines = vec![format!("exit {code} | {span} | {} lines, {} bytes | {label}", scan.lines, scan.bytes)];
+            if !scan.errors.is_empty() {
+                lines.push(format!("--- error lines ({} of {})", scan.errors.len(), scan.error_count));
+            }
+            lines.extend(scan.errors.iter().map(|(line, text)| format!("{line}: {text}")));
+            lines.push(format!("--- last {} lines", scan.tail.len()));
+            lines.extend(scan.tail.iter().cloned());
+            lines.push(format!("full output: {}", path.display()));
+            lines.push("Use grep or read a range when you need a detail. Do not guess.\n".into());
+            lines.join("\n")
+        }
     }
-    println!("exit {code} | {} | {} lines, {} bytes | {label}", clock::span(took), scan.lines, scan.bytes);
-    if !scan.errors.is_empty() {
-        println!("--- error lines ({} of {})", scan.errors.len(), scan.error_count);
-    }
-    for (line, text) in &scan.errors {
-        println!("{line}: {text}");
-    }
-    println!("--- last {} lines", scan.tail.len());
-    for line in &scan.tail {
-        println!("{line}");
-    }
-    println!("full output: {}\nUse grep or read a range when you need a detail. Do not guess.", path.display());
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn clipped_text_keeps_the_width() {
-        assert_eq!(clip("あいう", 3), "あいう");
-        assert_eq!(clip("あいうえおか", 5), "あい...");
+    /// 出力をファイルに置き、会話に返す文章を作る。
+    fn shown(output: &[u8], code: i32) -> String {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), output).unwrap();
+        render(&digest(file.path(), code).unwrap(), "test", code, Duration::from_secs(48), Path::new("/o.txt"), false)
     }
 
     #[test]
-    fn a_late_match_stays_visible() {
-        let text = format!("{}error: here{}", "あ".repeat(500), "x".repeat(500));
-        let at = text.find("error").unwrap();
-        let shown = around(&text, at, at + 5);
-        assert!(shown.contains("error: here"));
-        assert_eq!(shown.chars().count(), ERROR_WIDTH);
+    fn output_up_to_2000_characters_is_shown_whole() {
+        assert_eq!(shown(b"out\nerr", 3), "out\nerr\n");
+        assert_eq!(shown(b"a\xffb\n", 0), "a\u{fffd}b\n");
+        assert_eq!(shown(b"", 0), "exit 0 | 48s | no output | test\n");
+        // バイト数ではなく、文字数で決める
+        assert_eq!(shown("あ".repeat(2000).as_bytes(), 0).trim_end().chars().count(), 2000);
+        assert!(shown("あ".repeat(2001).as_bytes(), 0).starts_with("exit 0 | 48s | 1 lines, 6003 bytes | test\n"));
+    }
+
+    #[test]
+    fn a_long_failure_shows_error_lines_and_the_tail() {
+        let line = |n: usize| if n.is_multiple_of(100) { format!("ERROR at {n}\n") } else { format!("line {n}\n") };
+        let output: String = (1..=1000).map(line).collect();
+        let failed = shown(output.as_bytes(), 1);
+        assert!(failed.contains("--- error lines (8 of 10)\n100: ERROR at 100\n200: ERROR at 200\n"), "{failed}");
+        assert!(failed.contains("--- last 15 lines\nline 986\n"));
+        assert!(failed.contains("full output: /o.txt\n"));
+        let passed = shown(output.as_bytes(), 0);
+        assert!(!passed.contains("error lines") && passed.contains("--- last 5 lines\nline 996\n"));
+    }
+
+    #[test]
+    fn one_huge_line_stays_small_and_shows_the_error() {
+        let output = format!("{}error: here{}", "あ".repeat(5000), "x".repeat(5_000_000));
+        let text = shown(output.as_bytes(), 1);
+        assert!(text.contains("error: here") && text.contains(&format!("1 lines, {} bytes", output.len())));
+        assert!(text.chars().count() < 800);
+        assert!(text.lines().all(|line| line.chars().count() <= TAIL_WIDTH));
+    }
+
+    #[test]
+    fn extra_arguments_are_quoted() {
+        let known = BTreeMap::from([("test".to_string(), "pnpm test\n".to_string())]);
+        let plan = registered("test", "app", &known, &["a b".into(), "it's".into(), "$HOME".into()]).unwrap();
+        assert_eq!(plan.args[1], r"pnpm test 'a b' 'it'\''s' '$HOME'");
+        let unknown = registered("nope", "app", &known, &[]).unwrap_err();
+        assert!(unknown.code == 2 && unknown.message.contains("Available: test"));
+        assert_eq!(given(&[]).unwrap_err().code, 2);
     }
 }

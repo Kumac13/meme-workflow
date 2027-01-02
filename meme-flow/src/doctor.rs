@@ -1,21 +1,13 @@
 //! doctor コマンド。設定、使う道具、記録の大きさを確かめる。
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-
 use serde_json::json;
 
 use crate::config;
 use crate::error::Result;
+use crate::process::find;
 use crate::state::{self, State};
 
 const TOOLS: [&str; 4] = ["git", "tmux", "mgtd", "claude"];
-
-pub fn find(tool: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(tool))
-        .find(|file| file.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-}
 
 /// 直すことがあれば、終了コード 1。
 pub fn run(json: bool) -> Result<i32> {

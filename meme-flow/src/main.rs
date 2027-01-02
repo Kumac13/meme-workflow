@@ -4,6 +4,7 @@ mod config;
 mod doctor;
 mod error;
 mod git;
+mod process;
 mod project;
 mod runner;
 mod signals;

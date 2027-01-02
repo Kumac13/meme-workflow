@@ -12,7 +12,7 @@ use crate::process::Ending;
 use crate::product::{Launch, Outcome, Product, Reader};
 use crate::session::{Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, git, process, signals};
+use crate::{clock, events, git, process, signals};
 
 /// 止める合図を送ってから、強制終了するまで。道具として動いている `mflw run` が、自分の子を止める時間(5秒)より長くする
 const GRACE: Duration = Duration::from_secs(7);
@@ -46,6 +46,10 @@ pub fn run(id: &str) -> Result<()> {
     let result = follow(&state, &mut meta);
     if let Err(error) = &result {
         (meta.state, meta.error) = (Status::Failed, Some(error.message.clone()));
+    }
+    // 履歴を作れなくても、セッションの結果は変えない。mflw log rebuild で作り直せる(理由は stderr.log に残る)
+    if let Err(error) = events::build(&state, &meta) {
+        eprintln!("No history: {}", error.message);
     }
     meta.head_after = git::head(&meta.cwd).1;
     meta.ended_at = Some(clock::rfc3339(clock::now()));

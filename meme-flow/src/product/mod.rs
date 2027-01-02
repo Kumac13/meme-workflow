@@ -3,8 +3,10 @@
 mod claude;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{Result, misuse};
+use crate::events::Kind;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Product {
@@ -57,6 +59,25 @@ pub trait Reader: Send {
     fn outcome(&self) -> Outcome;
 }
 
+/// 会話の中の1つ。発言、道具の呼び出し、道具の結果。
+pub struct Said {
+    pub at: Option<String>,
+    pub kind: Kind,
+    pub tool: Option<String>,
+    pub content: Content,
+}
+
+pub enum Content {
+    Text(String),
+    /// 道具の入力
+    Input(Value),
+}
+
+/// 製品の出力を、会話の中身として1行ずつ読む。読めない行は飛ばす。
+pub trait Narrator {
+    fn line(&mut self, line: &[u8]) -> Vec<Said>;
+}
+
 impl Product {
     /// 設定で選んでいないとき
     pub const DEFAULT: Product = Product::Claude;
@@ -104,6 +125,12 @@ impl Product {
     pub fn reader(&self) -> Box<dyn Reader> {
         match self {
             Product::Claude => Box::new(claude::Stream::default()),
+        }
+    }
+
+    pub fn narrator(&self) -> Box<dyn Narrator> {
+        match self {
+            Product::Claude => Box::new(claude::Talk::default()),
         }
     }
 }

@@ -1,8 +1,11 @@
 //! Claude Code。引数と出力の形は 2.1.358 で確かめた。
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
-use super::{Launch, Outcome, Reader, Usage};
+use super::{Content, Launch, Narrator, Outcome, Reader, Said, Usage};
+use crate::events::Kind;
 
 pub const PROGRAM: &str = "claude";
 
@@ -116,6 +119,56 @@ impl Stream {
     }
 }
 
+/// 会話の中身。道具の結果には名前が無いので、呼び出しの ID から引く。
+#[derive(Default)]
+pub struct Talk {
+    tools: HashMap<String, String>,
+}
+
+impl Narrator for Talk {
+    fn line(&mut self, line: &[u8]) -> Vec<Said> {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else { return Vec::new() };
+        // 製品のサブエージェントの中の会話は含めない
+        if value["parent_tool_use_id"].is_string() {
+            return Vec::new();
+        }
+        let at = value["timestamp"].as_str().map(str::to_string);
+        let blocks = value["message"]["content"].as_array().into_iter().flatten();
+        let said = |block: &Value| {
+            let (kind, tool, content) = match (value["type"].as_str()?, block["type"].as_str()?) {
+                ("assistant", "text") => (Kind::Assistant, None, Content::Text(block["text"].as_str()?.to_string())),
+                ("assistant", "tool_use") => {
+                    let name = block["name"].as_str()?.to_string();
+                    self.tools.insert(block["id"].as_str()?.to_string(), name.clone());
+                    (Kind::ToolCall, Some(name), Content::Input(block["input"].clone()))
+                }
+                // 1回だけ動かすセッションに人の発言は無い。user の行の文章は、製品が差し込んだもの
+                ("user", "tool_result") => {
+                    let kind = if block["is_error"] == true { Kind::Error } else { Kind::ToolResult };
+                    let tool = block["tool_use_id"].as_str().and_then(|id| self.tools.get(id)).cloned();
+                    (kind, tool, Content::Text(plain(&block["content"])))
+                }
+                _ => return None,
+            };
+            Some(Said { at: at.clone(), kind, tool, content })
+        };
+        blocks.filter_map(said).collect()
+    }
+}
+
+/// 道具の結果の文章。画像など、文章でないものは種類だけを残す。
+fn plain(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let part = |p: &Value| p["text"].as_str().map_or_else(|| format!("[{}]", p["type"].as_str().unwrap_or("?")), str::to_string);
+            parts.iter().map(part).collect::<Vec<_>>().join("\n")
+        }
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +203,28 @@ mod tests {
     fn a_failure_is_known_by_is_error_and_not_by_subtype() {
         let outcome = read(include_str!("../testdata/claude/failed.jsonl"));
         assert!(outcome.finished && outcome.error.unwrap().contains("issue with the selected model"));
+    }
+
+    #[test]
+    fn the_talk_has_calls_results_and_replies_but_no_thoughts() {
+        let mut talk = Talk::default();
+        let said: Vec<_> = READ.lines().flat_map(|line| talk.line(line.as_bytes())).collect();
+        let kinds: Vec<_> = said.iter().map(|s| (s.kind, s.tool.as_deref())).collect();
+        let (call, result) = ((Kind::ToolCall, Some("Bash")), (Kind::ToolResult, Some("Bash")));
+        assert_eq!(kinds, [call, result, call, result, (Kind::Assistant, None)]);
+        assert!(said.iter().all(|s| s.at.as_ref().is_some_and(|at| at.ends_with('Z'))));
+    }
+
+    #[test]
+    fn a_failed_tool_and_text_that_nobody_said_are_told_apart() {
+        let mut talk = Talk::default();
+        let text = include_str!("../testdata/claude/stopped.jsonl");
+        let kinds: Vec<_> = text.lines().flat_map(|line| talk.line(line.as_bytes())).map(|s| s.kind).collect();
+        assert_eq!(kinds, [Kind::ToolCall, Kind::Error]);
+        let inserted = br#"{"type":"user","message":{"content":[{"type":"text","text":"x"}]}}"#;
+        assert!(talk.line(inserted).is_empty() && talk.line(b"{broken").is_empty());
+        let parts = serde_json::json!([{"type": "text", "text": "a"}, {"type": "image"}]);
+        assert_eq!(plain(&parts), "a\n[image]");
     }
 
     #[test]

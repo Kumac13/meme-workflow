@@ -22,6 +22,27 @@ pub fn compact(epoch: i64) -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 }
 
+/// `2027-01-02 15:30`
+pub fn minute(epoch: i64) -> String {
+    let t = local(epoch);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min)
+}
+
+/// `2027-01-02` の、ローカル時刻の始まり。
+pub fn date(text: &str) -> Option<i64> {
+    let parts: Vec<i32> = text.split('-').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let [year, month, day] = parts[..] else { return None };
+    // SAFETY: mktime は、渡した tm だけを読み書きする
+    let epoch = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_isdst) = (year.checked_sub(1900)?, month.checked_sub(1)?, day, -1);
+        libc::mktime(&mut tm)
+    };
+    // 2月31日のような日付は別の日になるので、断る
+    let t = local(epoch);
+    ((t.tm_year, t.tm_mon, t.tm_mday) == (year - 1900, month - 1, day)).then_some(epoch)
+}
+
 /// `2027-01-02T15:30:12+09:00`
 pub fn rfc3339(epoch: i64) -> String {
     let t = local(epoch);
@@ -77,6 +98,8 @@ mod tests {
             assert_eq!(parse(&rfc3339(epoch)), Some(epoch));
         }
         assert_eq!(parse("2027-01-02"), None);
+        assert_eq!(minute(date("2027-01-02").unwrap()), "2027-01-02 00:00");
+        assert_eq!([date("2027-02-31"), date("2027-01"), date("today")], [None; 3]);
         assert_eq!(parse("2027-01-02T06:33:10"), None);
     }
 

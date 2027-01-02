@@ -62,7 +62,30 @@ pub fn run(id: &str, interactive: bool) -> Result<()> {
     // 終わりの状態は最後に書く。これを見た側は、ほかの記録が揃っていると考えてよい
     state.save(&meta)?;
     // 待っているものがあれば、次を始める。parent のときは、ここでこのペインごと入れ替わる
-    parent::after(&state, &meta).and(result)
+    let next = parent::after(&state, &meta);
+    if let (true, Some(name), Ok(None)) = (meta.kind == "parent", &meta.parent, &next) {
+        say(&closing(&meta, name, parent::has_running_subs(&state, name)));
+    }
+    next.and(result)
+}
+
+/// parent のペインの最初に出す、何の画面かの説明。
+fn heading(meta: &Meta, name: &str) -> String {
+    format!("== {name} is working on a request (not a conversation) ==\nRequest: {}\n", meta.title)
+}
+
+/// parent のペインの最後に出す、終わったことと、次にできること。
+fn closing(meta: &Meta, name: &str, subs: bool) -> String {
+    let what = if meta.is_talk() { "The conversation" } else { "The work" };
+    let how = match meta.state {
+        Status::Succeeded if meta.is_talk() => "ended",
+        Status::Succeeded => "is done",
+        Status::Stopped => "was stopped",
+        _ => "failed",
+    };
+    let now = if subs { "Its subs are still running. It wakes up here when they end." } else { "Nothing is running here now." };
+    let error = meta.error.as_ref().map(|error| format!("Reason: {error}\n")).unwrap_or_default();
+    format!("\n== {what} {how}. {now} ==\n{error}Leave this screen:  Ctrl-b d\nTalk:               mflw parent open {name}\nRead this again:    mflw parent show {name}")
 }
 
 fn access(meta: &Meta) -> Access {
@@ -166,8 +189,8 @@ fn follow(state: &State, meta: &mut Meta) -> Result<()> {
     let shared = reader.clone();
     // parent のペインを開いた人に、進み具合を見せる
     let narrator = (meta.kind == "parent").then(|| product.narrator());
-    if narrator.is_some() {
-        say(&format!("{}  {}\n", meta.id, meta.title));
+    if let (true, Some(name)) = (narrator.is_some(), &meta.parent) {
+        say(&heading(meta, name));
     }
     std::thread::spawn(move || send.send(record(output, copy, &shared, narrator)));
 
@@ -299,6 +322,17 @@ mod tests {
         assert!(!alone.iter().any(|(name, _)| *name == "MEME_FLOW_PARENT"));
         let child = given(&Meta { parent: Some("gtd".into()), ..sample("s-1") }).pop();
         assert_eq!(child, Some(("MEME_FLOW_PARENT", "gtd".to_string())));
+    }
+
+    #[test]
+    fn the_end_of_the_screen_says_what_happened_and_what_is_still_running() {
+        let meta = Meta { kind: "parent".into(), ..sample("s-1") };
+        let done = closing(&meta, "web", false);
+        assert!(done.contains("The work is done. Nothing is running here now.") && done.contains("mflw parent open web"));
+        assert!(closing(&meta, "web", true).contains("Its subs are still running."));
+        let failed = Meta { state: Status::Failed, error: Some("API Error".into()), ..meta.clone() };
+        assert!(closing(&failed, "web", false).contains("The work failed. Nothing is running here now. ==\nReason: API Error\n"));
+        assert!(closing(&Meta { mode: "talk".into(), ..meta }, "web", false).contains("The conversation ended."));
     }
 
     #[test]

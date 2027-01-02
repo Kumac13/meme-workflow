@@ -78,6 +78,8 @@ fn find<'a>(panes: &'a str, name: &str, recorded: Option<&str>) -> Option<&'a st
 
 /// ペインの中で、mflw の隠しコマンドを動かす。前の画面は消える。
 pub fn respawn(pane: &str, cwd: &Path, args: &[&str]) -> Result<()> {
+    // 終わったことは mflw が書くので、tmux の「Pane is dead」は出さない。この設定の無い古い tmux でも続ける
+    let _ = ask(&["set-option", "-p", "-t", pane, "remain-on-exit-format", ""]);
     let program = std::env::current_exe().map_err(|e| failed(format!("Cannot find mflw itself: {e}")))?;
     // tmux のサーバーは、呼んだ側と違う環境で動いていることがある
     let vars = ["PATH", "MEME_FLOW_STATE", "MEME_FLOW_CONFIG"].map(|name| state::env(name).map(|value| format!("{name}={value}")));

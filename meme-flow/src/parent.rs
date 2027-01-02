@@ -275,17 +275,22 @@ pub fn run(name: &str, task: Option<u64>, path: &Path, json: bool) -> Result<()>
     Ok(())
 }
 
-/// セッションが終わった後に、その parent の次を始める。見届けるプロセスが呼ぶ。
-pub fn after(state: &State, ended: &Meta) -> Result<()> {
-    let Some(name) = &ended.parent else { return Ok(()) };
+/// この parent が起動した sub が、まだ動いているか。
+pub fn has_running_subs(state: &State, name: &str) -> bool {
+    sessions_of(&state.sessions(), name).iter().any(|m| is_sub(m) && m.state.is_live())
+}
+
+/// セッションが終わった後に、その parent の次を始める。始めたら、その ID を返す。見届けるプロセスが呼ぶ。
+pub fn after(state: &State, ended: &Meta) -> Result<Option<String>> {
+    let Some(name) = &ended.parent else { return Ok(None) };
     let _lock = lock(state, name)?;
     let mut parent = load(state, name)?;
     // 人が止めたときは、続けて次を始めない
     if !is_sub(ended) && ended.state == Status::Stopped {
         parent.session.take_if(|session| *session == ended.id);
-        return save(state, name, &parent);
+        return save(state, name, &parent).map(|()| None);
     }
-    advance(state, name, &mut parent).map(|_| ())
+    advance(state, name, &mut parent)
 }
 
 /// 待ち行列を見直し、始められるものがあれば、1つ始める。始めたセッションの ID を返す。鍵をかけて呼ぶ。

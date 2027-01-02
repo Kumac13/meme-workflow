@@ -149,6 +149,12 @@ impl State {
         state::replace(&path, text.as_bytes())
     }
 
+    /// 報告を parent に届けた時刻を付ける。None なら、届いていないことに戻す。
+    pub fn receive(&self, id: &str, at: Option<&str>) -> Result<()> {
+        let meta = self.read(id)?;
+        self.save(&Meta { received_at: at.map(str::to_string), ..meta })
+    }
+
     /// すべてのセッション。新しい順。読めない記録は飛ばす。
     pub fn sessions(&self) -> Vec<Meta> {
         let entries = std::fs::read_dir(self.root.join("sessions")).into_iter().flatten().flatten();

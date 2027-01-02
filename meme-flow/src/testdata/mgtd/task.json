@@ -1,0 +1,51 @@
+{
+  "task": {
+    "id": 1,
+    "uuid": "01a2d579-ae24-7ab7-b9eb-82cc680d7d27",
+    "serverSeq": 1,
+    "type": "task",
+    "createdBy": "human",
+    "bodyLastEditedBy": null,
+    "titleLastEditedBy": null,
+    "title": "集計の合計がずれる",
+    "bodyMd": "calc.py の合計が1多い。原因を調べて直す",
+    "status": "inbox",
+    "taskKind": "action",
+    "scheduledStart": null,
+    "scheduledEnd": null,
+    "isAllDay": false,
+    "actualStart": null,
+    "actualEnd": null,
+    "scheduledOn": null,
+    "endDate": null,
+    "startTime": null,
+    "endTime": null,
+    "duration": null,
+    "meta": {},
+    "createdAt": "2027-01-02T08:17:31.171Z",
+    "updatedAt": "2027-01-02T08:17:31.171Z",
+    "isBookmarked": false,
+    "isDeleted": false,
+    "commentCount": 0,
+    "labels": []
+  },
+  "comments": [],
+  "commentIndex": [
+    {
+      "id": 1,
+      "createdBy": "human",
+      "createdAt": "2027-01-02T08:17:31.416Z",
+      "updatedAt": "2027-01-02T08:17:31.416Z",
+      "chars": 7,
+      "firstLine": "通知は要らない"
+    },
+    {
+      "id": 2,
+      "createdBy": "ai",
+      "createdAt": "2027-01-02T08:17:31.533Z",
+      "updatedAt": "2027-01-02T08:17:31.533Z",
+      "chars": 18,
+      "firstLine": "現在地"
+    }
+  ]
+}

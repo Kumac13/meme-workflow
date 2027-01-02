@@ -1,11 +1,14 @@
 mod cli;
 mod clock;
 mod config;
+mod context;
 mod doctor;
 mod error;
 mod events;
 mod git;
+mod gtd;
 mod log;
+mod parent;
 mod process;
 mod product;
 mod project;
@@ -16,6 +19,7 @@ mod signals;
 mod state;
 mod sub;
 mod supervise;
+mod tmux;
 
 use clap::Parser;
 

@@ -105,6 +105,43 @@ model = "opus"
 
 記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`context.md` が実際に渡した全文、`raw.jsonl` が製品の出力。
 
+## parent: 同じ宛先に頼み続ける
+
+```bash
+mflw parent add gtd-web --project meme-gtd
+```
+
+```bash
+mflw parent run gtd-web --task 2377 --file request.md
+```
+
+頼むたびに新しいセッションで動く。話は、最初に渡すコンテクスト(Project、Article、Task、現在地、直前のセッション)でつながる。parent は調査や実装を sub に頼んで一度終わり、sub がすべて終わると、報告と一緒にまた起きる。
+
+| コマンド | 動き |
+|---|---|
+| `mflw parent list` | 状態、Task、待っている数、最後のセッションのトークン |
+| `mflw parent show NAME` | 直近の報告の全文と、待っているもの。`--session ID` で前のもの |
+| `mflw parent stop NAME` | 動いているセッションを止める。待っているものは、次に頼んだときに始まる |
+| `mflw context show NAME` | 次に渡すコンテクストを出す。起動しない |
+
+- 同時に動くセッションは、1つの parent に1つ。動いている間に頼んだものは待ち、順に始まる。
+- 状態は `running`、`waiting`(sub を待っている)、`needs you`(人が見る必要がある)、`idle`。人の依頼が無いまま報告で10回起きると、`needs you` で止まる。次に頼むと続く。
+- 進み具合は `tmux attach -t mf-NAME` で見える。
+- `mgtd` が失敗したら起動しない。頼んだときなら、依頼を預からずに理由を出す。待っていたものなら、残して `parent list` に理由を出し、次に頼んだときにやり直す。
+- parent はファイルを変える道具を持たない。commit、push、PR の作成は行い、merge は行わない。
+
+```toml
+[projects.meme-gtd]
+articles = [2377]            # parent と sub に、全文を渡す Article
+
+[parents.gtd-web]
+project = "meme-gtd"
+model = "opus"
+role = "roles/web.md"        # 役割の文章。config.toml からの相対パス。無くてもよい
+```
+
+`gtd_project` があれば、その Project の Article の題も渡す(100件まで)。
+
 ## log: 過去の作業を探す
 
 セッションが終わると、依頼、発言、道具の呼び出しと結果が `events.jsonl` に残る。

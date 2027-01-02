@@ -130,6 +130,26 @@ mflw parent run gtd-web --task 2377 --file request.md
 - `mgtd` が失敗したら起動しない。頼んだときなら、依頼を預からずに理由を出す。待っていたものなら、残して `parent list` に理由を出し、次に頼んだときにやり直す。
 - parent はファイルを変える道具を持たない。commit、push、PR の作成は行い、merge は行わない。
 
+### 対話
+
+```bash
+mflw parent open gtd-web --task 2377
+```
+
+同じコンテクストで対話を始め、tmux に入る。動いている対話があれば、そこに入る。離れるときは tmux の detach(既定は `Ctrl-b` `d`)。対話は動き続ける。
+
+```bash
+mflw parent new gtd-web --task 2377
+```
+
+動いている対話を終わらせて記録し、同じペインで新しく始める。話した内容は、次のコンテクストの「直前のセッション」に入る。
+
+- **会話の入れ替えは `parent new` で行う。** 製品の中で `/clear` すると、別の会話記録になり、コンテクストも入らない。
+- 1回だけ動かすセッション(`parent run`)が動いている間は、`open` も `new` も断る。待つか、`parent stop` で止める。
+- 対話の間に届いた依頼と sub の報告は待ち、製品を終わらせると始まる。`parent stop` か tmux を閉じて終わらせたときは、次に頼むまで始まらない。
+- 初めてのフォルダでは、製品がそのフォルダを信頼するかを尋ねる。
+- 会話記録は製品の内部の形式なので、製品の版が変わると読めなくなることがある。写しは残り、`mflw doctor` に出る。
+
 ```toml
 [projects.meme-gtd]
 articles = [2377]            # parent と sub に、全文を渡す Article

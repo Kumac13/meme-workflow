@@ -1,0 +1,14 @@
+{"type": "mode", "sessionId": "u"}
+{"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "# 共通の決まり\n\nコンテクスト"}}
+{"type": "assistant", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "待ちます"}], "id": "m1", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 500, "output_tokens": 10}}}
+{"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "<local-command-caveat>x</local-command-caveat>"}, "isMeta": true}
+{"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "<command-name>/model</command-name>"}}
+{"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "<local-command-stdout>Set model</local-command-stdout>"}}
+{"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "ファイルを読んで"}]}}
+{"type": "assistant", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "考え"}], "id": "m2", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 500, "output_tokens": 20}}}
+{"type": "assistant", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/a"}}], "id": "m2", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 500, "output_tokens": 20}}}
+{"type": "user", "isSidechain": true, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": "下調べ"}}
+{"type": "assistant", "isSidechain": true, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "下調べの答え"}], "id": "m9", "usage": {"input_tokens": 9, "cache_creation_input_tokens": 9, "cache_read_input_tokens": 99999, "output_tokens": 9}}}
+{"type": "user", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "File does not exist.", "is_error": true}]}}
+{"type": "assistant", "isSidechain": false, "timestamp": "2027-01-02T06:00:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "読めませんでした"}], "id": "m3", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 500, "output_tokens": 30}}}
+{broken

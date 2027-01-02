@@ -53,7 +53,12 @@ enum Command {
     Doctor,
     /// Watch over one session until it ends. Started by mflw itself
     #[command(hide = true)]
-    Supervise { id: String },
+    Supervise {
+        id: String,
+        /// Give the terminal to the product
+        #[arg(long)]
+        interactive: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -224,6 +229,20 @@ enum ParentCommand {
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
     },
+    /// Talk with the parent in its tmux session. Enters the conversation if one is running
+    Open {
+        name: String,
+        /// Task ID in meme-gtd. Ignored when a conversation is running
+        #[arg(long, value_name = "ID")]
+        task: Option<u64>,
+    },
+    /// End the conversation, record it and start a new one in the same pane
+    New {
+        name: String,
+        /// Task ID in meme-gtd
+        #[arg(long, value_name = "ID")]
+        task: Option<u64>,
+    },
     /// Stop the running session. The parent and what is waiting stay
     Stop { name: String },
 }
@@ -264,7 +283,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Run { name, project, args } => return runner::run(name.as_deref(), project.as_deref(), &args, json),
         Command::Doctor => return doctor::run(json),
-        Command::Supervise { id } => supervise::run(&id)?,
+        Command::Supervise { id, interactive } => supervise::run(&id, interactive)?,
         Command::Log(command) => print!("{}", history(command, json)?),
         Command::Sub(SubCommand::Start(start)) => sub::start(start, json)?,
         Command::Sub(SubCommand::Wait { ids, timeout }) => sub::wait(&ids, timeout, json)?,
@@ -275,6 +294,8 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Parent(ParentCommand::List) => parent::list(json)?,
         Command::Parent(ParentCommand::Show { name, session }) => parent::show(&name, session.as_deref(), json)?,
         Command::Parent(ParentCommand::Run { name, task, file }) => parent::run(&name, task, &file, json)?,
+        Command::Parent(ParentCommand::Open { name, task }) => parent::talk(&name, task, false, json)?,
+        Command::Parent(ParentCommand::New { name, task }) => parent::talk(&name, task, true, json)?,
         Command::Parent(ParentCommand::Stop { name }) => parent::stop(&name, json)?,
         Command::Context(ContextCommand::Show { name, task }) => parent::preview(&name, task, json)?,
         Command::Project(ProjectCommand::Add { path, name, gtd_project }) => project::add(&path, name, gtd_project, json)?,

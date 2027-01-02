@@ -40,7 +40,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Meta {
     pub v: u32,
     pub id: String,
@@ -73,10 +73,18 @@ pub struct Meta {
     pub seen_at: Option<String>,
 }
 
+/// 対話のセッションの mode
+pub const TALK: &str = "talk";
+
 /// 見届けるプロセスが名乗るまでに許す時間(秒)
 const STARTUP: i64 = 30;
 
 impl Meta {
+    /// 人が話す対話のセッションか。
+    pub fn is_talk(&self) -> bool {
+        self.mode == TALK
+    }
+
     /// 終わっていなければ、見届けるプロセスの番号。
     fn watcher(&self) -> Option<i32> {
         self.pid.filter(|_| self.state.is_live())

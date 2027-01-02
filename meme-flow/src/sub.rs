@@ -14,7 +14,7 @@ use crate::process::{self, Process};
 use crate::product::Product;
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, context, events, gtd, parent, supervise};
+use crate::{clock, context, gtd, parent, supervise};
 
 const ROLE: &str = include_str!("../prompts/sub.md");
 const DONE: &str = "# 完了条件";
@@ -346,9 +346,7 @@ pub fn halt(state: &State, id: &str) -> Result<Meta> {
             Stop::Close => {
                 let left = process::left_behind(&process::table(), meta.pid.unwrap_or(0));
                 process::end(&left, Duration::from_secs(7));
-                if let Err(error) = events::build(state, &meta) {
-                    eprintln!("No history for {id}: {}", error.message);
-                }
+                supervise::salvage(state, &mut meta);
                 state.save(&Meta { state: Status::Stopped, ended_at: Some(clock::rfc3339(clock::now())), ..meta })?;
             }
             Stop::Done => return Ok(meta),

@@ -2,12 +2,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ExitStatus, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::error::{At, Result, failed};
+use crate::error::{At, Result, failed, misuse};
 use crate::process::Ending;
 use crate::product::{Access, Content, Launch, Narrator, Outcome, Product, Reader, Said};
 use crate::session::{Meta, Status};
@@ -16,6 +17,8 @@ use crate::{clock, context, events, git, parent, process, signals};
 
 /// 止める合図を送ってから、強制終了するまで。道具として動いている `mflw run` が、自分の子を止める時間(5秒)より長くする
 const GRACE: Duration = Duration::from_secs(7);
+/// 対話の製品を止めるとき
+const TALK_GRACE: Duration = Duration::from_secs(5);
 /// 製品が終わった後、出力の残りを待つ時間。孫が出力を開いたまま残ることがある
 const DRAIN: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
@@ -32,18 +35,21 @@ pub fn spawn(state: &State, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run(id: &str) -> Result<()> {
+pub fn run(id: &str, interactive: bool) -> Result<()> {
     let state = State::locate()?;
     let mut meta = state.load(id)?;
     if meta.state != Status::Starting || meta.pid.is_some() {
         return Err(failed(format!("Session already started: {id}")));
+    }
+    if meta.is_talk() != interactive {
+        return Err(misuse("--interactive is for sessions made by: mflw parent open"));
     }
     signals::watch();
     let pid = std::process::id() as i32;
     (meta.pid, meta.pid_started, meta.state) = (Some(pid), process::started(pid), Status::Running);
     state.save(&meta)?;
 
-    let result = follow(&state, &mut meta);
+    let result = if interactive { attend(&state, &mut meta) } else { follow(&state, &mut meta) };
     if let Err(error) = &result {
         (meta.state, meta.error) = (Status::Failed, Some(error.message.clone()));
     }
@@ -67,18 +73,88 @@ fn access(meta: &Meta) -> Access {
     }
 }
 
-fn follow(state: &State, meta: &mut Meta) -> Result<()> {
-    let dir = state.session(&meta.id)?;
-    let (stderr, context, raw) = (dir.join("stderr.log"), dir.join("context.md"), dir.join("raw.jsonl"));
-    let product = Product::parse(&meta.product)?;
-    let launch = Launch { model: &meta.model, session: &meta.product_session, access: access(meta) };
+/// 製品を起動する準備。引数と入出力のほか。
+fn prepare(product: Product, meta: &Meta) -> Command {
     let mut command = process::command(product.program());
-    command.args(product.arguments(&launch)).current_dir(&meta.cwd);
+    command.current_dir(&meta.cwd);
     let names: Vec<_> = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()).collect();
     dropped(product, &names).for_each(|name| {
         command.env_remove(name);
     });
     command.envs(given(meta));
+    command
+}
+
+/// 対話。端末をそのまま製品に渡し、終わったら会話記録を写す。
+fn attend(state: &State, meta: &mut Meta) -> Result<()> {
+    let product = Product::parse(&meta.product)?;
+    let path = state.session(&meta.id)?.join("context.md");
+    let context = fs::read_to_string(&path).at(&path)?;
+    let launch = Launch { model: &meta.model, session: &meta.product_session, access: access(meta) };
+    let mut command = prepare(product, meta);
+    command.args(product.talk_arguments(&launch, &opening(context, &path)));
+    let mut child = command.spawn().map_err(|e| failed(format!("Cannot start {}: {e}", product.program())))?;
+    // Ctrl-C は製品への操作。見届ける側が止まる合図にしない
+    let (status, stopped) = wait(&mut child, TALK_GRACE, |signal| signal != libc::SIGINT)?;
+    let code = process::exit_code(status);
+    meta.exit_code = Some(code);
+    (meta.state, meta.error) = match (stopped, code) {
+        (true, _) => (Status::Stopped, None),
+        (false, 0) => (Status::Succeeded, None),
+        (false, code) => (Status::Failed, Some(format!("The conversation ended with exit {code}"))),
+    };
+    // 記録を読めなくても、対話の終わり方は変えない
+    if let Err(error) = transcribe(state, meta) {
+        meta.error.get_or_insert(error.message);
+    }
+    Ok(())
+}
+
+/// 引数で渡せる長さ(バイト)を超えたら、場所だけを渡して読ませる。
+fn opening(context: String, path: &Path) -> String {
+    const ARGUMENT: usize = 100_000;
+    if context.len() <= ARGUMENT {
+        return context;
+    }
+    format!("{} を最初から最後まで読み、そこに書かれた役割と決まりに従う。読み終えたら、ユーザの発言を待つ。", path.display())
+}
+
+/// 対話の会話記録を raw.jsonl に写し、最後の発言とトークンを取り出す。
+pub fn transcribe(state: &State, meta: &mut Meta) -> Result<()> {
+    let dir = state.session(&meta.id)?;
+    let product = Product::parse(&meta.product)?;
+    let found = product.record(&meta.product_session)?;
+    let record = found.ok_or_else(|| failed("No conversation record was found. The conversation may have ended before it began."))?;
+    let bytes = fs::read(&record).at(&record)?;
+    state::replace(&dir.join("raw.jsonl"), &bytes)?;
+    let mut reader = product.record_reader();
+    bytes.split(|b| *b == b'\n').for_each(|line| reader.line(line));
+    let outcome = reader.outcome();
+    if let Some(report) = &outcome.report {
+        state::replace(&dir.join("report.md"), format!("{}\n", report.trim_end()).as_bytes())?;
+    }
+    if !outcome.finished {
+        meta.error = Some(format!("Nothing could be read from the conversation record. The copy is {}", dir.join("raw.jsonl").display()));
+    }
+    (meta.usage, meta.peak_context) = (Some(outcome.usage), outcome.peak_context);
+    Ok(())
+}
+
+/// 見届けるプロセスが落ちたセッションの履歴を、残っているものから作る。
+pub fn salvage(state: &State, meta: &mut Meta) {
+    let copied = if meta.is_talk() { transcribe(state, meta) } else { Ok(()) };
+    if let Err(error) = copied.and_then(|()| events::build(state, meta)) {
+        eprintln!("No history for {}: {}", meta.id, error.message);
+    }
+}
+
+fn follow(state: &State, meta: &mut Meta) -> Result<()> {
+    let dir = state.session(&meta.id)?;
+    let (stderr, context, raw) = (dir.join("stderr.log"), dir.join("context.md"), dir.join("raw.jsonl"));
+    let product = Product::parse(&meta.product)?;
+    let launch = Launch { model: &meta.model, session: &meta.product_session, access: access(meta) };
+    let mut command = prepare(product, meta);
+    command.args(product.arguments(&launch));
     command.stdin(File::open(&context).at(&context)?).stdout(Stdio::piped());
     command.stderr(OpenOptions::new().append(true).open(&stderr).at(&stderr)?);
 
@@ -95,7 +171,7 @@ fn follow(state: &State, meta: &mut Meta) -> Result<()> {
     }
     std::thread::spawn(move || send.send(record(output, copy, &shared, narrator)));
 
-    let (status, stopped) = wait(&mut child)?;
+    let (status, stopped) = wait(&mut child, GRACE, |_| true)?;
     let drained = drained.recv_timeout(DRAIN);
     let outcome = reader.lock().map_err(|_| failed("The output reader crashed."))?.outcome();
     if let Some(report) = &outcome.report {
@@ -142,9 +218,9 @@ fn told(said: Said) -> Option<String> {
 }
 
 /// 終わるのを待つ。止める合図を受けたら、製品と、製品が動かしているものを止め、true を返す。
-fn wait(child: &mut Child) -> Result<(ExitStatus, bool)> {
+fn wait(child: &mut Child, grace: Duration, stops: impl Fn(i32) -> bool) -> Result<(ExitStatus, bool)> {
     let fail = |e| failed(format!("Cannot wait for the product: {e}"));
-    while signals::received().is_none() {
+    while !signals::received().is_some_and(&stops) {
         if let Some(status) = child.try_wait().map_err(fail)? {
             return Ok((status, false));
         }
@@ -155,13 +231,13 @@ fn wait(child: &mut Child) -> Result<(ExitStatus, bool)> {
     let tree = process::tree(&process::table(), pid);
     let since = Instant::now();
     process::signal(pid, libc::SIGTERM);
-    while process::ending(child.try_wait().map_err(fail)?.is_none(), since.elapsed(), GRACE) == Ending::Wait {
+    while process::ending(child.try_wait().map_err(fail)?.is_none(), since.elapsed(), grace) == Ending::Wait {
         process::pause(TICK);
     }
     child.kill().map_err(fail)?;
     let status = child.wait().map_err(fail)?;
     // 製品が先に終わって残ったものも止める
-    process::end(&tree, GRACE);
+    process::end(&tree, grace);
     Ok((status, true))
 }
 
@@ -223,6 +299,15 @@ mod tests {
         assert!(!alone.iter().any(|(name, _)| *name == "MEME_FLOW_PARENT"));
         let child = given(&Meta { parent: Some("gtd".into()), ..sample("s-1") }).pop();
         assert_eq!(child, Some(("MEME_FLOW_PARENT", "gtd".to_string())));
+    }
+
+    #[test]
+    fn a_long_context_is_read_from_its_file() {
+        let path = Path::new("/s/context.md");
+        assert_eq!(opening("短い".into(), path), "短い");
+        // 文字数ではなく、バイト数で決まる
+        let long = opening("あ".repeat(33_334), path);
+        assert!(long.starts_with("/s/context.md を") && long.ends_with("ユーザの発言を待つ。") && !long.contains('\n'));
     }
 
     #[test]

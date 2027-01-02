@@ -30,7 +30,13 @@ pub fn run(json: bool) -> Result<i32> {
         let found = find(tool);
         checks.push((found.is_some(), tool.into(), found.map_or("not found in PATH".into(), |p| p.display().to_string())));
     }
-    let root = State::locate()?.root;
+    let state = State::locate()?;
+    // 会話記録は製品の内部の形式なので、版が変わると読めなくなることがある
+    if let Some(talk) = state.sessions().iter().find(|m| m.is_talk() && !m.state.is_live()) {
+        let detail = talk.error.as_ref().map_or_else(|| format!("read from {}", talk.id), |error| format!("{}: {error}", talk.id));
+        checks.push((talk.error.is_none(), "last conversation".into(), detail));
+    }
+    let root = state.root;
     let (files, bytes) = state::usage(&root);
     let sound = checks.iter().all(|(ok, ..)| *ok);
     if json {

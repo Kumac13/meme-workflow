@@ -61,6 +61,50 @@ mflw run -- cargo test
 - Project は現在のフォルダから決まる。worktree の中でも、本体の Project の設定で、**worktree のファイルに対して**動く。
 - 標準入力は空。端末から切り離して動かすので、質問をするコマンドは使えない。
 
+## sub: 1つの依頼で起動し、報告して終わる
+
+```bash
+mflw sub start --title "原因を調べる" --mode read --file request.md
+```
+
+ID を出してすぐ返る。起動した端末を閉じても動き続ける。
+
+```bash
+mflw sub wait s-20270102-153012-4f2a
+```
+
+全部終わるか、時間(既定は100秒)が来るまで待ち、終わったものの報告を出す。時間切れでも、sub が失敗していても、終了コードは 0。結果は出力の状態で見る。
+
+| コマンド | 動き |
+|---|---|
+| `mflw sub show ID` | 状態、報告、commit していないファイル、トークン、記録の場所。`--request` で依頼の原文 |
+| `mflw sub list` | 動いているものと直近20件。`--all` で全部 |
+| `mflw sub stop ID` | 止める |
+
+依頼は次の形で書く。`# 完了条件` で始まる行が無ければ、起動せずに断る。
+
+```markdown
+# 目的
+# 対象
+# 変えてよい範囲
+# 完了条件
+# 分かっていること
+```
+
+- `--mode edit` は、git の本体の checkout では断る。`git worktree add` で作った場所を `--cwd` で指定する。同じ場所では、同時に1つだけ動かす。
+- 続きは、前の報告を添えて新しい sub に頼む。
+- 状態の `succeeded` は「報告が返った」という意味で、内容の正しさは示さない。`lost` は、見届けるプロセスがいなくなったもの。`sub stop` で、残った製品を止めて記録を閉じる。
+- sub は `MGTD_ACTOR=ai` で動くので、`mgtd` の書き込みは AI のものとして残る。
+- 製品とモデルの既定は、設定で変える。
+
+```toml
+[sub]
+product = "claude"
+model = "opus"
+```
+
+記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`context.md` が実際に渡した全文、`raw.jsonl` が製品の出力。
+
 ## 共通
 
 - `--json` を付けると JSON で出す。

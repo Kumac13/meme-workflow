@@ -13,6 +13,8 @@ pub struct Place {
     pub top: PathBuf,
     /// 本体の checkout。bare リポジトリと worktree だけの構成では None
     pub main: Option<PathBuf>,
+    /// 本体と worktree が共有する git の置き場
+    pub common: PathBuf,
     /// git worktree add で作った作業場所か
     pub linked: bool,
 }
@@ -32,5 +34,10 @@ pub fn place(dir: &Path) -> Option<Place> {
             .and_then(|path| common.join(path).canonicalize().ok())
             .or_else(|| common.parent().map(Path::to_path_buf))
     };
-    Some(Place { top, main, linked })
+    Some(Place { top, main, common, linked })
+}
+
+/// (ブランチ、HEAD)。ブランチに居なければ、ブランチは None。
+pub fn head(dir: &Path) -> (Option<String>, Option<String>) {
+    (ask(dir, &["symbolic-ref", "--short", "-q", "HEAD"]), ask(dir, &["rev-parse", "-q", "--verify", "HEAD"]))
 }

@@ -4,10 +4,15 @@ mod config;
 mod doctor;
 mod error;
 mod git;
+mod process;
+mod product;
 mod project;
 mod runner;
+mod session;
 mod signals;
 mod state;
+mod sub;
+mod supervise;
 
 use clap::Parser;
 

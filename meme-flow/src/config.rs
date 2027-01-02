@@ -7,6 +7,7 @@ use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::error::{At, Result, failed, misuse};
+use crate::product::Product;
 use crate::{git, state};
 
 #[derive(Debug, Default, Deserialize)]
@@ -14,8 +15,6 @@ use crate::{git, state};
 pub struct Config {
     pub projects: BTreeMap<String, Project>,
     pub parents: BTreeMap<String, Parent>,
-    /// F2 で使う
-    #[allow(dead_code)]
     pub sub: Sub,
 }
 
@@ -43,7 +42,6 @@ pub struct Parent {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-#[allow(dead_code)]
 pub struct Sub {
     pub product: Option<String>,
     pub model: Option<String>,
@@ -92,6 +90,9 @@ fn parse(text: &str, path: &Path) -> Result<Config> {
         if !config.projects.contains_key(&parent.project) {
             return Err(misuse(format!("{}: parents.{name}.project is not registered: {}", path.display(), parent.project)));
         }
+    }
+    for product in config.parents.values().map(|p| &p.product).chain([&config.sub.product]).flatten() {
+        Product::parse(product).map_err(|e| misuse(format!("{}: {}", path.display(), e.message)))?;
     }
     Ok(config)
 }

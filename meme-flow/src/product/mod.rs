@@ -1,0 +1,104 @@
+//! 製品ごとの口。製品の名前、引数、出力の形は、このフォルダの外に書かない。
+
+mod claude;
+
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, misuse};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Product {
+    Claude,
+}
+
+pub const ALL: [Product; 1] = [Product::Claude];
+
+/// 1回の起動に要るもの。コンテクストは標準入力で渡す。
+pub struct Launch<'a> {
+    pub model: &'a str,
+    /// 製品の側の会話の ID(UUID)
+    pub session: &'a str,
+    pub edit: bool,
+}
+
+/// トークン。単価が違うので、合算しない。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Usage {
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl Usage {
+    /// モデルに渡した長さ
+    pub fn context(&self) -> u64 {
+        self.input + self.cache_write + self.cache_read
+    }
+}
+
+/// 出力を最後まで読んで分かったこと。
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    /// 製品が、終わったことを伝えたか
+    pub finished: bool,
+    /// 製品が伝えた失敗
+    pub error: Option<String>,
+    /// 最後の発言
+    pub report: Option<String>,
+    pub usage: Usage,
+    /// 1回のモデル呼び出しでの、入力の最大値
+    pub peak_context: u64,
+}
+
+/// 製品の出力を1行ずつ読む。
+pub trait Reader: Send {
+    fn line(&mut self, line: &[u8]);
+    fn outcome(&self) -> Outcome;
+}
+
+impl Product {
+    /// 設定で選んでいないとき
+    pub const DEFAULT: Product = Product::Claude;
+
+    pub fn parse(name: &str) -> Result<Product> {
+        ALL.into_iter().find(|p| p.name() == name).ok_or_else(|| {
+            let names: Vec<_> = ALL.iter().map(Product::name).collect();
+            misuse(format!("Unknown product: {name}. Available: {}", names.join(", ")))
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Product::Claude => "claude",
+        }
+    }
+
+    /// PATH から探すコマンドの名前
+    pub fn program(&self) -> &'static str {
+        match self {
+            Product::Claude => claude::PROGRAM,
+        }
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            Product::Claude => "opus",
+        }
+    }
+
+    /// 1回だけ動かすコマンド。呼んだ側の会話の印は外してある。
+    pub fn command(&self, launch: &Launch) -> Command {
+        match self {
+            Product::Claude => claude::command(launch),
+        }
+    }
+
+    pub fn reader(&self) -> Box<dyn Reader> {
+        match self {
+            Product::Claude => Box::new(claude::Stream::default()),
+        }
+    }
+}

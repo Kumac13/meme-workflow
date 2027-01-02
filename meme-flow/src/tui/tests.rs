@@ -207,7 +207,9 @@ fn the_screen_matches_the_recorded_one() {
         // Note の代わりに記録を出すので、下段の中身は別に確かめる
         let foot = old.iter().position(|l| l.starts_with(&format!(" {} ", app.level.name())) || *l == format!(" {}", app.level.name())).unwrap();
         let from = if app.level == Level::Projects { rule } else { foot - 1 };
-        let rest: Vec<String> = old[from..].iter().map(|l| translate(l, w as usize)).collect();
+        // 親の段の h は、その親の subs を出し入れする
+        let h = if app.level == Level::Sessions { "h: all subs" } else { "h: all ended" };
+        let rest: Vec<String> = old[from..].iter().map(|l| translate(l, w as usize).replace("h: all ended", h)).collect();
         assert_eq!(new[from..], rest, "{at}");
     }
     assert_eq!(compared, 7);
@@ -220,7 +222,7 @@ fn a_narrow_window_leaves_room_for_the_chat() {
 }
 
 /// 現行と違う文にしたもの。(開始の位置, キー, meme-flow の文)
-const SAID: [(&str, &str, &str); 12] = [
+const SAID: [(&str, &str, &str); 14] = [
     ("project", "p", "Starting Claude Code"),
     ("empty project", "p", "Starting Claude Code"),
     ("empty project", "Enter", "No sessions in other. Press n to start one"),
@@ -231,6 +233,8 @@ const SAID: [(&str, &str, &str); 12] = [
     ("session", "f", "Fork = new session from its history: \"架空の画面を直す\""),
     ("session", "R", "Rotate (running) = stop it, continue in a new session: \"架空の画面を直す\""),
     ("session", "o", "This session is not in a tmux pane"),
+    ("session", "h", "Showing all subs of this session"),
+    ("ended", "h", "Showing all subs of this session"),
     ("*", "a", "Showing panes without an agent"),
     ("*", "p", ""),
 ];
@@ -290,7 +294,9 @@ fn each_key_does_what_it_did() {
             }
             if app.ask.is_none() {
                 let mut old = base[..rule].to_vec();
-                for (y, line) in case["changed"].as_object().unwrap() {
+                // 親の段の h は、終わった親を増やさない
+                let same = name == "h" && app.level == Level::Sessions;
+                for (y, line) in case["changed"].as_object().unwrap().iter().filter(|_| !same) {
                     if let Some(row) = y.parse::<usize>().ok().filter(|y| *y < rule) {
                         old[row] = line.as_str().unwrap().into();
                     }
@@ -1281,7 +1287,7 @@ fn parents_are_told_apart_by_name_and_tokens() {
     assert!(narrow.iter().all(|l| width(l) <= 24) && narrow.iter().any(|l| l.contains("running")), "{narrow:#?}");
 }
 
-/// 親のすぐ下に、meme-flow、meme-workflow、内蔵の順で subs が並ぶ。終わったものは h のときだけ出る。行は選べない。
+/// 親のすぐ下に、meme-flow、meme-workflow、内蔵の順で subs が並ぶ。終わったものは、その親で h を押したときだけ出る。行は選べない。
 #[test]
 fn subs_are_listed_under_their_parent() {
     let mut records = records();
@@ -1331,17 +1337,41 @@ fn subs_are_listed_under_their_parent() {
         assert!(app.current().is_none_or(|r| r.selectable()));
     }
 
-    press(&mut app, &["h"]);
-    assert_eq!(under(&app, "架空の画面を直す"), expect(&[
+    // h は、選んだ親の終わった subs だけを出し入れする
+    let all = [
         ("├ helper detail", "running"), ("├ 失敗した読み取り", "failed"), ("├ 古い下調べの担当", "stopped"), ("├ 一覧の表示を直す", "succeeded"),
         ("├ 配色の案を比べる", "waiting_input"), ("├ 結果の集計を待つ", "unknown"), ("├ 余白の幅を調べる", "done"), ("└ 記録の形を調べる", "running"),
-    ]));
-    assert_eq!(under(&app, "Old 0"), expect(&[
+    ];
+    let closed_all = [
         ("├ 一覧の表示を直す", "succeeded"), ("├ 配色の案を比べる", "succeeded"), ("├ 結果の集計を待つ", "unknown"), ("├ 余白の幅を調べる", "done"), ("└ 記録の形を調べる", "running"),
-    ]));
+    ];
+    let go = |app: &mut App, id: &str| {
+        press(app, &["g"]);
+        while app.current().and_then(|r| r.agent()) != Some(id) || app.level != Level::Sessions {
+            press(app, &["j"]);
+            assert_ne!(app.message, "No more rows");
+        }
+    };
+    let parents = |app: &App| app.groups.iter().flat_map(|g| &g.rows).filter(|r| r.selectable()).count();
+    let count = parents(&app);
+    go(&mut app, "a1");
+    press(&mut app, &["h"]);
+    assert_eq!((under(&app, "架空の画面を直す"), under(&app, "Old 0"), parents(&app)), (expect(&all), expect(&closed), count));
+    go(&mut app, "old0");
+    press(&mut app, &["h"]);
+    assert_eq!((under(&app, "架空の画面を直す"), under(&app, "Old 0"), parents(&app)), (expect(&all), expect(&closed_all), count));
+    press(&mut app, &["h"]);
+    assert_eq!((under(&app, "架空の画面を直す"), under(&app, "Old 0")), (expect(&all), expect(&closed)));
+    go(&mut app, "a1");
     press(&mut app, &["h"]);
     assert_eq!(under(&app, "架空の画面を直す"), expect(&open));
-    assert_eq!(under(&app, "Old 0"), expect(&closed));
+
+    // Project の段の h は、終わった親だけを出し入れする
+    press(&mut app, &["q", "h"]);
+    assert!(parents(&app) > count);
+    assert_eq!((under(&app, "架空の画面を直す"), under(&app, "Old 0")), (expect(&open), expect(&closed)));
+    press(&mut app, &["h"]);
+    assert_eq!(parents(&app), count);
 
     // 下端の親を選ぶと subs の行まで送る。入りきらなくても、選んだ親の行は見える
     let list = |app: &mut App, h: u16| lines(app, 49, h).into_iter().take_while(|l| !l.contains("─ NOTE")).collect::<Vec<_>>();

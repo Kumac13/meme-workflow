@@ -1,6 +1,6 @@
 //! 記録と tmux のペインから、一覧の行を組み立てる。DB にも tmux にも触らない。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use crate::types::{AgentState, RequestState, Role};
 pub const MASTER: &str = "(master)";
 /// どの Project にも入らないもののまとまり。
 pub const OTHER: &str = "(other)";
-/// Project ごと、親ごとに、既定で出す終了済みの数。
+/// 終わった親を Project ごとに、終わった呼び出し先を Master の下に、既定で出す数。
 pub const RECENT_ENDED: usize = 3;
 /// 稼働に関係なく、肥大化として知らせるコンテキスト量。
 const WARN_TOKENS: u64 = 200_000;
@@ -384,7 +384,7 @@ fn sub(seen: &Seen, records: &Records) -> Row {
 }
 
 /// Master の呼び出し先。相手ごとに、終わっていない依頼か、最後の依頼の状態を出す。
-fn calls(records: &Records, all_ended: bool) -> Vec<Row> {
+fn calls(records: &Records, all: bool) -> Vec<Row> {
     let (mut rows, mut ended): (Vec<Row>, usize) = (vec![], 0);
     for call in &records.calls {
         if rows.iter().any(|r| r.agent() == Some(&call.agent)) {
@@ -392,7 +392,7 @@ fn calls(records: &Records, all_ended: bool) -> Vec<Row> {
         }
         let done = call.state.finished();
         ended += done as usize;
-        if done && !all_ended && ended > RECENT_ENDED {
+        if done && !all && ended > RECENT_ENDED {
             continue;
         }
         let project = records.seen(&call.agent).map(|s| s.agent.project.clone()).unwrap_or_default();
@@ -450,8 +450,8 @@ pub fn hold(groups: &mut [Group], before: &[Group]) {
     }
 }
 
-/// Project ごとの行。keep は、件数から外れても出しておく行。
-pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, keep: Option<&Key>) -> Vec<Group> {
+/// Project ごとの行。open は、終わった subs(Master なら呼び出し先)も全部出す親の ID。keep は、件数から外れても出しておく行。
+pub fn build(records: &Records, panes: &[Pane], all_ended: bool, open: &BTreeSet<String>, plain: bool, keep: Option<&Key>) -> Vec<Group> {
     let config = &records.config;
     let names = || std::iter::once(MASTER).chain(config.projects.iter().map(|p| p.name.as_str())).chain([OTHER]);
     let mut groups: Vec<Group> = names()
@@ -473,7 +473,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
         rows.sort_by(|a, b| order(a.1, records).cmp(&order(b.1, records)));
     }
     let mut orphans: Vec<&Seen> = records.seen.iter().filter(|s| s.agent.role == Role::Sub).collect();
-    // 親の subs。終わったものは all_ended のときだけ出す
+    // 親の subs。終わったものは、open に入れた親の下にだけ出す。Master で出し入れするのは呼び出し先だけ
     let mut take = |parent: &Agent| {
         let owner = parent.id.as_str();
         let closed = parent.state == AgentState::Stopped || records.products.get(owner).is_some_and(|p| p.closed);
@@ -491,7 +491,8 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
             let tone = if state == "running" { Tone::Busy } else { Tone::Dim };
             rows.push(beneath(owner, s.title.clone(), state, tone, finished));
         }
-        rows.retain(|r| all_ended || !r.ended);
+        let all = parent.role != Role::Master && open.contains(owner);
+        rows.retain(|r| all || !r.ended);
         branches(&mut rows);
         rows
     };
@@ -515,7 +516,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
         let row = session(seen, records, groups[at].project.as_ref(), pane_of(&seen.agent.id));
         groups[at].rows.push(row);
         if seen.agent.role == Role::Master {
-            groups[at].rows.extend(calls(records, all_ended));
+            groups[at].rows.extend(calls(records, open.contains(&seen.agent.id)));
         }
         groups[at].rows.extend(take(&seen.agent));
     }
@@ -550,7 +551,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
             groups[at].rows.push(row);
             // 交代した前の Master の下に、いまの Master の呼び出し先を出さない
             if seen.agent.role == Role::Master && seen.agent.transferred_to.is_none() {
-                groups[at].rows.extend(calls(records, all_ended));
+                groups[at].rows.extend(calls(records, open.contains(&seen.agent.id)));
             }
             groups[at].rows.extend(take(&seen.agent));
         }

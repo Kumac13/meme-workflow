@@ -1,6 +1,6 @@
 //! 左の画面の状態と、キーの扱い。DB と tmux には触らず、してほしいこと(Do)を並べて、結果(Did)を受け取る。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
@@ -158,6 +158,8 @@ pub struct App {
     /// Project の名前 → その中で選んでいる行
     inner: BTreeMap<String, Key>,
     pub all_ended: bool,
+    /// 終わった subs(Master なら呼び出し先)も出している親の ID
+    open: BTreeSet<String>,
     pub plain: bool,
     /// 下段に、届いたものの経過も出す
     pub full: bool,
@@ -206,6 +208,7 @@ impl App {
             project: None,
             inner: BTreeMap::new(),
             all_ended: false,
+            open: BTreeSet::new(),
             plain: false,
             full: false,
             inside: false,
@@ -240,7 +243,7 @@ impl App {
     fn view(&self) -> String {
         let level = if self.level == Level::Input { self.back } else { self.level };
         let inner: serde_json::Map<String, Value> = self.inner.iter().map(|(k, v)| (k.clone(), v.json())).collect();
-        json!({"project": self.project, "level": level.name(), "inner": inner, "all_ended": self.all_ended, "plain": self.plain}).to_string()
+        json!({"project": self.project, "level": level.name(), "inner": inner, "all_ended": self.all_ended, "open": self.open, "plain": self.plain}).to_string()
     }
 
     fn recall(&mut self, view: &str) {
@@ -249,6 +252,7 @@ impl App {
         self.level = if view["level"] == "SESSIONS" { Level::Sessions } else { Level::Projects };
         self.inner = view["inner"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), Key::parse(v)?))).collect();
         self.all_ended = view["all_ended"] == true;
+        self.open = view["open"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(String::from)).collect();
         self.plain = view["plain"] == true;
         self.saved = self.view();
     }
@@ -307,11 +311,43 @@ impl App {
         self.moved = true;
     }
 
+    /// 選んでいるのが、終わった subs を出し入れできる親なら、その ID と、Master かどうか。
+    fn owner(&self) -> Option<(&str, bool)> {
+        let agent = &self.records.as_ref()?.seen(self.current()?.agent()?)?.agent;
+        let master = agent.role == Role::Master;
+        // 交代した前の Master の下には、呼び出し先を出していない
+        (!master || agent.transferred_to.is_none()).then_some((agent.id.as_str(), master))
+    }
+
+    /// 選んでいる行が Master か、その終わった subs を出しているか。下の案内に使う。
+    pub fn subs_shown(&self) -> (bool, bool) {
+        self.owner().map_or((false, false), |(id, master)| (master, self.open.contains(id)))
+    }
+
+    /// 選んでいる親の、終わった subs だけを出し入れする。
+    fn toggle_subs(&mut self) {
+        let Some((id, master)) = self.owner().map(|(id, master)| (id.to_string(), master)) else {
+            self.message = "This row has no subs".into();
+            return;
+        };
+        let shown = !self.open.remove(&id);
+        if shown {
+            self.open.insert(id);
+        }
+        self.rebuild();
+        self.message = match (master, shown) {
+            (false, true) => "Showing all subs of this session".into(),
+            (false, false) => "Hiding ended subs of this session".into(),
+            (true, true) => "Showing all sessions called by Master".into(),
+            (true, false) => format!("Showing the {RECENT_ENDED} most recent ended calls of Master"),
+        };
+    }
+
     fn rebuild(&mut self) {
         let Some(records) = &self.records else { return };
         let before = self.current().map(|r| (r.key.clone(), r.ended));
         let keep = before.as_ref().map(|(k, _)| k.clone()).or_else(|| self.project.as_ref().and_then(|p| self.inner.get(p)).cloned());
-        let old = std::mem::replace(&mut self.groups, build(records, &self.panes, self.all_ended, self.plain, keep.as_ref()));
+        let old = std::mem::replace(&mut self.groups, build(records, &self.panes, self.all_ended, &self.open, self.plain, keep.as_ref()));
         if self.moving {
             hold(&mut self.groups, &old);
         }
@@ -672,6 +708,7 @@ impl App {
             KeyCode::Char('G') => self.step(isize::MAX / 2),
             KeyCode::Char('J') => self.scroll(1),
             KeyCode::Char('K') => self.scroll(-1),
+            KeyCode::Char('h') if self.level == Level::Sessions => self.toggle_subs(),
             KeyCode::Char('h') => {
                 self.all_ended = !self.all_ended;
                 self.rebuild();

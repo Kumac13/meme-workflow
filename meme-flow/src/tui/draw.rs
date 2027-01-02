@@ -53,7 +53,12 @@ fn help(app: &App) -> Vec<String> {
         text(&["j/k: move", "Enter/i: input", "n: new session", "x: close", details, "r: resume", "f: fork", "R: rotate", "o: go there", "m: move project", "N: new project"])
     };
     out.extend([tools, format!("{prefix} then h/j/k/l: move")]);
-    out.extend(text(&[if app.all_ended { "h: recent ended" } else { "h: all ended" }, if app.plain { "a: hide other panes" } else { "a: other panes" }]));
+    let ended = match (app.level == Level::Projects, app.subs_shown()) {
+        (true, _) => if app.all_ended { "h: recent ended" } else { "h: all ended" },
+        (_, (true, shown)) => if shown { "h: recent calls" } else { "h: all calls" },
+        (_, (false, shown)) => if shown { "h: active subs" } else { "h: all subs" },
+    };
+    out.extend(text(&[ended, if app.plain { "a: hide other panes" } else { "a: other panes" }]));
     out.extend(text(&[if app.level == Level::Projects { "q: leave" } else { "q: back to projects" }, "J/K: scroll note", "C-j/C-k: next/prev project"]));
     out
 }

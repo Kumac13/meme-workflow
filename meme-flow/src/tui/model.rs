@@ -70,7 +70,8 @@ impl Collector {
         let parents = config.parents.keys().map(|name| {
             let parent = self.parents.get(&parent::record(state, name), |bytes| serde_json::from_slice(bytes).ok());
             let sessions = own.get(name).map(Vec::as_slice).unwrap_or_default();
-            (name.clone(), parent::glance(parent.unwrap_or(&Parent::default()), sessions))
+            let glance = parent::glance(parent.unwrap_or(&Parent::default()), sessions);
+            (name.clone(), Glance { pane: layout.of_parent(name).map(str::to_string), ..glance })
         });
         Ok(Snapshot { parents: parents.collect(), config, alone, servers, layout, errors })
     }
@@ -129,7 +130,7 @@ pub fn rows(snapshot: &Snapshot, hide: bool, now: i64) -> Vec<Row> {
         let alone: Vec<_> = snapshot.alone.iter().filter(|m| m.project.as_ref() == Some(project)).cloned().collect();
         let alone = subs(&alone, project, hide);
         if !alone.is_empty() {
-            all.push(Row { name: "(親の無い sub)".into(), tone: Tone::Quiet, mark: "  ", ..row(Key::Project(format!("{project}/")), project, "") });
+            all.push(Row { name: "(subs without a parent)".into(), tone: Tone::Quiet, mark: "  ", ..row(Key::Project(format!("{project}/")), project, "") });
             all.extend(alone);
         }
     }
@@ -202,6 +203,16 @@ fn since(at: Option<i64>, now: i64) -> String {
     at.map(|at| format!("  {}", short(Duration::from_secs((now - at).max(0) as u64)))).unwrap_or_default()
 }
 
+/// 隣の Project(server のまとまりを含む)の、最初に選ぶ行。端まで行ったら、反対の端へ回る。
+pub fn neighbor(rows: &[Row], selected: usize, by: isize) -> Option<usize> {
+    let starts: Vec<_> = rows.iter().enumerate().filter(|(_, r)| r.mark.is_empty() && matches!(r.key, Key::Project(_) | Key::Servers)).map(|(at, _)| at).collect();
+    let now = starts.iter().rposition(|at| *at <= selected)? as isize;
+    let next = (now + by).rem_euclid(starts.len() as isize) as usize;
+    let (from, to) = (starts[next], starts.get(next + 1).copied().unwrap_or(rows.len()));
+    // 中に何も無ければ、見出しを選ぶ
+    Some(if to - from > 1 { from + 1 } else { from })
+}
+
 /// 一番大きい単位だけの時間。`4m`、`2h`、`1d`
 fn short(time: Duration) -> String {
     match time.as_secs() {
@@ -224,7 +235,7 @@ fn count(n: u64) -> String {
 /// トークン。単価が違うので、足さずに出す。
 fn tokens(usage: Option<Usage>) -> Vec<String> {
     let Some(u) = usage else { return Vec::new() };
-    vec![format!("直近 in {}  cw {}", count(u.input), count(u.cache_write)), format!("     cr {}  out {}", count(u.cache_read), count(u.output))]
+    vec![format!("last in {}  cw {}", count(u.input), count(u.cache_write)), format!("     cr {}  out {}", count(u.cache_read), count(u.output))]
 }
 
 /// 現在地の読み取りの結果。
@@ -245,19 +256,19 @@ pub fn detail(snapshot: &Snapshot, row: &Row, place: Option<&Place>, now: i64) -
             let Some(glance) = snapshot.parents.get(name) else { return lines };
             lines.extend(glance.reasons.iter().cloned());
             lines.extend(place.map(|place| match place {
-                Place::Reading => "現在地: 読んでいます".into(),
-                Place::None => "現在地: まだ無い".into(),
-                Place::Text(text) => format!("現在地: {text}"),
-                Place::Failed(error) => format!("現在地: 読めません。{error}"),
+                Place::Reading => "Now: reading...".into(),
+                Place::None => "Now: nothing written yet".into(),
+                Place::Text(text) => format!("Now: {text}"),
+                Place::Failed(error) => format!("Now: cannot read it. {error}"),
             }));
-            lines.extend((glance.waiting > 0).then(|| format!("待ち: {}件", glance.waiting)));
+            lines.extend((glance.waiting > 0).then(|| format!("Queued: {}", glance.waiting)));
             lines.extend(tokens(glance.usage));
         }
         Key::Sub(id) => {
             let metas = || snapshot.parents.values().flat_map(|g| &g.subs).chain(&snapshot.alone);
             let Some(meta) = metas().find(|m| m.id == *id) else { return lines };
             lines.push(format!("{}  {}  {}  {}", meta.state.name(), clock::span(meta.took()), meta.mode, meta.model));
-            lines.extend(meta.branch.as_ref().map(|branch| format!("ブランチ: {branch}")));
+            lines.extend(meta.branch.as_ref().map(|branch| format!("branch: {branch}")));
             lines.extend(meta.error.clone());
             lines.extend(tokens(meta.usage));
             lines.push(id.clone());
@@ -350,13 +361,25 @@ pub mod tests {
     }
 
     #[test]
+    fn the_next_project_starts_at_its_first_row_and_goes_around() {
+        let rows = rows(&sample(), true, clock::parse(NOW).unwrap());
+        let go = |from: &str, by| {
+            let at = rows.iter().position(|r| r.name == from).unwrap();
+            rows[neighbor(&rows, at, by).unwrap()].name.as_str()
+        };
+        assert_eq!([go("api", 1), go("empty", 1), go("app/web", 1)], ["empty", "app/web", "web"]);
+        assert_eq!([go("web", -1), go("app/web", -1), go("empty", -1)], ["app/web", "empty", "web"]);
+        assert_eq!(neighbor(&[], 0, 1), None);
+    }
+
+    #[test]
     fn the_lower_part_tells_what_the_row_stands_for() {
         let snapshot = sample();
         let now = clock::parse(NOW).unwrap();
         let all = rows(&snapshot, false, now);
         let of = |name: &str, place: Option<&Place>| detail(&snapshot, all.iter().find(|r| r.name == name).unwrap(), place, now);
         let text = Place::Text("方針はB".into());
-        assert_eq!(of("api", Some(&text)), ["api  Task 2377", "現在地: 方針はB", "待ち: 1件", "直近 in 4  cw 81k", "     cr 1.2M  out 9k"]);
+        assert_eq!(of("api", Some(&text)), ["api  Task 2377", "Now: 方針はB", "Queued: 1", "last in 4  cw 81k", "     cr 1.2M  out 9k"]);
         assert_eq!(of("web", None)[1], "1 unread: 題");
         assert_eq!(of("app/web", None), ["app/web", ":3000  stopped (exit 1)  2h30m", "pnpm dev", "/app"]);
     }

@@ -525,10 +525,10 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, item: 
 fn entitled(item: &Item, arrived: &str, sessions: &[Meta]) -> String {
     match item.kind {
         Kind::Request => first_line(arrived),
-        Kind::Talk => "対話".into(),
+        Kind::Talk => "Conversation".into(),
         Kind::SubReports => {
             let titles: Vec<_> = sessions.iter().filter(|m| item.subs.contains(&m.id)).map(|m| m.title.as_str()).collect();
-            head(&format!("報告: {}", titles.join("、")), 60)
+            head(&format!("Reports: {}", titles.join("、")), 60)
         }
     }
 }

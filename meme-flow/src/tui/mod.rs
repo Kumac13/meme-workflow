@@ -24,7 +24,7 @@ use ratatui::crossterm::terminal;
 use crate::error::{At, Result, failed, misuse};
 use crate::state::{self, State};
 use crate::{clock, config, gtd, process, signals, tmux};
-use borrow::Target;
+use borrow::{Layout, Target};
 use edit::Written;
 use keys::{Act, Job, Prompt, Then};
 use model::{Collector, Key, Place, Row, Snapshot};
@@ -245,7 +245,7 @@ impl App {
         let place = row.and_then(|row| Some(&places.get(&row.task?)?.1));
         let detail = row.map(|row| model::detail(&self.snapshot, row, place, clock::now())).unwrap_or_default();
         let errors = (!self.snapshot.errors.is_empty()).then(|| self.snapshot.errors.join("\n"));
-        let nothing = (self.rows.is_empty() && errors.is_none()).then(|| "Project が無い。N で足す".to_string());
+        let nothing = (self.rows.is_empty() && errors.is_none()).then(|| "No projects. Add one with N".to_string());
         let message = self.message.clone().or(errors).or(nothing);
         let help = keys::help(row.map(|row| &row.key));
         let screen = draw::Screen {
@@ -270,6 +270,7 @@ impl App {
             Act::Move(by) => self.select(self.selected.saturating_add_signed(by)),
             Act::Top => self.select(0),
             Act::Bottom => self.select(usize::MAX),
+            Act::Project(by) => self.switch(by)?,
             Act::Scroll(by) => self.scroll = self.scroll.saturating_add_signed(by),
             Act::Hide => {
                 self.hide = !self.hide;
@@ -289,8 +290,8 @@ impl App {
                 outside(terminal, "${EDITOR:-vi}", &path)?;
                 match edit::written(&draft, &path, &before, &self.snapshot.config)? {
                     Written::Run(job) => self.start(job)?,
-                    Written::Saved => self.message = Some("登録を直した。次に起動するときから効く".into()),
-                    Written::Nothing => self.message = Some("空か、変わっていないので、何もしない".into()),
+                    Written::Saved => self.message = Some("Saved. It takes effect at the next start".into()),
+                    Written::Nothing => self.message = Some("Empty or unchanged. Nothing was done".into()),
                 }
                 self.refresh();
             }
@@ -298,11 +299,30 @@ impl App {
         Ok(())
     }
 
+    /// 隣の Project へ移る。右の中にいたら、移った先でも右の中にいる。
+    fn switch(&mut self, by: isize) -> Result<()> {
+        let inside = !Layout::read()?.is_on_list();
+        let Some(at) = model::neighbor(&self.rows, self.selected, by) else { return Ok(()) };
+        self.select(at);
+        if !inside {
+            return Ok(());
+        }
+        match self.rows[at].target.clone() {
+            target @ Target::Pane(_) => {
+                borrow::show(&target)?;
+                self.shown = Some(target);
+                borrow::focus(false)
+            }
+            // 出すものが無ければ、一覧へ戻る
+            _ => borrow::back(),
+        }
+    }
+
     fn enter(&mut self) -> Result<()> {
         let Some(row) = self.rows.get(self.selected) else { return Ok(()) };
         let (target, read) = (row.target.clone(), matches!(row.key, Key::Server(_)));
         if target == Target::Nothing {
-            self.message = Some(if read { "出力が無い。r で起動する" } else { "ペインが無い。p か s で始める" }.into());
+            self.message = Some(if read { "No output yet. Start it with r" } else { "Nothing has run here yet. Talk with p" }.into());
             return Ok(());
         }
         if self.shown.as_ref() != Some(&target) {

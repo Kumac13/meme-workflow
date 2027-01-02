@@ -176,8 +176,8 @@ mod tests {
         assert!(lines.iter().all(|line| width(line) == 50), "{lines:#?}");
         assert!(lines.iter().any(|line| line.starts_with("    原因を調べる、") && line.ends_with("  ok")), "{lines:#?}");
         assert!(lines.iter().any(|line| line.starts_with("! web") && line.ends_with("needs you  2h")));
-        assert!(lines.iter().any(|line| line.starts_with("現在地: 方針はB。")) && lines.iter().any(|line| line.contains("cw 81k")));
-        assert!(lines.iter().any(|line| line.contains("q 離れる")));
+        assert!(lines.iter().any(|line| line.starts_with("Now: 方針はB。")) && lines.iter().any(|line| line.contains("cw 81k")));
+        assert!(lines.iter().any(|line| line.contains("q: leave")));
     }
 
     #[test]

@@ -13,6 +13,8 @@ pub enum Act {
     Move(isize),
     Top,
     Bottom,
+    /// 隣の Project へ移る
+    Project(isize),
     /// 左の下段を送る
     Scroll(isize),
     /// 終わった sub を、出さない / 出す
@@ -98,8 +100,8 @@ fn sure(question: String, next: Next) -> Act {
 
 fn ask_task(what: What, name: &str, last: Option<u64>) -> Act {
     let question = match last {
-        Some(id) => format!("Task の番号(Enter だけなら {id}、0 なら Task なし)"),
-        None => "Task の番号(Enter だけなら Task なし)".into(),
+        Some(id) => format!("Task ID (Enter: {id}, 0: no Task)"),
+        None => "Task ID (Enter: no Task)".into(),
     };
     ask(question, Next::Task { what, name: name.into(), last })
 }
@@ -107,7 +109,11 @@ fn ask_task(what: What, name: &str, last: Option<u64>) -> Act {
 /// 一覧にいるときのキー。
 pub fn press(key: KeyEvent, row: Option<&Row>) -> Act {
     if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
-        return Act::Nothing;
+        return match key.code {
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => Act::Project(1),
+            KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => Act::Project(-1),
+            _ => Act::Nothing,
+        };
     }
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => Act::Move(1),
@@ -118,7 +124,7 @@ pub fn press(key: KeyEvent, row: Option<&Row>) -> Act {
         KeyCode::Char('K') => Act::Scroll(-1),
         KeyCode::Char('h') => Act::Hide,
         KeyCode::Char('q') => Act::Leave,
-        KeyCode::Char('N') => ask("Project のフォルダ(絶対パスか ~/ から)", Next::ProjectPath),
+        KeyCode::Char('N') => ask("Project folder (absolute path or ~/...)", Next::ProjectPath),
         KeyCode::Enter => row.map_or(Act::Nothing, |row| on_row('i', row)),
         KeyCode::Char(letter) => row.map_or(Act::Nothing, |row| on_row(letter, row)),
         _ => Act::Nothing,
@@ -127,15 +133,15 @@ pub fn press(key: KeyEvent, row: Option<&Row>) -> Act {
 
 fn on_row(letter: char, row: &Row) -> Act {
     match (letter, &row.key) {
-        ('n', _) if !row.project.is_empty() => ask(format!("{} に足す parent の名前", row.project), Next::ParentName { project: row.project.clone() }),
+        ('n', _) if !row.project.is_empty() => ask(format!("Name of the new parent in {}", row.project), Next::ParentName { project: row.project.clone() }),
         ('S', _) if !row.project.is_empty() => Act::Write(Draft::NewServer { project: row.project.clone() }),
-        ('n' | 'S', _) => Act::Say("先に Project の行を選ぶ".into()),
+        ('n' | 'S', _) => Act::Say("Select a project first".into()),
         ('i', Key::Parent(_) | Key::Sub(_) | Key::Server(_)) => Act::Enter,
         (_, Key::Parent(name)) => on_parent(letter, name, row),
         ('e', Key::Sub(id)) => Act::Run(job(&["sub", "show", id], Then::Page)),
-        ('x', Key::Sub(id)) if row.live => sure(format!("sub「{}」を止める?", row.name), Next::Run(job(&["sub", "stop", id], say("止めた")))),
+        ('x', Key::Sub(id)) if row.live => sure(format!("Stop sub \"{}\"?", row.name), Next::Run(job(&["sub", "stop", id], say("Stopped")))),
         (_, Key::Server(title)) => on_server(letter, title, row),
-        ('x', Key::Sub(_)) => Act::Say("もう終わっている".into()),
+        ('x', Key::Sub(_)) => Act::Say("Already ended".into()),
         _ => Act::Nothing,
     }
 }
@@ -145,28 +151,28 @@ fn on_parent(letter: char, name: &str, row: &Row) -> Act {
     match letter {
         // 動いている対話があれば、そこに入る
         'p' if talking => Act::Enter,
-        'p' | 'R' if row.live && !talking => Act::Say(format!("{name} は依頼の作業中。終わるのを待つか、x で止める")),
+        'p' | 'R' if row.live && !talking => Act::Say(format!("{name} is working on a request. Wait until it ends, or stop it with x")),
         'p' => ask_task(What::Talk, name, row.task),
-        'R' => sure(format!("{name} の会話を終わらせて、新しく始める?"), Next::Task { what: What::Renew, name: name.into(), last: row.task }),
+        'R' => sure(format!("End the conversation of {name} and start a new one?"), Next::Task { what: What::Renew, name: name.into(), last: row.task }),
         's' => ask_task(What::Request, name, row.task),
         'e' => Act::Run(job(&["parent", "show", name], Then::Page)),
         'c' => Act::Run(job(&["context", "show", name], Then::Page)),
-        'x' if row.live => sure(format!("{name} を止める?"), Next::Run(job(&["parent", "stop", name], say(format!("{name} を止めた"))))),
-        'x' => Act::Say("動いていない".into()),
+        'x' if row.live => sure(format!("Stop {name}?"), Next::Run(job(&["parent", "stop", name], say(format!("Stopped {name}"))))),
+        'x' => Act::Say("Not running".into()),
         _ => Act::Nothing,
     }
 }
 
 fn on_server(letter: char, title: &str, row: &Row) -> Act {
     if row.status.contains("stopping") && matches!(letter, 'r' | 'R' | 'x') {
-        return Act::Say(format!("{title} が終わるのを待っている"));
+        return Act::Say(format!("Waiting for {title} to end"));
     }
     match letter {
-        'r' if row.live => Act::Say("もう動いている。起動し直すなら R".into()),
-        'r' => Act::Run(job(&["server", "start", title], say(format!("{title} を起動した")))),
-        'R' => sure(format!("{title} を起動し直す?"), Next::Run(job(&["server", "restart", title], say(format!("{title} を起動し直した"))))),
-        'x' if row.live => sure(format!("{title} を止める?"), Next::Run(job(&["server", "stop", title], say(format!("{title} を止めた"))))),
-        'x' => Act::Say("動いていない".into()),
+        'r' if row.live => Act::Say("Already running. Restart it with R".into()),
+        'r' => Act::Run(job(&["server", "start", title], say(format!("Started {title}")))),
+        'R' => sure(format!("Restart {title}?"), Next::Run(job(&["server", "restart", title], say(format!("Restarted {title}"))))),
+        'x' if row.live => sure(format!("Stop {title}?"), Next::Run(job(&["server", "stop", title], say(format!("Stopped {title}"))))),
+        'x' => Act::Say("Not running".into()),
         'e' => Act::Write(Draft::EditServer { title: title.into() }),
         _ => Act::Nothing,
     }
@@ -178,12 +184,12 @@ pub fn answer(key: KeyEvent, mut prompt: Prompt) -> Act {
     if let Next::Sure(next) = &prompt.next {
         return match key.code {
             KeyCode::Char('y') if !held => go_on(next.as_ref().clone()),
-            _ => Act::Say("やめた".into()),
+            _ => Act::Say("Cancelled".into()),
         };
     }
     match key.code {
-        KeyCode::Esc => return Act::Say("やめた".into()),
-        KeyCode::Char('c') if held => return Act::Say("やめた".into()),
+        KeyCode::Esc => return Act::Say("Cancelled".into()),
+        KeyCode::Char('c') if held => return Act::Say("Cancelled".into()),
         KeyCode::Char('u') if held => prompt.text.clear(),
         KeyCode::Char(letter) if !held => prompt.text.push(letter),
         KeyCode::Backspace => {
@@ -218,13 +224,13 @@ fn answered(prompt: Prompt) -> Act {
             };
             with_task(*what, name, task)
         }
-        _ if text.is_empty() && !matches!(prompt.next, Next::ProjectId { .. }) => Act::Say("やめた".into()),
-        Next::ParentName { project } => Act::Run(job(&["parent", "add", text, "--project", project], say(format!("parent {text} を足した")))),
-        Next::ProjectPath => ask("meme-gtd の Project ID(無ければ Enter)", Next::ProjectId { path: text.into() }),
+        _ if text.is_empty() && !matches!(prompt.next, Next::ProjectId { .. }) => Act::Say("Cancelled".into()),
+        Next::ParentName { project } => Act::Run(job(&["parent", "add", text, "--project", project], say(format!("Added parent {text}")))),
+        Next::ProjectPath => ask("Project ID in meme-gtd (Enter: none)", Next::ProjectId { path: text.into() }),
         Next::ProjectId { path } => {
             let mut args = vec!["project", "add", path];
             args.extend((!text.is_empty()).then_some(["--gtd-project", text]).into_iter().flatten());
-            Act::Run(job(&args, say("Project を足した")))
+            Act::Run(job(&args, say("Added the project")))
         }
         Next::Sure(_) | Next::Run(_) => Act::Nothing,
     }
@@ -240,7 +246,7 @@ fn with_task(what: What, name: &str, task: Option<u64>) -> Act {
     };
     match what {
         What::Talk => run("open", Then::Talk(name.into())),
-        What::Renew => run("new", say(format!("{name} の会話を新しく始めた"))),
+        What::Renew => run("new", say(format!("Started a new conversation with {name}"))),
         What::Request => Act::Write(Draft::Request { name: name.into(), task }),
     }
 }
@@ -248,13 +254,13 @@ fn with_task(what: What, name: &str, task: Option<u64>) -> Act {
 /// 下段の一番下に出す、その行で使えるキー。
 pub fn help(key: Option<&Key>) -> Vec<&'static str> {
     let own: &[&str] = match key {
-        Some(Key::Parent(_)) => &["Enter 入る", "p 対話", "s 依頼", "e 報告", "c 渡す文章", "R 入れ替え", "x 止める"],
-        Some(Key::Sub(_)) => &["Enter 入る", "e 報告", "x 止める"],
-        Some(Key::Server(_)) => &["Enter 出力を読む", "r 起動", "R 起動し直す", "x 止める", "e 登録を直す"],
-        Some(Key::Project(_)) => &["n parent を足す", "S server を足す"],
+        Some(Key::Parent(_)) => &["Enter: go in", "p: talk", "R: new talk", "s: queue a request", "e: last report", "c: next context", "x: stop"],
+        Some(Key::Sub(_)) => &["Enter: go in", "e: report", "x: stop"],
+        Some(Key::Server(_)) => &["Enter: read output", "r: start", "R: restart", "x: stop", "e: edit entry"],
+        Some(Key::Project(_)) => &["n: add parent", "S: add server"],
         _ => &[],
     };
-    own.iter().copied().chain(["N Project を足す", "h 終わった sub", "J/K 下段を送る", "q 離れる"]).collect()
+    own.iter().copied().chain(["C-j/C-k: next/prev project", "N: add project", "h: ended subs", "J/K: scroll details", "q: leave"]).collect()
 }
 
 #[cfg(test)]
@@ -297,6 +303,12 @@ mod tests {
         assert_eq!(on("app/web", 'R', "y"), "server restart app/web");
         assert_eq!(on("app", 'N', "~/work/x\n3\n"), "project add ~/work/x --gtd-project 3");
         assert_eq!(typed(press(key('s'), Some(&row("api"))), "7\n"), Act::Write(Draft::Request { name: "api".into(), task: Some(7) }));
+    }
+
+    #[test]
+    fn control_j_and_k_move_between_projects() {
+        let held = |letter| press(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL), None);
+        assert_eq!([held('j'), held('k'), held('n')], [Act::Project(1), Act::Project(-1), Act::Nothing]);
     }
 
     #[test]

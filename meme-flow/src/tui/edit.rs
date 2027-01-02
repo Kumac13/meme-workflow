@@ -10,11 +10,11 @@ use crate::config::{self, Config, Server};
 use crate::error::{At, Result, misuse};
 use crate::state;
 
-const NEW: &str = r#"# 書いて閉じる。name か command が空なら、何もしない。
+const NEW: &str = r#"# Save and close to add it. Nothing happens if name or command is empty.
 name = ""
-command = []              # 例: ["pnpm", "dev"]。パイプや && は ["sh", "-c", "..."]
-# port = 3000             # 表示するだけ
-# cwd = "packages/web"    # 本体の checkout からの相対パス
+command = []              # ["pnpm", "dev"]. For pipes or &&: ["sh", "-c", "..."]
+# port = 3000             # only shown in the list
+# cwd = "packages/web"    # relative to the main checkout
 "#;
 
 #[derive(Deserialize)]
@@ -97,11 +97,11 @@ fn request(name: &str, task: Option<u64>, path: &Path) -> Job {
     let (path, id) = (path.to_string_lossy(), task.map(|id| id.to_string()));
     let mut args = vec!["parent", "run", name, "--file", &path];
     args.extend(id.iter().flat_map(|id| ["--task", id]));
-    job(&args, Then::Say(format!("{name} に頼んだ")))
+    job(&args, Then::Say(format!("Queued for {name}")))
 }
 
 fn read(text: &str) -> Result<Form> {
-    toml_edit::de::from_str(text).map_err(|e| misuse(format!("書いたものを読めない: {}", e.message().replace('\n', " "))))
+    toml_edit::de::from_str(text).map_err(|e| misuse(format!("Cannot read what you wrote: {}", e.message().replace('\n', " "))))
 }
 
 fn added(project: &str, form: &Form, root: &Path) -> Option<Job> {
@@ -115,7 +115,7 @@ fn added(project: &str, form: &Form, root: &Path) -> Option<Job> {
     args.extend(port.iter().flat_map(|port| ["--port", port]));
     args.push("--");
     args.extend(form.command.iter().map(String::as_str));
-    Some(job(&args, Then::Say(format!("{title} を足した。r で起動する"))))
+    Some(job(&args, Then::Say(format!("Added {title}. Start it with r"))))
 }
 
 #[cfg(test)]

@@ -123,6 +123,11 @@ impl Layout {
         self.borrowed().filter(|p| p.scrolled).map(|p| p.id.as_str())
     }
 
+    /// parent のペイン。tmux を起動し直すと、記録にある ID が別のペインに付くので、印で探す。
+    pub fn of_parent(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|p| p.parent == name).map(|p| p.id.as_str())
+    }
+
     pub fn has(&self, pane: &str) -> bool {
         self.0.iter().any(|p| p.id == pane)
     }
@@ -223,6 +228,12 @@ pub fn focus(read: bool) -> Result<()> {
     send(&steps)
 }
 
+/// 一覧に戻る。
+pub fn back() -> Result<()> {
+    let list = state::env("TMUX_PANE").unwrap_or_default();
+    send(&[vec!["select-pane", "-t", &list]])
+}
+
 /// さかのぼるのをやめて、今の出力に戻す。
 pub fn unscroll(pane: &str) {
     let _ = tmux::ask(&["send-keys", "-X", "-t", pane, "cancel"]);
@@ -266,7 +277,7 @@ fn source() -> Result<String> {
     Ok(state::file_name(&text))
 }
 
-/// 幅の割合を保つことと、Ctrl-q で一覧に戻ることを、このセッションだけに決める。
+/// 幅の割合を保つことと、Ctrl-q で一覧に戻り、Ctrl-j と Ctrl-k で隣の Project へ移ることを、このセッションだけに決める。
 fn bind(list: &str) -> Result<()> {
     let fit = format!("if-shell -F -t {list} '#{{window_zoomed_flag}}' '' 'resize-pane -t {list} -x {SHARE}'");
     send(&[vec!["set-hook", "-t", HERE, "window-resized", &fit]])?;
@@ -276,6 +287,8 @@ fn bind(list: &str) -> Result<()> {
     let copy = state::State::locate()?.dir("screen")?.join("keys.conf");
     state::replace(&copy, copied(&root).as_bytes())?;
     let _ = tmux::ask(&["source-file", &copy.to_string_lossy()]);
+    // 右の中で押しても、一覧に届ける
+    send(&["C-j", "C-k"].map(|key| vec!["bind-key", "-T", KEYS, key, "send-keys", "-t", list, key]))?;
     send(&[vec!["bind-key", "-T", KEYS, "C-q", "select-pane", "-t", list], vec!["set-option", "-t", HERE, "key-table", KEYS]])
 }
 
@@ -311,6 +324,7 @@ mod tests {
         assert_eq!(layout.swaps(None), [swap(&borrowed)]);
         assert_eq!(layout.swaps(Some(&borrowed)), []);
         assert!(layout.broken().is_none() && layout.is_on_list());
+        assert_eq!([layout.of_parent("web"), layout.of_parent("gone")], [Some(borrowed.as_str()), None]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! tmux の操作。ペインは、名前ではなく ID で指定する。画面が別の場所に借りることがあるため。
 
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use crate::error::{Result, failed};
 use crate::{process, product, state};
@@ -25,12 +25,17 @@ fn dropped(names: &[String]) -> impl Iterator<Item = &String> {
     names.iter().filter(|name| AI.contains(&name.as_str()) || product::ALL.iter().any(|p| p.is_mark(name)))
 }
 
-fn ask(args: &[&str]) -> std::result::Result<String, String> {
+fn command() -> Command {
     let mut command = process::command("tmux");
     let names: Vec<_> = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()).collect();
     dropped(&names).for_each(|name| {
         command.env_remove(name);
     });
+    command
+}
+
+fn ask(args: &[&str]) -> std::result::Result<String, String> {
+    let mut command = command();
     // 自分のペインを動かし直すときに、一緒に止められないようにする
     process::detach(&mut command);
     let output = command.args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
@@ -73,6 +78,8 @@ fn find<'a>(panes: &'a str, name: &str, recorded: Option<&str>) -> Option<&'a st
 
 /// ペインの中で、mflw の隠しコマンドを動かす。前の画面は消える。
 pub fn respawn(pane: &str, cwd: &Path, args: &[&str]) -> Result<()> {
+    // 終わったことは mflw が書くので、tmux の「Pane is dead」は出さない。この設定の無い古い tmux でも続ける
+    let _ = ask(&["set-option", "-p", "-t", pane, "remain-on-exit-format", ""]);
     let program = std::env::current_exe().map_err(|e| failed(format!("Cannot find mflw itself: {e}")))?;
     // tmux のサーバーは、呼んだ側と違う環境で動いていることがある
     let vars = ["PATH", "MEME_FLOW_STATE", "MEME_FLOW_CONFIG"].map(|name| state::env(name).map(|value| format!("{name}={value}")));
@@ -82,6 +89,13 @@ pub fn respawn(pane: &str, cwd: &Path, args: &[&str]) -> Result<()> {
     list.extend(["--", &program]);
     list.extend(args);
     run(&list).map(|_| ())
+}
+
+/// 今の端末で、そのペインに入る。離れるまで返らない。tmux の中からなら、切り替えてすぐ返る。
+pub fn enter(pane: &str) -> Result<()> {
+    let how = if state::env("TMUX").is_some() { "switch-client" } else { "attach-session" };
+    let status = command().args([how, "-t", pane]).status().map_err(|e| failed(format!("Cannot run tmux: {e}")))?;
+    status.success().then_some(()).ok_or_else(|| failed(format!("tmux {how} failed. Try: tmux attach -t {pane}")))
 }
 
 #[cfg(test)]

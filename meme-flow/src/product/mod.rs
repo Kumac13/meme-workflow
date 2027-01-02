@@ -2,6 +2,8 @@
 
 mod claude;
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -134,6 +136,34 @@ impl Product {
     pub fn arguments(&self, launch: &Launch) -> Vec<String> {
         match self {
             Product::Claude => claude::arguments(launch),
+        }
+    }
+
+    /// 対話で始めるときの引数。prompt が最初の発言になる。
+    pub fn talk_arguments(&self, launch: &Launch, prompt: &str) -> Vec<String> {
+        match self {
+            Product::Claude => claude::talk_arguments(launch, prompt),
+        }
+    }
+
+    /// 製品が残した、対話の会話記録。
+    pub fn record(&self, session: &str) -> Result<Option<PathBuf>> {
+        match self {
+            Product::Claude => claude::record(session),
+        }
+    }
+
+    /// 会話記録を読む。finished は、読める行があったか。
+    pub fn record_reader(&self) -> Box<dyn Reader> {
+        match self {
+            Product::Claude => Box::new(claude::Record::default()),
+        }
+    }
+
+    /// 会話記録を、会話の中身として読む。最初の発言(コンテクスト)は含めない。
+    pub fn record_narrator(&self) -> Box<dyn Narrator> {
+        match self {
+            Product::Claude => Box::new(claude::Talk::of_people()),
         }
     }
 

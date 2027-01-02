@@ -1,5 +1,6 @@
 //! parent。宛先と tmux のペインを持ち、頼まれるたびに、新しいセッションで動く。
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use crate::error::{At, Failure, Result, failed, misuse};
 use crate::product::Product;
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, events, git, gtd, process, sub, tmux};
+use crate::{clock, events, git, gtd, process, sub, supervise, tmux};
 
 /// 人の依頼が無いまま、報告で続けて起きる回数の上限
 const HOPS: u32 = 10;
@@ -21,7 +22,12 @@ const HOPS: u32 = 10;
 enum Kind {
     Request,
     SubReports,
+    /// 対話。待ち行列には入らない
+    Talk,
 }
+
+/// 対話の「届いたもの」
+const TALK: &str = "これは人との対話。頼んだ sub が終わっても、対話の間は自動では届かない。要るときは `mflw sub wait ID` で待つ。読まなかった報告は、対話が終わった後に届く。\n\nまだ何もせず、ユーザの発言を待つ。";
 
 /// 待ち行列の1件。
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -65,13 +71,38 @@ enum Next {
     NeedsYou,
 }
 
+/// 対話を始めるときに、することを決める。
+#[derive(Debug, PartialEq)]
+enum Door<'a> {
+    Start,
+    /// 動いている対話に入る
+    Enter,
+    /// 動いている対話を終わらせて、新しく始める
+    Replace(&'a Meta),
+    /// 1回だけ動かすセッションが動いている
+    Busy(&'a Meta),
+}
+
+fn door(running: Option<&Meta>, renew: bool) -> Door<'_> {
+    match running {
+        None => Door::Start,
+        Some(meta) if !meta.is_talk() => Door::Busy(meta),
+        Some(meta) if renew => Door::Replace(meta),
+        Some(_) => Door::Enter,
+    }
+}
+
 fn is_sub(meta: &Meta) -> bool {
     meta.kind == "sub"
 }
 
 impl Parent {
+    fn running<'a>(&self, sessions: &'a [Meta]) -> Option<&'a Meta> {
+        sessions.iter().find(|m| Some(&m.id) == self.session.as_ref() && m.state.is_live())
+    }
+
     fn busy(&self, sessions: &[Meta]) -> bool {
-        sessions.iter().any(|m| Some(&m.id) == self.session.as_ref() && m.state.is_live())
+        self.running(sessions).is_some()
     }
 
     /// 起動した sub がすべて終わっていれば、まだ読まれていない報告を1件にまとめて待ち行列に入れる。
@@ -131,6 +162,7 @@ impl Parent {
         let last = sessions.iter().find(|m| !is_sub(m)).map(|m| m.state);
         let broken = matches!(last, Some(Status::Failed | Status::Lost)) || self.error.is_some();
         match self.next(sessions) {
+            _ if self.running(sessions).is_some_and(Meta::is_talk) => "talking",
             _ if self.busy(sessions) => "running",
             Next::NeedsYou => "needs you",
             _ if broken => "needs you",
@@ -243,17 +275,22 @@ pub fn run(name: &str, task: Option<u64>, path: &Path, json: bool) -> Result<()>
     Ok(())
 }
 
-/// セッションが終わった後に、その parent の次を始める。見届けるプロセスが呼ぶ。
-pub fn after(state: &State, ended: &Meta) -> Result<()> {
-    let Some(name) = &ended.parent else { return Ok(()) };
+/// この parent が起動した sub が、まだ動いているか。
+pub fn has_running_subs(state: &State, name: &str) -> bool {
+    sessions_of(&state.sessions(), name).iter().any(|m| is_sub(m) && m.state.is_live())
+}
+
+/// セッションが終わった後に、その parent の次を始める。始めたら、その ID を返す。見届けるプロセスが呼ぶ。
+pub fn after(state: &State, ended: &Meta) -> Result<Option<String>> {
+    let Some(name) = &ended.parent else { return Ok(None) };
     let _lock = lock(state, name)?;
     let mut parent = load(state, name)?;
     // 人が止めたときは、続けて次を始めない
     if !is_sub(ended) && ended.state == Status::Stopped {
         parent.session.take_if(|session| *session == ended.id);
-        return save(state, name, &parent);
+        return save(state, name, &parent).map(|()| None);
     }
-    advance(state, name, &mut parent).map(|_| ())
+    advance(state, name, &mut parent)
 }
 
 /// 待ち行列を見直し、始められるものがあれば、1つ始める。始めたセッションの ID を返す。鍵をかけて呼ぶ。
@@ -266,19 +303,26 @@ fn advance(state: &State, name: &str, parent: &mut Parent) -> Result<Option<Stri
     result
 }
 
-fn advanced(state: &State, name: &str, parent: &mut Parent) -> Result<Option<String>> {
-    let config = config::load()?;
+/// この parent のセッション。見届けるプロセスが落ちたものは、記録を閉じる。
+fn settled(state: &State, name: &str) -> Result<Vec<Meta>> {
     let mut sessions = sessions_of(&state.sessions(), name);
     for meta in sessions.iter_mut().filter(|m| !is_sub(m) && m.state == Status::Lost) {
         close_lost(state, meta)?;
     }
+    Ok(sessions)
+}
+
+fn advanced(state: &State, name: &str, parent: &mut Parent) -> Result<Option<String>> {
+    let config = config::load()?;
+    let sessions = settled(state, name)?;
     let busy = parent.busy(&sessions);
     parent.session.take_if(|_| !busy);
     parent.collect(&sessions, &format!("q-{}", state::stamp()), &clock::rfc3339(clock::now()));
     let (mut skipped, mut errors) = (Vec::new(), Vec::new());
     while let Next::Start(at) = parent.next_but(&sessions, &skipped) {
         let id = parent.queue[at].id.clone();
-        match begin(state, &config, name, parent, at, &sessions) {
+        let item = parent.queue[at].clone();
+        match begin(state, &config, name, parent, &item, &sessions) {
             Ok(started) => {
                 // 始められなかったものは待ち行列に残し、理由を見せる
                 parent.error = errors.pop().map(|error: Failure| error.message);
@@ -296,9 +340,7 @@ fn advanced(state: &State, name: &str, parent: &mut Parent) -> Result<Option<Str
 /// 見届けるプロセスが落ちたセッションの、残った製品を止めて記録を閉じる。同じ parent で2つ動かさないため。
 fn close_lost(state: &State, meta: &mut Meta) -> Result<()> {
     process::end(&process::left_behind(&process::table(), meta.pid.unwrap_or(0)), std::time::Duration::from_secs(7));
-    if let Err(error) = events::build(state, meta) {
-        eprintln!("No history for {}: {}", meta.id, error.message);
-    }
+    supervise::salvage(state, meta);
     (meta.state, meta.error) = (Status::Failed, Some("The supervisor was gone before the session ended.".into()));
     meta.ended_at = Some(clock::rfc3339(clock::now()));
     state.save(meta)
@@ -317,6 +359,7 @@ fn build(state: &State, config: &Config, name: &str, item: Option<&Item>, task: 
     let role = role.transpose()?;
     let arrived = match item {
         Some(Item { file: Some(path), .. }) => std::fs::read_to_string(path).at(path)?,
+        Some(Item { kind: Kind::Talk, .. }) => TALK.into(),
         Some(item) => {
             let subs = item.subs.iter().filter_map(|id| sessions.iter().find(|m| m.id == *id));
             context::reports(&subs.map(|meta| (meta, sub::report(state, meta))).collect::<Vec<_>>())
@@ -360,9 +403,9 @@ fn history(state: &State, meta: &Meta) -> Result<Vec<events::Event>> {
     Ok(all)
 }
 
-fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, at: usize, sessions: &[Meta]) -> Result<String> {
-    let item = parent.queue[at].clone();
-    let built = build(state, config, name, Some(&item), item.task, sessions)?;
+fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, item: &Item, sessions: &[Meta]) -> Result<String> {
+    let talk = item.kind == Kind::Talk;
+    let built = build(state, config, name, Some(item), item.task, sessions)?;
     let settings = config.parent(name)?;
     let root = &config.project(&settings.project)?.root;
     if !root.is_dir() {
@@ -381,10 +424,10 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, at: us
         parent_session: item.from.clone(),
         project: Some(settings.project.clone()),
         task: item.task,
-        title: entitled(&item, &built.arrived, sessions),
+        title: entitled(item, &built.arrived, sessions),
         product: product.name().into(),
         model: settings.model.as_deref().unwrap_or(product.default_model()).into(),
-        mode: "read".into(),
+        mode: if talk { session::TALK } else { "read" }.into(),
         cwd: root.clone(),
         product_session: uuid::Uuid::new_v4().to_string(),
         repo: git::place(root).map(|p| p.main.unwrap_or(p.common)),
@@ -411,11 +454,13 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, at: us
 
     // このペインで動いている見届けるプロセスが呼んだときは、動かし直した後に続きを行えない。先に記録する
     let before = parent.clone();
-    parent.queue.remove(at);
+    parent.queue.retain(|waiting| waiting.id != item.id);
     (parent.session, parent.pane, parent.hops, parent.error) = (Some(meta.id.clone()), Some(pane.clone()), item.hops, None);
     save(state, name, parent)?;
     item.subs.iter().try_for_each(|sub| state.receive(sub, Some(&meta.started_at)))?;
-    if let Err(error) = tmux::respawn(&pane, root, &["supervise", &meta.id]) {
+    let mut watch = vec!["supervise", meta.id.as_str()];
+    watch.extend(talk.then_some("--interactive"));
+    if let Err(error) = tmux::respawn(&pane, root, &watch) {
         *parent = before;
         (meta.state, meta.error, meta.ended_at) = (Status::Failed, Some(error.message.clone()), Some(meta.started_at.clone()));
         state.save(&meta)?;
@@ -432,6 +477,7 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, at: us
 fn entitled(item: &Item, arrived: &str, sessions: &[Meta]) -> String {
     match item.kind {
         Kind::Request => first_line(arrived),
+        Kind::Talk => "対話".into(),
         Kind::SubReports => {
             let titles: Vec<_> = sessions.iter().filter(|m| item.subs.contains(&m.id)).map(|m| m.title.as_str()).collect();
             head(&format!("報告: {}", titles.join("、")), 60)
@@ -465,6 +511,53 @@ pub fn received(state: &State, metas: &[Meta]) -> Result<()> {
 /// この parent に、まだ届いていない報告か。
 fn is_news(meta: &Meta, name: &str) -> bool {
     is_sub(meta) && meta.parent.as_deref() == Some(name) && !meta.state.is_live() && meta.state != Status::Lost && meta.received_at.is_none()
+}
+
+/// 対話を始めて、そこに入る。renew なら、動いている対話を終わらせて始め直す。
+pub fn talk(name: &str, task: Option<u64>, renew: bool, json: bool) -> Result<()> {
+    if state::env("MEME_FLOW_SESSION").is_some() {
+        return Err(failed("Conversations are started by a person, not from inside a session."));
+    }
+    let config = config::load()?;
+    config.parent(name)?;
+    let state = State::locate()?;
+    let lock = lock(&state, name)?;
+    let mut parent = load(&state, name)?;
+    let mut sessions = settled(&state, name)?;
+    let started = match door(parent.running(&sessions), renew) {
+        Door::Busy(meta) => {
+            return Err(failed(format!("{} is running. Wait until it ends, or stop it: mflw parent stop {name}", meta.id)));
+        }
+        Door::Enter => None,
+        door => {
+            // 鍵を持ったまま終わらせるので、間に待ち行列のものは始まらない
+            if let Door::Replace(meta) = door {
+                let id = meta.id.clone();
+                sub::halt(&state, &id)?;
+                sessions = settled(&state, name)?;
+            }
+            parent.reset_hops();
+            let created_at = clock::rfc3339(clock::now());
+            let item = Item { id: String::new(), kind: Kind::Talk, task, file: None, subs: Vec::new(), hops: 0, created_at, from: None };
+            let started = begin(&state, &config, name, &mut parent, &item, &sessions)?;
+            save(&state, name, &parent)?;
+            Some(started)
+        }
+    };
+    drop(lock);
+    let pane = parent.pane.as_deref().ok_or_else(|| failed(format!("{name} has no pane. Start again: mflw parent new {name}")))?;
+    if json {
+        println!("{}", json!({"started": started, "session": parent.session, "tmux": parent.tmux, "pane": pane}));
+        return Ok(());
+    }
+    if let Some(id) = &started {
+        println!("Started {id}");
+    }
+    if renew || !std::io::stdin().is_terminal() {
+        println!("Enter it: mflw parent open {name}");
+        return Ok(());
+    }
+    tmux::enter(pane)
 }
 
 pub fn stop(name: &str, json: bool) -> Result<()> {
@@ -639,6 +732,21 @@ mod tests {
         // 先頭を始められなくても、次に進む
         assert_eq!(parent.next_but(&free, &["q-r".into()]), Next::Start(1));
         assert_eq!(parent.next_but(&free, &["q-r".into(), "q-1".into()]), Next::Wait);
+    }
+
+    #[test]
+    fn a_conversation_is_entered_replaced_or_refused() {
+        let talk = Meta { mode: session::TALK.into(), ..own(Status::Running) };
+        let once = own(Status::Running);
+        assert_eq!([door(None, false), door(None, true)], [Door::Start, Door::Start]);
+        assert_eq!([door(Some(&talk), false), door(Some(&talk), true)], [Door::Enter, Door::Replace(&talk)]);
+        assert_eq!([door(Some(&once), false), door(Some(&once), true)], [Door::Busy(&once), Door::Busy(&once)]);
+
+        // 対話の間に届いたものは、終わってから始まる
+        let parent = Parent { session: Some("s-p".into()), queue: vec![request(0)], ..Parent::default() };
+        let talking = [talk.clone()];
+        assert_eq!((parent.next(&talking), parent.status(&talking)), (Next::Wait, "talking"));
+        assert_eq!(parent.next(&[Meta { state: Status::Succeeded, ..talk }]), Next::Start(0));
     }
 
     #[test]

@@ -88,19 +88,27 @@ pub fn build(state: &State, meta: &Meta) -> Result<()> {
     let request = String::from_utf8_lossy(&fs::read(&request).at(&request)?).into_owned();
     let asked_by = if meta.parent_session.is_some() { "agent" } else { "human" };
     let mut at = meta.started_at.clone();
-    add(&at, Kind::User, asked_by, None, Content::Text(request))?;
+    // 対話の依頼は、人の発言として会話の中にある
+    if !meta.is_talk() {
+        add(&at, Kind::User, asked_by, None, Content::Text(request))?;
+    }
 
     let raw = dir.join("raw.jsonl");
     // 製品を起動できなかったときは、出力が無い
     if raw.exists() {
         let mut reader = BufReader::new(File::open(&raw).at(&raw)?);
-        let mut narrator = Product::parse(&meta.product)?.narrator();
+        let product = Product::parse(&meta.product)?;
+        let mut narrator = if meta.is_talk() { product.record_narrator() } else { product.narrator() };
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line).at(&raw)? > 0 {
             for said in narrator.line(&line) {
                 // 時刻の無い行は、直前のものと同じとみなす
                 at = said.at.unwrap_or(at);
-                let origin = if matches!(said.kind, Kind::ToolResult | Kind::Error) { "program" } else { "agent" };
+                let origin = match said.kind {
+                    Kind::ToolResult | Kind::Error => "program",
+                    Kind::User => "human",
+                    Kind::Assistant | Kind::ToolCall => "agent",
+                };
                 add(&at, said.kind, origin, said.tool, said.content)?;
             }
             line.clear();
@@ -172,6 +180,14 @@ mod tests {
         assert_eq!(origins, ["agent", "agent", "program", "agent", "program", "agent"]);
         assert_eq!((events[0].kind, events[0].text.as_str()), (Kind::User, "依頼の原文"));
         assert!(events[5].text.starts_with("## 結論"));
+    }
+
+    #[test]
+    fn a_talk_starts_with_what_was_said_in_it() {
+        let meta = Meta { mode: "talk".into(), ..sample("s-1") };
+        let (_root, events) = built(&meta, "対話", include_str!("testdata/claude/talk.jsonl"), b"");
+        assert_eq!((events.len(), events[0].text.as_str()), (5, "待ちます"));
+        assert_eq!((events[1].origin.as_str(), events[1].text.as_str()), ("human", "ファイルを読んで"));
     }
 
     #[test]

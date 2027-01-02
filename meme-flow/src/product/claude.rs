@@ -1,11 +1,15 @@
 //! Claude Code。引数と出力の形は 2.1.358 で確かめた。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::{Access, Content, Launch, Narrator, Outcome, Reader, Said, Touch, Usage};
+use crate::config;
+use crate::error::Result;
 use crate::events::Kind;
+use crate::state;
 
 pub const PROGRAM: &str = "claude";
 
@@ -39,6 +43,24 @@ pub fn arguments(launch: &Launch) -> Vec<String> {
     // commit、push、PR の作成は parent が行う
     list.extend((launch.access != Access::Parent).then_some("Bash(git push *)"));
     list.into_iter().map(str::to_string).collect()
+}
+
+/// 許可の確認は、利用者の設定のとおりに人へ出る。
+pub fn talk_arguments(launch: &Launch, prompt: &str) -> Vec<String> {
+    let mut list = vec!["--session-id", launch.session, "--model", launch.model, "--strict-mcp-config"];
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "--", prompt]);
+    list.into_iter().map(str::to_string).collect()
+}
+
+/// `projects/<場所>/<会話の ID>.jsonl`。場所の名前の付け方には頼らず、ID で探す。
+pub fn record(session: &str) -> Result<Option<PathBuf>> {
+    let root = state::env("CLAUDE_CONFIG_DIR").map_or_else(|| config::home().map(|home| home.join(".claude")), |dir| Ok(dir.into()))?;
+    Ok(find_record(&root, session))
+}
+
+fn find_record(root: &Path, session: &str) -> Option<PathBuf> {
+    let folders = std::fs::read_dir(root.join("projects")).ok()?.flatten();
+    folders.map(|folder| folder.path().join(format!("{session}.jsonl"))).find(|file| file.is_file())
 }
 
 pub fn touch(tool: &str, input: &str) -> Option<Touch> {
@@ -105,11 +127,7 @@ impl Stream {
         }
         self.last = Some((id.to_string(), now));
         self.outcome.peak_context = self.outcome.peak_context.max(now.context());
-        let blocks = message["content"].as_array().into_iter().flatten();
-        let text: Vec<_> = blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-        if !text.is_empty() {
-            self.outcome.report = Some(text.join("\n"));
-        }
+        self.outcome.report = spoken(message).or(self.outcome.report.take());
     }
 
     fn result(&mut self, value: &Value) {
@@ -130,20 +148,84 @@ impl Stream {
     }
 }
 
+/// 対話の会話記録。製品の内部の形式なので、知らない行は読み飛ばす。
+#[derive(Default)]
+pub struct Record {
+    outcome: Outcome,
+    /// message.id ごとのトークン。同じ発言が複数の行に分かれ、間に道具の結果が入ることもある
+    usages: HashMap<String, Usage>,
+}
+
+/// サブエージェントの会話と、製品が差し込んだ行か。
+fn is_aside(value: &Value) -> bool {
+    ["isSidechain", "isMeta", "isCompactSummary"].iter().any(|mark| value[*mark] == true)
+}
+
+impl Reader for Record {
+    fn line(&mut self, line: &[u8]) {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else { return };
+        let message = &value["message"];
+        if is_aside(&value) || value["type"] != "assistant" || !message["content"].is_array() {
+            return;
+        }
+        self.outcome.finished = true;
+        let now = usage(&message["usage"]);
+        self.usages.insert(message["id"].as_str().unwrap_or_default().to_string(), now);
+        self.outcome.peak_context = self.outcome.peak_context.max(now.context());
+        self.outcome.report = spoken(message).or(self.outcome.report.take());
+    }
+
+    fn outcome(&self) -> Outcome {
+        Outcome { usage: self.usages.values().fold(Usage::default(), |sum, now| add(sum, *now)), ..self.outcome.clone() }
+    }
+}
+
+/// 発言の文章。
+fn spoken(message: &Value) -> Option<String> {
+    let blocks = message["content"].as_array().into_iter().flatten();
+    let text: Vec<_> = blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    (!text.is_empty()).then(|| text.join("\n"))
+}
+
 /// 会話の中身。道具の結果には名前が無いので、呼び出しの ID から引く。
 #[derive(Default)]
 pub struct Talk {
     tools: HashMap<String, String>,
+    /// 人の発言がある会話(対話)か
+    people: bool,
+    /// 最初の発言(コンテクスト)を読んだか
+    opened: bool,
+}
+
+impl Talk {
+    pub fn of_people() -> Talk {
+        Talk { people: true, ..Talk::default() }
+    }
+
+    /// 人が打った文章。コンテクストと、製品が user の行に書く印や出力は除く。
+    fn typed(&mut self, value: &Value) -> Option<String> {
+        const MADE: [&str; 7] = ["<command-", "<local-command-", "<bash-stdout", "<bash-stderr", "<task-notification", "<system-reminder", "[Request interrupted"];
+        if !self.people || value["type"] != "user" {
+            return None;
+        }
+        let message = &value["message"];
+        let text = message["content"].as_str().map(str::to_string).or_else(|| spoken(message))?;
+        let first = !std::mem::replace(&mut self.opened, true);
+        (!first && !MADE.iter().any(|mark| text.trim_start().starts_with(mark))).then_some(text)
+    }
 }
 
 impl Narrator for Talk {
     fn line(&mut self, line: &[u8]) -> Vec<Said> {
         let Ok(value) = serde_json::from_slice::<Value>(line) else { return Vec::new() };
         // 製品のサブエージェントの中の会話は含めない
-        if value["parent_tool_use_id"].is_string() {
+        if value["parent_tool_use_id"].is_string() || is_aside(&value) {
             return Vec::new();
         }
         let at = value["timestamp"].as_str().map(str::to_string);
+        if let Some(text) = self.typed(&value) {
+            return vec![Said { at, kind: Kind::User, tool: None, content: Content::Text(text) }];
+        }
         let blocks = value["message"]["content"].as_array().into_iter().flatten();
         let said = |block: &Value| {
             let (kind, tool, content) = match (value["type"].as_str()?, block["type"].as_str()?) {
@@ -247,6 +329,40 @@ mod tests {
             assert_eq!(denied.iter().any(|a| a == "Bash(git push *)"), access != Access::Parent);
             assert_eq!(list.iter().any(|a| a.contains("Edit,Write")), access == Access::Edit);
         }
+    }
+
+    #[test]
+    fn a_talk_hides_the_tools_of_others_and_refuses_merges() {
+        let list = talk_arguments(&Launch { model: "opus", session: "u", access: Access::Parent }, "- 文脈");
+        assert!(list.iter().any(|a| a == "Bash(gh pr merge *)") && list.ends_with(&["--".to_string(), "- 文脈".to_string()]));
+    }
+
+    #[test]
+    fn a_record_has_what_people_typed_but_not_the_context_or_what_the_product_wrote() {
+        let text = include_str!("../testdata/claude/talk.jsonl");
+        let mut talk = Talk::of_people();
+        let said: Vec<_> = text.lines().flat_map(|line| talk.line(line.as_bytes())).collect();
+        let kinds: Vec<_> = said.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [Kind::Assistant, Kind::User, Kind::ToolCall, Kind::Error, Kind::Assistant]);
+        assert!(matches!(&said[1].content, Content::Text(text) if text == "ファイルを読んで"));
+
+        let mut record = Record::default();
+        text.lines().for_each(|line| record.line(line.as_bytes()));
+        let outcome = record.outcome();
+        // 分かれた発言は1回だけ数え、サブエージェントの分は足さない
+        assert_eq!(outcome.usage, Usage { input: 6, cache_write: 120, cache_read: 1500, output: 60 });
+        assert_eq!((outcome.report.as_deref(), outcome.peak_context, outcome.finished), (Some("読めませんでした"), 602, true));
+        assert!(!Record::default().outcome().finished);
+    }
+
+    #[test]
+    fn a_record_is_found_by_its_id_in_any_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("projects/-work-app");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("u.jsonl"), "").unwrap();
+        assert_eq!(find_record(root.path(), "u"), Some(folder.join("u.jsonl")));
+        assert_eq!(find_record(root.path(), "x"), None);
     }
 
     #[test]

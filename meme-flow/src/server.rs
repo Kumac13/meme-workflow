@@ -185,10 +185,9 @@ fn remember(state: &State, title: &str, keep: Option<bool>) -> Result<()> {
     if before == keep { Ok(()) } else { state::replace(&state.dir("")?.join("servers.json"), format!("{:#}\n", json!(all)).as_bytes()) }
 }
 
-/// 鍵のファイルの名前。Project の名前には、ファイル名に使えない文字も入る。
+/// 鍵のファイルの名前。
 fn lock_name(title: &str) -> String {
-    let safe = |b: u8| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' { (b as char).to_string() } else { format!("%{b:02X}") };
-    format!("{}.lock", title.bytes().map(safe).collect::<String>())
+    format!("{}.lock", state::file_name(title))
 }
 
 fn is_stopping(state: &State, title: &str) -> bool {

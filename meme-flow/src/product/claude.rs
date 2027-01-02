@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -84,6 +85,29 @@ fn read_activity(text: &[u8], session: &str) -> Option<Activity> {
 fn find_record(root: &Path, session: &str) -> Option<PathBuf> {
     let folders = std::fs::read_dir(root.join("projects")).ok()?.flatten();
     folders.map(|folder| folder.path().join(format!("{session}.jsonl"))).find(|file| file.is_file())
+}
+
+/// 記録は長くなるので、後ろから読む。道具の結果が大きくて見つからなければ、もっと前から読む。
+pub fn context(record: &Path) -> Option<u64> {
+    const PARTS: [u64; 2] = [1 << 20, 1 << 25];
+    let mut file = std::fs::File::open(record).ok()?;
+    let length = file.metadata().ok()?.len();
+    PARTS.into_iter().find_map(|part| {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(length.saturating_sub(part))).ok()?;
+        file.read_to_end(&mut bytes).ok()?;
+        last_context(&bytes)
+    })
+}
+
+/// 途中で切れた行は読み飛ばす。
+fn last_context(bytes: &[u8]) -> Option<u64> {
+    bytes.rsplit(|b| *b == b'\n').find_map(|line| {
+        let value: Value = serde_json::from_slice(line).ok()?;
+        let size = usage(&value["message"]["usage"]).context();
+        // 製品が自分で書いた発言(失敗の知らせなど)は 0 になっている
+        (value["type"] == "assistant" && !is_aside(&value) && size > 0).then_some(size)
+    })
 }
 
 pub fn touch(tool: &str, input: &str) -> Option<Touch> {
@@ -380,6 +404,16 @@ mod tests {
         assert_eq!(outcome.usage, Usage { input: 6, cache_write: 120, cache_read: 1500, output: 60 });
         assert_eq!((outcome.report.as_deref(), outcome.peak_context, outcome.finished), (Some("読めませんでした"), 602, true));
         assert!(!Record::default().outcome().finished);
+    }
+
+    #[test]
+    fn the_size_of_a_talk_is_that_of_its_last_message() {
+        let text = include_str!("../testdata/claude/talk.jsonl");
+        // 途中から読んでも、サブエージェントの行は数えない
+        let cut = text.find("isSidechain").unwrap();
+        assert_eq!([last_context(text.as_bytes()), last_context(&text.as_bytes()[cut..])], [Some(512), Some(512)]);
+        let aside = text.lines().filter(|line| !line.contains("\"m3\"") && !line.contains("\"m2\"")).collect::<Vec<_>>().join("\n");
+        assert_eq!([last_context(aside.as_bytes()), last_context(b"{broken\n")], [Some(602), None]);
     }
 
     #[test]

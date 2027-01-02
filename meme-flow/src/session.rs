@@ -1,13 +1,13 @@
 //! セッションの記録(sessions/<ID>/meta.json)。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{At, Result, failed, misuse};
 use crate::product::Usage;
-use crate::state::{self, State};
+use crate::state::{self, Fresh, State};
 use crate::{clock, process};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -165,8 +165,26 @@ impl State {
 
     /// すべてのセッション。新しい順。読めない記録は飛ばす。
     pub fn sessions(&self) -> Vec<Meta> {
+        self.refreshed(&mut Fresh::default())
+    }
+
+    /// すべてのセッション。seen で読んだものは、変わったときだけ読み直す。画面が1秒ごとに呼ぶ。
+    pub fn refreshed(&self, seen: &mut Fresh<Meta>) -> Vec<Meta> {
         let entries = std::fs::read_dir(self.root.join("sessions")).into_iter().flatten().flatten();
-        let mut all: Vec<Meta> = entries.filter_map(|e| self.load(e.file_name().to_str()?).ok()).collect();
+        let mut read = |path: &Path| seen.get(path, |path| serde_json::from_slice(&std::fs::read(path).ok()?).ok()).cloned();
+        let mut all: Vec<Meta> = entries.filter_map(|e| read(&e.path().join("meta.json"))).collect();
+        if all.iter().any(|m| m.state.is_live()) {
+            let pids: Vec<_> = all.iter().filter_map(Meta::watcher).collect();
+            // 調べられないときは、いなくなったとはみなさない
+            let running = process::started_all(&pids);
+            let started = |meta: &Meta| running.as_ref()?.iter().find(|(pid, _)| Some(*pid) == meta.pid).map(|(_, at)| at.as_str());
+            for meta in all.iter_mut().filter(|m| running.is_some() && m.is_lost(started(m), clock::now())) {
+                // 読んでから調べるまでの間に、普通に終わったのかもしれない
+                let again = read(&self.root.join("sessions").join(&meta.id).join("meta.json")).unwrap_or(meta.clone());
+                let state = if again.state.is_live() { Status::Lost } else { again.state };
+                *meta = Meta { state, ..again };
+            }
+        }
         // ID はローカル時刻なので、時差が変わっても順番が狂わないよう、開始時刻で並べる
         all.sort_by_cached_key(|m| std::cmp::Reverse((clock::parse(&m.started_at), m.id.clone())));
         all
@@ -209,6 +227,10 @@ mod tests {
         }
         state.dir("sessions/s-broken").unwrap();
         assert_eq!(state.sessions().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["s-new", "s-old"]);
+        let mut seen = Fresh::default();
+        state.refreshed(&mut seen);
+        state.save(&Meta { title: "b".into(), ..state.load("s-old").unwrap() }).unwrap();
+        assert_eq!(state.refreshed(&mut seen).into_iter().map(|m| m.title).collect::<Vec<_>>(), ["題", "b"]);
         assert!(state.load("s-old").unwrap().row().starts_with("s-old  succeeded  "));
         assert_eq!((state.load("../x").unwrap_err().code, state.load("s-none").unwrap_err().code), (2, 1));
     }

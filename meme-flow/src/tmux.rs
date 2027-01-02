@@ -11,7 +11,7 @@ const MARK: &str = "@mf_slot";
 /// server のペインに付ける印。中身は PROJECT/NAME
 const SERVER: &str = "@mf_server";
 /// server のペインを置く、専用のセッション
-const SERVERS: &str = "meme-flow-server";
+pub const SERVERS: &str = "meme-flow-server";
 
 /// tmux に渡さない環境変数。AI が呼んだコマンドから tmux のサーバーが始まると、後で人が開くシェルにも残るため。
 fn dropped(names: &[String]) -> impl Iterator<Item = &String> {
@@ -42,7 +42,7 @@ fn command() -> Command {
     command
 }
 
-fn ask(args: &[&str]) -> std::result::Result<String, String> {
+pub fn ask(args: &[&str]) -> std::result::Result<String, String> {
     let mut command = command();
     // 自分のペインを動かし直すときに、一緒に止められないようにする
     process::detach(&mut command);
@@ -52,8 +52,17 @@ fn ask(args: &[&str]) -> std::result::Result<String, String> {
     if output.status.success() { Ok(text(&output.stdout)) } else { Err(text(&output.stderr)) }
 }
 
-fn run(args: &[&str]) -> Result<String> {
+pub fn run(args: &[&str]) -> Result<String> {
     ask(args).map_err(|e| failed(format!("tmux {} failed: {e}", args[0])))
+}
+
+/// すべてのペイン。tmux が動いていなければ空。読めなければ失敗にする。
+pub fn panes(format: &str) -> Result<String> {
+    process::find("tmux").ok_or_else(|| failed("tmux is not in PATH. Check: mflw doctor"))?;
+    match ask(&["list-panes", "-a", "-F", format]) {
+        Err(error) if is_not_running(&error) => Ok(String::new()),
+        read => read.map_err(|error| failed(format!("Cannot read tmux panes: {error}"))),
+    }
 }
 
 /// slot のペインを置くセッションの名前。
@@ -98,6 +107,7 @@ pub fn pane(name: &str, recorded: Option<&str>, cwd: &Path) -> Result<String> {
     args.extend(["-P", "-F", "#{pane_id}", "-c", &cwd, "--", "sleep", "60"]);
     let pane = run(&args)?;
     run(&["set-option", "-p", "-t", &pane, "remain-on-exit", "on", ";", "set-option", "-p", "-t", &pane, MARK, name])?;
+    silence(&pane);
     run(&["respawn-pane", "-k", "-t", &pane, "-c", &cwd, "--", "sh", "-c", &hint])?;
     Ok(pane)
 }
@@ -108,10 +118,14 @@ fn find<'a>(panes: &'a str, name: &str, recorded: Option<&str>) -> Option<&'a st
     mine.iter().find(|id| Some(**id) == recorded).or(mine.first()).copied()
 }
 
+/// 終わったことは mflw が書くので、tmux の「Pane is dead」は出さない。この設定の無い古い tmux でも続ける。
+pub fn silence(pane: &str) {
+    let _ = ask(&["set-option", "-p", "-t", pane, "remain-on-exit-format", ""]);
+}
+
 /// ペインの中で、mflw の隠しコマンドを動かす。前の画面は消える。
 pub fn respawn(pane: &str, cwd: &Path, args: &[&str]) -> Result<()> {
-    // 終わったことは mflw が書くので、tmux の「Pane is dead」は出さない。この設定の無い古い tmux でも続ける
-    let _ = ask(&["set-option", "-p", "-t", pane, "remain-on-exit-format", ""]);
+    silence(pane);
     let program = std::env::current_exe().map_err(|e| failed(format!("Cannot find mflw itself: {e}")))?;
     // tmux のサーバーは、呼んだ側と違う環境で動いていることがある
     let vars = ["PATH", "MEME_FLOW_STATE", "MEME_FLOW_CONFIG"].map(|name| state::env(name).map(|value| format!("{name}={value}")));
@@ -150,12 +164,7 @@ pub enum Stopped {
 /// server のペイン。読めなければ失敗にする。止まっているとみなすと、二重に起動するため。
 pub fn servers() -> Result<Vec<ServerPane>> {
     const FIELDS: &str = "#{pane_id} #{pane_pid} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{pane_dead_time} #{@mf_server_at} #{@mf_server_stopped} #{@mf_server} #{@mf_server_left}";
-    process::find("tmux").ok_or_else(|| failed("tmux is not in PATH. Check: mflw doctor"))?;
-    match ask(&["list-panes", "-a", "-F", FIELDS]) {
-        Ok(text) => Ok(read_servers(&text)),
-        Err(error) if is_not_running(&error) => Ok(Vec::new()),
-        Err(error) => Err(failed(format!("Cannot read tmux panes: {error}"))),
-    }
+    panes(FIELDS).map(|text| read_servers(&text))
 }
 
 /// tmux のサーバーが動いていないことを伝える文か。
@@ -217,8 +226,7 @@ pub fn add_server(server: &str) -> Result<String> {
     };
     args.extend(["-P", "-F", "#{pane_id}", "--", "sleep", "60"]);
     let pane = run(&args)?;
-    // 終わったことを知らせる tmux の文は出さない。画面の一番下に出るので、短い出力が画面の外へ出ることがある
-    let _ = ask(&["set-option", "-p", "-t", &pane, "remain-on-exit-format", ""]);
+    silence(&pane);
     let set = ["set-option", "-p", "-t", &pane, "remain-on-exit", "on", ";", "select-pane", "-d", "-t", &pane, ";", "set-option", "-p", "-t", &pane, SERVER, server];
     run(&set).inspect_err(|_| close(&pane))?;
     Ok(pane)
@@ -271,9 +279,26 @@ pub fn default_shell() -> String {
 
 /// 今の端末で、そのペインに入る。離れるまで返らない。tmux の中からなら、切り替えてすぐ返る。
 pub fn enter(pane: &str) -> Result<()> {
-    let how = if state::env("TMUX").is_some() { "switch-client" } else { "attach-session" };
-    let status = command().args([how, "-t", pane]).status().map_err(|e| failed(format!("Cannot run tmux: {e}")))?;
+    let mut command = command();
+    let inside = state::env("TMUX");
+    let how = match inside.as_deref().and_then(server_of) {
+        // tmux の中から開いたエディタなどの端末は、TMUX だけを引き継いでいる。切り替えても、その端末には出ない
+        Some((socket, server)) if !process::is_under(&process::table(), std::process::id() as i32, server) => {
+            command.env_remove("TMUX").args(["-S", socket]);
+            "attach-session"
+        }
+        _ if inside.is_some() => "switch-client",
+        _ => "attach-session",
+    };
+    let status = command.args([how, "-t", pane]).status().map_err(|e| failed(format!("Cannot run tmux: {e}")))?;
     status.success().then_some(()).ok_or_else(|| failed(format!("tmux {how} failed. Try: tmux attach -t {pane}")))
+}
+
+/// 環境変数 TMUX(`ソケット,サーバーの PID,番号`)の、ソケットと PID。
+fn server_of(value: &str) -> Option<(&str, i32)> {
+    let mut parts = value.rsplitn(3, ',');
+    let server = parts.nth(1)?.parse().ok()?;
+    Some((parts.next()?, server))
 }
 
 #[cfg(test)]
@@ -292,6 +317,8 @@ mod tests {
         assert!(is_not_running("error connecting to /tmp/tmux-0/default (No such file or directory)"));
         assert!(!is_not_running("error connecting to /tmp/tmux-0/default (Permission denied)"));
         assert!(!is_not_running("No such file or directory (os error 2)"));
+        assert_eq!(server_of("/tmp/tmux-501/de,f,123,0"), Some(("/tmp/tmux-501/de,f", 123)));
+        assert_eq!(server_of(""), None);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! slot。人と話す対話の居場所。tmux のペインを持って長く残り、中のセッションと、Task と worktree を入れ替える。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,13 +14,15 @@ use crate::error::{At, Result, failed, misuse};
 use crate::git::{self, Tree};
 use crate::product::{Activity, Product};
 use crate::session::{self, Meta, Status};
-use crate::state::{self, State};
+use crate::state::{self, Fresh, State};
 use crate::{clock, events, gtd, process, sub, supervise, tmux};
 
 /// コンテクストに出す、結果を読んでいない sub の数
 const UNREAD: usize = 20;
 /// Task ごとの、最後に使った worktree
 const TASKS: &str = "tasks.json";
+/// 一覧を作り直すときに、git の答えを使い回す時間
+const KEEP: Duration = Duration::from_secs(5);
 
 /// slots/<名前>.json
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -50,7 +53,7 @@ pub enum Talk {
 }
 
 impl Talk {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Talk::Busy => "busy",
             Talk::Idle => "idle",
@@ -137,7 +140,7 @@ fn settled(state: &State, name: &str) -> Result<Vec<Meta>> {
     let mut sessions = sessions_of(&state.sessions(), name);
     for meta in sessions.iter_mut().filter(|m| m.is_talk() && m.state == Status::Lost) {
         // 同じ slot で2つ動かさないよう、残った製品も止める
-        process::end(&process::left_behind(&process::table(), meta.pid.unwrap_or(0)), std::time::Duration::from_secs(7));
+        process::end(&process::left_behind(&process::table(), meta.pid.unwrap_or(0)), Duration::from_secs(7));
         supervise::salvage(state, meta);
         (meta.state, meta.error) = (Status::Failed, Some("The supervisor was gone before the conversation ended.".into()));
         meta.ended_at = Some(clock::rfc3339(clock::now()));
@@ -611,6 +614,8 @@ pub struct Row {
     pub name: String,
     pub project: String,
     pub state: Talk,
+    /// 動いている対話が、いまモデルに渡している長さ(トークン)。分からなければ None
+    pub context: Option<u64>,
     /// 失敗の理由
     pub reason: Option<String>,
     pub task: Option<u64>,
@@ -637,40 +642,63 @@ impl Row {
     }
 }
 
-pub fn rows(state: &State, config: &Config) -> Result<Vec<Row>> {
-    let every = state.sessions();
-    let slots = all(state)?;
-    let mut dirty: BTreeMap<&str, bool> = BTreeMap::new();
-    for (_, slot) in &slots {
-        dirty.entry(&slot.project).or_insert_with(|| {
-            let main = config.project(&slot.project).ok().and_then(main_of);
-            main.and_then(|main| git::changed(&main)).is_some_and(|files| !files.is_empty())
-        });
+/// 一覧を作るために読んだもの。作り直すときは、変わったものだけを読み直す。
+#[derive(Default)]
+pub struct Reader {
+    metas: Fresh<Meta>,
+    contexts: Fresh<u64>,
+    /// 本体に、commit されていないファイルがあるか
+    dirty: HashMap<PathBuf, (Instant, bool)>,
+    /// worktree のブランチ
+    branches: HashMap<PathBuf, (Instant, Option<String>)>,
+}
+
+/// 前に聞いてから KEEP が過ぎていなければ、前の答え。
+fn kept<T: Clone>(known: &mut HashMap<PathBuf, (Instant, T)>, path: &Path, now: Instant, ask: impl FnOnce() -> T) -> T {
+    match known.get(path) {
+        Some((at, answer)) if now.duration_since(*at) < KEEP => answer.clone(),
+        _ => {
+            let answer = ask();
+            known.insert(path.into(), (now, answer.clone()));
+            answer
+        }
     }
+}
+
+/// すべての slot の今の姿。CLI は1回だけ、画面は同じ reader で繰り返し呼ぶ。
+pub fn rows(reader: &mut Reader, state: &State, config: &Config) -> Result<Vec<Row>> {
+    let (every, now) = (state.refreshed(&mut reader.metas), Instant::now());
+    let is_dirty = |root: &Path| {
+        let main = git::place(root).and_then(|place| place.main);
+        main.and_then(|main| git::changed(&main)).is_some_and(|files| !files.is_empty())
+    };
     let row = |(name, slot): &(String, Slot)| {
         let sessions = sessions_of(&every, name);
-        let activity = slot.running(&sessions).and_then(|meta| Product::parse(&meta.product).ok()?.activity(&meta.product_session));
+        let running = slot.running(&sessions).and_then(|meta| Some((Product::parse(&meta.product).ok()?, &meta.product_session)));
+        let activity = running.and_then(|(product, session)| product.activity(session));
+        let record = running.and_then(|(product, session)| Some((product, product.record(session).ok()??)));
         let (talk, reason) = slot.status(&sessions, activity);
         Row {
             name: name.clone(),
             project: slot.project.clone(),
             state: talk,
+            context: record.and_then(|(product, file)| reader.contexts.get(&file, |file| product.context(file)).copied()),
             reason,
             task: slot.task,
             worktree: slot.worktree.clone(),
-            branch: slot.worktree.as_ref().and_then(|worktree| git::head(worktree).0),
+            branch: slot.worktree.as_ref().and_then(|worktree| kept(&mut reader.branches, worktree, now, || git::head(worktree).0)),
             subs: sessions.iter().filter(|m| m.is_sub() && m.state.is_live()).count(),
-            main_dirty: dirty[slot.project.as_str()],
+            main_dirty: config.project(&slot.project).is_ok_and(|project| kept(&mut reader.dirty, &project.root, now, || is_dirty(&project.root))),
             session: slot.session.clone(),
             tmux: tmux::session(name),
             pane: slot.pane.clone(),
         }
     };
-    Ok(slots.iter().map(row).collect())
+    Ok(all(state)?.iter().map(row).collect())
 }
 
 pub fn list(json: bool) -> Result<()> {
-    let rows = rows(&State::locate()?, &config::load()?)?;
+    let rows = rows(&mut Reader::default(), &State::locate()?, &config::load()?)?;
     if json {
         println!("{}", json!(rows));
         return Ok(());
@@ -688,7 +716,7 @@ pub fn list(json: bool) -> Result<()> {
 pub fn show(name: &str, json: bool) -> Result<()> {
     let state = State::locate()?;
     load(&state, name)?;
-    let rows = rows(&state, &config::load()?)?;
+    let rows = rows(&mut Reader::default(), &state, &config::load()?)?;
     let row = rows.iter().find(|row| row.name == name).ok_or_else(|| failed(format!("Slot not found: {name}. List: mflw slot list")))?;
     let sessions = sessions_of(&state.sessions(), name);
     let (live, unread) = (sessions.iter().filter(|m| m.state.is_live()).collect::<Vec<_>>(), unread(&sessions));
@@ -858,11 +886,19 @@ mod tests {
     }
 
     #[test]
+    fn git_is_not_asked_again_for_a_while() {
+        let (mut known, began) = (HashMap::new(), Instant::now());
+        let mut get = |after, answer| kept(&mut known, Path::new("/a"), began + after, || answer);
+        assert_eq!([get(Duration::ZERO, 1), get(KEEP / 2, 2), get(KEEP, 3)], [1, 1, 3]);
+    }
+
+    #[test]
     fn a_row_shows_only_what_there_is() {
         let row = |task, branch: Option<&str>, subs, main_dirty| Row {
             name: "web".into(),
             project: "app".into(),
             state: Talk::Idle,
+            context: None,
             reason: None,
             task,
             worktree: branch.map(|_| "/t/fix".into()),

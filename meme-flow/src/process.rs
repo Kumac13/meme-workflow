@@ -77,6 +77,14 @@ pub fn started(pid: i32) -> Option<String> {
     ps(&["-p", &pid.to_string()]).pop().map(|p| p.started)
 }
 
+/// 動いているものの、番号と開始時刻。調べられなければ None。
+pub fn started_all(pids: &[i32]) -> Option<Vec<(i32, String)>> {
+    // 自分も入れる。1つも返らなければ、いないのではなく、ps が失敗している
+    let list: Vec<_> = pids.iter().copied().chain([std::process::id() as i32]).map(|pid| pid.to_string()).collect();
+    let found = ps(&["-p", &list.join(",")]);
+    (!found.is_empty()).then(|| found.iter().map(Process::identity).collect())
+}
+
 fn ps(which: &[&str]) -> Vec<Process> {
     // macOS では、端末の名前(tty)で読むと、端末が次々に作られている間、数秒かかることがある
     const TERMINAL: &str = if cfg!(target_os = "macos") { "tdev=" } else { "tty=" };
@@ -119,6 +127,12 @@ pub fn terminal(all: &[Process], pid: i32) -> Vec<Process> {
     let Some(first) = all.iter().find(|p| p.pid == pid) else { return Vec::new() };
     let beside = all.iter().filter(|p| p.pid != pid && p.terminal == first.terminal && !p.terminal.contains('?'));
     descend(std::iter::once(first).chain(beside).cloned().collect(), all)
+}
+
+/// pid が、ancestor から始まったものか。
+pub fn is_under(all: &[Process], pid: i32, ancestor: i32) -> bool {
+    let parent = |pid: i32| all.iter().find(|p| p.pid == pid).map(|p| p.parent);
+    std::iter::successors(Some(pid), |pid| parent(*pid)).take(all.len() + 1).any(|pid| pid == ancestor)
 }
 
 /// 先頭のプロセスが終わった後の、グループの残りと、その子孫。先頭と同じ番号のプロセスがいれば、番号を使い回した別のものなので空。
@@ -229,6 +243,7 @@ mod tests {
         assert_eq!(pids(tree(&all, 32574)), [32574, 32577, 32578, 32579]);
         assert_eq!(pids(tree(&all, 32573)), [32573]);
         assert_eq!(tree(&all, 1), []);
+        assert_eq!([is_under(&all, 32579, 32574), is_under(&all, 32573, 32574)], [true, false]);
     }
 
     #[test]

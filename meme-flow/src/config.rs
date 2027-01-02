@@ -252,6 +252,8 @@ fn without_server(text: &str, path: &Path, project: &str, name: &str) -> Result<
 }
 
 pub fn add_project(dir: &Path, name: Option<String>, gtd_project: Option<u64>) -> Result<(String, PathBuf)> {
+    // 画面で打った場所は、シェルが `~` を直していない
+    let dir = &dir.strip_prefix("~").ok().map_or_else(|| Ok(dir.to_path_buf()), |rest| home().map(|home| home.join(rest)))?;
     let root = dir.canonicalize().map_err(|e| misuse(format!("{}: {e}", dir.display())))?;
     let path = path()?;
     let (name, text) = added(&read(&path)?, &path, &root, git::place(&root).as_ref(), name, gtd_project)?;

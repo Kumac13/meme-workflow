@@ -22,6 +22,7 @@ mod state;
 mod sub;
 mod supervise;
 mod tmux;
+mod tui;
 
 use clap::Parser;
 

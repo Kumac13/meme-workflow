@@ -160,6 +160,13 @@ impl Product {
         }
     }
 
+    /// 会話記録から、最後にモデルに渡した長さ(トークン)を読む。分からなければ None。
+    pub fn context(&self, record: &Path) -> Option<u64> {
+        match self {
+            Product::Claude => claude::context(record),
+        }
+    }
+
     /// 会話記録を読む。finished は、読める行があったか。
     pub fn record_reader(&self) -> Box<dyn Reader> {
         match self {

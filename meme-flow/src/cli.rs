@@ -7,16 +7,16 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::Result;
 use crate::state::{self, State};
-use crate::{autostart, doctor, log, project, runner, server, slot, sub, supervise};
+use crate::{autostart, doctor, log, project, runner, server, slot, sub, supervise, tui};
 
 #[derive(Parser)]
-#[command(name = "mflw", version, about = "Run AI work in short sessions and keep long output out of them")]
+#[command(name = "mflw", version, about = "Run AI work in short sessions and keep long output out of them", after_help = "Without a command, mflw opens the screen that shows every slot and server.")]
 pub struct Cli {
     /// Print JSON instead of text
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -57,6 +57,9 @@ enum Command {
     Server(ServerCommand),
     /// Check the config, the tools mflw calls and the size of its records
     Doctor,
+    /// Draw the screen in its pane. Started by mflw itself
+    #[command(hide = true)]
+    Screen,
     /// Watch over one session until it ends. Started by mflw itself
     #[command(hide = true)]
     Supervise {
@@ -355,7 +358,9 @@ enum ProjectCommand {
 
 pub fn dispatch(cli: Cli) -> Result<i32> {
     let json = cli.json;
-    match cli.command {
+    let Some(command) = cli.command else { return tui::open().map(|()| 0) };
+    match command {
+        Command::Screen => tui::run()?,
         Command::Run { name, project, args } => return runner::run(name.as_deref(), project.as_deref(), &args, json),
         Command::Doctor => return doctor::run(json),
         Command::Supervise { id, interactive } => supervise::run(&id, interactive)?,

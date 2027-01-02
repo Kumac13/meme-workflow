@@ -1,9 +1,11 @@
 //! 記録の置き場。フォルダは 0700、ファイルは 0600。
 
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::error::{At, Result, failed, misuse};
 use crate::{clock, config};
@@ -49,9 +51,41 @@ impl State {
     }
 }
 
+/// ファイルから読み取ったもの。ファイルが変わったときだけ読み直す。
+pub struct Fresh<T>(HashMap<PathBuf, (Stamp, Option<T>)>);
+
+/// 置き換えて書いたファイルは、時刻が同じでも番号が変わる。
+type Stamp = (SystemTime, u64, u64);
+
+impl<T> Default for Fresh<T> {
+    fn default() -> Self {
+        Fresh(HashMap::new())
+    }
+}
+
+impl<T> Fresh<T> {
+    /// 読めなければ None。読めなかったことも、次に変わるまで覚えておく。
+    pub fn get(&mut self, path: &Path, read: impl FnOnce(&Path) -> Option<T>) -> Option<&T> {
+        let Some(stamp) = fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.ino(), m.len()))) else {
+            self.0.remove(path);
+            return None;
+        };
+        if self.0.get(path).is_none_or(|(known, _)| *known != stamp) {
+            self.0.insert(path.into(), (stamp, read(path)));
+        }
+        self.0.get(path)?.1.as_ref()
+    }
+}
+
 /// 環境変数。空なら、無いものとして扱う。
 pub fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// どんな名前でも、ほかと重ならないファイル名にする。
+pub fn file_name(name: &str) -> String {
+    let safe = |b: u8| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' { (b as char).to_string() } else { format!("%{b:02X}") };
+    name.bytes().map(safe).collect()
 }
 
 /// フォルダの外を指さない、1つの名前か。
@@ -127,6 +161,22 @@ mod tests {
         assert_eq!(inside, state.root.join("sessions/s-1/outputs"));
         assert_eq!((mode(&state.root), mode(&inside)), (0o700, 0o700));
         assert_eq!(state.outputs(Some("../x")).unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn a_file_is_read_again_only_after_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let mut seen = Fresh::default();
+        let mut reads = 0;
+        let mut get = |bytes: Option<&[u8]>| {
+            bytes.iter().for_each(|bytes| replace(&path, bytes).unwrap());
+            let text = seen.get(&path, |path| (reads += 1, fs::read_to_string(path).ok()).1).cloned();
+            (text, reads)
+        };
+        assert_eq!(get(None), (None, 0));
+        assert_eq!([get(Some(b"a")), get(None)], [(Some("a".into()), 1), (Some("a".into()), 1)]);
+        assert_eq!([get(Some(b"b")), get(Some(b"\xff")), get(None)], [(Some("b".into()), 2), (None, 3), (None, 3)]);
     }
 
     #[test]

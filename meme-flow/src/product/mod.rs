@@ -2,7 +2,8 @@
 
 mod claude;
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -138,10 +139,10 @@ impl Product {
         }
     }
 
-    /// 対話で始めるときの引数。最初の発言は渡さない。
-    pub fn talk_arguments(&self, launch: &Launch) -> Vec<String> {
+    /// 対話で始めるときの引数。最初の発言は渡さない。skills は、この対話だけで使える Skill のフォルダ。
+    pub fn talk_arguments(&self, launch: &Launch, skills: Option<&Path>) -> Vec<OsString> {
         match self {
-            Product::Claude => claude::talk_arguments(launch),
+            Product::Claude => claude::talk_arguments(launch, skills),
         }
     }
 

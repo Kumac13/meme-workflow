@@ -77,6 +77,11 @@ pub fn path() -> Result<PathBuf> {
     }
 }
 
+/// slot の対話に渡す Skill の置き場所。設定ファイルの隣。
+pub fn skills() -> Result<PathBuf> {
+    Ok(path()?.with_file_name("skills"))
+}
+
 /// 無いファイルは、空の設定として扱う。
 fn read(path: &Path) -> Result<String> {
     match std::fs::read_to_string(path) {

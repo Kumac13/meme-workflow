@@ -1,6 +1,7 @@
 //! Claude Code。引数と出力の形は 2.1.358 で確かめた。
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -45,10 +46,14 @@ pub fn arguments(launch: &Launch, access: Access) -> Vec<String> {
 }
 
 /// 許可の確認は、利用者の設定のとおりに人へ出る。
-pub fn talk_arguments(launch: &Launch) -> Vec<String> {
-    let mut list = vec!["--session-id", launch.session, "--model", launch.model, "--strict-mcp-config"];
-    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)"]);
-    list.into_iter().map(str::to_string).collect()
+pub fn talk_arguments(launch: &Launch, skills: Option<&Path>) -> Vec<OsString> {
+    let mut list: Vec<OsString> = ["--session-id", launch.session, "--model", launch.model, "--strict-mcp-config"].map(Into::into).into();
+    // プラグインのフォルダとして渡す。製品は、その中の skills/ を読む
+    if let Some(folder) = skills.and_then(Path::parent) {
+        list.extend(["--plugin-dir".into(), folder.into()]);
+    }
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)"].map(Into::into));
+    list
 }
 
 /// `projects/<場所>/<会話の ID>.jsonl`。場所の名前の付け方には頼らず、ID で探す。
@@ -347,8 +352,16 @@ mod tests {
 
     #[test]
     fn a_talk_starts_without_a_message_and_refuses_merges() {
-        let list = talk_arguments(&Launch { model: "opus", session: "u" });
-        assert!(list.ends_with(&["Bash(gh pr merge *)".to_string()]), "{list:?}");
+        let list = talk_arguments(&Launch { model: "opus", session: "u" }, None);
+        assert!(list.ends_with(&["Bash(gh pr merge *)".into()]) && !list.contains(&"--plugin-dir".into()), "{list:?}");
+    }
+
+    #[test]
+    fn skills_are_given_to_talks_and_not_to_subs() {
+        let launch = Launch { model: "opus", session: "u" };
+        let list = talk_arguments(&launch, Some(Path::new("/c/meme-flow/skills")));
+        assert!(list.windows(2).any(|pair| pair == ["--plugin-dir", "/c/meme-flow"]), "{list:?}");
+        assert!(!arguments(&launch, Access::Read).contains(&"--plugin-dir".to_string()));
     }
 
     #[test]

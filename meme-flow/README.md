@@ -20,7 +20,7 @@ cargo install --path meme-flow --locked
 mflw doctor
 ```
 
-`doctor` は、設定の誤り、`git`・`tmux`・`mgtd`・`claude` が見つかるか、記録の大きさを出す。直すことがあれば終了コードは 1。
+`doctor` は、設定の誤り、`git`・`tmux`・`mgtd`・`claude` が見つかるか、Skill の置き場所、記録の大きさを出す。直すことがあれば終了コードは 1。
 
 ## Project の登録
 
@@ -114,10 +114,14 @@ slot(枠)を作り、tmux の中で対話を始めて入る。離れるときは
 
 slot は長く残り、中の会話は短く入れ替える。会話の最初には何も渡さない。続きから始めるための事実(Task、現在地、今の場所、直前のセッションなど)は `mflw context show` が返すので、AI が読みに行く。
 
-`mflw` は道具で、仕事の進め方は持たない。進め方は Skill [`skills/mflw/SKILL.md`](skills/mflw/SKILL.md) に書いてある。製品が Skill を読む場所に置くと、AI が使う。文章を変えても `mflw` を入れ直さなくてよい。
+`mflw` は道具で、仕事の進め方は持たない。進め方は Skill [`skills/mflw/SKILL.md`](skills/mflw/SKILL.md) に書いてある。設定ファイルの隣の `skills/` に置くと、**slot の対話だけ**が使える。sub と、`mflw` を通さない会話には渡らない。文章を変えても `mflw` を入れ直さなくてよい。変えた文章は、次に始める対話から使われる。
 
 ```bash
-ln -s "$PWD/meme-flow/skills/mflw" ~/.claude/skills/mflw
+mkdir -p ~/.config/meme-flow/skills
+```
+
+```bash
+ln -s "$PWD/meme-flow/skills/mflw" ~/.config/meme-flow/skills/mflw
 ```
 
 ```bash

@@ -12,7 +12,7 @@ use crate::process::Ending;
 use crate::product::{Access, Launch, Outcome, Product, Reader};
 use crate::session::{Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, events, git, process, signals};
+use crate::{clock, config, events, git, process, signals};
 
 /// 止める合図を送ってから、強制終了するまで。道具として動いている `mflw run` が、自分の子を止める時間(5秒)より長くする
 const GRACE: Duration = Duration::from_secs(7);
@@ -101,7 +101,8 @@ fn attend(state: &State, meta: &mut Meta) -> Result<()> {
     let product = Product::parse(&meta.product)?;
     let launch = Launch { model: &meta.model, session: &meta.product_session };
     let mut command = prepare(product, meta);
-    command.args(product.talk_arguments(&launch));
+    let skills = config::skills()?;
+    command.args(product.talk_arguments(&launch, Some(skills.as_path()).filter(|folder| folder.is_dir())));
     let mut child = command.spawn().map_err(|e| failed(format!("Cannot start {}: {e}", product.program())))?;
     // Ctrl-C は製品への操作。見届ける側が止まる合図にしない
     let (status, stopped) = wait(&mut child, TALK_GRACE, |signal| signal != libc::SIGINT)?;

@@ -1,6 +1,7 @@
 //! 設定(config.toml)。知らない項目は、名前を示して断る。書き換えるときは、コメントと並びを残す。
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -17,6 +18,9 @@ pub struct Config {
     pub projects: BTreeMap<String, Project>,
     pub parents: BTreeMap<String, Parent>,
     pub sub: Sub,
+    /// server の (Project, 名前)。書いてある順
+    #[serde(skip)]
+    pub servers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +32,26 @@ pub struct Project {
     pub articles: Vec<u64>,
     #[serde(default)]
     pub run: BTreeMap<String, String>,
+    #[serde(default)]
+    pub servers: BTreeMap<String, Server>,
+}
+
+/// 裏で動かしておくもの。
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Server {
+    pub command: Vec<String>,
+    /// 表示するだけ
+    pub port: Option<NonZeroU16>,
+    /// root からの相対パス。省くと root
+    pub cwd: Option<PathBuf>,
+}
+
+impl Project {
+    /// server を動かすフォルダ。
+    pub fn folder(&self, server: &Server) -> PathBuf {
+        server.cwd.as_ref().map_or_else(|| self.root.clone(), |cwd| self.root.join(cwd))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +96,7 @@ pub fn load() -> Result<Config> {
     parse(&read(&path)?, &path)
 }
 
-fn parse(text: &str, path: &Path) -> Result<Config> {
+pub fn parse(text: &str, path: &Path) -> Result<Config> {
     let mut config: Config = toml_edit::de::from_str(text).map_err(|e| {
         let line = e.span().map_or(1, |span| text[..span.start.min(text.len())].matches('\n').count() + 1);
         misuse(format!("{}:{line}: {}", path.display(), e.message().replace('\n', " ")))
@@ -85,6 +109,12 @@ fn parse(text: &str, path: &Path) -> Result<Config> {
         if !project.root.is_absolute() {
             return Err(misuse(format!("{}: projects.{name}.root must be an absolute path or start with ~/", path.display())));
         }
+        for (server, settings) in &project.servers {
+            check_server(server)?;
+            if settings.command.is_empty() {
+                return Err(misuse(format!("{}: projects.{name}.servers.{server}.command is empty", path.display())));
+            }
+        }
     }
     for (name, parent) in &mut config.parents {
         check_parent(name)?;
@@ -96,7 +126,27 @@ fn parse(text: &str, path: &Path) -> Result<Config> {
     for product in config.parents.values().map(|p| &p.product).chain([&config.sub.product]).flatten() {
         Product::parse(product).map_err(|e| misuse(format!("{}: {}", path.display(), e.message)))?;
     }
+    config.servers = servers_in_order(text);
     Ok(config)
+}
+
+/// server の (Project, 名前)。書いてある順。text は、設定として読めたもの。
+fn servers_in_order(text: &str) -> Vec<(String, String)> {
+    let document: DocumentMut = text.parse().unwrap_or_default();
+    let projects = document.get("projects").and_then(Item::as_table_like);
+    let names = |(project, item): (&str, &Item)| {
+        let servers = item.get("servers").and_then(Item::as_table_like);
+        servers.into_iter().flat_map(|all| all.iter()).map(|(name, _)| (project.to_string(), name.to_string())).collect::<Vec<_>>()
+    };
+    projects.into_iter().flat_map(|all| all.iter()).flat_map(names).collect()
+}
+
+/// server の名前。`PROJECT/NAME` の形で使う。
+fn check_server(name: &str) -> Result<()> {
+    if !state::is_plain_name(name) || name.starts_with('-') {
+        return Err(misuse(format!("Server name must use only letters, digits, \"-\", \"_\" and \".\": {name:?}")));
+    }
+    Ok(())
 }
 
 /// Project の名前。`PROJECT/NAME` の形や表で使うため、区切りになる文字を断る。
@@ -179,14 +229,65 @@ fn with_parent(text: &str, path: &Path, name: &str, project: &str, product: Opti
 
 /// `[section.name]` の表を足した、設定の全文。
 fn inserted(text: &str, path: &Path, section: &str, name: &str, table: Table) -> Result<String> {
-    let mut document: DocumentMut = text.parse().map_err(|e| misuse(format!("{}: {e}", path.display())))?;
-    let tables = document.entry(section).or_insert_with(|| {
+    let mut document = document(text, path)?;
+    section_of(document.as_table_mut(), path, section)?.insert(name, Item::Table(table));
+    Ok(document.to_string())
+}
+
+fn document(text: &str, path: &Path) -> Result<DocumentMut> {
+    text.parse().map_err(|e| misuse(format!("{}: {e}", path.display())))
+}
+
+/// `[section.NAME]` の表を並べる所。無ければ作る。
+fn section_of<'a>(table: &'a mut Table, path: &Path, section: &str) -> Result<&'a mut Table> {
+    let tables = table.entry(section).or_insert_with(|| {
         let mut table = Table::new();
         table.set_implicit(true);
         Item::Table(table)
     });
-    let tables = tables.as_table_mut().ok_or_else(|| misuse(format!("{}: write {section} as [{section}.NAME] tables", path.display())))?;
-    tables.insert(name, Item::Table(table));
+    tables.as_table_mut().ok_or_else(|| misuse(format!("{}: write {section} as [{section}.NAME] tables", path.display())))
+}
+
+pub fn add_server(project: &str, name: &str, server: &Server) -> Result<()> {
+    let path = path()?;
+    let text = with_server(&read(&path)?, &path, project, name, server)?;
+    state::replace(&path, text.as_bytes())
+}
+
+/// server を足した後の、設定の全文。
+fn with_server(text: &str, path: &Path, project: &str, name: &str, server: &Server) -> Result<String> {
+    check_server(name)?;
+    let config = parse(text, path)?;
+    if config.project(project)?.servers.contains_key(name) {
+        return Err(misuse(format!("Server already exists: {project}/{name}. Change it in {}", path.display())));
+    }
+    let mut table = Table::new();
+    table["command"] = value(server.command.iter().collect::<toml_edit::Array>());
+    if let Some(port) = server.port {
+        table["port"] = value(i64::from(port.get()));
+    }
+    if let Some(cwd) = &server.cwd {
+        table["cwd"] = value(cwd.to_str().ok_or_else(|| misuse(format!("Path is not UTF-8: {}", cwd.display())))?);
+    }
+    let mut document = document(text, path)?;
+    let projects = section_of(document.as_table_mut(), path, "projects")?;
+    section_of(section_of(projects, path, project)?, path, "servers")?.insert(name, Item::Table(table));
+    let text = document.to_string();
+    parse(&text, path)?;
+    Ok(text)
+}
+
+pub fn remove_server(project: &str, name: &str) -> Result<()> {
+    let path = path()?;
+    let text = without_server(&read(&path)?, &path, project, name)?;
+    state::replace(&path, text.as_bytes())
+}
+
+/// server を消した後の、設定の全文。
+fn without_server(text: &str, path: &Path, project: &str, name: &str) -> Result<String> {
+    let mut document = document(text, path)?;
+    let projects = section_of(document.as_table_mut(), path, "projects")?;
+    section_of(section_of(projects, path, project)?, path, "servers")?.remove(name);
     Ok(document.to_string())
 }
 
@@ -308,6 +409,28 @@ mod tests {
         assert_eq!(after, format!("{before}\n[parents.web]\nproject = \"a\"\nmodel = \"sonnet\"\n"));
         assert!(add(&after, "web", "a").unwrap_err().message.contains("already exists"));
         assert!(add(before, "web", "x").is_err() && add(before, "a.b", "a").is_err() && add(before, "a/b", "a").is_err());
+    }
+
+    #[test]
+    fn servers_are_added_removed_and_kept_in_the_written_order() {
+        let path = Path::new("config.toml");
+        let before = "[projects.z]\nroot = \"/z\" # 本体\n\n[projects.z.servers.web] # 画面\ncommand = [\"pnpm\", \"dev\"]\n\n[projects.a]\nroot = \"/a\"\n";
+        let server = Server { command: vec!["sh".into(), "-c".into(), "a && b".into()], port: NonZeroU16::new(3100), cwd: Some("packages/mcp".into()) };
+        let after = with_server(before, path, "z", "api", &server).unwrap();
+        let after = with_server(&after, path, "a", "db", &Server { command: vec!["x".into()], port: None, cwd: None }).unwrap();
+        let config = parsed(&after).unwrap();
+        let order: Vec<_> = config.servers.iter().map(|(project, name)| format!("{project}/{name}")).collect();
+        assert_eq!(order, ["z/web", "z/api", "a/db"]);
+        assert_eq!(config.projects["z"].servers["api"], server);
+        assert_eq!(config.projects["z"].folder(&server), Path::new("/z/packages/mcp"));
+        assert!(with_server(&after, path, "z", "api", &server).unwrap_err().message.contains("already exists"));
+        assert!(with_server(before, path, "x", "api", &server).is_err() && with_server(before, path, "z", "a b", &server).is_err());
+
+        let removed = without_server(&without_server(&after, path, "z", "api").unwrap(), path, "a", "db").unwrap();
+        assert_eq!(removed, before);
+        for wrong in ["command = []", "command = [\"a\"]\nport = 0", "command = [\"a\"]\nport = 70000", "port = 1"] {
+            assert_eq!(parsed(&format!("[projects.a]\nroot = \"/a\"\n[projects.a.servers.b]\n{wrong}\n")).unwrap_err().code, 2, "{wrong}");
+        }
     }
 
     #[test]

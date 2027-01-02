@@ -186,7 +186,7 @@ mod tests {
     use crate::session::sample;
 
     fn project() -> Project {
-        Project { root: "/work/app".into(), gtd_project: Some(1), articles: vec![3], run: [("test".to_string(), "x".to_string())].into() }
+        Project { root: "/work/app".into(), gtd_project: Some(1), articles: vec![3], run: [("test".to_string(), "x".to_string())].into(), servers: Default::default() }
     }
 
     fn event(n: usize, kind: Kind, tool: Option<&str>, text: &str) -> Event {

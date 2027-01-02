@@ -8,7 +8,8 @@ use crate::config::{self, Project};
 use crate::error::Result;
 
 fn as_json(name: &str, project: &Project) -> Value {
-    json!({"name": name, "root": project.root, "gtd_project": project.gtd_project, "articles": project.articles, "run": project.run})
+    let servers: Vec<_> = project.servers.keys().collect();
+    json!({"name": name, "root": project.root, "gtd_project": project.gtd_project, "articles": project.articles, "run": project.run, "servers": servers})
 }
 
 pub fn add(dir: &Path, name: Option<String>, gtd_project: Option<u64>, json: bool) -> Result<()> {
@@ -56,6 +57,9 @@ pub fn show(name: &str, json: bool) -> Result<()> {
     }
     for (name, command) in &project.run {
         println!("  {name}: {command}");
+    }
+    if !project.servers.is_empty() {
+        println!("servers: {}", project.servers.keys().cloned().collect::<Vec<_>>().join(", "));
     }
     Ok(())
 }

@@ -77,10 +77,16 @@ pub enum Mode {
 
 #[derive(clap::Args)]
 pub struct Start {
-    /// One line that says what the sub does
+    /// The request
+    #[arg(required_unless_present = "file", conflicts_with = "file")]
+    pub request: Option<String>,
+    /// Read the request from a file, or from standard input with -
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
+    /// One line that says what the sub does. Defaults to the first line of the request
     #[arg(long)]
-    pub title: String,
-    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long, default_value = "read")]
     pub mode: Mode,
     /// Where the sub works. Defaults to the current folder
     #[arg(long, value_name = "DIR")]
@@ -88,11 +94,15 @@ pub struct Start {
     /// Task ID in meme-gtd
     #[arg(long, value_name = "ID")]
     pub task: Option<u64>,
+    /// Defaults to [sub] product in the config, then to claude
+    #[arg(long)]
+    pub product: Option<String>,
+    /// Defaults to the model of the product under [sub.models] in the config
     #[arg(long)]
     pub model: Option<String>,
-    /// The request, or - for standard input. It must have a line that starts with "# 完了条件"
-    #[arg(long, value_name = "PATH")]
-    pub file: PathBuf,
+    /// Wait for the report and print it, like: mflw sub wait ID
+    #[arg(long)]
+    pub wait: bool,
 }
 
 #[derive(clap::Args)]
@@ -174,7 +184,7 @@ enum LogCommand {
 
 #[derive(Subcommand)]
 enum SubCommand {
-    /// Start a sub, print its ID and return at once
+    /// Start a sub, print its ID and return at once. With --wait, print its report
     Start(Start),
     /// Wait until all of them end or the time is up, then print the reports of those that ended
     ///
@@ -183,7 +193,7 @@ enum SubCommand {
         #[arg(required = true, value_name = "ID")]
         ids: Vec<String>,
         /// Seconds to wait
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = sub::WAIT)]
         timeout: u64,
     },
     /// Show the state, report, changed files, tokens and records of a sub
@@ -418,5 +428,8 @@ mod tests {
         Cli::command().debug_assert();
         assert!(Cli::try_parse_from(["mflw", "run", "test", "--json", "--", "--json"]).is_ok_and(|cli| cli.json));
         assert!(Cli::try_parse_from(["mflw", "run", "test", "extra"]).is_err());
+        // 依頼は、引数かファイルのどちらか1つ
+        let start = |args: &[&str]| Cli::try_parse_from([&["mflw", "sub", "start"], args].concat()).is_ok();
+        assert!(start(&["調べる"]) && start(&["--file", "-"]) && !start(&[]) && !start(&["調べる", "--file", "-"]));
     }
 }

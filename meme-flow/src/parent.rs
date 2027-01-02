@@ -7,27 +7,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{self, Config};
-use crate::context::{self, Parts, head};
+use crate::context::{self, Parts, first_line, head};
 use crate::error::{At, Failure, Result, failed, misuse};
 use crate::product::Product;
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
 use crate::{clock, events, git, gtd, process, sub, supervise, tmux};
 
-/// 人の依頼が無いまま、報告で続けて起きる回数の上限
+/// 人の依頼が無いまま、AI の依頼で続けて起きる回数の上限
 const HOPS: u32 = 10;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Request,
-    SubReports,
     /// 対話。待ち行列には入らない
     Talk,
 }
 
 /// 対話の「届いたもの」
-const TALK: &str = "これは人との対話。頼んだ sub が終わっても、対話の間は自動では届かない。要るときは `mflw sub wait ID` で待つ。読まなかった報告は、対話が終わった後に届く。\n\nまだ何もせず、ユーザの発言を待つ。";
+const TALK: &str = "これは人との対話。\n\nまだ何もせず、ユーザの発言を待つ。";
 
 /// 待ち行列の1件。
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -37,8 +36,6 @@ struct Item {
     task: Option<u64>,
     /// 依頼の原文。セッションを始めるまで、ここに置く
     file: Option<PathBuf>,
-    #[serde(default)]
-    subs: Vec<String>,
     hops: u32,
     created_at: String,
     /// 頼んだセッション。人が頼んだものは None
@@ -105,34 +102,6 @@ impl Parent {
         self.running(sessions).is_some()
     }
 
-    /// 起動した sub がすべて終わっていれば、まだ読まれていない報告を1件にまとめて待ち行列に入れる。
-    /// 何度呼んでも同じになるので、sub が同時に終わっても1件のまま。
-    fn collect(&mut self, sessions: &[Meta], id: &str, now: &str) {
-        let unread: Vec<&Meta> = sessions.iter().filter(|m| is_sub(m) && !m.state.is_live() && m.received_at.is_none()).rev().collect();
-        for item in &mut self.queue {
-            item.subs.retain(|sub| unread.iter().any(|m| m.id == *sub));
-        }
-        self.queue.retain(|item| item.kind != Kind::SubReports || !item.subs.is_empty());
-        let Some(latest) = unread.last().filter(|_| !sessions.iter().any(|m| is_sub(m) && m.state.is_live())) else { return };
-        // sub に Task が無くても、起動したセッションの Task で続ける
-        let launcher = sessions.iter().find(|m| Some(&m.id) == latest.parent_session.as_ref());
-        let task = launcher.and_then(|m| m.task).or(latest.task);
-        let subs = unread.iter().map(|m| m.id.clone()).collect();
-        match self.queue.iter_mut().find(|item| item.kind == Kind::SubReports) {
-            Some(item) => (item.subs, item.task) = (subs, task),
-            None => self.queue.push(Item {
-                id: id.into(),
-                kind: Kind::SubReports,
-                task,
-                file: None,
-                subs,
-                hops: self.hops + 1,
-                created_at: now.into(),
-                from: latest.parent_session.clone(),
-            }),
-        }
-    }
-
     fn next(&self, sessions: &[Meta]) -> Next {
         self.next_but(sessions, &[])
     }
@@ -142,8 +111,7 @@ impl Parent {
         if self.busy(sessions) {
             return Next::Wait;
         }
-        let working = sessions.iter().any(|m| is_sub(m) && m.state.is_live());
-        let ready = |item: &Item| (item.kind != Kind::SubReports || !working) && !failed.contains(&item.id);
+        let ready = |item: &Item| !failed.contains(&item.id);
         match self.queue.iter().position(|item| ready(item) && item.hops < HOPS) {
             Some(at) => Next::Start(at),
             None if self.queue.iter().any(ready) => Next::NeedsYou,
@@ -247,7 +215,6 @@ pub fn run(name: &str, task: Option<u64>, path: &Path, json: bool) -> Result<()>
         kind: Kind::Request,
         task,
         file: Some(kept.clone()),
-        subs: Vec::new(),
         hops,
         created_at: clock::rfc3339(clock::now()),
         from,
@@ -280,13 +247,13 @@ pub fn has_running_subs(state: &State, name: &str) -> bool {
     sessions_of(&state.sessions(), name).iter().any(|m| is_sub(m) && m.state.is_live())
 }
 
-/// セッションが終わった後に、その parent の次を始める。始めたら、その ID を返す。見届けるプロセスが呼ぶ。
+/// parent のセッションが終わった後に、その次を始める。始めたら、その ID を返す。見届けるプロセスが呼ぶ。
 pub fn after(state: &State, ended: &Meta) -> Result<Option<String>> {
-    let Some(name) = &ended.parent else { return Ok(None) };
+    let Some(name) = ended.parent.as_ref().filter(|_| !is_sub(ended)) else { return Ok(None) };
     let _lock = lock(state, name)?;
     let mut parent = load(state, name)?;
     // 人が止めたときは、続けて次を始めない
-    if !is_sub(ended) && ended.state == Status::Stopped {
+    if ended.state == Status::Stopped {
         parent.session.take_if(|session| *session == ended.id);
         return save(state, name, &parent).map(|()| None);
     }
@@ -317,7 +284,6 @@ fn advanced(state: &State, name: &str, parent: &mut Parent) -> Result<Option<Str
     let sessions = settled(state, name)?;
     let busy = parent.busy(&sessions);
     parent.session.take_if(|_| !busy);
-    parent.collect(&sessions, &format!("q-{}", state::stamp()), &clock::rfc3339(clock::now()));
     let (mut skipped, mut errors) = (Vec::new(), Vec::new());
     while let Next::Start(at) = parent.next_but(&sessions, &skipped) {
         let id = parent.queue[at].id.clone();
@@ -359,12 +325,8 @@ fn build(state: &State, config: &Config, name: &str, item: Option<&Item>, task: 
     let role = role.transpose()?;
     let arrived = match item {
         Some(Item { file: Some(path), .. }) => std::fs::read_to_string(path).at(path)?,
-        Some(Item { kind: Kind::Talk, .. }) => TALK.into(),
-        Some(item) => {
-            let subs = item.subs.iter().filter_map(|id| sessions.iter().find(|m| m.id == *id));
-            context::reports(&subs.map(|meta| (meta, sub::report(state, meta))).collect::<Vec<_>>())
-        }
-        None => "(ここに依頼の原文か、sub の報告が入る)".into(),
+        Some(_) => TALK.into(),
+        None => "(ここに依頼の原文が入る)".into(),
     };
     let premises = gtd::premises(project.1)?;
     let work = task.map(gtd::work).transpose()?;
@@ -424,7 +386,7 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, item: 
         parent_session: item.from.clone(),
         project: Some(settings.project.clone()),
         task: item.task,
-        title: entitled(item, &built.arrived, sessions),
+        title: entitled(item, &built.arrived),
         product: product.name().into(),
         model: settings.model.as_deref().unwrap_or(product.default_model()).into(),
         mode: if talk { session::TALK } else { "read" }.into(),
@@ -443,7 +405,6 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, item: 
         ended_at: None,
         usage: None,
         peak_context: 0,
-        received_at: None,
         seen_at: None,
     };
     let dir = state.dir(Path::new("sessions").join(&meta.id))?;
@@ -457,14 +418,12 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, item: 
     parent.queue.retain(|waiting| waiting.id != item.id);
     (parent.session, parent.pane, parent.hops, parent.error) = (Some(meta.id.clone()), Some(pane.clone()), item.hops, None);
     save(state, name, parent)?;
-    item.subs.iter().try_for_each(|sub| state.receive(sub, Some(&meta.started_at)))?;
     let mut watch = vec!["supervise", meta.id.as_str()];
     watch.extend(talk.then_some("--interactive"));
     if let Err(error) = tmux::respawn(&pane, root, &watch) {
         *parent = before;
         (meta.state, meta.error, meta.ended_at) = (Status::Failed, Some(error.message.clone()), Some(meta.started_at.clone()));
         state.save(&meta)?;
-        item.subs.iter().try_for_each(|sub| state.receive(sub, None))?;
         return Err(error);
     }
     if let Some(file) = &item.file {
@@ -474,43 +433,11 @@ fn begin(state: &State, config: &Config, name: &str, parent: &mut Parent, item: 
 }
 
 /// 一覧と「これまでのセッション」に出す題。
-fn entitled(item: &Item, arrived: &str, sessions: &[Meta]) -> String {
+fn entitled(item: &Item, arrived: &str) -> String {
     match item.kind {
         Kind::Request => first_line(arrived),
         Kind::Talk => "対話".into(),
-        Kind::SubReports => {
-            let titles: Vec<_> = sessions.iter().filter(|m| item.subs.contains(&m.id)).map(|m| m.title.as_str()).collect();
-            head(&format!("報告: {}", titles.join("、")), 60)
-        }
     }
-}
-
-/// 見出しでない最初の行。見出ししか無ければ、その文章。
-fn first_line(text: &str) -> String {
-    let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let line = lines().find(|line| !line.starts_with('#')).or_else(|| lines().next()).unwrap_or_default();
-    head(line.trim_start_matches(['#', '-', ' ']), 60)
-}
-
-/// parent のセッションが sub の報告を読んだら、もう一度届けない。
-pub fn received(state: &State, metas: &[Meta]) -> Result<()> {
-    let Some(reader) = state::env("MEME_FLOW_SESSION").and_then(|id| state.load(&id).ok()) else { return Ok(()) };
-    let Some(name) = reader.parent.as_ref().filter(|_| !is_sub(&reader)) else { return Ok(()) };
-    if !metas.iter().any(|m| is_news(m, name)) {
-        return Ok(());
-    }
-    let _lock = lock(state, name)?;
-    for meta in metas {
-        if is_news(&state.load(&meta.id)?, name) {
-            state.receive(&meta.id, Some(&clock::rfc3339(clock::now())))?;
-        }
-    }
-    Ok(())
-}
-
-/// この parent に、まだ届いていない報告か。
-fn is_news(meta: &Meta, name: &str) -> bool {
-    is_sub(meta) && meta.parent.as_deref() == Some(name) && !meta.state.is_live() && meta.state != Status::Lost && meta.received_at.is_none()
 }
 
 /// 対話を始めて、そこに入る。renew なら、動いている対話を終わらせて始め直す。
@@ -538,7 +465,7 @@ pub fn talk(name: &str, task: Option<u64>, renew: bool, json: bool) -> Result<()
             }
             parent.reset_hops();
             let created_at = clock::rfc3339(clock::now());
-            let item = Item { id: String::new(), kind: Kind::Talk, task, file: None, subs: Vec::new(), hops: 0, created_at, from: None };
+            let item = Item { id: String::new(), kind: Kind::Talk, task, file: None, hops: 0, created_at, from: None };
             let started = begin(&state, &config, name, &mut parent, &item, &sessions)?;
             save(&state, name, &parent)?;
             Some(started)
@@ -634,10 +561,10 @@ pub fn show(name: &str, session: Option<&str>, json: bool) -> Result<()> {
     let report = chosen.and_then(|meta| sub::report(&state, meta));
     let titled = |item: &Item| match &item.file {
         Some(file) => first_line(&std::fs::read_to_string(file).unwrap_or_default()),
-        None => entitled(item, "", &sessions),
+        None => entitled(item, ""),
     };
     if json {
-        let queue: Vec<_> = parent.queue.iter().map(|item| json!({"id": item.id, "kind": item.kind, "task": item.task, "title": titled(item), "subs": item.subs, "created_at": item.created_at})).collect();
+        let queue: Vec<_> = parent.queue.iter().map(|item| json!({"id": item.id, "kind": item.kind, "task": item.task, "title": titled(item), "created_at": item.created_at})).collect();
         println!("{}", json!({"name": name, "status": parent.status(&sessions), "running": parent.session, "session": chosen, "report": report, "queue": queue, "error": parent.error}));
         return Ok(());
     }
@@ -693,41 +620,18 @@ mod tests {
 
     fn request(hops: u32) -> Item {
         let at = sample("s").started_at;
-        Item { id: "q-r".into(), kind: Kind::Request, task: None, file: None, subs: Vec::new(), hops, created_at: at, from: None }
-    }
-
-    fn collected(parent: &Parent, sessions: &[Meta]) -> Parent {
-        let mut parent = parent.clone();
-        parent.collect(sessions, "q-1", "now");
-        parent
-    }
-
-    #[test]
-    fn a_parent_wakes_once_after_all_its_subs_ended() {
-        let idle = Parent::default();
-        let one_left = [sub("s-2", Status::Running), sub("s-1", Status::Succeeded), own(Status::Succeeded)];
-        let waiting = collected(&idle, &one_left);
-        assert!(waiting.queue.is_empty() && waiting.next(&one_left) == Next::Wait && waiting.status(&one_left) == "waiting");
-
-        let ended = [sub("s-2", Status::Failed), sub("s-1", Status::Succeeded), own(Status::Succeeded)];
-        // 2つの見届けるプロセスが、続けて同じことをする
-        let woken = collected(&collected(&waiting, &ended), &ended);
-        assert_eq!(woken.queue.len(), 1);
-        let item = &woken.queue[0];
-        assert_eq!((item.subs.join(" "), item.task, item.hops, item.from.as_deref()), ("s-1 s-2".into(), Some(7), 1, Some("s-p")));
-        assert_eq!(woken.next(&ended), Next::Start(0));
-
-        let read = ended.map(|m| Meta { received_at: Some("now".into()), ..m });
-        assert!(collected(&woken, &read).queue.is_empty(), "reports that were read are not delivered again");
+        Item { id: "q-r".into(), kind: Kind::Request, task: None, file: None, hops, created_at: at, from: None }
     }
 
     #[test]
     fn only_one_session_runs_and_the_rest_waits_in_order() {
-        let parent = Parent { session: Some("s-p".into()), queue: vec![request(0)], ..Parent::default() };
-        let busy = [sub("s-1", Status::Succeeded), own(Status::Running)];
-        let parent = collected(&parent, &busy);
-        assert_eq!((parent.queue.len(), parent.next(&busy), parent.status(&busy)), (2, Next::Wait, "running"));
-        let free = [sub("s-1", Status::Succeeded), own(Status::Succeeded)];
+        let second = Item { id: "q-1".into(), ..request(0) };
+        let parent = Parent { session: Some("s-p".into()), queue: vec![request(0), second], ..Parent::default() };
+        let busy = [own(Status::Running)];
+        assert_eq!((parent.next(&busy), parent.status(&busy)), (Next::Wait, "running"));
+        // 起動した sub が動いていても、次の依頼は始まる
+        let free = [sub("s-1", Status::Running), own(Status::Succeeded)];
+        assert_eq!(Parent::default().status(&free), "waiting");
         assert_eq!(parent.next(&free), Next::Start(0));
         // 先頭を始められなくても、次に進む
         assert_eq!(parent.next_but(&free, &["q-r".into()]), Next::Start(1));
@@ -750,24 +654,11 @@ mod tests {
     }
 
     #[test]
-    fn a_report_is_held_while_a_later_sub_runs_but_a_request_is_not() {
-        let first = [sub("s-1", Status::Succeeded), own(Status::Running)];
-        let mut parent = collected(&Parent::default(), &first);
-        let later = [sub("s-2", Status::Running), sub("s-1", Status::Succeeded), own(Status::Succeeded)];
-        parent = collected(&parent, &later);
-        assert_eq!((parent.queue.len(), parent.next(&later)), (1, Next::Wait));
-        parent.queue.push(request(0));
-        assert_eq!(parent.next(&later), Next::Start(1));
-        let all = [sub("s-2", Status::Succeeded), sub("s-1", Status::Succeeded), own(Status::Succeeded)];
-        assert_eq!(collected(&parent, &all).queue[0].subs, ["s-1", "s-2"]);
-    }
-
-    #[test]
     fn waking_up_by_itself_has_a_limit_until_a_person_asks() {
-        let ended = [sub("s-1", Status::Succeeded), own(Status::Succeeded)];
-        let after = |hops| collected(&Parent { hops, ..Parent::default() }, &ended);
-        assert_eq!(after(HOPS - 2).next(&ended), Next::Start(0));
-        let mut parent = after(HOPS - 1);
+        let ended = [own(Status::Succeeded)];
+        let after = |hops| Parent { queue: vec![request(hops)], ..Parent::default() };
+        assert_eq!(after(HOPS - 1).next(&ended), Next::Start(0));
+        let mut parent = after(HOPS);
         assert_eq!((parent.next(&ended), parent.status(&ended)), (Next::NeedsYou, "needs you"));
         parent.reset_hops();
         assert_eq!((parent.next(&ended), parent.hops), (Next::Start(0), 0));
@@ -789,8 +680,6 @@ mod tests {
         let past = [&a, &b];
         let id = |task| latest(&past, task).map(|m| m.id.as_str());
         assert_eq!([id(Some(2)), id(Some(3)), id(None)], [Some("s-1"), Some("s-2"), Some("s-2")]);
-        assert_eq!(first_line("# 目的\n\n- 集計を直す\n"), "集計を直す");
-        assert_eq!(first_line("# 集計を直す\n"), "集計を直す");
     }
 
     #[test]

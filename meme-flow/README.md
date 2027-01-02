@@ -64,10 +64,10 @@ mflw run -- cargo test
 ## sub: 1つの依頼で起動し、報告して終わる
 
 ```bash
-mflw sub start --title "原因を調べる" --mode read --file request.md
+mflw sub start --wait "テストを流し、失敗だけ報告"
 ```
 
-ID を出してすぐ返る。起動した端末を閉じても動き続ける。
+終わるのを100秒まで待ち、報告を出す。`--wait` を付けなければ、ID を出してすぐ返る。どちらも、起動した端末を閉じても動き続ける。
 
 ```bash
 mflw sub wait s-20270102-153012-4f2a
@@ -81,26 +81,24 @@ mflw sub wait s-20270102-153012-4f2a
 | `mflw sub list` | 動いているものと直近20件。`--all` で全部 |
 | `mflw sub stop ID` | 止める |
 
-依頼は次の形で書く。`# 完了条件` で始まる行が無ければ、起動せずに断る。
+結果を読んで判断する雑用に使う。テストを流すだけなら `mflw run` で足りる。
 
-```markdown
-# 目的
-# 対象
-# 変えてよい範囲
-# 完了条件
-# 分かっていること
-```
-
+- 長い依頼は `--file PATH`、標準入力からは `--file -` で渡す。
+- `--title` を省くと、依頼の最初の行(見出しは除く)が題になる。
+- 既定は `--mode read`。難しいものは `--model opus` のように、強いモデルを指定する。
+- 渡すのは共通の決まりと依頼だけ。Article は渡さないので、要ることは依頼に書く。
 - `--mode edit` は、git の本体の checkout では断る。`git worktree add` で作った場所を `--cwd` で指定する。同じ場所では、同時に1つだけ動かす。
 - 続きは、前の報告を添えて新しい sub に頼む。
 - 状態の `succeeded` は「報告が返った」という意味で、内容の正しさは示さない。`lost` は、見届けるプロセスがいなくなったもの。`sub stop` で、残った製品を止めて記録を閉じる。
 - sub は `MGTD_ACTOR=ai` で動くので、`mgtd` の書き込みは AI のものとして残る。
-- 製品とモデルの既定は、設定で変える。
+- モデルは、設定に製品ごとに書く。雑用に使うので、軽いものを選ぶ。書いていない製品は、`--model` を付けなければ起動しない。製品は `--product` で選ぶ。
 
 ```toml
 [sub]
-product = "claude"
-model = "opus"
+product = "claude"           # --product を省いたとき。無ければ claude
+
+[sub.models]
+claude = "haiku"
 ```
 
 記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`context.md` が実際に渡した全文、`raw.jsonl` が製品の出力。
@@ -115,7 +113,7 @@ mflw parent add gtd-web --project meme-gtd
 mflw parent run gtd-web --task 2377 --file request.md
 ```
 
-頼むたびに新しいセッションで動く。話は、最初に渡すコンテクスト(Project、Article、Task、現在地、直前のセッション)でつながる。parent は調査や実装を sub に頼んで一度終わり、sub がすべて終わると、報告と一緒にまた起きる。
+頼むたびに新しいセッションで動く。話は、最初に渡すコンテクスト(Project、Article、Task、現在地、直前のセッション)でつながる。parent は調査や実装を sub に頼み、報告を待って続ける。sub が終わっても、自動では起きない。
 
 | コマンド | 動き |
 |---|---|
@@ -125,7 +123,7 @@ mflw parent run gtd-web --task 2377 --file request.md
 | `mflw context show NAME` | 次に渡すコンテクストを出す。起動しない |
 
 - 同時に動くセッションは、1つの parent に1つ。動いている間に頼んだものは待ち、順に始まる。
-- 状態は `running`、`waiting`(sub を待っている)、`needs you`(人が見る必要がある)、`idle`。人の依頼が無いまま報告で10回起きると、`needs you` で止まる。次に頼むと続く。
+- 状態は `running`、`waiting`(parent は終わり、sub がまだ動いている)、`needs you`(人が見る必要がある)、`idle`。AI どうしの依頼が10回続くと、`needs you` で止まる。次に頼むと続く。
 - 進み具合は `tmux attach -t mf-NAME` で見える。
 - `mgtd` が失敗したら起動しない。頼んだときなら、依頼を預からずに理由を出す。待っていたものなら、残して `parent list` に理由を出し、次に頼んだときにやり直す。
 - parent はファイルを変える道具を持たない。commit、push、PR の作成は行い、merge は行わない。
@@ -146,13 +144,13 @@ mflw parent new gtd-web --task 2377
 
 - **会話の入れ替えは `parent new` で行う。** 製品の中で `/clear` すると、別の会話記録になり、コンテクストも入らない。
 - 1回だけ動かすセッション(`parent run`)が動いている間は、`open` も `new` も断る。待つか、`parent stop` で止める。
-- 対話の間に届いた依頼と sub の報告は待ち、製品を終わらせると始まる。`parent stop` か tmux を閉じて終わらせたときは、次に頼むまで始まらない。
+- 対話の間に届いた依頼は待ち、製品を終わらせると始まる。`parent stop` か tmux を閉じて終わらせたときは、次に頼むまで始まらない。
 - 初めてのフォルダでは、製品がそのフォルダを信頼するかを尋ねる。
 - 会話記録は製品の内部の形式なので、製品の版が変わると読めなくなることがある。写しは残り、`mflw doctor` に出る。
 
 ```toml
 [projects.meme-gtd]
-articles = [2377]            # parent と sub に、全文を渡す Article
+articles = [2377]            # parent に、全文を渡す Article
 
 [parents.gtd-web]
 project = "meme-gtd"

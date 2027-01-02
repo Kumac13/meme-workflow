@@ -94,7 +94,10 @@ pub struct Start {
     /// Task ID in meme-gtd
     #[arg(long, value_name = "ID")]
     pub task: Option<u64>,
-    /// Defaults to a light model. Name a stronger one for hard work
+    /// Defaults to [sub] product in the config, then to claude
+    #[arg(long)]
+    pub product: Option<String>,
+    /// Defaults to the model of the product under [sub.models] in the config
     #[arg(long)]
     pub model: Option<String>,
     /// Wait for the report and print it, like: mflw sub wait ID

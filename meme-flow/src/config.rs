@@ -68,7 +68,8 @@ pub struct Parent {
 #[serde(deny_unknown_fields, default)]
 pub struct Sub {
     pub product: Option<String>,
-    pub model: Option<String>,
+    /// 製品の名前と、その製品で使うモデル
+    pub models: BTreeMap<String, String>,
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -123,7 +124,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Config> {
             return Err(misuse(format!("{}: parents.{name}.project is not registered: {}", path.display(), parent.project)));
         }
     }
-    for product in config.parents.values().map(|p| &p.product).chain([&config.sub.product]).flatten() {
+    for product in config.parents.values().map(|p| &p.product).chain([&config.sub.product]).flatten().chain(config.sub.models.keys()) {
         Product::parse(product).map_err(|e| misuse(format!("{}: {}", path.display(), e.message)))?;
     }
     config.servers = servers_in_order(text);
@@ -358,7 +359,8 @@ mod tests {
             role = "roles/ios.md"
             [sub]
             product = "claude"
-            model = "opus"
+            [sub.models]
+            claude = "haiku"
             "#,
         )
         .unwrap();
@@ -378,6 +380,7 @@ mod tests {
     fn relative_roots_and_unknown_projects_are_refused() {
         assert!(parsed("[projects.a]\nroot = \"a\"\n").unwrap_err().message.contains("projects.a.root"));
         assert!(parsed("[parents.p]\nproject = \"x\"\n").unwrap_err().message.contains("not registered: x"));
+        assert!(parsed("[sub.models]\nclade = \"x\"\n").unwrap_err().message.contains("Unknown product: clade"));
     }
 
     fn two() -> Config {
@@ -439,7 +442,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap().join("app");
         std::fs::create_dir(&root).unwrap();
         let add = |text: &str, place: Option<&Place>, name: Option<&str>| added(text, Path::new("config.toml"), &root, place, name.map(str::to_string), Some(3));
-        let before = "# 私の設定\n[sub]\nmodel = \"opus\" # 既定\n\n[projects.old]\nroot = \"/old\"\n";
+        let before = "# 私の設定\n[sub]\nproduct = \"claude\" # 既定\n\n[projects.old]\nroot = \"/old\"\n";
         let (name, after) = add(before, None, None).unwrap();
         assert_eq!(name, "app");
         assert!(after.starts_with(before) && after.contains("[projects.app]\nroot = ") && after.ends_with("gtd_project = 3\n"), "{after}");

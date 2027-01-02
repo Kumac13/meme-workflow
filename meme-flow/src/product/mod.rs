@@ -132,13 +132,6 @@ impl Product {
         }
     }
 
-    /// sub に任せる雑用のための、軽いモデル
-    pub fn light_model(&self) -> &'static str {
-        match self {
-            Product::Claude => "haiku",
-        }
-    }
-
     /// 1回だけ動かすときの引数。
     pub fn arguments(&self, launch: &Launch) -> Vec<String> {
         match self {

@@ -103,7 +103,13 @@ fn draft(args: &Start, request: &str, config: &Config, facts: Facts) -> Result<M
             "{root} is the main checkout. Edit in a worktree: git -C {root} worktree add ../{name}-BRANCH -b BRANCH\nThen add: --cwd {root}-BRANCH"
         )));
     }
-    let product = config.sub.product.as_deref().map_or(Ok(Product::DEFAULT), Product::parse)?;
+    let product = args.product.as_ref().or(config.sub.product.as_ref()).map_or(Ok(Product::DEFAULT), |name| Product::parse(name))?;
+    let model = args.model.as_ref().or_else(|| config.sub.models.get(product.name()));
+    // 製品に任せると、気付かないうちに高いモデルで動くことがある
+    let model = model.ok_or_else(|| {
+        let (name, path) = (product.name(), config::path().map_or_else(|_| "the config".into(), |path| path.display().to_string()));
+        misuse(format!("No model is set for {name}. Write {name} = \"MODEL\" under [sub.models] in {path}, or use --model MODEL"))
+    })?;
     let project = config.project_at(&facts.cwd, facts.place.as_ref()).map(|(name, _)| name.to_string());
     let (branch, head_before) = facts.head;
     Ok(Meta {
@@ -116,7 +122,7 @@ fn draft(args: &Start, request: &str, config: &Config, facts: Facts) -> Result<M
         task: args.task,
         title,
         product: product.name().into(),
-        model: args.model.as_ref().or(config.sub.model.as_ref()).map_or(product.light_model(), String::as_str).into(),
+        model: model.clone(),
         mode: if matches!(args.mode, Mode::Edit) { "edit" } else { "read" }.into(),
         cwd: facts.cwd,
         product_session: facts.product_session,
@@ -205,11 +211,16 @@ pub fn wait(ids: &[String], timeout: u64, json: bool) -> Result<()> {
     }
     let parts = metas.iter().map(|meta| format!("{}\n{}", meta.row(), outcome(meta, report(&state, meta).as_deref())));
     print!("{}", parts.collect::<Vec<_>>().join("\n"));
-    let left = metas.iter().filter(|m| m.state.is_live()).count();
-    if left > 0 {
-        println!("\n{left} still running after {timeout}s. Wait again: mflw sub wait ID...");
+    if let Some(line) = unfinished(&metas, timeout) {
+        println!("\n{line}");
     }
     Ok(())
+}
+
+/// 時間までに終わらなかったものと、続けて待つコマンド。
+fn unfinished(metas: &[Meta], timeout: u64) -> Option<String> {
+    let ids: Vec<_> = metas.iter().filter(|m| m.state.is_live()).map(|m| m.id.as_str()).collect();
+    (!ids.is_empty()).then(|| format!("{} still running after {timeout}s. Wait again: mflw sub wait {}", ids.len(), ids.join(" ")))
 }
 
 fn keeps_waiting(metas: &[Meta], waited: Duration, limit: Duration) -> bool {
@@ -409,7 +420,11 @@ mod tests {
     const REQUEST: &str = "テストを流し、失敗だけ報告\n\n遅いものは飛ばす\n";
 
     fn args(mode: Mode) -> Start {
-        Start { request: None, file: None, title: None, mode, cwd: None, task: Some(2377), model: None, wait: false }
+        Start { request: None, file: None, title: None, mode, cwd: None, task: Some(2377), product: None, model: None, wait: false }
+    }
+
+    fn with_model() -> Config {
+        Config { sub: config::Sub { models: [("claude".to_string(), "haiku".to_string())].into(), ..Default::default() }, ..Config::default() }
     }
 
     fn facts_at(cwd: &Path, place: Option<Place>) -> Facts {
@@ -422,18 +437,25 @@ mod tests {
     }
 
     #[test]
-    fn a_request_alone_is_enough_and_runs_on_a_light_model() {
+    fn a_request_alone_is_enough_when_the_product_has_a_model() {
         let dir = tempfile::tempdir().unwrap();
         let try_with = |args: Start, request: &str, config: &Config| draft(&args, request, config, facts_at(dir.path(), None));
-        let meta = try_with(args(Mode::Read), REQUEST, &Config::default()).unwrap();
+        let config = with_model();
+        let meta = try_with(args(Mode::Read), REQUEST, &config).unwrap();
         assert_eq!((meta.title.as_str(), meta.model.as_str(), meta.repo), ("テストを流し、失敗だけ報告", "haiku", None));
 
-        // 引数、設定、既定の順に選ぶ
-        let config = Config { sub: config::Sub { model: Some("sonnet".into()), ..Default::default() }, ..Config::default() };
+        // 引数を、設定より先に使う
         let chosen = Start { title: Some("原因を\n 調べる".into()), model: Some("opus".into()), ..args(Mode::Read) };
         let meta = try_with(chosen, REQUEST, &config).unwrap();
         assert_eq!((meta.title.as_str(), meta.model.as_str()), ("原因を 調べる", "opus"));
-        assert_eq!(try_with(args(Mode::Read), REQUEST, &config).unwrap().model, "sonnet");
+
+        // 設定に無い製品は、モデルを選ばずに断る
+        let none = Config::default();
+        let refused = try_with(args(Mode::Read), REQUEST, &none).unwrap_err();
+        assert!(refused.code == 2 && refused.message.contains("claude = \"MODEL\" under [sub.models]"), "{}", refused.message);
+        assert!(try_with(Start { model: Some("opus".into()), ..args(Mode::Read) }, REQUEST, &none).is_ok());
+        assert!(try_with(Start { product: Some("claude".into()), ..args(Mode::Read) }, REQUEST, &config).is_ok());
+        assert!(try_with(Start { product: Some("x".into()), ..args(Mode::Read) }, REQUEST, &config).unwrap_err().message.contains("Unknown product"));
 
         assert_eq!(try_with(args(Mode::Read), " \n", &config).unwrap_err().code, 2);
         assert_eq!(try_with(Start { title: Some(" ".into()), ..args(Mode::Read) }, REQUEST, &config).unwrap_err().code, 2);
@@ -442,7 +464,7 @@ mod tests {
     #[test]
     fn edits_are_refused_in_the_main_checkout() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
+        let config = with_model();
         let try_in = |mode, place| draft(&args(mode), REQUEST, &config, facts_at(dir.path(), place));
         assert!(try_in(Mode::Edit, place(dir.path(), false)).unwrap_err().message.contains("worktree add"));
         assert!(try_in(Mode::Read, place(dir.path(), false)).is_ok());
@@ -475,7 +497,10 @@ mod tests {
         let running = Meta { state: Status::Running, ..sample("s-2") };
         let second = Duration::from_secs(1);
         assert!(keeps_waiting(&[sample("s-1"), running.clone()], second, 2 * second));
-        assert!(!keeps_waiting(&[running], second, second));
+        assert!(!keeps_waiting(std::slice::from_ref(&running), second, second));
+        let line = unfinished(&[sample("s-1"), running.clone(), Meta { id: "s-3".into(), ..running }], 100).unwrap();
+        assert_eq!(line, "2 still running after 100s. Wait again: mflw sub wait s-2 s-3");
+        assert_eq!(unfinished(&[sample("s-1")], 100), None);
         assert!(!keeps_waiting(&[sample("s-1"), Meta { state: Status::Lost, ..sample("s-2") }], second, 2 * second));
     }
 

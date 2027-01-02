@@ -85,18 +85,20 @@ mflw sub wait s-20270102-153012-4f2a
 
 - 長い依頼は `--file PATH`、標準入力からは `--file -` で渡す。
 - `--title` を省くと、依頼の最初の行(見出しは除く)が題になる。
-- 既定は `--mode read` と軽いモデル(haiku)。難しいものは `--model opus` のように上げる。
+- 既定は `--mode read`。難しいものは `--model opus` のように、強いモデルを指定する。
 - 渡すのは共通の決まりと依頼だけ。Article は渡さないので、要ることは依頼に書く。
 - `--mode edit` は、git の本体の checkout では断る。`git worktree add` で作った場所を `--cwd` で指定する。同じ場所では、同時に1つだけ動かす。
 - 続きは、前の報告を添えて新しい sub に頼む。
 - 状態の `succeeded` は「報告が返った」という意味で、内容の正しさは示さない。`lost` は、見届けるプロセスがいなくなったもの。`sub stop` で、残った製品を止めて記録を閉じる。
 - sub は `MGTD_ACTOR=ai` で動くので、`mgtd` の書き込みは AI のものとして残る。
-- 製品とモデルの既定は、設定で変える。
+- モデルは、設定に製品ごとに書く。雑用に使うので、軽いものを選ぶ。書いていない製品は、`--model` を付けなければ起動しない。製品は `--product` で選ぶ。
 
 ```toml
 [sub]
-product = "claude"
-model = "haiku"
+product = "claude"           # --product を省いたとき。無ければ claude
+
+[sub.models]
+claude = "haiku"
 ```
 
 記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`context.md` が実際に渡した全文、`raw.jsonl` が製品の出力。

@@ -105,6 +105,26 @@ model = "opus"
 
 記録は `~/.local/state/meme-flow/sessions/<ID>/` にある。`context.md` が実際に渡した全文、`raw.jsonl` が製品の出力。
 
+## log: 過去の作業を探す
+
+セッションが終わると、依頼、発言、道具の呼び出しと結果が `events.jsonl` に残る。
+
+```bash
+mflw log search 索引 --error --since 2027-01-01
+```
+
+| コマンド | 動き |
+|---|---|
+| `mflw log search 語...` | すべての語を含むもの。新しい順に20件。`--task`、`--parent`、`--tool`、`--error`、`--since` で絞り、`--offset` で続きを出す |
+| `mflw log show ID` | 1件の全文。`ID` は検索の結果に出る `セッションID:n`。200行まで出し、続きは `--lines A-B` |
+| `mflw log around ID` | 同じセッションの前後。`-n` で件数 |
+| `mflw log sessions` | セッションの一覧 |
+| `mflw log rebuild [ID]` | 履歴を製品の出力から作り直す |
+
+- 4,000文字を超える結果は、先頭の1,000文字だけを検索する。全文は `log show` で読める。
+- 親の中(`MEME_FLOW_PARENT` があるとき)から呼ぶと、その親と、その親が起動した sub だけを探す。`--all` で全体。
+- 履歴と、退避した出力(`outputs/`)では、鍵やパスワードの形をした値を `[redacted]` に替える。製品の出力の写し(`raw.jsonl`)と、セッションの外で使った `run` の出力は替えない。
+
 ## 共通
 
 - `--json` を付けると JSON で出す。

@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::Result;
-use crate::{doctor, project, runner, sub, supervise};
+use crate::state::{self, State};
+use crate::{doctor, log, project, runner, sub, supervise};
 
 #[derive(Parser)]
 #[command(name = "mflw", version, about = "Run AI work in short sessions and keep long output out of them")]
@@ -39,6 +40,9 @@ enum Command {
     /// Start short-lived AI sessions that do one request and report back
     #[command(subcommand)]
     Sub(SubCommand),
+    /// Search and read what past sessions did
+    #[command(subcommand)]
+    Log(LogCommand),
     /// Check the config, the tools mflw calls and the size of its records
     Doctor,
     /// Watch over one session until it ends. Started by mflw itself
@@ -72,6 +76,83 @@ pub struct Start {
     /// The request, or - for standard input. It must have a line that starts with "# 完了条件"
     #[arg(long, value_name = "PATH")]
     pub file: PathBuf,
+}
+
+#[derive(clap::Args)]
+pub struct Scope {
+    /// Only sessions of this meme-gtd Task
+    #[arg(long, value_name = "ID")]
+    pub task: Option<u64>,
+    /// Only this parent and its subs. Inside a parent, that parent is the default
+    #[arg(long, value_name = "NAME")]
+    pub parent: Option<String>,
+    /// Every parent, also when called inside one
+    #[arg(long, conflicts_with = "parent")]
+    pub all: bool,
+}
+
+#[derive(clap::Args)]
+pub struct Page {
+    #[arg(long, default_value_t = 20, value_parser = at_least_one)]
+    pub limit: usize,
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+}
+
+fn at_least_one(text: &str) -> std::result::Result<usize, String> {
+    text.parse().ok().filter(|n| *n > 0).ok_or_else(|| "must be 1 or more".into())
+}
+
+#[derive(clap::Args)]
+pub struct Search {
+    /// Every word must appear. Ignores case
+    #[arg(required = true, value_name = "WORD")]
+    pub words: Vec<String>,
+    #[command(flatten)]
+    pub scope: Scope,
+    /// Only calls and results of this tool, for example Bash
+    #[arg(long)]
+    pub tool: Option<String>,
+    /// Only failed tool results
+    #[arg(long)]
+    pub error: bool,
+    /// Only on or after this local date
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub since: Option<String>,
+    #[command(flatten)]
+    pub page: Page,
+}
+
+#[derive(Subcommand)]
+enum LogCommand {
+    /// Find requests, replies, tool calls and results, newest first
+    ///
+    /// Long texts are searched only in their first 1000 characters.
+    Search(Search),
+    /// Print one event in full, 200 lines at most unless --lines is given
+    Show {
+        /// SESSION:N, as printed by search
+        id: String,
+        #[arg(long, value_name = "A-B")]
+        lines: Option<String>,
+    },
+    /// Print the events before and after one
+    Around {
+        /// SESSION:N, as printed by search
+        id: String,
+        /// How many on each side
+        #[arg(short = 'n', default_value_t = 5)]
+        count: usize,
+    },
+    /// List sessions, newest first
+    Sessions {
+        #[command(flatten)]
+        scope: Scope,
+        #[command(flatten)]
+        page: Page,
+    },
+    /// Build the history again from the raw output, for one session or for all that ended
+    Rebuild { id: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -130,6 +211,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Run { name, project, args } => return runner::run(name.as_deref(), project.as_deref(), &args, json),
         Command::Doctor => return doctor::run(json),
         Command::Supervise { id } => supervise::run(&id)?,
+        Command::Log(command) => print!("{}", history(command, json)?),
         Command::Sub(SubCommand::Start(start)) => sub::start(start, json)?,
         Command::Sub(SubCommand::Wait { ids, timeout }) => sub::wait(&ids, timeout, json)?,
         Command::Sub(SubCommand::Show { id, request }) => sub::show(&id, request, json)?,
@@ -140,6 +222,18 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Project(ProjectCommand::Show { name }) => project::show(&name, json)?,
     }
     Ok(0)
+}
+
+fn history(command: LogCommand, json: bool) -> Result<String> {
+    let state = State::locate()?;
+    let inside = state::env("MEME_FLOW_PARENT");
+    match command {
+        LogCommand::Search(search) => log::search(&state, &search, inside.as_deref(), json),
+        LogCommand::Show { id, lines } => log::show(&state, &id, lines.as_deref(), json),
+        LogCommand::Around { id, count } => log::around(&state, &id, count, json),
+        LogCommand::Sessions { scope, page } => log::sessions(&state, &scope, &page, inside.as_deref(), json),
+        LogCommand::Rebuild { id } => log::rebuild(&state, id.as_deref(), json),
+    }
 }
 
 #[cfg(test)]

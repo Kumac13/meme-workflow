@@ -235,7 +235,7 @@ pub fn show(id: &str, request: bool, json: bool) -> Result<()> {
 }
 
 /// 状態、場所、トークン、変更したファイル。
-fn details(meta: &Meta, files: &[String]) -> String {
+fn details(meta: &Meta, files: &Files) -> String {
     let (project, branch) = (meta.project.as_deref().unwrap_or("none"), meta.branch.as_deref().unwrap_or("none"));
     let mut lines = vec![
         meta.row(),
@@ -251,12 +251,16 @@ fn details(meta: &Meta, files: &[String]) -> String {
     {
         lines.push(format!("HEAD moved: {before} -> {after}"));
     }
-    if meta.mode == "edit" {
-        lines.push(format!("--- uncommitted files now ({})", files.len()));
-        lines.extend(files.iter().take(FILES).cloned());
-    }
-    if files.len() > FILES {
-        lines.push(format!("{FILES} of {} shown. All: git -C {} status --porcelain", files.len(), meta.cwd.display()));
+    match files {
+        _ if meta.mode != "edit" => {}
+        Err(reason) => lines.push(format!("--- uncommitted files now: unknown ({reason})")),
+        Ok(files) => {
+            lines.push(format!("--- uncommitted files now ({})", files.len()));
+            lines.extend(files.iter().take(FILES).cloned());
+            if files.len() > FILES {
+                lines.push(format!("{FILES} of {} shown. All: git -C {} status --porcelain", files.len(), meta.cwd.display()));
+            }
+        }
     }
     lines.join("\n") + "\n"
 }
@@ -359,16 +363,27 @@ fn report(state: &State, meta: &Meta) -> Option<String> {
     std::fs::read_to_string(state.session(&meta.id).ok()?.join("report.md")).ok()
 }
 
-/// edit の作業場所で、commit されていないファイル。
-fn changed(meta: &Meta) -> Vec<String> {
-    let text = (meta.mode == "edit").then(|| git::ask(&meta.cwd, &["status", "--porcelain"])).flatten();
-    text.unwrap_or_default().lines().map(str::to_string).collect()
+/// commit されていないファイル。調べられなければ、その理由。
+type Files = std::result::Result<Vec<String>, &'static str>;
+
+fn changed(meta: &Meta) -> Files {
+    let status = (meta.mode == "edit").then(|| git::ask(&meta.cwd, &["status", "--porcelain"])).flatten();
+    read_status(status.as_deref(), meta.cwd.is_dir())
 }
 
-fn facts(state: &State, meta: &Meta, files: Vec<String>) -> Value {
+/// 調べられなかったことを、0件と区別する。
+fn read_status(status: Option<&str>, exists: bool) -> Files {
+    match (status, exists) {
+        (Some(text), _) => Ok(text.lines().map(str::to_string).collect()),
+        (None, false) => Err("the folder is gone"),
+        (None, true) => Err("git status is not available there"),
+    }
+}
+
+fn facts(state: &State, meta: &Meta, files: Files) -> Value {
     let mut value = json!(meta);
     value["report"] = json!(report(state, meta));
-    value["changed_files"] = json!(files);
+    value["changed_files"] = json!(files.ok());
     value["large_context"] = json!(meta.peak_context > LARGE_CONTEXT);
     value["records"] = json!(state.session(&meta.id).ok());
     value
@@ -463,6 +478,15 @@ mod tests {
         let shown = recent(&subs, false);
         assert_eq!((shown.len(), shown[20].id.as_str()), (21, "s-29"));
         assert_eq!(recent(&subs, true).len(), 30);
+    }
+
+    #[test]
+    fn a_missing_folder_is_not_shown_as_no_changes() {
+        let edit = Meta { mode: "edit".into(), ..sample("s-1") };
+        assert!(details(&edit, &read_status(None, false)).ends_with("--- uncommitted files now: unknown (the folder is gone)\n"));
+        assert!(details(&edit, &read_status(Some(""), true)).ends_with("--- uncommitted files now (0)\n"));
+        assert!(details(&edit, &read_status(Some("?? b.txt\n"), true)).ends_with("now (1)\n?? b.txt\n"));
+        assert!(!details(&sample("s-1"), &read_status(None, true)).contains("uncommitted"));
     }
 
     #[test]

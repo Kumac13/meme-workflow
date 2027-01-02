@@ -135,24 +135,33 @@ fn draw_list(app: &mut App, buf: &mut Buffer, height: usize, w: usize) {
     let mut top = app.top;
     let chosen_key = app.current().map(|r| r.key.clone());
     let mut lines = vec![];
-    let mut at = 0;
+    // 選んだ行と、その下に付く subs の最後の行
+    let (mut at, mut end) = (0, 0);
     for group in &app.groups {
         let mine = Some(&group.name) == app.project.as_ref();
         if mine && app.level == Level::Projects {
-            at = lines.len();
+            (at, end) = (lines.len(), lines.len());
         }
         lines.push(Line::Project(group));
+        let mut under = false;
         for row in &group.rows {
-            if mine && app.level != Level::Projects && row.selectable() && Some(&row.key) == chosen_key.as_ref() {
-                at = lines.len();
+            if row.selectable() {
+                under = mine && app.level != Level::Projects && Some(&row.key) == chosen_key.as_ref();
+                if under {
+                    at = lines.len();
+                }
+            }
+            if under {
+                end = lines.len();
             }
             lines.push(Line::Child(group, row));
         }
     }
     // 下に空きができたら詰める。行が減っても、上に隠れたままにしない
     top = top.min(at).min(lines.len().saturating_sub(height));
-    if at >= top + height {
-        top = at + 1 - height;
+    // subs が入りきらなければ、選んだ行を一番上にする
+    if end >= top + height {
+        top = (end + 1 - height).min(at);
     }
     for (y, item) in lines.iter().skip(top).take(height).enumerate() {
         let (Line::Project(group) | Line::Child(group, _)) = item;

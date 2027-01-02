@@ -1281,28 +1281,28 @@ fn parents_are_told_apart_by_name_and_tokens() {
     assert!(narrow.iter().all(|l| width(l) <= 24) && narrow.iter().any(|l| l.contains("running")), "{narrow:#?}");
 }
 
-/// 親のすぐ下に、meme-flow、meme-workflow、内蔵の順で subs が並ぶ。終わったものは合わせて直近3件で、h で全部出る。行は選べない。
+/// 親のすぐ下に、meme-flow、meme-workflow、内蔵の順で subs が並ぶ。終わったものは h のときだけ出る。行は選べない。
 #[test]
 fn subs_are_listed_under_their_parent() {
     let mut records = records();
-    let mut owned = |id: &str, title: &str, state: AgentState, since: i64| {
+    let mut owned = |id: &str, title: &str, state: AgentState| {
         let mut sub = agent(id, title, state);
-        (sub.agent.role, sub.agent.owner_id, sub.agent.state_since) = (Role::Sub, Some("a1".into()), since);
+        (sub.agent.role, sub.agent.owner_id) = (Role::Sub, Some("a1".into()));
         records.seen.push(sub);
     };
-    owned("s2", "失敗した読み取り", AgentState::Failed, NOW - 2);
-    owned("s3", "古い下調べの担当", AgentState::Stopped, 1);
-    let sub = |title: &str, state: &str, finished: bool, at: i64| Sub { title: title.into(), state: state.into(), finished, at };
-    records.subs.insert("a1".into(), vec![
-        sub("一覧の表示を直す", "succeeded", true, 40),
-        sub("配色の案を比べる", "waiting_input", false, 2),
-        sub("結果の集計を待つ", "unknown", false, 3),
-        sub("説明の文を整える", "interrupted", true, 2),
-        sub("余白の幅を調べる", "done", true, 30),
-        sub("記録の形を調べる", "running", false, 5),
-        sub("呼び出し元を探す", "done", true, 50),
-    ]);
-    records.subs.insert("a2".into(), vec![sub("別の親の下調べ", "running", false, 1)]);
+    owned("s2", "失敗した読み取り", AgentState::Failed);
+    owned("s3", "古い下調べの担当", AgentState::Stopped);
+    let sub = |title: &str, state: &str, finished: bool| Sub { title: title.into(), state: state.into(), finished };
+    let found = vec![
+        sub("一覧の表示を直す", "succeeded", true),
+        sub("配色の案を比べる", "waiting_input", false),
+        sub("結果の集計を待つ", "unknown", false),
+        sub("余白の幅を調べる", "done", true),
+        sub("記録の形を調べる", "running", false),
+    ];
+    // old0 は閉じた親
+    records.subs.insert("old0".into(), found.clone());
+    records.subs.insert("a1".into(), found);
     let mut app = app();
     app.on_records(Records { at: NOW + 1, ..records });
     let under = |app: &App, title: &str| -> Vec<(String, String)> {
@@ -1311,18 +1311,16 @@ fn subs_are_listed_under_their_parent() {
         rows[at + 1..].iter().take_while(|r| !r.selectable()).map(|r| (format!("{}{}", r.tree, r.title), r.right[0][0].0.clone())).collect()
     };
     let expect = |rows: &[(&str, &str)]| rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let open = [("├ helper detail", "running"), ("├ 配色の案を比べる", "waiting_input"), ("├ 結果の集計を待つ", "unknown"), ("└ 記録の形を調べる", "running")];
+    let closed = [("├ 結果の集計を待つ", "unknown"), ("└ 記録の形を調べる", "running")];
     press(&mut app, &["g"]);
-    let recent = [
-        ("├ helper detail", "running"), ("├ 失敗した読み取り", "failed"), ("├ 一覧の表示を直す", "succeeded"), ("├ 配色の案を比べる", "waiting_input"),
-        ("├ 結果の集計を待つ", "unknown"), ("├ 余白の幅を調べる", "done"), ("├ 記録の形を調べる", "running"), ("└ 呼び出し元を探す", "done"),
-    ];
-    assert_eq!(under(&app, "架空の画面を直す"), expect(&recent));
-    assert_eq!(under(&app, "Review"), expect(&[("└ 別の親の下調べ", "running")]));
+    assert_eq!(under(&app, "架空の画面を直す"), expect(&open));
+    assert_eq!(under(&app, "Old 0"), expect(&closed));
     for w in [49, 24] {
         let shown = lines(&mut app, w, 60);
         println!("{w}:\n{}", shown.join("\n"));
         assert!(shown.iter().all(|l| width(l) <= w as usize), "{shown:#?}");
-        for (_, state) in recent {
+        for (_, state) in open {
             assert!(shown.iter().any(|l| l.ends_with(state) && (l.contains('├') || l.contains('└'))), "{w} {state}: {shown:#?}");
         }
     }
@@ -1334,12 +1332,30 @@ fn subs_are_listed_under_their_parent() {
     }
 
     press(&mut app, &["h"]);
-    let all = under(&app, "架空の画面を直す");
-    assert_eq!(all.len(), 10);
-    assert!(all.contains(&("├ 説明の文を整える".into(), "interrupted".into())) && all.iter().any(|(t, _)| t == "├ 古い下調べの担当"), "{all:?}");
-    println!("h:\n{}", lines(&mut app, 49, 60).join("\n"));
+    assert_eq!(under(&app, "架空の画面を直す"), expect(&[
+        ("├ helper detail", "running"), ("├ 失敗した読み取り", "failed"), ("├ 古い下調べの担当", "stopped"), ("├ 一覧の表示を直す", "succeeded"),
+        ("├ 配色の案を比べる", "waiting_input"), ("├ 結果の集計を待つ", "unknown"), ("├ 余白の幅を調べる", "done"), ("└ 記録の形を調べる", "running"),
+    ]));
+    assert_eq!(under(&app, "Old 0"), expect(&[
+        ("├ 一覧の表示を直す", "succeeded"), ("├ 配色の案を比べる", "succeeded"), ("├ 結果の集計を待つ", "unknown"), ("├ 余白の幅を調べる", "done"), ("└ 記録の形を調べる", "running"),
+    ]));
     press(&mut app, &["h"]);
-    assert_eq!(under(&app, "架空の画面を直す"), expect(&recent));
+    assert_eq!(under(&app, "架空の画面を直す"), expect(&open));
+    assert_eq!(under(&app, "Old 0"), expect(&closed));
+
+    // 下端の親を選ぶと subs の行まで送る。入りきらなくても、選んだ親の行は見える
+    let list = |app: &mut App, h: u16| lines(app, 49, h).into_iter().take_while(|l| !l.contains("─ NOTE")).collect::<Vec<_>>();
+    press(&mut app, &["g"]);
+    while app.current().and_then(|r| r.agent()) != Some("old0") || app.level != Level::Sessions {
+        list(&mut app, 24);
+        press(&mut app, &["j"]);
+        assert_ne!(app.message, "No more rows");
+    }
+    let fits = list(&mut app, 24);
+    assert!(fits.iter().any(|l| l.contains("Old 0")) && fits.last().unwrap().contains("記録の形を調べる"), "{fits:#?}");
+    press(&mut app, &["h"]);
+    let tight = list(&mut app, 16);
+    assert!(tight.len() < 6 && tight[0].contains("Old 0"), "{tight:#?}");
 }
 
 /// subs は、親の会話の ID で3つの記録から読む。無い・形が違う・ロック中の記録は、その subs だけが出ない。
@@ -1404,7 +1420,6 @@ fn subs_come_from_the_records_on_disk() {
     let mut reader = subs::Reader::new(homes.clone(), path.clone());
     let found = reader.read(&parents);
     assert_eq!(shown(&found, "a1"), [&["w1-01234 failed true", "後の依頼 waiting_input false"][..], &built_in].concat());
-    assert_eq!(found["a1"][0].at, 1_798_761_609_000);
     // t3 は、ロックを開いているものが居ないので終わっている
     assert_eq!(shown(&found, "a2"), ["集計の依頼 running false", "count running false", "t2-01234 done true", "left done true"]);
 

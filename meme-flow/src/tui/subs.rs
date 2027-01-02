@@ -29,8 +29,6 @@ pub(super) struct Sub {
     /// 元の記録の語のまま。
     pub state: String,
     pub finished: bool,
-    /// 終わった順を比べるための時刻(ミリ秒)。
-    pub at: i64,
 }
 
 /// ID の先頭8文字。題が無いときに出す。
@@ -53,7 +51,7 @@ fn read_workflow(path: &Path, parent: &str) -> Option<Vec<Sub>> {
     let db = open_read_only(path)?;
     let mut query = db
         .prepare(
-            "SELECT id, title, state, CAST(strftime('%s', updated_at) AS INTEGER) * 1000 \
+            "SELECT id, title, state \
              FROM dispatches d WHERE parent_session = ?1 \
              AND rowid = (SELECT MAX(rowid) FROM dispatches WHERE worker_id = d.worker_id) ORDER BY created_at, rowid",
         )
@@ -73,7 +71,6 @@ fn read_workflow(path: &Path, parent: &str) -> Option<Vec<Sub>> {
                     "succeeded" | "failed" | "cancelled" | "interrupted"
                 ),
                 state,
-                at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
             })
         })
         .ok()?;
@@ -157,16 +154,16 @@ impl Reader {
             return vec![];
         }
         let started = self.homes.claude_started(parent);
-        let mut subs: Vec<Sub> = metas
+        let mut subs: Vec<(i64, Sub)> = metas
             .iter()
             .filter_map(|path| {
                 let (spawned, at, moved) = self.spawned(path)?;
                 let finished = spawned.ended || started.is_none_or(|s| moved < s) || now_ms() - moved > SILENCE_MS;
-                spawned.direct.then(|| built_in(spawned.title, finished, at))
+                spawned.direct.then(|| (at, built_in(spawned.title, finished)))
             })
             .collect();
-        subs.sort_by_key(|s| s.at);
-        subs
+        subs.sort_by_key(|(at, _)| *at);
+        subs.into_iter().map(|(_, s)| s).collect()
     }
 
     /// 記録から分かったこと、起動した時刻、最後に記録が進んだ時刻。
@@ -211,7 +208,7 @@ impl Reader {
         for (parent, id, title, at) in rows {
             // ロックを調べられなければ、発言の状態のままにする
             let finished = !open(&id, at) || held.as_ref().is_some_and(|held| !held.contains(&id));
-            found.entry(parent).or_default().push(built_in(title, finished, at));
+            found.entry(parent).or_default().push(built_in(title, finished));
         }
         found
     }
@@ -230,8 +227,8 @@ impl Reader {
     }
 }
 
-fn built_in(title: String, finished: bool, at: i64) -> Sub {
-    Sub { title, state: if finished { "done" } else { "running" }.into(), finished, at }
+fn built_in(title: String, finished: bool) -> Sub {
+    Sub { title, state: if finished { "done" } else { "running" }.into(), finished }
 }
 
 /// 会話記録が、最後の応答か中断で終わっているか。最後の発言だけで決める。

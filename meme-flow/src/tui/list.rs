@@ -372,7 +372,7 @@ fn sub(seen: &Seen, records: &Records) -> Row {
     // 動いていなければ、依頼がどう終わったかのほうを出す
     let (shown, done) = match seen.request {
         Some(r) if a.state == AgentState::Idle => (r.as_str(), r.finished()),
-        _ => (a.state.as_str(), !busy && !matches!(a.state, AgentState::Failed | AgentState::Unknown)),
+        _ => (a.state.as_str(), !busy && a.state != AgentState::Unknown),
     };
     let bad = matches!(a.state, AgentState::Failed | AgentState::Unknown) || (!busy && seen.request == Some(RequestState::Failed));
     let title = records.title(&a.id);
@@ -406,14 +406,6 @@ fn calls(records: &Records, all_ended: bool) -> Vec<Row> {
     }
     branches(&mut rows);
     rows
-}
-
-/// 終わったものを新しい順に RECENT_ENDED 件だけ残す。並びは変えない。
-fn recent(rows: Vec<(Row, i64)>) -> Vec<Row> {
-    let mut ended: Vec<(i64, usize)> = rows.iter().enumerate().filter(|(_, (r, _))| r.ended).map(|(i, (_, at))| (*at, i)).collect();
-    ended.sort_by(|a, b| b.cmp(a));
-    ended.truncate(RECENT_ENDED);
-    rows.into_iter().enumerate().filter(|(i, (r, _))| !r.ended || ended.iter().any(|(_, k)| k == i)).map(|(_, (r, _))| r).collect()
 }
 
 fn branches(rows: &mut [Row]) {
@@ -481,21 +473,25 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
         rows.sort_by(|a, b| order(a.1, records).cmp(&order(b.1, records)));
     }
     let mut orphans: Vec<&Seen> = records.seen.iter().filter(|s| s.agent.role == Role::Sub).collect();
-    let mut take = |owner: &str| {
-        // 行と、終わった順を比べる時刻
-        let mut rows: Vec<(Row, i64)> = vec![];
+    // 親の subs。終わったものは all_ended のときだけ出す
+    let mut take = |parent: &Agent| {
+        let owner = parent.id.as_str();
+        let closed = parent.state == AgentState::Stopped || records.products.get(owner).is_some_and(|p| p.closed);
+        let mut rows: Vec<Row> = vec![];
         orphans.retain(|s| {
             let mine = s.agent.owner_id.as_deref() == Some(owner);
             if mine {
-                rows.push((sub(s, records), s.agent.state_since));
+                rows.push(sub(s, records));
             }
             !mine
         });
         for s in records.subs.get(owner).into_iter().flatten() {
-            let tone = if s.state == "running" { Tone::Busy } else { Tone::Dim };
-            rows.push((beneath(owner, s.title.clone(), &s.state, tone, s.finished), s.at));
+            // 閉じた親への質問は、meme-workflow の一覧と同じく、終わったものとして扱う
+            let (state, finished) = if closed && s.state == "waiting_input" { ("succeeded", true) } else { (s.state.as_str(), s.finished) };
+            let tone = if state == "running" { Tone::Busy } else { Tone::Dim };
+            rows.push(beneath(owner, s.title.clone(), state, tone, finished));
         }
-        let mut rows = if all_ended { rows.into_iter().map(|(r, _)| r).collect() } else { recent(rows) };
+        rows.retain(|r| all_ended || !r.ended);
         branches(&mut rows);
         rows
     };
@@ -521,7 +517,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
         if seen.agent.role == Role::Master {
             groups[at].rows.extend(calls(records, all_ended));
         }
-        groups[at].rows.extend(take(&seen.agent.id));
+        groups[at].rows.extend(take(&seen.agent));
     }
     for pane in panes.iter().filter(|p| p.free()) {
         let key = Key::Pane(pane.id.clone());
@@ -556,7 +552,7 @@ pub fn build(records: &Records, panes: &[Pane], all_ended: bool, plain: bool, ke
             if seen.agent.role == Role::Master && seen.agent.transferred_to.is_none() {
                 groups[at].rows.extend(calls(records, all_ended));
             }
-            groups[at].rows.extend(take(&seen.agent.id));
+            groups[at].rows.extend(take(&seen.agent));
         }
     }
     let projects = !config.projects.is_empty();

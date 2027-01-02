@@ -16,6 +16,8 @@ pub struct Place {
     pub top: PathBuf,
     /// 本体の checkout。bare リポジトリと worktree だけの構成では None
     pub main: Option<PathBuf>,
+    /// 本体と worktree が共有する git の置き場
+    pub common: PathBuf,
     /// git worktree add で作った作業場所か
     pub linked: bool,
 }
@@ -39,7 +41,7 @@ fn read_place(paths: &str, core: &str) -> Option<Place> {
         (true, _, Some(path)) => Some(joined(&common, Path::new(path))),
         (true, ..) => common.parent().map(Path::to_path_buf),
     };
-    Some(Place { top, main, linked })
+    Some(Place { top, main, common, linked })
 }
 
 /// `..` を畳んでつなぐ。
@@ -56,6 +58,12 @@ fn joined(base: &Path, path: &Path) -> PathBuf {
     joined
 }
 
+/// (ブランチ、HEAD)。ブランチに居なければ、ブランチは None。
+pub fn head(dir: &Path) -> (Option<String>, Option<String>) {
+    let line = |args: &[&str]| ask(dir, args).map(|text| text.trim_end().to_string());
+    (line(&["symbolic-ref", "--short", "-q", "HEAD"]), line(&["rev-parse", "-q", "--verify", "HEAD"]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,11 +76,11 @@ mod tests {
 
     #[test]
     fn the_main_checkout_is_found_from_every_kind_of_place() {
-        let place = |top: &str, main: Option<&str>, linked| Place { top: top.into(), main: main.map(Into::into), linked };
-        assert_eq!(read!("main"), place("/work/app", Some("/work/app"), false));
-        assert_eq!(read!("worktree"), place("/work/app-fix", Some("/work/app"), true));
-        assert_eq!(read!("bare"), place("/work/bare-tree", None, true));
-        assert_eq!(read!("submodule"), place("/work/sub-tree", Some("/work/outer/sub"), true));
+        let place = |top: &str, main: Option<&str>, common: &str, linked| Place { top: top.into(), main: main.map(Into::into), common: common.into(), linked };
+        assert_eq!(read!("main"), place("/work/app", Some("/work/app"), "/work/app/.git", false));
+        assert_eq!(read!("worktree"), place("/work/app-fix", Some("/work/app"), "/work/app/.git", true));
+        assert_eq!(read!("bare"), place("/work/bare-tree", None, "/work/app.git", true));
+        assert_eq!(read!("submodule"), place("/work/sub-tree", Some("/work/outer/sub"), "/work/outer/.git/modules/sub", true));
         assert_eq!(read_place("", ""), None);
     }
 }

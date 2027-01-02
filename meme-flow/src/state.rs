@@ -31,6 +31,14 @@ impl State {
         Ok(dir)
     }
 
+    /// 置き場の中のファイルで排他する。返したものを捨てると外れる。
+    pub fn lock(&self, name: &str) -> Result<File> {
+        let path = self.dir("")?.join(name);
+        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path).at(&path)?;
+        file.lock().at(&path)?;
+        Ok(file)
+    }
+
     /// 退避した出力の置き場。セッションの中なら、そのセッションの下。
     pub fn outputs(&self, session: Option<&str>) -> Result<PathBuf> {
         match session {

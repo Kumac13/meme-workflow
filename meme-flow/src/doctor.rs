@@ -5,9 +5,10 @@ use serde_json::json;
 use crate::config;
 use crate::error::Result;
 use crate::process::find;
+use crate::product;
 use crate::state::{self, State};
 
-const TOOLS: [&str; 4] = ["git", "tmux", "mgtd", "claude"];
+const TOOLS: [&str; 3] = ["git", "tmux", "mgtd"];
 
 /// 直すことがあれば、終了コード 1。
 pub fn run(json: bool) -> Result<i32> {
@@ -25,7 +26,7 @@ pub fn run(json: bool) -> Result<i32> {
         }
         Err(error) => checks.push((false, "config".into(), error.message)),
     }
-    for tool in TOOLS {
+    for tool in TOOLS.into_iter().chain(product::ALL.iter().map(|p| p.program())) {
         let found = find(tool);
         checks.push((found.is_some(), tool.into(), found.map_or("not found in PATH".into(), |p| p.display().to_string())));
     }

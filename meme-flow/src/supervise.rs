@@ -1,0 +1,197 @@
+//! 1つのセッションを、製品の起動から終わりまで見届ける。起動した端末からは切り離されている。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::error::{At, Result, failed};
+use crate::process::Ending;
+use crate::product::{Launch, Outcome, Product, Reader};
+use crate::session::{Meta, Status};
+use crate::state::{self, State};
+use crate::{clock, git, process, signals};
+
+/// 止める合図を送ってから、強制終了するまで。道具として動いている `mflw run` が、自分の子を止める時間(5秒)より長くする
+const GRACE: Duration = Duration::from_secs(7);
+/// 製品が終わった後、出力の残りを待つ時間。孫が出力を開いたまま残ることがある
+const DRAIN: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_millis(100);
+
+/// 見届けるプロセスを、切り離して起動する。
+pub fn spawn(state: &State, id: &str) -> Result<()> {
+    let program = std::env::current_exe().map_err(|e| failed(format!("Cannot find mflw itself: {e}")))?;
+    let program = program.to_str().ok_or_else(|| failed("The path of mflw is not UTF-8."))?;
+    let log = state.root.join("sessions").join(id).join("stderr.log");
+    let mut command = process::command(program);
+    command.args(["supervise", id]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(state::create_private(&log).at(&log)?);
+    process::detach(&mut command);
+    command.spawn().map_err(|e| failed(format!("Cannot start the supervisor: {e}")))?;
+    Ok(())
+}
+
+pub fn run(id: &str) -> Result<()> {
+    let state = State::locate()?;
+    let mut meta = state.load(id)?;
+    if meta.state != Status::Starting || meta.pid.is_some() {
+        return Err(failed(format!("Session already started: {id}")));
+    }
+    signals::watch();
+    let pid = std::process::id() as i32;
+    (meta.pid, meta.pid_started, meta.state) = (Some(pid), process::started(pid), Status::Running);
+    state.save(&meta)?;
+
+    let result = follow(&state, &mut meta);
+    if let Err(error) = &result {
+        (meta.state, meta.error) = (Status::Failed, Some(error.message.clone()));
+    }
+    meta.head_after = git::head(&meta.cwd).1;
+    meta.ended_at = Some(clock::rfc3339(clock::now()));
+    // 終わりの状態は最後に書く。これを見た側は、ほかの記録が揃っていると考えてよい
+    state.save(&meta)?;
+    result
+}
+
+fn follow(state: &State, meta: &mut Meta) -> Result<()> {
+    let dir = state.session(&meta.id)?;
+    let (stderr, context, raw) = (dir.join("stderr.log"), dir.join("context.md"), dir.join("raw.jsonl"));
+    let product = Product::parse(&meta.product)?;
+    let launch = Launch { model: &meta.model, session: &meta.product_session, edit: meta.mode == "edit" };
+    let mut command = process::command(product.program());
+    command.args(product.arguments(&launch)).current_dir(&meta.cwd);
+    let names: Vec<_> = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()).collect();
+    dropped(product, &names).for_each(|name| {
+        command.env_remove(name);
+    });
+    command.envs(given(meta));
+    command.stdin(File::open(&context).at(&context)?).stdout(Stdio::piped());
+    command.stderr(OpenOptions::new().append(true).open(&stderr).at(&stderr)?);
+
+    let copy = state::create_private(&raw).at(&raw)?;
+    let mut child = command.spawn().map_err(|e| failed(format!("Cannot start {}: {e}", product.program())))?;
+    let output = child.stdout.take().ok_or_else(|| failed("The product has no output."))?;
+    let reader = Arc::new(Mutex::new(product.reader()));
+    let (send, drained) = channel();
+    let shared = reader.clone();
+    std::thread::spawn(move || send.send(record(output, copy, &shared)));
+
+    let (status, stopped) = wait(&mut child)?;
+    let drained = drained.recv_timeout(DRAIN);
+    let outcome = reader.lock().map_err(|_| failed("The output reader crashed."))?.outcome();
+    if let Some(report) = &outcome.report {
+        state::replace(&dir.join("report.md"), format!("{}\n", report.trim_end()).as_bytes())?;
+    }
+    let code = process::exit_code(status);
+    let log = String::from_utf8_lossy(&fs::read(&stderr).unwrap_or_default()).into_owned();
+    (meta.state, meta.error) = conclude(&outcome, stopped, code, &log);
+    (meta.exit_code, meta.usage, meta.peak_context) = (Some(code), Some(outcome.usage), outcome.peak_context);
+    // 時間までに読み終わらないのは、孫が出力を開いたまま残ったとき。そこまでの記録で終える
+    drained.unwrap_or(Ok(())).map_err(|e| failed(format!("Cannot record the output: {e}")))
+}
+
+/// 製品の出力を、加工せずに写しながら読む。
+fn record(output: impl Read, mut copy: impl Write, reader: &Mutex<Box<dyn Reader>>) -> std::io::Result<()> {
+    let mut output = BufReader::new(output);
+    let mut line = Vec::new();
+    while output.read_until(b'\n', &mut line)? > 0 {
+        copy.write_all(&line)?;
+        reader.lock().map_err(|_| std::io::Error::other("the reader crashed"))?.line(&line);
+        line.clear();
+    }
+    Ok(())
+}
+
+/// 終わるのを待つ。止める合図を受けたら、製品と、製品が動かしているものを止め、true を返す。
+fn wait(child: &mut Child) -> Result<(ExitStatus, bool)> {
+    let fail = |e| failed(format!("Cannot wait for the product: {e}"));
+    while signals::received().is_none() {
+        if let Some(status) = child.try_wait().map_err(fail)? {
+            return Ok((status, false));
+        }
+        process::pause(TICK);
+    }
+    // 道具は別のグループで動くことがあるので、親子の関係をたどって覚えておく
+    let pid = child.id() as i32;
+    let tree = process::tree(&process::table(), pid);
+    let since = Instant::now();
+    process::signal(pid, libc::SIGTERM);
+    while process::ending(child.try_wait().map_err(fail)?.is_none(), since.elapsed(), GRACE) == Ending::Wait {
+        process::pause(TICK);
+    }
+    child.kill().map_err(fail)?;
+    let status = child.wait().map_err(fail)?;
+    // 製品が先に終わって残ったものも止める
+    process::end(&tree, GRACE);
+    Ok((status, true))
+}
+
+/// 製品に渡さない環境変数。呼んだ側の会話と、現行の meme-workflow の親の印。
+fn dropped(product: Product, names: &[String]) -> impl Iterator<Item = &String> {
+    const PARENT: [&str; 6] = ["MEME_FLOW_PARENT", "MEME_WORKFLOW_GUARD", "MEME_WORKFLOW_TOKEN", "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_CONTEXT_STATUS"];
+    names.iter().filter(move |name| product.is_mark(name) || PARENT.contains(&name.as_str()))
+}
+
+/// 製品に渡す環境変数。
+fn given(meta: &Meta) -> Vec<(&'static str, String)> {
+    let mut vars = vec![
+        ("MGTD_ACTOR", "ai".to_string()),
+        ("MEME_FLOW_SESSION", meta.id.clone()),
+        // 現行の meme-workflow の Note の hook が、これを見て何もしなくなる(乗り換えが済むまで)
+        ("MEME_WORKFLOW_DISPATCH", "meme-flow".to_string()),
+    ];
+    vars.extend(meta.parent.clone().map(|parent| ("MEME_FLOW_PARENT", parent)));
+    vars
+}
+
+/// 終わりの状態と、失敗の理由。succeeded は「報告が返った」という意味で、内容の正しさは示さない。
+fn conclude(outcome: &Outcome, stopped: bool, code: i32, stderr: &str) -> (Status, Option<String>) {
+    match (stopped, outcome.finished, &outcome.error) {
+        (true, ..) => (Status::Stopped, None),
+        (false, true, None) => (Status::Succeeded, None),
+        (false, true, Some(error)) => (Status::Failed, Some(error.clone())),
+        (false, false, _) => {
+            let last = stderr.lines().rev().find(|line| !line.trim().is_empty());
+            let last = last.map(|line| format!(": {}", line.trim())).unwrap_or_default();
+            (Status::Failed, Some(format!("Ended without a result (exit {code}){last}")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::sample;
+
+    #[test]
+    fn the_end_is_judged_by_the_result_and_not_by_the_exit_code() {
+        let outcome = |finished, error: Option<&str>| Outcome { finished, error: error.map(str::to_string), ..Outcome::default() };
+        assert_eq!(conclude(&outcome(true, None), false, 1, ""), (Status::Succeeded, None));
+        assert_eq!(conclude(&outcome(true, Some("API Error")), false, 1, ""), (Status::Failed, Some("API Error".into())));
+        assert_eq!(conclude(&outcome(false, None), false, 137, "a\nbroke \n\n").1.unwrap(), "Ended without a result (exit 137): broke");
+        assert_eq!(conclude(&outcome(true, Some("killed")), true, 143, ""), (Status::Stopped, None));
+    }
+
+    #[test]
+    fn the_product_acts_as_ai_and_not_as_the_caller() {
+        let names = ["PATH", "CLAUDECODE", "CLAUDE_CONFIG_DIR", "MEME_WORKFLOW_TOKEN", "MEME_FLOW_PARENT", "MEME_FLOW_STATE"].map(String::from);
+        assert_eq!(dropped(Product::Claude, &names).collect::<Vec<_>>(), ["CLAUDECODE", "MEME_WORKFLOW_TOKEN", "MEME_FLOW_PARENT"]);
+
+        let alone = given(&sample("s-1"));
+        for pair in [("MGTD_ACTOR", "ai"), ("MEME_FLOW_SESSION", "s-1"), ("MEME_WORKFLOW_DISPATCH", "meme-flow")] {
+            assert!(alone.iter().any(|(name, value)| (*name, value.as_str()) == pair), "{pair:?}");
+        }
+        assert!(!alone.iter().any(|(name, _)| *name == "MEME_FLOW_PARENT"));
+        let child = given(&Meta { parent: Some("gtd".into()), ..sample("s-1") }).pop();
+        assert_eq!(child, Some(("MEME_FLOW_PARENT", "gtd".to_string())));
+    }
+
+    #[test]
+    fn the_output_is_copied_as_it_is() {
+        let text = b"{broken\n\xff\nno newline";
+        let mut copy = Vec::new();
+        record(&text[..], &mut copy, &Mutex::new(Product::Claude.reader())).unwrap();
+        assert_eq!(copy, text);
+    }
+}

@@ -3,8 +3,8 @@
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus};
-use std::time::Duration;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 fn refuse_in_tests() {
     if cfg!(test) {
@@ -56,6 +56,97 @@ pub fn ending(remaining: bool, waited: Duration, grace: Duration) -> Ending {
     }
 }
 
+/// 動いているプロセス。PID は使い回されるので、開始時刻も合わせて見分ける。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Process {
+    pub pid: i32,
+    parent: i32,
+    group: i32,
+    started: String,
+}
+
+pub fn table() -> Vec<Process> {
+    ps(&["-ax"])
+}
+
+/// そのプロセスの開始時刻。いなければ None。
+pub fn started(pid: i32) -> Option<String> {
+    ps(&["-p", &pid.to_string()]).pop().map(|p| p.started)
+}
+
+fn ps(which: &[&str]) -> Vec<Process> {
+    let mut ps = command("ps");
+    ps.args(which).args(["-o", "pid=,ppid=,pgid=,stat=,lstart="]).env("LC_ALL", "C").env("TZ", "UTC");
+    let text = ps.stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| o.stdout).unwrap_or_default();
+    read_table(&String::from_utf8_lossy(&text), kernel_start)
+}
+
+/// 終わって回収を待つだけのもの(ゾンビ)は除く。exact は、ps より確かな開始時刻。
+fn read_table(text: &str, exact: impl Fn(i32) -> Option<String>) -> Vec<Process> {
+    let row = |line: &str| {
+        let mut words = line.split_whitespace();
+        let mut number = || words.next()?.parse::<i32>().ok();
+        let (pid, parent, group) = (number()?, number()?, number()?);
+        let stat = words.next()?;
+        let started = exact(pid).unwrap_or_else(|| words.collect::<Vec<_>>().join(" "));
+        (!stat.starts_with('Z')).then_some(Process { pid, parent, group, started })
+    };
+    text.lines().filter_map(row).collect()
+}
+
+/// Linux の ps は、開始時刻を時計から計算し直すので、時計の調整で1秒ずれることがある。起動からの時間を使う。
+/// /proc が無い macOS では None。
+fn kernel_start(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19).map(str::to_string)
+}
+
+/// そのプロセスと、その子孫。
+pub fn tree(all: &[Process], pid: i32) -> Vec<Process> {
+    descend(all.iter().filter(|p| p.pid == pid).cloned().collect(), all)
+}
+
+/// 先頭のプロセスが終わった後の、グループの残りと、その子孫。先頭と同じ番号のプロセスがいれば、番号を使い回した別のものなので空。
+pub fn left_behind(all: &[Process], group: i32) -> Vec<Process> {
+    if all.iter().any(|p| p.pid == group) {
+        return Vec::new();
+    }
+    descend(all.iter().filter(|p| p.group == group).cloned().collect(), all)
+}
+
+fn descend(mut found: Vec<Process>, all: &[Process]) -> Vec<Process> {
+    let mut at = 0;
+    while at < found.len() {
+        let parent = found[at].pid;
+        let children: Vec<_> = all.iter().filter(|p| p.parent == parent && !found.contains(p)).cloned().collect();
+        found.extend(children);
+        at += 1;
+    }
+    found
+}
+
+/// wanted のうち、今もいるもの。番号が同じでも、開始時刻が違えば別のもの。
+fn remaining(wanted: &[Process], now: &[Process]) -> Vec<Process> {
+    wanted.iter().filter(|w| now.iter().any(|p| p.pid == w.pid && p.started == w.started)).cloned().collect()
+}
+
+pub fn signal(pid: i32, signal: i32) {
+    refuse_in_tests();
+    // SAFETY: kill はメモリに触れない。失敗するのは、もういないとき
+    unsafe { libc::kill(pid, signal) };
+}
+
+/// SIGTERM を送って待ち、残ったものに SIGKILL を送る。
+pub fn end(processes: &[Process], grace: Duration) {
+    let since = Instant::now();
+    let left = || remaining(processes, &table());
+    left().iter().for_each(|p| signal(p.pid, libc::SIGTERM));
+    while ending(!left().is_empty(), since.elapsed(), grace) == Ending::Wait {
+        pause(Duration::from_millis(100));
+    }
+    left().iter().for_each(|p| signal(p.pid, libc::SIGKILL));
+}
+
 /// 呼んだ側に返す終了コード。シグナルで終わったときは 128 + 番号。
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
@@ -90,5 +181,35 @@ mod tests {
     fn a_signal_becomes_128_plus_its_number() {
         assert_eq!(exit_code(ExitStatus::from_raw(3 << 8)), 3);
         assert_eq!(exit_code(ExitStatus::from_raw(libc::SIGKILL)), 137);
+    }
+
+    fn sample() -> Vec<Process> {
+        read_table(include_str!("testdata/ps.txt"), |_| None)
+    }
+
+    fn pids(found: Vec<Process>) -> Vec<i32> {
+        found.iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn only_the_product_and_its_descendants_are_chosen() {
+        let all = sample();
+        assert_eq!(all.len(), 5, "the zombie is not running");
+        assert_eq!(pids(tree(&all, 32574)), [32574, 32577, 32578, 32579]);
+        assert_eq!(pids(tree(&all, 32573)), [32573]);
+        assert_eq!(tree(&all, 1), []);
+    }
+
+    #[test]
+    fn a_reused_number_is_never_chosen() {
+        let all = sample();
+        // 先頭がいるうちは、別のものが番号を使い回したとみなす
+        assert_eq!(left_behind(&all, 32574), []);
+        let orphans: Vec<_> = all.iter().filter(|p| p.pid != 32574).cloned().collect();
+        assert_eq!(pids(left_behind(&orphans, 32574)), [32577, 32578, 32579]);
+
+        let mut later = all.clone();
+        later[0].started = "Sat Jan 2 09:00:00 2027".into();
+        assert_eq!(pids(remaining(&all[..2], &later)), [32574]);
     }
 }

@@ -22,6 +22,36 @@ pub fn compact(epoch: i64) -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 }
 
+/// `2027-01-02T15:30:12+09:00`
+pub fn rfc3339(epoch: i64) -> String {
+    let t = local(epoch);
+    let offset = t.tm_gmtoff / 60;
+    let sign = if offset < 0 { '-' } else { '+' };
+    let (year, month, offset) = (t.tm_year + 1900, t.tm_mon + 1, offset.abs());
+    format!("{year:04}-{month:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}", t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, offset / 60, offset % 60)
+}
+
+/// RFC 3339 の時刻を読む。1秒より細かい所は捨てる。
+pub fn parse(text: &str) -> Option<i64> {
+    let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    let zone = text.get(19..)?.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match zone.split_at_checked(1)? {
+        ("Z" | "z", "") => 0,
+        (sign @ ("+" | "-"), rest) => {
+            let (hours, minutes) = rest.split_once(':')?;
+            let minutes = hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?;
+            if sign == "-" { -minutes } else { minutes }
+        }
+        _ => return None,
+    };
+    // 3月から数えた日数(閏日が年の終わりに来る)
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day - 719_469;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second - offset * 60)
+}
+
 /// `48s`、`10m51s`、`2h03m`、`1d02h`
 pub fn span(duration: Duration) -> String {
     let s = duration.as_secs();
@@ -36,6 +66,19 @@ pub fn span(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_read_and_written() {
+        assert_eq!(parse("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse("2027-01-02T06:33:10.123Z"), Some(1_798_871_590));
+        assert_eq!(parse("2027-01-02T15:33:10+09:00"), Some(1_798_871_590));
+        assert_eq!(parse("2024-02-29T00:00:00-01:30"), Some(1_709_170_200));
+        for epoch in [0, 951_782_400, 1_798_871_590] {
+            assert_eq!(parse(&rfc3339(epoch)), Some(epoch));
+        }
+        assert_eq!(parse("2027-01-02"), None);
+        assert_eq!(parse("2027-01-02T06:33:10"), None);
+    }
 
     #[test]
     fn spans_are_short() {

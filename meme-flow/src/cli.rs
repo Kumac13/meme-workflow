@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::Result;
-use crate::{doctor, project, runner};
+use crate::{doctor, project, runner, sub, supervise};
 
 #[derive(Parser)]
 #[command(name = "mflw", version, about = "Run AI work in short sessions and keep long output out of them")]
@@ -36,8 +36,73 @@ enum Command {
     /// Register and show projects
     #[command(subcommand)]
     Project(ProjectCommand),
+    /// Start short-lived AI sessions that do one request and report back
+    #[command(subcommand)]
+    Sub(SubCommand),
     /// Check the config, the tools mflw calls and the size of its records
     Doctor,
+    /// Watch over one session until it ends. Started by mflw itself
+    #[command(hide = true)]
+    Supervise { id: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Mode {
+    /// Investigate without changing files
+    Read,
+    /// Change files. Needs a worktree, not the main checkout
+    Edit,
+}
+
+#[derive(clap::Args)]
+pub struct Start {
+    /// One line that says what the sub does
+    #[arg(long)]
+    pub title: String,
+    #[arg(long)]
+    pub mode: Mode,
+    /// Where the sub works. Defaults to the current folder
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+    /// Task ID in meme-gtd
+    #[arg(long, value_name = "ID")]
+    pub task: Option<u64>,
+    #[arg(long)]
+    pub model: Option<String>,
+    /// The request, or - for standard input. It must have a line that starts with "# 完了条件"
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum SubCommand {
+    /// Start a sub, print its ID and return at once
+    Start(Start),
+    /// Wait until all of them end or the time is up, then print the reports of those that ended
+    ///
+    /// Exits with 0 in both cases, also when a sub failed. Read the state in the output.
+    Wait {
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<String>,
+        /// Seconds to wait
+        #[arg(long, default_value_t = 100)]
+        timeout: u64,
+    },
+    /// Show the state, report, changed files, tokens and records of a sub
+    Show {
+        id: String,
+        /// Print the original request instead
+        #[arg(long)]
+        request: bool,
+    },
+    /// List the running subs and the 20 most recent ones
+    List {
+        /// List every sub
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop a sub
+    Stop { id: String },
 }
 
 #[derive(Subcommand)]
@@ -64,6 +129,12 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Run { name, project, args } => return runner::run(name.as_deref(), project.as_deref(), &args, json),
         Command::Doctor => return doctor::run(json),
+        Command::Supervise { id } => supervise::run(&id)?,
+        Command::Sub(SubCommand::Start(start)) => sub::start(start, json)?,
+        Command::Sub(SubCommand::Wait { ids, timeout }) => sub::wait(&ids, timeout, json)?,
+        Command::Sub(SubCommand::Show { id, request }) => sub::show(&id, request, json)?,
+        Command::Sub(SubCommand::List { all }) => sub::list(all, json)?,
+        Command::Sub(SubCommand::Stop { id }) => sub::stop(&id, json)?,
         Command::Project(ProjectCommand::Add { path, name, gtd_project }) => project::add(&path, name, gtd_project, json)?,
         Command::Project(ProjectCommand::List) => project::list(json)?,
         Command::Project(ProjectCommand::Show { name }) => project::show(&name, json)?,

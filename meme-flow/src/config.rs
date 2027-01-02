@@ -8,6 +8,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::error::{At, Result, failed, misuse};
 use crate::git::{self, Place};
+use crate::product::Product;
 use crate::state;
 
 #[derive(Debug, Default, Deserialize)]
@@ -15,8 +16,6 @@ use crate::state;
 pub struct Config {
     pub projects: BTreeMap<String, Project>,
     pub parents: BTreeMap<String, Parent>,
-    /// F2 で使う
-    #[allow(dead_code)]
     pub sub: Sub,
 }
 
@@ -44,7 +43,6 @@ pub struct Parent {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-#[allow(dead_code)]
 pub struct Sub {
     pub product: Option<String>,
     pub model: Option<String>,
@@ -93,6 +91,9 @@ fn parse(text: &str, path: &Path) -> Result<Config> {
         if !config.projects.contains_key(&parent.project) {
             return Err(misuse(format!("{}: parents.{name}.project is not registered: {}", path.display(), parent.project)));
         }
+    }
+    for product in config.parents.values().map(|p| &p.product).chain([&config.sub.product]).flatten() {
+        Product::parse(product).map_err(|e| misuse(format!("{}: {}", path.display(), e.message)))?;
     }
     Ok(config)
 }
@@ -248,7 +249,7 @@ mod tests {
     #[test]
     fn a_worktree_belongs_to_the_project_of_the_same_folder_in_the_main_checkout() {
         let config = two();
-        let place = Place { top: "/trees/fix".into(), main: Some("/work/app".into()), linked: true };
+        let place = Place { top: "/trees/fix".into(), main: Some("/work/app".into()), common: "/work/app/.git".into(), linked: true };
         let at = |dir: &str| config.project_at(Path::new(dir), Some(&place)).map(|(name, _)| name);
         assert_eq!([at("/trees/fix"), at("/trees/fix/deep")], [Some("z"), Some("a")]);
     }
@@ -269,7 +270,7 @@ mod tests {
         assert!(add(&after, None, None).is_err());
         assert!(add(&after, None, Some("other")).is_err());
         assert!(add("", None, Some("a/b")).is_err());
-        let tree = Place { top: root.clone(), main: Some("/main".into()), linked: true };
+        let tree = Place { top: root.clone(), main: Some("/main".into()), common: "/main/.git".into(), linked: true };
         assert!(add("", Some(&tree), None).unwrap_err().message.ends_with("mflw project add /main"));
     }
 }

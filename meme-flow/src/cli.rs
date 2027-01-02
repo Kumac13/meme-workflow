@@ -1,12 +1,13 @@
 //! コマンドと引数。
 
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::Result;
 use crate::state::{self, State};
-use crate::{doctor, log, parent, project, runner, sub, supervise};
+use crate::{autostart, doctor, log, parent, project, runner, server, sub, supervise};
 
 #[derive(Parser)]
 #[command(name = "mflw", version, about = "Run AI work in short sessions and keep long output out of them")]
@@ -49,6 +50,11 @@ enum Command {
     /// Search and read what past sessions did
     #[command(subcommand)]
     Log(LogCommand),
+    /// Register, start, stop and read servers that run in the background
+    ///
+    /// Inside a project, write NAME instead of PROJECT/NAME.
+    #[command(subcommand)]
+    Server(ServerCommand),
     /// Check the config, the tools mflw calls and the size of its records
     Doctor,
     /// Watch over one session until it ends. Started by mflw itself
@@ -260,6 +266,75 @@ enum ContextCommand {
 }
 
 #[derive(Subcommand)]
+enum ServerCommand {
+    /// Register a server. Does not start it
+    #[command(override_usage = "mflw server add [--cwd DIR] [--port N] PROJECT/NAME -- COMMAND [ARGS...]")]
+    Add {
+        #[arg(value_name = "PROJECT/NAME")]
+        server: String,
+        /// Where it runs. Defaults to the main checkout of the project
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Port to show in the list
+        #[arg(long)]
+        port: Option<NonZeroU16>,
+        /// For pipes or "&&", write: -- sh -c "..."
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// List servers with their port, state and the time since then
+    List {
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
+    },
+    /// Start a server, or all that should be running
+    Start {
+        #[arg(value_name = "PROJECT/NAME", required_unless_present = "all", conflicts_with = "all")]
+        server: Option<String>,
+        /// Start every server that you started before and did not stop yourself
+        #[arg(long)]
+        all: bool,
+        /// Write the result to autostart.log
+        #[arg(long, hide = true, requires = "all")]
+        login: bool,
+    },
+    /// Ask a server to end and wait up to 10 seconds. Never kills it
+    Stop {
+        #[arg(value_name = "PROJECT/NAME")]
+        server: String,
+    },
+    /// Stop a server and start it again. Does not start it when it did not end
+    Restart {
+        #[arg(value_name = "PROJECT/NAME")]
+        server: String,
+    },
+    /// Print the end of the output, also after the server ended
+    Logs {
+        #[arg(value_name = "PROJECT/NAME")]
+        server: String,
+        #[arg(long, default_value_t = 50, value_parser = at_least_one)]
+        lines: usize,
+        /// Only lines with this word. Ignores case
+        #[arg(long, value_name = "WORD")]
+        grep: Option<String>,
+    },
+    /// Remove a server that is not running from the config
+    Remove {
+        #[arg(value_name = "PROJECT/NAME")]
+        server: String,
+    },
+    /// Start the servers that should be running when you log in to macOS
+    #[command(subcommand)]
+    Autostart(AutostartCommand),
+}
+
+#[derive(Subcommand)]
+enum AutostartCommand {
+    Install,
+    Remove,
+}
+
+#[derive(Subcommand)]
 enum ProjectCommand {
     /// Add a project to the config
     Add {
@@ -298,11 +373,27 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Parent(ParentCommand::New { name, task }) => parent::talk(&name, task, true, json)?,
         Command::Parent(ParentCommand::Stop { name }) => parent::stop(&name, json)?,
         Command::Context(ContextCommand::Show { name, task }) => parent::preview(&name, task, json)?,
+        Command::Server(command) => serve(command, json)?,
         Command::Project(ProjectCommand::Add { path, name, gtd_project }) => project::add(&path, name, gtd_project, json)?,
         Command::Project(ProjectCommand::List) => project::list(json)?,
         Command::Project(ProjectCommand::Show { name }) => project::show(&name, json)?,
     }
     Ok(0)
+}
+
+fn serve(command: ServerCommand, json: bool) -> Result<()> {
+    match command {
+        ServerCommand::Add { server, cwd, port, command } => server::add(&server, cwd.as_deref(), port, command, json),
+        ServerCommand::List { project } => server::list(project.as_deref(), json),
+        ServerCommand::Start { server: Some(server), .. } => server::start(&server, json),
+        ServerCommand::Start { login, .. } => server::start_all(login, json),
+        ServerCommand::Stop { server } => server::stop(&server, json),
+        ServerCommand::Restart { server } => server::restart(&server, json),
+        ServerCommand::Logs { server, lines, grep } => server::logs(&server, lines, grep.as_deref(), json),
+        ServerCommand::Remove { server } => server::remove(&server, json),
+        ServerCommand::Autostart(AutostartCommand::Install) => autostart::install(json),
+        ServerCommand::Autostart(AutostartCommand::Remove) => autostart::remove(json),
+    }
 }
 
 fn history(command: LogCommand, json: bool) -> Result<String> {

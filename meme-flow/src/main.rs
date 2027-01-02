@@ -1,3 +1,4 @@
+mod autostart;
 mod cli;
 mod clock;
 mod config;
@@ -14,6 +15,7 @@ mod product;
 mod project;
 mod runner;
 mod scrub;
+mod server;
 mod session;
 mod signals;
 mod state;

@@ -162,6 +162,41 @@ role = "roles/web.md"        # 役割の文章。config.toml からの相対パ�
 
 `gtd_project` があれば、その Project の Article の題も渡す(100件まで)。
 
+## server: 裏で動かしておくもの
+
+```bash
+mflw server add meme-gtd/mcp --port 3100 --cwd packages/mcp -- node dist/index.js
+```
+
+```bash
+mflw server start meme-gtd/mcp
+```
+
+登録は `config.toml` に足される。Project の中で呼ぶときは、`meme-gtd/` を省ける。
+
+```toml
+[projects.meme-gtd.servers.mcp]
+command = ["node", "dist/index.js"]
+port = 3100                  # 表示するだけ。無くてもよい
+cwd = "packages/mcp"         # root からの相対パス。省くと root
+```
+
+| コマンド | 動き |
+|---|---|
+| `mflw server list` | ポート、状態、その状態になってからの時間。自分から終わったものには終了コードも出す |
+| `mflw server stop NAME` / `restart NAME` | 終わるのを待って、止める / 起動し直す |
+| `mflw server logs NAME` | 出力の末尾。止まった後も読める。`--lines` で行数、`--grep` で語を含む行だけ |
+| `mflw server start --all` | 前に起動し、自分で止めていないもののうち、止まっているものをすべて起動する |
+| `mflw server remove NAME` | 登録を消す。動いていれば断る |
+| `mflw server autostart install` / `remove` | ログイン時に `start --all` を1回だけ動かす / やめる(macOS だけ)。結果は `~/.local/state/meme-flow/autostart.log` |
+
+- 利用者のシェルの設定を読んでから動かす。引数はそのまま渡るので、パイプや `&&` は `-- sh -c "..."` と書く。
+- 落ちても、自動では起動し直さない。
+- 止めるときは終了の合図(SIGTERM)を送り、10秒待つ。終わらなければ、残った PID を出して失敗にする。強制終了はしない。残っている間は、次の起動も断る。
+- worktree の中のフォルダでは、登録も起動も断る。
+- 動いている間に Project や server の名前を変えると、操作できなくなる。先に止める。変えてしまったときは `list` に出るので、元の名前に戻して止める。
+- tmux のセッション `meme-flow-server` で動く。現行の meme-workflow で動かしているものは、そちらで止めてから登録する。
+
 ## log: 過去の作業を探す
 
 セッションが終わると、依頼、発言、道具の呼び出しと結果が `events.jsonl` に残る。

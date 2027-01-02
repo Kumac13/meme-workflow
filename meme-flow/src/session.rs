@@ -45,8 +45,10 @@ pub struct Meta {
     pub v: u32,
     pub id: String,
     pub kind: String,
-    pub parent: Option<String>,
-    pub parent_session: Option<String>,
+    /// この slot の対話か、そこから起動した sub
+    pub slot: Option<String>,
+    /// 起動したセッション。人が起動したものは None
+    pub launched_by: Option<String>,
     pub project: Option<String>,
     pub task: Option<u64>,
     pub title: String,
@@ -69,6 +71,7 @@ pub struct Meta {
     pub ended_at: Option<String>,
     pub usage: Option<Usage>,
     pub peak_context: u64,
+    /// sub の報告を、起動した slot の対話が読んだ時刻
     pub seen_at: Option<String>,
 }
 
@@ -79,6 +82,10 @@ pub const TALK: &str = "talk";
 const STARTUP: i64 = 30;
 
 impl Meta {
+    pub fn is_sub(&self) -> bool {
+        self.kind == "sub"
+    }
+
     /// 人が話す対話のセッションか。
     pub fn is_talk(&self) -> bool {
         self.mode == TALK

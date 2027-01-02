@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::error::{At, Result, failed, misuse};
 use crate::process::Ending;
-use crate::product::{Access, Content, Launch, Narrator, Outcome, Product, Reader, Said};
+use crate::product::{Access, Launch, Outcome, Product, Reader};
 use crate::session::{Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, context, events, git, parent, process, signals};
+use crate::{clock, events, git, process, signals};
 
 /// 止める合図を送ってから、強制終了するまで。道具として動いている `mflw run` が、自分の子を止める時間(5秒)より長くする
 const GRACE: Duration = Duration::from_secs(7);
@@ -42,7 +42,7 @@ pub fn run(id: &str, interactive: bool) -> Result<()> {
         return Err(failed(format!("Session already started: {id}")));
     }
     if meta.is_talk() != interactive {
-        return Err(misuse("--interactive is for sessions made by: mflw parent open"));
+        return Err(misuse("--interactive is for sessions made by: mflw slot open"));
     }
     signals::watch();
     let pid = std::process::id() as i32;
@@ -61,39 +61,28 @@ pub fn run(id: &str, interactive: bool) -> Result<()> {
     meta.ended_at = Some(clock::rfc3339(clock::now()));
     // 終わりの状態は最後に書く。これを見た側は、ほかの記録が揃っていると考えてよい
     state.save(&meta)?;
-    // 待っているものがあれば、次を始める。parent のときは、ここでこのペインごと入れ替わる
-    let next = parent::after(&state, &meta);
-    if let (true, Some(name), Ok(None)) = (meta.kind == "parent", &meta.parent, &next) {
-        say(&closing(&meta, name, parent::has_running_subs(&state, name)));
+    if let (true, Some(name)) = (interactive, &meta.slot) {
+        let subs = state.sessions().iter().any(|m| m.is_sub() && m.slot == meta.slot && m.state.is_live());
+        // 閉じられたペインでも、終わり方は変えない
+        let _ = writeln!(std::io::stdout(), "{}", closing(&meta, name, subs));
     }
-    next.and(result)
+    result
 }
 
-/// parent のペインの最初に出す、何の画面かの説明。
-fn heading(meta: &Meta, name: &str) -> String {
-    format!("== {name} is working on a request (not a conversation) ==\nRequest: {}\n", meta.title)
-}
-
-/// parent のペインの最後に出す、終わったことと、次にできること。
+/// slot のペインの最後に出す、終わったことと、次にできること。
 fn closing(meta: &Meta, name: &str, subs: bool) -> String {
-    let what = if meta.is_talk() { "The conversation" } else { "The work" };
     let how = match meta.state {
-        Status::Succeeded if meta.is_talk() => "ended",
-        Status::Succeeded => "is done",
+        Status::Succeeded => "ended",
         Status::Stopped => "was stopped",
         _ => "failed",
     };
     let now = if subs { "Its subs are still running: mflw sub list" } else { "Nothing is running here now." };
     let error = meta.error.as_ref().map(|error| format!("Reason: {error}\n")).unwrap_or_default();
-    format!("\n== {what} {how}. {now} ==\n{error}Leave this screen:  Ctrl-b d\nTalk:               mflw parent open {name}\nRead this again:    mflw parent show {name}")
+    format!("\n== The conversation {how}. {now} ==\n{error}Leave this screen:  Ctrl-b d\nTalk again:         mflw slot open {name}\nRead this again:    mflw slot show {name}")
 }
 
 fn access(meta: &Meta) -> Access {
-    match (meta.kind.as_str(), meta.mode.as_str()) {
-        ("parent", _) => Access::Parent,
-        (_, "edit") => Access::Edit,
-        _ => Access::Read,
-    }
+    if meta.mode == "edit" { Access::Edit } else { Access::Read }
 }
 
 /// 製品を起動する準備。引数と入出力のほか。
@@ -113,7 +102,7 @@ fn attend(state: &State, meta: &mut Meta) -> Result<()> {
     let product = Product::parse(&meta.product)?;
     let path = state.session(&meta.id)?.join("context.md");
     let context = fs::read_to_string(&path).at(&path)?;
-    let launch = Launch { model: &meta.model, session: &meta.product_session, access: access(meta) };
+    let launch = Launch { model: &meta.model, session: &meta.product_session };
     let mut command = prepare(product, meta);
     command.args(product.talk_arguments(&launch, &opening(context, &path)));
     let mut child = command.spawn().map_err(|e| failed(format!("Cannot start {}: {e}", product.program())))?;
@@ -175,9 +164,9 @@ fn follow(state: &State, meta: &mut Meta) -> Result<()> {
     let dir = state.session(&meta.id)?;
     let (stderr, context, raw) = (dir.join("stderr.log"), dir.join("context.md"), dir.join("raw.jsonl"));
     let product = Product::parse(&meta.product)?;
-    let launch = Launch { model: &meta.model, session: &meta.product_session, access: access(meta) };
+    let launch = Launch { model: &meta.model, session: &meta.product_session };
     let mut command = prepare(product, meta);
-    command.args(product.arguments(&launch));
+    command.args(product.arguments(&launch, access(meta)));
     command.stdin(File::open(&context).at(&context)?).stdout(Stdio::piped());
     command.stderr(OpenOptions::new().append(true).open(&stderr).at(&stderr)?);
 
@@ -187,12 +176,7 @@ fn follow(state: &State, meta: &mut Meta) -> Result<()> {
     let reader = Arc::new(Mutex::new(product.reader()));
     let (send, drained) = channel();
     let shared = reader.clone();
-    // parent のペインを開いた人に、進み具合を見せる
-    let narrator = (meta.kind == "parent").then(|| product.narrator());
-    if let (true, Some(name)) = (narrator.is_some(), &meta.parent) {
-        say(&heading(meta, name));
-    }
-    std::thread::spawn(move || send.send(record(output, copy, &shared, narrator)));
+    std::thread::spawn(move || send.send(record(output, copy, &shared)));
 
     let (status, stopped) = wait(&mut child, GRACE, |_| true)?;
     let drained = drained.recv_timeout(DRAIN);
@@ -209,35 +193,15 @@ fn follow(state: &State, meta: &mut Meta) -> Result<()> {
 }
 
 /// 製品の出力を、加工せずに写しながら読む。
-fn record(output: impl Read, mut copy: impl Write, reader: &Mutex<Box<dyn Reader>>, mut narrator: Option<Box<dyn Narrator>>) -> std::io::Result<()> {
+fn record(output: impl Read, mut copy: impl Write, reader: &Mutex<Box<dyn Reader>>) -> std::io::Result<()> {
     let mut output = BufReader::new(output);
     let mut line = Vec::new();
     while output.read_until(b'\n', &mut line)? > 0 {
         copy.write_all(&line)?;
         reader.lock().map_err(|_| std::io::Error::other("the reader crashed"))?.line(&line);
-        narrator.iter_mut().flat_map(|n| n.line(&line)).filter_map(told).for_each(|text| say(&text));
         line.clear();
     }
     Ok(())
-}
-
-/// ペインに出す。閉じられていても、セッションは続ける。
-fn say(text: &str) {
-    let _ = writeln!(std::io::stdout(), "{text}");
-}
-
-/// 進み具合の1件。うまくいった道具の結果は出さない。
-fn told(said: Said) -> Option<String> {
-    let text = match said.content {
-        Content::Text(text) => text,
-        Content::Input(value) => value.to_string(),
-    };
-    match said.kind {
-        events::Kind::Assistant => Some(format!("\n{text}\n")),
-        events::Kind::ToolCall => Some(format!("> {} {}", said.tool.unwrap_or_default(), context::head(&text, 160))),
-        events::Kind::Error => Some(format!("! {}", context::head(&text, 160))),
-        _ => None,
-    }
 }
 
 /// 終わるのを待つ。止める合図を受けたら、製品と、製品が動かしているものを止め、true を返す。
@@ -264,10 +228,10 @@ fn wait(child: &mut Child, grace: Duration, stops: impl Fn(i32) -> bool) -> Resu
     Ok((status, true))
 }
 
-/// 製品に渡さない環境変数。呼んだ側の会話と、現行の meme-workflow の親の印。
+/// 製品に渡さない環境変数。呼んだ側の会話と slot、現行の meme-workflow の親の印。
 fn dropped(product: Product, names: &[String]) -> impl Iterator<Item = &String> {
-    const PARENT: [&str; 6] = ["MEME_FLOW_PARENT", "MEME_WORKFLOW_GUARD", "MEME_WORKFLOW_TOKEN", "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_CONTEXT_STATUS"];
-    names.iter().filter(move |name| product.is_mark(name) || PARENT.contains(&name.as_str()))
+    const CALLER: [&str; 6] = ["MEME_FLOW_SLOT", "MEME_WORKFLOW_GUARD", "MEME_WORKFLOW_TOKEN", "MEME_WORKFLOW_PARENT_ID", "MEME_WORKFLOW_GUIDE", "MEME_WORKFLOW_CONTEXT_STATUS"];
+    names.iter().filter(move |name| product.is_mark(name) || CALLER.contains(&name.as_str()))
 }
 
 /// 製品に渡す環境変数。
@@ -278,7 +242,7 @@ fn given(meta: &Meta) -> Vec<(&'static str, String)> {
         // 現行の meme-workflow の Note の hook が、これを見て何もしなくなる(乗り換えが済むまで)
         ("MEME_WORKFLOW_DISPATCH", "meme-flow".to_string()),
     ];
-    vars.extend(meta.parent.clone().map(|parent| ("MEME_FLOW_PARENT", parent)));
+    vars.extend(meta.slot.clone().map(|slot| ("MEME_FLOW_SLOT", slot)));
     vars
 }
 
@@ -312,27 +276,26 @@ mod tests {
 
     #[test]
     fn the_product_acts_as_ai_and_not_as_the_caller() {
-        let names = ["PATH", "CLAUDECODE", "CLAUDE_CONFIG_DIR", "MEME_WORKFLOW_TOKEN", "MEME_FLOW_PARENT", "MEME_FLOW_STATE"].map(String::from);
-        assert_eq!(dropped(Product::Claude, &names).collect::<Vec<_>>(), ["CLAUDECODE", "MEME_WORKFLOW_TOKEN", "MEME_FLOW_PARENT"]);
+        let names = ["PATH", "CLAUDECODE", "CLAUDE_CONFIG_DIR", "MEME_WORKFLOW_TOKEN", "MEME_FLOW_SLOT", "MEME_FLOW_STATE"].map(String::from);
+        assert_eq!(dropped(Product::Claude, &names).collect::<Vec<_>>(), ["CLAUDECODE", "MEME_WORKFLOW_TOKEN", "MEME_FLOW_SLOT"]);
 
         let alone = given(&sample("s-1"));
         for pair in [("MGTD_ACTOR", "ai"), ("MEME_FLOW_SESSION", "s-1"), ("MEME_WORKFLOW_DISPATCH", "meme-flow")] {
             assert!(alone.iter().any(|(name, value)| (*name, value.as_str()) == pair), "{pair:?}");
         }
-        assert!(!alone.iter().any(|(name, _)| *name == "MEME_FLOW_PARENT"));
-        let child = given(&Meta { parent: Some("gtd".into()), ..sample("s-1") }).pop();
-        assert_eq!(child, Some(("MEME_FLOW_PARENT", "gtd".to_string())));
+        assert!(!alone.iter().any(|(name, _)| *name == "MEME_FLOW_SLOT"));
+        let child = given(&Meta { slot: Some("gtd".into()), ..sample("s-1") }).pop();
+        assert_eq!(child, Some(("MEME_FLOW_SLOT", "gtd".to_string())));
     }
 
     #[test]
     fn the_end_of_the_screen_says_what_happened_and_what_is_still_running() {
-        let meta = Meta { kind: "parent".into(), ..sample("s-1") };
+        let meta = Meta { kind: "slot".into(), mode: "talk".into(), ..sample("s-1") };
         let done = closing(&meta, "web", false);
-        assert!(done.contains("The work is done. Nothing is running here now.") && done.contains("mflw parent open web"));
+        assert!(done.contains("The conversation ended. Nothing is running here now.") && done.contains("mflw slot open web"));
         assert!(closing(&meta, "web", true).contains("Its subs are still running: mflw sub list"));
-        let failed = Meta { state: Status::Failed, error: Some("API Error".into()), ..meta.clone() };
-        assert!(closing(&failed, "web", false).contains("The work failed. Nothing is running here now. ==\nReason: API Error\n"));
-        assert!(closing(&Meta { mode: "talk".into(), ..meta }, "web", false).contains("The conversation ended."));
+        let failed = Meta { state: Status::Failed, error: Some("API Error".into()), ..meta };
+        assert!(closing(&failed, "web", false).contains("The conversation failed. Nothing is running here now. ==\nReason: API Error\n"));
     }
 
     #[test]
@@ -348,7 +311,7 @@ mod tests {
     fn the_output_is_copied_as_it_is() {
         let text = b"{broken\n\xff\nno newline";
         let mut copy = Vec::new();
-        record(&text[..], &mut copy, &Mutex::new(Product::Claude.reader()), None).unwrap();
+        record(&text[..], &mut copy, &Mutex::new(Product::Claude.reader())).unwrap();
         assert_eq!(copy, text);
     }
 }

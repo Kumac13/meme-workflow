@@ -14,11 +14,13 @@ use crate::process::{self, Process};
 use crate::product::Product;
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, context, supervise};
+use crate::{clock, context, slot, supervise};
 
 const ROLE: &str = include_str!("../prompts/sub.md");
 /// 終わるのを待つ時間の既定(秒)
 pub const WAIT: u64 = 100;
+/// 1つの場所を編集する AI を1つにするための鍵。調べてから記録するまでの間、持つ
+pub const PLACE: &str = "place.lock";
 const RECENT: usize = 20;
 const FILES: usize = 50;
 /// これを超えたら、依頼を分けるよう出す(1回の呼び出しの入力トークン)
@@ -40,17 +42,18 @@ pub fn start(args: Start, json: bool) -> Result<()> {
         id: session::new_id(),
         product_session: uuid::Uuid::new_v4().to_string(),
         now: clock::now(),
-        parent: state::env("MEME_FLOW_PARENT"),
-        parent_session: state::env("MEME_FLOW_SESSION"),
+        slot: state::env("MEME_FLOW_SLOT"),
+        launched_by: state::env("MEME_FLOW_SESSION"),
     };
     let meta = draft(&args, &request, &config, facts)?;
     let program = Product::parse(&meta.product)?.program();
     process::find(program).ok_or_else(|| failed(format!("{program} is not in PATH. Check: mflw doctor")))?;
 
     let state = State::locate()?;
-    // 同じ場所での二重の起動を、調べてから記録するまでの間にも防ぐ
-    let lock = state.lock("sub.lock")?;
-    may_start(&meta, &workspace(&meta.cwd), &edits(&state))?;
+    let lock = state.lock(PLACE)?;
+    if meta.mode == "edit" {
+        may_edit(&workspace(&meta.cwd), &edits(&state), &slot::talking(&state)?)?;
+    }
     let dir = state.dir(Path::new("sessions").join(&meta.id))?;
     state::replace(&dir.join("request.md"), request.as_bytes())?;
     state::replace(&dir.join("context.md"), compose(&meta, &request).as_bytes())?;
@@ -81,8 +84,8 @@ struct Facts {
     id: String,
     product_session: String,
     now: i64,
-    parent: Option<String>,
-    parent_session: Option<String>,
+    slot: Option<String>,
+    launched_by: Option<String>,
 }
 
 /// 引数と依頼を確かめ、始める前の記録を作る。
@@ -116,8 +119,8 @@ fn draft(args: &Start, request: &str, config: &Config, facts: Facts) -> Result<M
         v: 1,
         id: facts.id,
         kind: "sub".into(),
-        parent: facts.parent,
-        parent_session: facts.parent_session,
+        slot: facts.slot,
+        launched_by: facts.launched_by,
         project,
         task: args.task,
         title,
@@ -161,13 +164,36 @@ fn is_editing(meta: &Meta, processes: &[Process]) -> bool {
     meta.mode == "edit" && (meta.state.is_live() || (meta.state == Status::Lost && orphaned()))
 }
 
-/// 同じ場所(または、その中か外)を変更しているセッションがあれば断る。
-fn may_start(meta: &Meta, place: &Path, edits: &[(String, PathBuf)]) -> Result<()> {
-    let overlaps = |other: &Path| other.starts_with(place) || place.starts_with(other);
-    match edits.iter().find(|(_, other)| meta.mode == "edit" && overlaps(other)) {
-        Some((other, _)) => Err(failed(format!("{other} is already editing {}. Check: mflw sub show {other}", place.display()))),
+/// place を変更している sub。
+pub fn editing(state: &State, place: &Path) -> Option<String> {
+    overlapping(place, &edits(state)).map(str::to_string)
+}
+
+/// 同じ場所か、その中か外にあるもの。
+fn overlapping<'a>(place: &Path, others: &'a [(String, PathBuf)]) -> Option<&'a str> {
+    others.iter().find(|(_, other)| other.starts_with(place) || place.starts_with(other)).map(|(name, _)| name.as_str())
+}
+
+/// 同じ場所で、変更している sub か、対話が動いていれば断る。talks は、対話が動いている slot と、その worktree。
+fn may_edit(place: &Path, edits: &[(String, PathBuf)], talks: &[(String, PathBuf)]) -> Result<()> {
+    if let Some(other) = overlapping(place, edits) {
+        return Err(failed(format!("{other} is already editing {}. Check: mflw sub show {other}", place.display())));
+    }
+    match overlapping(place, talks) {
+        Some(slot) => Err(failed(format!("The conversation of the slot {slot} is editing {}. Edit there, or use another worktree.", place.display()))),
         None => Ok(()),
     }
+}
+
+/// slot の対話が、その slot から起動した sub の結果を読んだら、次のコンテクストに出さない。
+fn mark_seen(state: &State, metas: &[Meta]) -> Result<()> {
+    let Some(reader) = state::env("MEME_FLOW_SESSION").and_then(|id| state.load(&id).ok()) else { return Ok(()) };
+    let now = clock::rfc3339(clock::now());
+    metas.iter().filter(|meta| is_news(meta, &reader)).try_for_each(|meta| state.save(&Meta { seen_at: Some(now.clone()), ..meta.clone() }))
+}
+
+fn is_news(meta: &Meta, reader: &Meta) -> bool {
+    reader.is_talk() && reader.slot.is_some() && meta.slot == reader.slot && meta.is_sub() && !meta.state.is_live() && meta.state != Status::Lost && meta.seen_at.is_none()
 }
 
 pub fn read_request(path: &Path) -> Result<String> {
@@ -205,6 +231,7 @@ pub fn wait(ids: &[String], timeout: u64, json: bool) -> Result<()> {
         process::pause(Duration::from_millis(250));
         metas = load()?;
     }
+    mark_seen(&state, &metas)?;
     if json {
         println!("{}", metas.iter().map(|meta| facts(&state, meta, changed(meta))).collect::<Value>());
         return Ok(());
@@ -241,6 +268,7 @@ pub fn show(id: &str, request: bool, json: bool) -> Result<()> {
         }
         return Ok(());
     }
+    mark_seen(&state, std::slice::from_ref(&meta))?;
     let files = changed(&meta);
     if json {
         println!("{}", facts(&state, &meta, files));
@@ -429,7 +457,7 @@ mod tests {
 
     fn facts_at(cwd: &Path, place: Option<Place>) -> Facts {
         let head = (Some("fix".into()), Some("abc".into()));
-        Facts { cwd: cwd.into(), place, head, id: "s-1".into(), product_session: "u".into(), now: 0, parent: None, parent_session: None }
+        Facts { cwd: cwd.into(), place, head, id: "s-1".into(), product_session: "u".into(), now: 0, slot: None, launched_by: None }
     }
 
     fn place(top: &Path, linked: bool) -> Option<Place> {
@@ -476,11 +504,21 @@ mod tests {
     #[test]
     fn only_one_edit_runs_in_a_place() {
         let busy = [("s-0".to_string(), PathBuf::from("/trees/fix"))];
-        let edit = Meta { mode: "edit".into(), ..sample("s-1") };
-        assert!(may_start(&edit, Path::new("/trees/fix"), &busy).unwrap_err().message.contains("s-0"));
-        assert!(may_start(&edit, Path::new("/trees"), &busy).is_err());
-        assert!(may_start(&edit, Path::new("/trees/fix-2"), &busy).is_ok());
-        assert!(may_start(&sample("s-1"), Path::new("/trees/fix"), &busy).is_ok());
+        let try_in = |place: &str| may_edit(Path::new(place), &busy, &[]);
+        assert!(try_in("/trees/fix").unwrap_err().message.contains("s-0"));
+        assert!(try_in("/trees").is_err() && try_in("/trees/fix-2").is_ok());
+        let talks = [("web".to_string(), PathBuf::from("/trees/talk"))];
+        assert!(may_edit(Path::new("/trees/talk"), &busy, &talks).unwrap_err().message.contains("slot web"));
+        assert!(may_edit(Path::new("/trees/other"), &busy, &talks).is_ok());
+    }
+
+    #[test]
+    fn only_the_talk_that_started_a_sub_reads_its_news() {
+        let of = |slot: &str| Meta { slot: Some(slot.into()), ..sample("s-1") };
+        let reader = Meta { mode: "talk".into(), kind: "slot".into(), ..of("web") };
+        assert!(is_news(&of("web"), &reader) && !is_news(&of("api"), &reader));
+        assert!(!is_news(&of("web"), &of("web")), "another sub is not the talk");
+        assert!(!is_news(&Meta { state: Status::Running, ..of("web") }, &reader) && !is_news(&Meta { seen_at: Some("now".into()), ..of("web") }, &reader));
     }
 
     #[test]

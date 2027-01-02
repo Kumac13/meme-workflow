@@ -1,6 +1,8 @@
 //! コンテクスト(セッションの最初の発言)の組み立て。要約はせず、機械的に抜き出して、原文の場所を添える。
 //! 変わりにくいものを前に置く。
 
+use std::path::Path;
+
 use crate::config::Project;
 use crate::events::{Event, Kind};
 use crate::gtd::{Premises, Work};
@@ -8,7 +10,7 @@ use crate::product::{Product, Touch};
 use crate::session::{Meta, Status};
 
 pub const COMMON: &str = include_str!("../prompts/common.md");
-const PARENT: &str = include_str!("../prompts/parent.md");
+const SLOT: &str = include_str!("../prompts/slot.md");
 
 /// これを超えたら警告する(文字数)
 pub const LARGE: usize = 60_000;
@@ -16,7 +18,17 @@ const BODY: usize = 8_000;
 const PLACE: usize = 4_000;
 const SESSIONS: usize = 20;
 
-/// parent のコンテクストの材料。
+/// 今の場所。
+pub struct Spot<'a> {
+    pub folder: &'a Path,
+    /// worktree か。そうでなければ本体
+    pub worktree: bool,
+    pub branch: Option<&'a str>,
+    /// commit されていないファイルの数。git の管理外なら None
+    pub changed: Option<usize>,
+}
+
+/// slot のコンテクストの材料。
 pub struct Parts<'a> {
     pub name: &'a str,
     /// 役割の文章
@@ -26,22 +38,40 @@ pub struct Parts<'a> {
     /// `2027-01-02`
     pub today: &'a str,
     pub work: Option<&'a Work>,
+    pub spot: Spot<'a>,
     pub last: Option<(&'a Meta, &'a [Event])>,
-    /// この parent の終わったセッション。新しい順
+    /// 起動したのに、結果を読んでいない sub。新しい順
+    pub unread: &'a [&'a Meta],
+    /// この slot の終わったセッション。新しい順
     pub past: &'a [&'a Meta],
-    pub arrived: &'a str,
 }
 
-pub fn parent(parts: &Parts) -> String {
-    let mut sections = vec![COMMON.trim_end().to_string(), PARENT.trim_end().to_string()];
+pub fn slot(parts: &Parts) -> String {
+    let mut sections = vec![COMMON.trim_end().to_string(), SLOT.trim_end().to_string()];
     sections.extend(parts.role.map(|role| role.trim().to_string()));
     sections.push(ground(parts.project, parts.premises));
-    sections.push(format!("# あなた\n\n- 宛先の名前: {}\n- 今日の日付: {}", parts.name, parts.today));
-    sections.push(parts.work.map_or_else(|| "# Task\n\n今回の依頼に Task は付いていない。".into(), task));
+    sections.push(format!("# あなた\n\n- slot の名前: {}\n- 今日の日付: {}", parts.name, parts.today));
+    sections.push(parts.work.map_or_else(|| "# Task\n\nTask は付いていない。".into(), task));
+    sections.push(spot(&parts.spot));
     sections.push(parts.last.map_or_else(|| "# 直前のセッション\n\n無い。".into(), |(meta, events)| last(meta, events)));
+    if !parts.unread.is_empty() {
+        let rows: Vec<_> = parts.unread.iter().map(|m| format!("- {}: {}({})", m.id, m.title, result(m.state))).collect();
+        sections.push(format!("# 結果を読んでいない sub\n\n報告は `mflw sub wait ID` で読む。\n\n{}", rows.join("\n")));
+    }
     sections.push(past(parts.past));
-    sections.push(format!("# 届いたもの\n\n{}", parts.arrived.trim()));
+    sections.push("まだ何もせず、ユーザの発言を待つ。".into());
     sections.join("\n\n") + "\n"
+}
+
+fn spot(spot: &Spot) -> String {
+    let what = match (spot.worktree, spot.changed) {
+        (true, _) => format!("- worktree: {}", spot.folder.display()),
+        (false, Some(_)) => format!("- 本体の checkout: {}\n- worktree は付いていない。相談と調査だけを行い、編集の前に `mflw slot worktree ブランチ名` で作る", spot.folder.display()),
+        (false, None) => format!("- フォルダ: {}(git の管理外)", spot.folder.display()),
+    };
+    let branch = spot.branch.map(|branch| format!("\n- ブランチ: {branch}")).unwrap_or_default();
+    let changed = spot.changed.map(|count| format!("\n- commit していないファイル: {count} 件")).unwrap_or_default();
+    format!("# 今の場所\n\n{what}{branch}{changed}")
 }
 
 /// Project と前提。
@@ -135,7 +165,7 @@ fn row(meta: &Meta) -> String {
 fn result(state: Status) -> &'static str {
     match state {
         Status::Starting | Status::Running => "動いている",
-        Status::Succeeded => "報告あり",
+        Status::Succeeded => "終わった",
         Status::Failed => "失敗",
         Status::Stopped => "止めた",
         Status::Lost => "途中でいなくなった",
@@ -179,7 +209,7 @@ mod tests {
     use crate::session::sample;
 
     fn project() -> Project {
-        Project { root: "/work/app".into(), gtd_project: Some(1), articles: vec![3], run: [("test".to_string(), "x".to_string())].into(), servers: Default::default() }
+        Project { root: "/work/app".into(), gtd_project: Some(1), articles: vec![3], run: [("test".to_string(), "x".to_string())].into(), product: None, models: Default::default(), role: None, servers: Default::default() }
     }
 
     fn event(n: usize, kind: Kind, tool: Option<&str>, text: &str) -> Event {
@@ -191,6 +221,7 @@ mod tests {
         let (work, premises) = gtd();
         let project = project();
         let meta = Meta { task: Some(1), ..sample("s-1") };
+        let left = Meta { title: "ログを読む".into(), ..sample("s-9") };
         let events = [event(1, Kind::User, None, "前の依頼"), event(2, Kind::Assistant, None, "前の答え")];
         let parts = Parts {
             name: "web",
@@ -201,28 +232,38 @@ mod tests {
             work: Some(&work),
             last: Some((&meta, &events)),
             past: &[&meta],
-            arrived: "今回の依頼\n",
+            spot: Spot { folder: Path::new("/work/app/.claude/worktrees/fix"), worktree: true, branch: Some("fix"), changed: Some(2) },
+            unread: &[&left],
         };
-        let text = parent(&parts);
+        let text = slot(&parts);
         let order = [
             COMMON.trim_end(),
-            PARENT.trim_end(),
+            SLOT.trim_end(),
             "画面の担当。",
             "# Project\n\n- 名前: app",
             "## Article 3: 開発の原則\n\n- 変更は小さくする",
             "\n- 4: 別の記事",
-            "# あなた\n\n- 宛先の名前: web\n- 今日の日付: 2027-01-03",
+            "# あなた\n\n- slot の名前: web\n- 今日の日付: 2027-01-03",
             "- 番号: 1\n- 題: 集計の合計がずれる\n- 状態: inbox\n\n## 本文\n\ncalc.py",
             "## 現在地\n\n方針はA\n残りは調査",
             "\n- 1: human: 通知は要らない",
-            "# 直前のセッション\n\n- 2027-01-02  Task 1  題  報告あり  s-1\n\n依頼:\n\n- 前の依頼\n\n答え:\n\n- 前の答え",
+            "# 今の場所\n\n- worktree: /work/app/.claude/worktrees/fix\n- ブランチ: fix\n- commit していないファイル: 2 件\n",
+            "# 直前のセッション\n\n- 2027-01-02  Task 1  題  終わった  s-1\n\n依頼:\n\n- 前の依頼\n\n答え:\n\n- 前の答え",
             "`mflw log around s-1:2`",
+            "# 結果を読んでいない sub\n\n報告は `mflw sub wait ID` で読む。\n\n- s-9: ログを読む(終わった)",
             "# これまでのセッション\n\n- 2027-01-02",
-            "# 届いたもの\n\n今回の依頼\n",
+            "まだ何もせず、ユーザの発言を待つ。\n",
         ];
         let places: Vec<_> = order.iter().map(|part| text.find(part).unwrap_or_else(|| panic!("{part}\n---\n{text}"))).collect();
         assert!(places.is_sorted(), "{places:?}");
-        assert!(text.ends_with(order[13]) && !text.contains("- 3: 開発の原則"));
+        assert!(text.ends_with(order[15]) && !text.contains("- 3: 開発の原則"));
+    }
+
+    #[test]
+    fn the_main_checkout_is_not_a_place_to_edit() {
+        let at = |changed| spot(&Spot { folder: Path::new("/work/app"), worktree: false, branch: None, changed });
+        assert!(at(Some(0)).contains("編集の前に `mflw slot worktree") && at(Some(0)).ends_with("0 件"));
+        assert!(at(None).ends_with("(git の管理外)"));
     }
 
     #[test]

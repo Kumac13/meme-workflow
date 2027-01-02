@@ -24,8 +24,14 @@ pub enum Access {
     Read,
     /// sub。ファイルを変える
     Edit,
-    /// parent。ファイルは変えないが、push はする
-    Parent,
+}
+
+/// 対話が、今していること。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Activity {
+    Busy,
+    /// 人の入力を待っている
+    Idle,
 }
 
 /// 道具の入力から分かる、触れたもの。
@@ -40,7 +46,6 @@ pub struct Launch<'a> {
     pub model: &'a str,
     /// 製品の側の会話の ID(UUID)
     pub session: &'a str,
-    pub access: Access,
 }
 
 /// トークン。単価が違うので、合算しない。
@@ -126,16 +131,10 @@ impl Product {
         }
     }
 
-    pub fn default_model(&self) -> &'static str {
-        match self {
-            Product::Claude => "opus",
-        }
-    }
-
     /// 1回だけ動かすときの引数。
-    pub fn arguments(&self, launch: &Launch) -> Vec<String> {
+    pub fn arguments(&self, launch: &Launch, access: Access) -> Vec<String> {
         match self {
-            Product::Claude => claude::arguments(launch),
+            Product::Claude => claude::arguments(launch, access),
         }
     }
 
@@ -143,6 +142,13 @@ impl Product {
     pub fn talk_arguments(&self, launch: &Launch, prompt: &str) -> Vec<String> {
         match self {
             Product::Claude => claude::talk_arguments(launch, prompt),
+        }
+    }
+
+    /// 動いている対話が、今していること。分からなければ None。
+    pub fn activity(&self, session: &str) -> Option<Activity> {
+        match self {
+            Product::Claude => claude::activity(session),
         }
     }
 

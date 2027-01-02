@@ -16,7 +16,6 @@ use crate::state;
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub projects: BTreeMap<String, Project>,
-    pub parents: BTreeMap<String, Parent>,
     pub sub: Sub,
     /// server の (Project, 名前)。書いてある順
     #[serde(skip)]
@@ -32,6 +31,13 @@ pub struct Project {
     pub articles: Vec<u64>,
     #[serde(default)]
     pub run: BTreeMap<String, String>,
+    /// slot の対話に使う製品。無ければ claude
+    pub product: Option<String>,
+    /// 製品の名前と、slot の対話に使うモデル
+    #[serde(default)]
+    pub models: BTreeMap<String, String>,
+    /// slot の役割の文章。読み込んだ後は絶対パス
+    pub role: Option<PathBuf>,
     #[serde(default)]
     pub servers: BTreeMap<String, Server>,
 }
@@ -52,16 +58,6 @@ impl Project {
     pub fn folder(&self, server: &Server) -> PathBuf {
         server.cwd.as_ref().map_or_else(|| self.root.clone(), |cwd| self.root.join(cwd))
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Parent {
-    pub project: String,
-    pub product: Option<String>,
-    pub model: Option<String>,
-    /// 役割の文章。読み込んだ後は絶対パス
-    pub role: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -110,6 +106,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Config> {
         if !project.root.is_absolute() {
             return Err(misuse(format!("{}: projects.{name}.root must be an absolute path or start with ~/", path.display())));
         }
+        project.role = project.role.take().map(|role| path.parent().unwrap_or(Path::new("")).join(role));
         for (server, settings) in &project.servers {
             check_server(server)?;
             if settings.command.is_empty() {
@@ -117,14 +114,9 @@ pub fn parse(text: &str, path: &Path) -> Result<Config> {
             }
         }
     }
-    for (name, parent) in &mut config.parents {
-        check_parent(name)?;
-        parent.role = parent.role.take().map(|role| path.parent().unwrap_or(Path::new("")).join(role));
-        if !config.projects.contains_key(&parent.project) {
-            return Err(misuse(format!("{}: parents.{name}.project is not registered: {}", path.display(), parent.project)));
-        }
-    }
-    for product in config.parents.values().map(|p| &p.product).chain([&config.sub.product]).flatten().chain(config.sub.models.keys()) {
+    let projects = || config.projects.values();
+    let chosen = projects().map(|p| &p.product).chain([&config.sub.product]).flatten();
+    for product in chosen.chain(projects().flat_map(|p| p.models.keys())).chain(config.sub.models.keys()) {
         Product::parse(product).map_err(|e| misuse(format!("{}: {}", path.display(), e.message)))?;
     }
     config.servers = servers_in_order(text);
@@ -158,19 +150,7 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// parent の名前。記録のファイルと tmux のセッションの名前になる(tmux は `.` を使えない)。
-fn check_parent(name: &str) -> Result<()> {
-    if !state::is_plain_name(name) || name.contains('.') {
-        return Err(misuse(format!("Parent name must use only letters, digits, \"-\" and \"_\": {name:?}")));
-    }
-    Ok(())
-}
-
 impl Config {
-    pub fn parent(&self, name: &str) -> Result<&Parent> {
-        self.parents.get(name).ok_or_else(|| misuse(format!("Parent not found: {name}. List: mflw parent list")))
-    }
-
     pub fn project(&self, name: &str) -> Result<&Project> {
         self.projects.get(name).ok_or_else(|| misuse(format!("Project not found: {name}. List: mflw project list")))
     }
@@ -185,13 +165,15 @@ impl Config {
         }
     }
 
-    /// dir を含む Project。複数あれば一番深いもの。worktree なら、本体の同じ場所で比べる。
+    /// dir を含む Project。複数あれば一番深いもの。worktree なら、先に本体の同じ場所で比べる。
+    /// 本体の中に作った worktree を、そのままの場所で比べると、いつも本体の Project に当たるため。
     pub fn project_at(&self, dir: &Path, place: Option<&Place>) -> Option<(&str, &Project)> {
-        self.containing(dir).or_else(|| {
-            let place = place?;
+        let same = || {
+            let place = place.filter(|place| place.linked)?;
             let inside = dir.strip_prefix(&place.top).ok()?;
             self.containing(&place.main.as_ref()?.join(inside))
-        })
+        };
+        same().or_else(|| self.containing(dir))
     }
 
     fn containing(&self, dir: &Path) -> Option<(&str, &Project)> {
@@ -201,31 +183,6 @@ impl Config {
         let best = roots.filter(|(root, ..)| dir.starts_with(root)).max_by_key(|(root, ..)| root.components().count())?;
         Some((best.1, best.2))
     }
-}
-
-pub fn add_parent(name: &str, project: &str, product: Option<&str>, model: Option<&str>) -> Result<()> {
-    let path = path()?;
-    let text = with_parent(&read(&path)?, &path, name, project, product, model)?;
-    state::replace(&path, text.as_bytes())
-}
-
-/// parent を足した後の、設定の全文。
-fn with_parent(text: &str, path: &Path, name: &str, project: &str, product: Option<&str>, model: Option<&str>) -> Result<String> {
-    check_parent(name)?;
-    let config = parse(text, path)?;
-    config.project(project)?;
-    if config.parents.contains_key(name) {
-        return Err(misuse(format!("Parent already exists: {name}. Show: mflw parent show {name}")));
-    }
-    product.map(Product::parse).transpose()?;
-    let mut parent = Table::new();
-    parent["project"] = value(project);
-    for (key, chosen) in [("product", product), ("model", model)] {
-        if let Some(chosen) = chosen {
-            parent[key] = value(chosen);
-        }
-    }
-    inserted(text, path, "parents", name, parent)
 }
 
 /// `[section.name]` の表を足した、設定の全文。
@@ -350,13 +307,12 @@ mod tests {
             root = "~/work/meme-gtd"
             gtd_project = 3
             articles = [2377]
+            product = "claude"
+            role = "roles/ios.md"
+            [projects.meme-gtd.models]
+            claude = "opus"
             [projects.meme-gtd.run]
             test = "pnpm test"
-            [parents.gtd-ios]
-            project = "meme-gtd"
-            product = "claude"
-            model = "opus"
-            role = "roles/ios.md"
             [sub]
             product = "claude"
             [sub.models]
@@ -365,8 +321,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.projects["meme-gtd"].root, home().unwrap().join("work/meme-gtd"));
-        let config = parse("[projects.a]\nroot = \"/a\"\n[parents.p]\nproject = \"a\"\nrole = \"roles/ios.md\"\n", Path::new("/etc/mf/config.toml")).unwrap();
-        assert_eq!(config.parents["p"].role, Some("/etc/mf/roles/ios.md".into()));
+        let config = parse("[projects.a]\nroot = \"/a\"\nrole = \"roles/ios.md\"\n", Path::new("/etc/mf/config.toml")).unwrap();
+        assert_eq!(config.projects["a"].role, Some("/etc/mf/roles/ios.md".into()));
     }
 
     #[test]
@@ -377,9 +333,9 @@ mod tests {
     }
 
     #[test]
-    fn relative_roots_and_unknown_projects_are_refused() {
+    fn relative_roots_and_unknown_products_are_refused() {
         assert!(parsed("[projects.a]\nroot = \"a\"\n").unwrap_err().message.contains("projects.a.root"));
-        assert!(parsed("[parents.p]\nproject = \"x\"\n").unwrap_err().message.contains("not registered: x"));
+        assert!(parsed("[projects.a]\nroot = \"/a\"\n[projects.a.models]\nclade = \"x\"\n").unwrap_err().message.contains("Unknown product: clade"));
         assert!(parsed("[sub.models]\nclade = \"x\"\n").unwrap_err().message.contains("Unknown product: clade"));
     }
 
@@ -399,19 +355,15 @@ mod tests {
     #[test]
     fn a_worktree_belongs_to_the_project_of_the_same_folder_in_the_main_checkout() {
         let config = two();
-        let place = Place { top: "/trees/fix".into(), main: Some("/work/app".into()), common: "/work/app/.git".into(), linked: true };
-        let at = |dir: &str| config.project_at(Path::new(dir), Some(&place)).map(|(name, _)| name);
-        assert_eq!([at("/trees/fix"), at("/trees/fix/deep")], [Some("z"), Some("a")]);
-    }
-
-    #[test]
-    fn a_parent_is_added_once_to_a_registered_project() {
-        let before = "[projects.a]\nroot = \"/a\" # 本体\n";
-        let add = |text: &str, name: &str, project: &str| with_parent(text, Path::new("config.toml"), name, project, None, Some("sonnet"));
-        let after = add(before, "web", "a").unwrap();
-        assert_eq!(after, format!("{before}\n[parents.web]\nproject = \"a\"\nmodel = \"sonnet\"\n"));
-        assert!(add(&after, "web", "a").unwrap_err().message.contains("already exists"));
-        assert!(add(before, "web", "x").is_err() && add(before, "a.b", "a").is_err() && add(before, "a/b", "a").is_err());
+        // 本体の外と、本体の中
+        for top in ["/trees/fix", "/work/app/.claude/worktrees/fix"] {
+            let place = Place { top: top.into(), main: Some("/work/app".into()), common: "/work/app/.git".into(), linked: true };
+            let at = |dir: &str| config.project_at(&Path::new(top).join(dir), Some(&place)).map(|(name, _)| name);
+            assert_eq!([at(""), at("deep"), at("other")], [Some("z"), Some("a"), Some("z")], "{top}");
+        }
+        // 本体を登録していなければ、そのままの場所で探す
+        let place = Place { top: "/work/app/x".into(), main: Some("/else".into()), common: "/else/.git".into(), linked: true };
+        assert_eq!(config.project_at(Path::new("/work/app/x"), Some(&place)).unwrap().0, "z");
     }
 
     #[test]

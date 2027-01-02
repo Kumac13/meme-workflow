@@ -86,7 +86,7 @@ pub fn build(state: &State, meta: &Meta) -> Result<()> {
     // コンテクストの全文は入れない。同じ前提が、検索に何度も当たるため
     let request = dir.join("request.md");
     let request = String::from_utf8_lossy(&fs::read(&request).at(&request)?).into_owned();
-    let asked_by = if meta.parent_session.is_some() { "agent" } else { "human" };
+    let asked_by = if meta.launched_by.is_some() { "agent" } else { "human" };
     let mut at = meta.started_at.clone();
     // 対話の依頼は、人の発言として会話の中にある
     if !meta.is_talk() {
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn a_real_session_becomes_a_numbered_history() {
-        let meta = Meta { parent_session: Some("s-0".into()), ..sample("s-1") };
+        let meta = Meta { launched_by: Some("s-0".into()), ..sample("s-1") };
         let (_root, events) = built(&meta, "依頼の原文", include_str!("testdata/claude/read.jsonl"), b"ok\n");
         assert_eq!(events.iter().map(|e| e.n).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
         let origins: Vec<_> = events.iter().map(|e| e.origin.as_str()).collect();

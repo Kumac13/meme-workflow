@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use crate::error::{Result, failed};
 use crate::{process, product, state};
 
-/// ペインに付ける印。中身は parent の名前。tmux を起動し直すと同じ ID が別のペインに付くので、使う前に確かめる
-const MARK: &str = "@mf_parent";
+/// ペインに付ける印。中身は slot の名前。tmux を起動し直すと同じ ID が別のペインに付くので、使う前に確かめる
+const MARK: &str = "@mf_slot";
 /// server のペインに付ける印。中身は PROJECT/NAME
 const SERVER: &str = "@mf_server";
 /// server のペインを置く、専用のセッション
@@ -18,7 +18,7 @@ fn dropped(names: &[String]) -> impl Iterator<Item = &String> {
     const AI: [&str; 9] = [
         "MGTD_ACTOR",
         "MEME_FLOW_SESSION",
-        "MEME_FLOW_PARENT",
+        "MEME_FLOW_SLOT",
         "MEME_WORKFLOW_DISPATCH",
         "MEME_WORKFLOW_GUARD",
         "MEME_WORKFLOW_TOKEN",
@@ -56,14 +56,37 @@ fn run(args: &[&str]) -> Result<String> {
     ask(args).map_err(|e| failed(format!("tmux {} failed: {e}", args[0])))
 }
 
-/// parent のペインの ID。無ければ、セッションごと作る。
-pub fn pane(name: &str, session: &str, recorded: Option<&str>, cwd: &Path) -> Result<String> {
-    // サーバーが動いていないときも失敗するが、そのときは作ればよい。ほかの失敗なら、作るところで分かる
+/// slot のペインを置くセッションの名前。
+pub fn session(name: &str) -> String {
+    format!("mf-{name}")
+}
+
+/// 印のある slot のペイン。サーバーが動いていないときも、無いものとして扱う。
+fn marked(name: &str, recorded: Option<&str>) -> Option<String> {
     let panes = ask(&["list-panes", "-a", "-F", &format!("#{{pane_id}} #{{{MARK}}}")]).unwrap_or_default();
-    if let Some(pane) = find(&panes, name, recorded) {
-        return Ok(pane.to_string());
+    find(&panes, name, recorded).map(str::to_string)
+}
+
+/// slot のペインと、残っていればセッションを消す。画面がペインを借りていることがあるので、ペインは必ず印で探す。
+pub fn close_slot(name: &str, recorded: Option<&str>) -> Result<()> {
+    if let Some(pane) = marked(name, recorded) {
+        run(&["kill-pane", "-t", &pane])?;
     }
-    let hint = format!("printf 'parent: {name}\\nNothing has run here yet.\\n'");
+    let session = format!("={}", session(name));
+    match ask(&["has-session", "-t", &session]) {
+        Ok(_) => run(&["kill-session", "-t", &session]).map(|_| ()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// slot のペインの ID。無ければ、セッションごと作る。
+pub fn pane(name: &str, recorded: Option<&str>, cwd: &Path) -> Result<String> {
+    // 作れない理由があれば、作るところで分かる
+    if let Some(pane) = marked(name, recorded) {
+        return Ok(pane);
+    }
+    let session = &session(name);
+    let hint = format!("printf 'slot: {name}\\nNothing has run here yet.\\n'");
     let target = format!("={session}:");
     let cwd = cwd.to_string_lossy();
     let exists = ask(&["has-session", "-t", &format!("={session}")]).is_ok();
@@ -259,8 +282,8 @@ mod tests {
 
     #[test]
     fn the_server_does_not_learn_that_an_ai_called() {
-        let names = ["PATH", "MGTD_ACTOR", "MEME_FLOW_SESSION", "MEME_FLOW_PARENT", "MEME_FLOW_STATE", "CLAUDECODE", "TMUX"].map(String::from);
-        assert_eq!(dropped(&names).collect::<Vec<_>>(), ["MGTD_ACTOR", "MEME_FLOW_SESSION", "MEME_FLOW_PARENT", "CLAUDECODE"]);
+        let names = ["PATH", "MGTD_ACTOR", "MEME_FLOW_SESSION", "MEME_FLOW_SLOT", "MEME_FLOW_STATE", "CLAUDECODE", "TMUX"].map(String::from);
+        assert_eq!(dropped(&names).collect::<Vec<_>>(), ["MGTD_ACTOR", "MEME_FLOW_SESSION", "MEME_FLOW_SLOT", "CLAUDECODE"]);
     }
 
     #[test]
@@ -285,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_is_used_only_with_the_mark_of_the_parent() {
+    fn a_pane_is_used_only_with_the_mark_of_the_slot() {
         let panes = include_str!("testdata/tmux-panes.txt");
         assert_eq!(find(panes, "gtd-ios", Some("%12")), Some("%12"));
         // 同じ ID が、別のペインに付いていた

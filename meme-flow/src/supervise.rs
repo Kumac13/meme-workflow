@@ -83,7 +83,7 @@ fn closing(meta: &Meta, name: &str, subs: bool) -> String {
         Status::Stopped => "was stopped",
         _ => "failed",
     };
-    let now = if subs { "Its subs are still running. It wakes up here when they end." } else { "Nothing is running here now." };
+    let now = if subs { "Its subs are still running: mflw sub list" } else { "Nothing is running here now." };
     let error = meta.error.as_ref().map(|error| format!("Reason: {error}\n")).unwrap_or_default();
     format!("\n== {what} {how}. {now} ==\n{error}Leave this screen:  Ctrl-b d\nTalk:               mflw parent open {name}\nRead this again:    mflw parent show {name}")
 }
@@ -329,7 +329,7 @@ mod tests {
         let meta = Meta { kind: "parent".into(), ..sample("s-1") };
         let done = closing(&meta, "web", false);
         assert!(done.contains("The work is done. Nothing is running here now.") && done.contains("mflw parent open web"));
-        assert!(closing(&meta, "web", true).contains("Its subs are still running."));
+        assert!(closing(&meta, "web", true).contains("Its subs are still running: mflw sub list"));
         let failed = Meta { state: Status::Failed, error: Some("API Error".into()), ..meta.clone() };
         assert!(closing(&failed, "web", false).contains("The work failed. Nothing is running here now. ==\nReason: API Error\n"));
         assert!(closing(&Meta { mode: "talk".into(), ..meta }, "web", false).contains("The conversation ended."));

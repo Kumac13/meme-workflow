@@ -14,17 +14,22 @@ use crate::process::{self, Process};
 use crate::product::Product;
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, context, gtd, parent, supervise};
+use crate::{clock, context, supervise};
 
 const ROLE: &str = include_str!("../prompts/sub.md");
-const DONE: &str = "# 完了条件";
+/// 終わるのを待つ時間の既定(秒)
+pub const WAIT: u64 = 100;
 const RECENT: usize = 20;
 const FILES: usize = 50;
 /// これを超えたら、依頼を分けるよう出す(1回の呼び出しの入力トークン)
 const LARGE_CONTEXT: u64 = 100_000;
 
 pub fn start(args: Start, json: bool) -> Result<()> {
-    let request = read_request(&args.file)?;
+    let request = match (&args.request, &args.file) {
+        (Some(text), _) => text.clone(),
+        (None, Some(path)) => read_request(path)?,
+        (None, None) => return Err(misuse("No request. Write it as an argument, or use --file PATH")),
+    };
     let cwd = args.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
     let cwd = cwd.canonicalize().map_err(|e| misuse(format!("{}: {e}", cwd.display())))?;
     let config = config::load()?;
@@ -42,24 +47,23 @@ pub fn start(args: Start, json: bool) -> Result<()> {
     let program = Product::parse(&meta.product)?.program();
     process::find(program).ok_or_else(|| failed(format!("{program} is not in PATH. Check: mflw doctor")))?;
 
-    let project = meta.project.as_deref().map(|name| config.project(name).map(|project| (name, project))).transpose()?;
-    let ground = project.map(|project| Ok(context::ground(project, &gtd::premises(project.1)?))).transpose()?;
-
     let state = State::locate()?;
     // 同じ場所での二重の起動を、調べてから記録するまでの間にも防ぐ
     let lock = state.lock("sub.lock")?;
     may_start(&meta, &workspace(&meta.cwd), &edits(&state))?;
     let dir = state.dir(Path::new("sessions").join(&meta.id))?;
     state::replace(&dir.join("request.md"), request.as_bytes())?;
-    state::replace(&dir.join("context.md"), compose(&meta, &request, ground.as_deref()).as_bytes())?;
+    state::replace(&dir.join("context.md"), compose(&meta, &request).as_bytes())?;
     state.save(&meta)?;
     drop(lock);
 
     if let Err(error) = supervise::spawn(&state, &meta.id) {
         let ended_at = Some(clock::rfc3339(clock::now()));
-        // 呼んだ側には、今ここで伝わる
-        state.save(&Meta { state: Status::Failed, error: Some(error.message.clone()), received_at: ended_at.clone(), ended_at, ..meta })?;
+        state.save(&Meta { state: Status::Failed, error: Some(error.message.clone()), ended_at, ..meta })?;
         return Err(error);
+    }
+    if args.wait {
+        return wait(&[meta.id], WAIT, json);
     }
     if json {
         println!("{}", json!({"id": meta.id}));
@@ -83,12 +87,12 @@ struct Facts {
 
 /// 引数と依頼を確かめ、始める前の記録を作る。
 fn draft(args: &Start, request: &str, config: &Config, facts: Facts) -> Result<Meta> {
-    let title = args.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if request.trim().is_empty() {
+        return Err(misuse("The request is empty."));
+    }
+    let title = args.title.as_ref().map_or_else(|| context::first_line(request), |title| title.split_whitespace().collect::<Vec<_>>().join(" "));
     if title.is_empty() {
         return Err(misuse("--title is empty."));
-    }
-    if !request.lines().any(|line| line.starts_with(DONE)) {
-        return Err(misuse(format!("The request has no line that starts with \"{DONE}\". Write what must be true for the work to be done.")));
     }
     if !facts.cwd.is_dir() {
         return Err(misuse(format!("Not a folder: {}", facts.cwd.display())));
@@ -112,7 +116,7 @@ fn draft(args: &Start, request: &str, config: &Config, facts: Facts) -> Result<M
         task: args.task,
         title,
         product: product.name().into(),
-        model: args.model.as_ref().or(config.sub.model.as_ref()).map_or(product.default_model(), String::as_str).into(),
+        model: args.model.as_ref().or(config.sub.model.as_ref()).map_or(product.light_model(), String::as_str).into(),
         mode: if matches!(args.mode, Mode::Edit) { "edit" } else { "read" }.into(),
         cwd: facts.cwd,
         product_session: facts.product_session,
@@ -129,7 +133,6 @@ fn draft(args: &Start, request: &str, config: &Config, facts: Facts) -> Result<M
         ended_at: None,
         usage: None,
         peak_context: 0,
-        received_at: None,
         seen_at: None,
     })
 }
@@ -171,12 +174,14 @@ pub fn read_request(path: &Path) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| misuse("The request is not UTF-8."))
 }
 
-/// 変わりにくいものを前に、毎回変わる値を後ろに置く。
-fn compose(meta: &Meta, request: &str, ground: Option<&str>) -> String {
-    let ground = ground.map(|ground| format!("{ground}\n\n")).unwrap_or_default();
-    let mut text = format!("{}\n{ROLE}\n{ground}# 依頼: {}\n\n{}\n\n# この実行\n\n", context::COMMON, meta.title, request.trim_end());
+/// 変わりにくいものを前に、毎回変わる値を後ろに置く。雑用なので、Article は渡さない。
+fn compose(meta: &Meta, request: &str) -> String {
+    let mut text = format!("{}\n{ROLE}\n# 依頼: {}\n\n{}\n\n# この実行\n\n", context::COMMON, meta.title, request.trim_end());
     let mode = if meta.mode == "edit" { "edit(作業場所の中を変えてよい)" } else { "read(ファイルを変えない)" };
     text.push_str(&format!("- 作業の種類: {mode}\n- 作業場所: {}\n", meta.cwd.display()));
+    if let Some(project) = &meta.project {
+        text.push_str(&format!("- Project: {project}\n"));
+    }
     if let Some(task) = meta.task {
         text.push_str(&format!("- Task: {task}(`mgtd task view {task}` で読む)\n"));
     }
@@ -194,7 +199,6 @@ pub fn wait(ids: &[String], timeout: u64, json: bool) -> Result<()> {
         process::pause(Duration::from_millis(250));
         metas = load()?;
     }
-    parent::received(&state, &metas)?;
     if json {
         println!("{}", metas.iter().map(|meta| facts(&state, meta, changed(meta))).collect::<Value>());
         return Ok(());
@@ -226,7 +230,6 @@ pub fn show(id: &str, request: bool, json: bool) -> Result<()> {
         }
         return Ok(());
     }
-    parent::received(&state, std::slice::from_ref(&meta))?;
     let files = changed(&meta);
     if json {
         println!("{}", facts(&state, &meta, files));
@@ -276,7 +279,7 @@ pub fn list(all: bool, json: bool) -> Result<()> {
     }
     shown.iter().for_each(|meta| println!("{}", meta.row()));
     if subs.is_empty() {
-        println!("No subs. Start one: mflw sub start --title TITLE --mode read --file PATH");
+        println!("No subs. Start one: mflw sub start REQUEST");
     } else if shown.len() < subs.len() {
         println!("{} of {} shown. Next: --all", shown.len(), subs.len());
     }
@@ -317,12 +320,6 @@ pub fn stop(id: &str, json: bool) -> Result<()> {
     let before = state.load(id)?;
     let ended_before = !before.state.is_live() && before.state != Status::Lost;
     let meta = halt(&state, id)?;
-    // 自分で止めた parent には、止まったことを届けない
-    parent::received(&state, std::slice::from_ref(&meta))?;
-    if before.state == Status::Lost {
-        // 見届けるプロセスの代わりに、待っている parent を起こす
-        parent::after(&state, &meta)?;
-    }
     if json {
         println!("{}", json!(meta));
     } else {
@@ -409,10 +406,10 @@ mod tests {
     use super::*;
     use crate::session::sample;
 
-    const REQUEST: &str = "# 目的\n原因を調べる\n# 完了条件\n分かったら終わり\n";
+    const REQUEST: &str = "テストを流し、失敗だけ報告\n\n遅いものは飛ばす\n";
 
     fn args(mode: Mode) -> Start {
-        Start { title: "原因を\n 調べる".into(), mode, cwd: None, task: Some(2377), model: None, file: "-".into() }
+        Start { request: None, file: None, title: None, mode, cwd: None, task: Some(2377), model: None, wait: false }
     }
 
     fn facts_at(cwd: &Path, place: Option<Place>) -> Facts {
@@ -425,13 +422,21 @@ mod tests {
     }
 
     #[test]
-    fn a_request_must_say_when_it_is_done() {
+    fn a_request_alone_is_enough_and_runs_on_a_light_model() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
-        let refused = draft(&args(Mode::Read), "# 目的\n完了条件は無い\n", &config, facts_at(dir.path(), None)).unwrap_err();
-        assert!(refused.code == 2 && refused.message.contains(DONE));
-        let meta = draft(&args(Mode::Read), REQUEST, &config, facts_at(dir.path(), None)).unwrap();
-        assert_eq!((meta.title.as_str(), meta.model.as_str(), meta.repo), ("原因を 調べる", "opus", None));
+        let try_with = |args: Start, request: &str, config: &Config| draft(&args, request, config, facts_at(dir.path(), None));
+        let meta = try_with(args(Mode::Read), REQUEST, &Config::default()).unwrap();
+        assert_eq!((meta.title.as_str(), meta.model.as_str(), meta.repo), ("テストを流し、失敗だけ報告", "haiku", None));
+
+        // 引数、設定、既定の順に選ぶ
+        let config = Config { sub: config::Sub { model: Some("sonnet".into()), ..Default::default() }, ..Config::default() };
+        let chosen = Start { title: Some("原因を\n 調べる".into()), model: Some("opus".into()), ..args(Mode::Read) };
+        let meta = try_with(chosen, REQUEST, &config).unwrap();
+        assert_eq!((meta.title.as_str(), meta.model.as_str()), ("原因を 調べる", "opus"));
+        assert_eq!(try_with(args(Mode::Read), REQUEST, &config).unwrap().model, "sonnet");
+
+        assert_eq!(try_with(args(Mode::Read), " \n", &config).unwrap_err().code, 2);
+        assert_eq!(try_with(Start { title: Some(" ".into()), ..args(Mode::Read) }, REQUEST, &config).unwrap_err().code, 2);
     }
 
     #[test]
@@ -458,11 +463,11 @@ mod tests {
 
     #[test]
     fn the_context_goes_from_stable_to_changing() {
-        let meta = Meta { task: Some(2377), ..sample("s-20270102-153012-4f2a") };
-        let text = compose(&meta, REQUEST, Some("# Project\n\n前提"));
+        let meta = Meta { task: Some(2377), project: Some("gtd".into()), ..sample("s-20270102-153012-4f2a") };
+        let text = compose(&meta, REQUEST);
         let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}"));
-        assert!(at(context::COMMON) < at(ROLE) && at(ROLE) < at("# Project") && at("# Project") < at(REQUEST.trim_end()) && at(REQUEST.trim_end()) < at("mgtd task view 2377"));
-        assert!(at("mgtd task view 2377") < at(&meta.id));
+        assert!(at(context::COMMON) < at(ROLE) && at(ROLE) < at(REQUEST.trim_end()) && at(REQUEST.trim_end()) < at("- Project: gtd\n"));
+        assert!(at("- Project: gtd\n") < at("mgtd task view 2377") && at("mgtd task view 2377") < at(&meta.id));
     }
 
     #[test]

@@ -14,7 +14,6 @@ const PARENT: &str = include_str!("../prompts/parent.md");
 pub const LARGE: usize = 60_000;
 const BODY: usize = 8_000;
 const PLACE: usize = 4_000;
-const REPORT: usize = 6_000;
 const SESSIONS: usize = 20;
 
 /// parent のコンテクストの材料。
@@ -45,8 +44,8 @@ pub fn parent(parts: &Parts) -> String {
     sections.join("\n\n") + "\n"
 }
 
-/// Project と前提。parent と sub で同じもの。
-pub fn ground((name, project): (&str, &Project), premises: &Premises) -> String {
+/// Project と前提。
+fn ground((name, project): (&str, &Project), premises: &Premises) -> String {
     let names: Vec<_> = project.run.keys().map(|name| format!("`{name}`")).collect();
     let names = if names.is_empty() { "無い".into() } else { names.join("、") };
     let mut text = format!("# Project\n\n- 名前: {name}\n- 場所: {}\n- `mflw run` で使える名前: {names}\n\n# 前提(Article)", project.root.display());
@@ -143,19 +142,6 @@ fn result(state: Status) -> &'static str {
     }
 }
 
-/// sub の報告を並べた文章。
-pub fn reports(subs: &[(&Meta, Option<String>)]) -> String {
-    let one = |(meta, report): &(&Meta, Option<String>)| {
-        let task = meta.task.map(|id| format!("\n- Task: {id}")).unwrap_or_default();
-        let branch = meta.branch.as_ref().map(|branch| format!("(ブランチ {branch})")).unwrap_or_default();
-        let error = meta.error.as_ref().map(|error| format!("\n- 失敗の理由: {error}")).unwrap_or_default();
-        let whole = format!("mflw sub show {}", meta.id);
-        let report = report.as_deref().map_or_else(|| "報告は無い。".into(), |report| limited(report.trim(), REPORT, &whole));
-        format!("## {}\n\n- ID: {}\n- 結果: {}\n- 種類: {}{task}\n- 作業場所: {}{branch}{error}\n\n{report}", meta.title, meta.id, result(meta.state), meta.mode, meta.cwd.display())
-    };
-    format!("頼んだ sub がすべて終わった。報告は次のとおり。\n\n{}", subs.iter().map(one).collect::<Vec<_>>().join("\n\n"))
-}
-
 /// 長すぎれば切り、全文を読むコマンドを書く。
 fn limited(text: &str, limit: usize, whole: &str) -> String {
     match text.char_indices().nth(limit) {
@@ -171,6 +157,13 @@ pub fn head(text: &str, limit: usize) -> String {
         None => line,
         Some((at, _)) => format!("{}...", &line[..at]),
     }
+}
+
+/// 題にする行。見出しでない最初の行。見出ししか無ければ、その文章。
+pub fn first_line(text: &str) -> String {
+    let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = lines().find(|line| !line.starts_with('#')).or_else(|| lines().next()).unwrap_or_default();
+    head(line.trim_start_matches(['#', '-', ' ']), 60)
 }
 
 /// 長すぎるときの警告。
@@ -241,10 +234,6 @@ mod tests {
         assert!(text.contains("8000 文字で切った。全文は `mgtd task view 1`") && text.contains("4000 文字で切った。全文は `mgtd task comment view 2`"));
         assert_eq!((text.matches('あ').count(), text.matches('ゐ').count()), (8000, 4000));
 
-        let sub = sample("s-9");
-        let text = reports(&[(&sub, Some("う".repeat(6001))), (&sub, None)]);
-        assert!(text.matches('う').count() == 6000 && text.contains("`mflw sub show s-9`") && text.ends_with("報告は無い。"));
-
         premises.full[0].body_md = "ゑ".repeat(LARGE + 1);
         let text = ground(("app", &project()), &premises);
         assert!(text.matches('ゑ').count() == LARGE + 1 && warning(&text).is_some() && warning("短い").is_none());
@@ -260,6 +249,12 @@ mod tests {
         let text = last(&sample("s-1"), &events);
         assert!(!text.contains("答え2番") && text.contains("- 答え3番\n") && text.contains("触れたファイル:\n\n- /b\n- /a\n"));
         assert!(text.contains(&format!("- echo {}...\n", "x".repeat(95))) && !text.contains("依頼:"), "{text}");
+    }
+
+    #[test]
+    fn a_title_is_taken_from_the_first_line_that_is_not_a_heading() {
+        assert_eq!(first_line("# 目的\n\n- 集計を直す\n"), "集計を直す");
+        assert_eq!(first_line("# 集計を直す\n"), "集計を直す");
     }
 
     #[test]

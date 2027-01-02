@@ -69,7 +69,6 @@ pub struct Meta {
     pub ended_at: Option<String>,
     pub usage: Option<Usage>,
     pub peak_context: u64,
-    pub received_at: Option<String>,
     pub seen_at: Option<String>,
 }
 
@@ -155,12 +154,6 @@ impl State {
         let mut text = serde_json::to_string_pretty(meta).map_err(|e| failed(format!("Cannot write {}: {e}", path.display())))?;
         text.push('\n');
         state::replace(&path, text.as_bytes())
-    }
-
-    /// 報告を parent に届けた時刻を付ける。None なら、届いていないことに戻す。
-    pub fn receive(&self, id: &str, at: Option<&str>) -> Result<()> {
-        let meta = self.read(id)?;
-        self.save(&Meta { received_at: at.map(str::to_string), ..meta })
     }
 
     /// すべてのセッション。新しい順。読めない記録は飛ばす。

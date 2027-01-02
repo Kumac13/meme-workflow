@@ -30,14 +30,13 @@ pub struct Project {
     pub run: BTreeMap<String, String>,
 }
 
-/// F4 で使う。今は、書き方の誤りだけを確かめる。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
 pub struct Parent {
     pub project: String,
     pub product: Option<String>,
     pub model: Option<String>,
+    /// 役割の文章。読み込んだ後は絶対パス
     pub role: Option<PathBuf>,
 }
 
@@ -87,7 +86,9 @@ fn parse(text: &str, path: &Path) -> Result<Config> {
             return Err(misuse(format!("{}: projects.{name}.root must be an absolute path or start with ~/", path.display())));
         }
     }
-    for (name, parent) in &config.parents {
+    for (name, parent) in &mut config.parents {
+        check_parent(name)?;
+        parent.role = parent.role.take().map(|role| path.parent().unwrap_or(Path::new("")).join(role));
         if !config.projects.contains_key(&parent.project) {
             return Err(misuse(format!("{}: parents.{name}.project is not registered: {}", path.display(), parent.project)));
         }
@@ -106,7 +107,19 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// parent の名前。記録のファイルと tmux のセッションの名前になる(tmux は `.` を使えない)。
+fn check_parent(name: &str) -> Result<()> {
+    if !state::is_plain_name(name) || name.contains('.') {
+        return Err(misuse(format!("Parent name must use only letters, digits, \"-\" and \"_\": {name:?}")));
+    }
+    Ok(())
+}
+
 impl Config {
+    pub fn parent(&self, name: &str) -> Result<&Parent> {
+        self.parents.get(name).ok_or_else(|| misuse(format!("Parent not found: {name}. List: mflw parent list")))
+    }
+
     pub fn project(&self, name: &str) -> Result<&Project> {
         self.projects.get(name).ok_or_else(|| misuse(format!("Project not found: {name}. List: mflw project list")))
     }
@@ -139,6 +152,44 @@ impl Config {
     }
 }
 
+pub fn add_parent(name: &str, project: &str, product: Option<&str>, model: Option<&str>) -> Result<()> {
+    let path = path()?;
+    let text = with_parent(&read(&path)?, &path, name, project, product, model)?;
+    state::replace(&path, text.as_bytes())
+}
+
+/// parent を足した後の、設定の全文。
+fn with_parent(text: &str, path: &Path, name: &str, project: &str, product: Option<&str>, model: Option<&str>) -> Result<String> {
+    check_parent(name)?;
+    let config = parse(text, path)?;
+    config.project(project)?;
+    if config.parents.contains_key(name) {
+        return Err(misuse(format!("Parent already exists: {name}. Show: mflw parent show {name}")));
+    }
+    product.map(Product::parse).transpose()?;
+    let mut parent = Table::new();
+    parent["project"] = value(project);
+    for (key, chosen) in [("product", product), ("model", model)] {
+        if let Some(chosen) = chosen {
+            parent[key] = value(chosen);
+        }
+    }
+    inserted(text, path, "parents", name, parent)
+}
+
+/// `[section.name]` の表を足した、設定の全文。
+fn inserted(text: &str, path: &Path, section: &str, name: &str, table: Table) -> Result<String> {
+    let mut document: DocumentMut = text.parse().map_err(|e| misuse(format!("{}: {e}", path.display())))?;
+    let tables = document.entry(section).or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let tables = tables.as_table_mut().ok_or_else(|| misuse(format!("{}: write {section} as [{section}.NAME] tables", path.display())))?;
+    tables.insert(name, Item::Table(table));
+    Ok(document.to_string())
+}
+
 pub fn add_project(dir: &Path, name: Option<String>, gtd_project: Option<u64>) -> Result<(String, PathBuf)> {
     let root = dir.canonicalize().map_err(|e| misuse(format!("{}: {e}", dir.display())))?;
     let path = path()?;
@@ -167,13 +218,6 @@ fn added(text: &str, path: &Path, root: &Path, place: Option<&Place>, name: Opti
         return Err(misuse(format!("{} is already registered as {other}. Show: mflw project show {other}", root.display())));
     }
 
-    let mut document: DocumentMut = text.parse().map_err(|e| misuse(format!("{}: {e}", path.display())))?;
-    let projects = document.entry("projects").or_insert_with(|| {
-        let mut table = Table::new();
-        table.set_implicit(true);
-        Item::Table(table)
-    });
-    let projects = projects.as_table_mut().ok_or_else(|| misuse(format!("{}: write projects as [projects.NAME] tables", path.display())))?;
     let shown = match root.strip_prefix(home()?.canonicalize().unwrap_or_default()) {
         Ok(rest) if !rest.as_os_str().is_empty() => Path::new("~").join(rest),
         _ => root.to_path_buf(),
@@ -184,8 +228,8 @@ fn added(text: &str, path: &Path, root: &Path, place: Option<&Place>, name: Opti
     if let Some(id) = gtd_project {
         project["gtd_project"] = value(i64::try_from(id).map_err(|_| misuse("--gtd-project is too large"))?);
     }
-    projects.insert(&name, Item::Table(project));
-    Ok((name, document.to_string()))
+    let text = inserted(text, path, "projects", &name, project)?;
+    Ok((name, text))
 }
 
 #[cfg(test)]
@@ -218,6 +262,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.projects["meme-gtd"].root, home().unwrap().join("work/meme-gtd"));
+        let config = parse("[projects.a]\nroot = \"/a\"\n[parents.p]\nproject = \"a\"\nrole = \"roles/ios.md\"\n", Path::new("/etc/mf/config.toml")).unwrap();
+        assert_eq!(config.parents["p"].role, Some("/etc/mf/roles/ios.md".into()));
     }
 
     #[test]
@@ -252,6 +298,16 @@ mod tests {
         let place = Place { top: "/trees/fix".into(), main: Some("/work/app".into()), common: "/work/app/.git".into(), linked: true };
         let at = |dir: &str| config.project_at(Path::new(dir), Some(&place)).map(|(name, _)| name);
         assert_eq!([at("/trees/fix"), at("/trees/fix/deep")], [Some("z"), Some("a")]);
+    }
+
+    #[test]
+    fn a_parent_is_added_once_to_a_registered_project() {
+        let before = "[projects.a]\nroot = \"/a\" # 本体\n";
+        let add = |text: &str, name: &str, project: &str| with_parent(text, Path::new("config.toml"), name, project, None, Some("sonnet"));
+        let after = add(before, "web", "a").unwrap();
+        assert_eq!(after, format!("{before}\n[parents.web]\nproject = \"a\"\nmodel = \"sonnet\"\n"));
+        assert!(add(&after, "web", "a").unwrap_err().message.contains("already exists"));
+        assert!(add(before, "web", "x").is_err() && add(before, "a.b", "a").is_err() && add(before, "a/b", "a").is_err());
     }
 
     #[test]

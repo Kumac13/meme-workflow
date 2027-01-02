@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use crate::error::{At, Result, failed};
 use crate::process::Ending;
-use crate::product::{Launch, Outcome, Product, Reader};
+use crate::product::{Access, Content, Launch, Narrator, Outcome, Product, Reader, Said};
 use crate::session::{Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, events, git, process, signals};
+use crate::{clock, context, events, git, parent, process, signals};
 
 /// 止める合図を送ってから、強制終了するまで。道具として動いている `mflw run` が、自分の子を止める時間(5秒)より長くする
 const GRACE: Duration = Duration::from_secs(7);
@@ -55,14 +55,23 @@ pub fn run(id: &str) -> Result<()> {
     meta.ended_at = Some(clock::rfc3339(clock::now()));
     // 終わりの状態は最後に書く。これを見た側は、ほかの記録が揃っていると考えてよい
     state.save(&meta)?;
-    result
+    // 待っているものがあれば、次を始める。parent のときは、ここでこのペインごと入れ替わる
+    parent::after(&state, &meta).and(result)
+}
+
+fn access(meta: &Meta) -> Access {
+    match (meta.kind.as_str(), meta.mode.as_str()) {
+        ("parent", _) => Access::Parent,
+        (_, "edit") => Access::Edit,
+        _ => Access::Read,
+    }
 }
 
 fn follow(state: &State, meta: &mut Meta) -> Result<()> {
     let dir = state.session(&meta.id)?;
     let (stderr, context, raw) = (dir.join("stderr.log"), dir.join("context.md"), dir.join("raw.jsonl"));
     let product = Product::parse(&meta.product)?;
-    let launch = Launch { model: &meta.model, session: &meta.product_session, edit: meta.mode == "edit" };
+    let launch = Launch { model: &meta.model, session: &meta.product_session, access: access(meta) };
     let mut command = process::command(product.program());
     command.args(product.arguments(&launch)).current_dir(&meta.cwd);
     let names: Vec<_> = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()).collect();
@@ -79,7 +88,12 @@ fn follow(state: &State, meta: &mut Meta) -> Result<()> {
     let reader = Arc::new(Mutex::new(product.reader()));
     let (send, drained) = channel();
     let shared = reader.clone();
-    std::thread::spawn(move || send.send(record(output, copy, &shared)));
+    // parent のペインを開いた人に、進み具合を見せる
+    let narrator = (meta.kind == "parent").then(|| product.narrator());
+    if narrator.is_some() {
+        say(&format!("{}  {}\n", meta.id, meta.title));
+    }
+    std::thread::spawn(move || send.send(record(output, copy, &shared, narrator)));
 
     let (status, stopped) = wait(&mut child)?;
     let drained = drained.recv_timeout(DRAIN);
@@ -96,15 +110,35 @@ fn follow(state: &State, meta: &mut Meta) -> Result<()> {
 }
 
 /// 製品の出力を、加工せずに写しながら読む。
-fn record(output: impl Read, mut copy: impl Write, reader: &Mutex<Box<dyn Reader>>) -> std::io::Result<()> {
+fn record(output: impl Read, mut copy: impl Write, reader: &Mutex<Box<dyn Reader>>, mut narrator: Option<Box<dyn Narrator>>) -> std::io::Result<()> {
     let mut output = BufReader::new(output);
     let mut line = Vec::new();
     while output.read_until(b'\n', &mut line)? > 0 {
         copy.write_all(&line)?;
         reader.lock().map_err(|_| std::io::Error::other("the reader crashed"))?.line(&line);
+        narrator.iter_mut().flat_map(|n| n.line(&line)).filter_map(told).for_each(|text| say(&text));
         line.clear();
     }
     Ok(())
+}
+
+/// ペインに出す。閉じられていても、セッションは続ける。
+fn say(text: &str) {
+    let _ = writeln!(std::io::stdout(), "{text}");
+}
+
+/// 進み具合の1件。うまくいった道具の結果は出さない。
+fn told(said: Said) -> Option<String> {
+    let text = match said.content {
+        Content::Text(text) => text,
+        Content::Input(value) => value.to_string(),
+    };
+    match said.kind {
+        events::Kind::Assistant => Some(format!("\n{text}\n")),
+        events::Kind::ToolCall => Some(format!("> {} {}", said.tool.unwrap_or_default(), context::head(&text, 160))),
+        events::Kind::Error => Some(format!("! {}", context::head(&text, 160))),
+        _ => None,
+    }
 }
 
 /// 終わるのを待つ。止める合図を受けたら、製品と、製品が動かしているものを止め、true を返す。
@@ -195,7 +229,7 @@ mod tests {
     fn the_output_is_copied_as_it_is() {
         let text = b"{broken\n\xff\nno newline";
         let mut copy = Vec::new();
-        record(&text[..], &mut copy, &Mutex::new(Product::Claude.reader())).unwrap();
+        record(&text[..], &mut copy, &Mutex::new(Product::Claude.reader()), None).unwrap();
         assert_eq!(copy, text);
     }
 }

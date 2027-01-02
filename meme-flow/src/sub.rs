@@ -14,9 +14,8 @@ use crate::process::{self, Process};
 use crate::product::Product;
 use crate::session::{self, Meta, Status};
 use crate::state::{self, State};
-use crate::{clock, events, supervise};
+use crate::{clock, context, events, gtd, parent, supervise};
 
-const COMMON: &str = include_str!("../prompts/common.md");
 const ROLE: &str = include_str!("../prompts/sub.md");
 const DONE: &str = "# 完了条件";
 const RECENT: usize = 20;
@@ -43,19 +42,23 @@ pub fn start(args: Start, json: bool) -> Result<()> {
     let program = Product::parse(&meta.product)?.program();
     process::find(program).ok_or_else(|| failed(format!("{program} is not in PATH. Check: mflw doctor")))?;
 
+    let project = meta.project.as_deref().map(|name| config.project(name).map(|project| (name, project))).transpose()?;
+    let ground = project.map(|project| Ok(context::ground(project, &gtd::premises(project.1)?))).transpose()?;
+
     let state = State::locate()?;
     // 同じ場所での二重の起動を、調べてから記録するまでの間にも防ぐ
     let lock = state.lock("sub.lock")?;
     may_start(&meta, &workspace(&meta.cwd), &edits(&state))?;
     let dir = state.dir(Path::new("sessions").join(&meta.id))?;
     state::replace(&dir.join("request.md"), request.as_bytes())?;
-    state::replace(&dir.join("context.md"), context(&meta, &request).as_bytes())?;
+    state::replace(&dir.join("context.md"), compose(&meta, &request, ground.as_deref()).as_bytes())?;
     state.save(&meta)?;
     drop(lock);
 
     if let Err(error) = supervise::spawn(&state, &meta.id) {
         let ended_at = Some(clock::rfc3339(clock::now()));
-        state.save(&Meta { state: Status::Failed, error: Some(error.message.clone()), ended_at, ..meta })?;
+        // 呼んだ側には、今ここで伝わる
+        state.save(&Meta { state: Status::Failed, error: Some(error.message.clone()), received_at: ended_at.clone(), ended_at, ..meta })?;
         return Err(error);
     }
     if json {
@@ -158,7 +161,7 @@ fn may_start(meta: &Meta, place: &Path, edits: &[(String, PathBuf)]) -> Result<(
     }
 }
 
-fn read_request(path: &Path) -> Result<String> {
+pub fn read_request(path: &Path) -> Result<String> {
     let mut bytes = Vec::new();
     if path == Path::new("-") {
         std::io::stdin().read_to_end(&mut bytes).map_err(|e| failed(format!("Cannot read standard input: {e}")))?;
@@ -169,13 +172,11 @@ fn read_request(path: &Path) -> Result<String> {
 }
 
 /// 変わりにくいものを前に、毎回変わる値を後ろに置く。
-fn context(meta: &Meta, request: &str) -> String {
-    let mut text = format!("{COMMON}\n{ROLE}\n# 依頼: {}\n\n{}\n\n# この実行\n\n", meta.title, request.trim_end());
+fn compose(meta: &Meta, request: &str, ground: Option<&str>) -> String {
+    let ground = ground.map(|ground| format!("{ground}\n\n")).unwrap_or_default();
+    let mut text = format!("{}\n{ROLE}\n{ground}# 依頼: {}\n\n{}\n\n# この実行\n\n", context::COMMON, meta.title, request.trim_end());
     let mode = if meta.mode == "edit" { "edit(作業場所の中を変えてよい)" } else { "read(ファイルを変えない)" };
     text.push_str(&format!("- 作業の種類: {mode}\n- 作業場所: {}\n", meta.cwd.display()));
-    if let Some(project) = &meta.project {
-        text.push_str(&format!("- Project: {project}\n"));
-    }
     if let Some(task) = meta.task {
         text.push_str(&format!("- Task: {task}(`mgtd task view {task}` で読む)\n"));
     }
@@ -193,6 +194,7 @@ pub fn wait(ids: &[String], timeout: u64, json: bool) -> Result<()> {
         process::pause(Duration::from_millis(250));
         metas = load()?;
     }
+    parent::received(&state, &metas)?;
     if json {
         println!("{}", metas.iter().map(|meta| facts(&state, meta, changed(meta))).collect::<Value>());
         return Ok(());
@@ -224,6 +226,7 @@ pub fn show(id: &str, request: bool, json: bool) -> Result<()> {
         }
         return Ok(());
     }
+    parent::received(&state, std::slice::from_ref(&meta))?;
     let files = changed(&meta);
     if json {
         println!("{}", facts(&state, &meta, files));
@@ -243,8 +246,7 @@ fn details(meta: &Meta, files: &Files) -> String {
         format!("cwd: {}", meta.cwd.display()),
     ];
     if let Some(u) = meta.usage {
-        let peak = meta.peak_context;
-        lines.push(format!("tokens: input {}, cache write {}, cache read {}, output {} | peak context {peak}", u.input, u.cache_write, u.cache_read, u.output));
+        lines.push(format!("tokens: {} | peak context {}", u.text(), meta.peak_context));
     }
     if let (Some(before), Some(after)) = (&meta.head_before, &meta.head_after)
         && before != after
@@ -312,10 +314,28 @@ fn stopping(meta: &Meta, asked: bool, waited: Duration) -> Stop {
 
 pub fn stop(id: &str, json: bool) -> Result<()> {
     let state = State::locate()?;
+    let before = state.load(id)?;
+    let ended_before = !before.state.is_live() && before.state != Status::Lost;
+    let meta = halt(&state, id)?;
+    // 自分で止めた parent には、止まったことを届けない
+    parent::received(&state, std::slice::from_ref(&meta))?;
+    if before.state == Status::Lost {
+        // 見届けるプロセスの代わりに、待っている parent を起こす
+        parent::after(&state, &meta)?;
+    }
+    if json {
+        println!("{}", json!(meta));
+    } else {
+        println!("{}{}", if ended_before { "Already ended.\n" } else { "" }, meta.row());
+    }
+    Ok(())
+}
+
+/// セッションを止めて、終わりの記録を返す。
+pub fn halt(state: &State, id: &str) -> Result<Meta> {
     let since = Instant::now();
     let mut asked = false;
     let mut meta = state.load(id)?;
-    let ended_before = !meta.state.is_live() && meta.state != Status::Lost;
     loop {
         match stopping(&meta, asked, since.elapsed()) {
             Stop::Ask(pid) => {
@@ -326,26 +346,20 @@ pub fn stop(id: &str, json: bool) -> Result<()> {
             Stop::Close => {
                 let left = process::left_behind(&process::table(), meta.pid.unwrap_or(0));
                 process::end(&left, Duration::from_secs(7));
-                if let Err(error) = events::build(&state, &meta) {
+                if let Err(error) = events::build(state, &meta) {
                     eprintln!("No history for {id}: {}", error.message);
                 }
                 state.save(&Meta { state: Status::Stopped, ended_at: Some(clock::rfc3339(clock::now())), ..meta })?;
             }
-            Stop::Done => break,
+            Stop::Done => return Ok(meta),
             Stop::GiveUp => return Err(failed(format!("{id} did not stop in 30s. Check: mflw sub show {id}"))),
         }
         meta = state.load(id)?;
     }
-    if json {
-        println!("{}", json!(meta));
-    } else {
-        println!("{}{}", if ended_before { "Already ended.\n" } else { "" }, meta.row());
-    }
-    Ok(())
 }
 
 /// 注意、失敗の理由、報告。
-fn outcome(meta: &Meta, report: Option<&str>) -> String {
+pub fn outcome(meta: &Meta, report: Option<&str>) -> String {
     let mut lines = Vec::new();
     if meta.peak_context > LARGE_CONTEXT {
         lines.push(format!("Large context: {} tokens at the peak. Split the request into smaller ones.", meta.peak_context));
@@ -362,7 +376,7 @@ fn outcome(meta: &Meta, report: Option<&str>) -> String {
     lines.join("\n") + "\n"
 }
 
-fn report(state: &State, meta: &Meta) -> Option<String> {
+pub fn report(state: &State, meta: &Meta) -> Option<String> {
     std::fs::read_to_string(state.session(&meta.id).ok()?.join("report.md")).ok()
 }
 
@@ -447,9 +461,9 @@ mod tests {
     #[test]
     fn the_context_goes_from_stable_to_changing() {
         let meta = Meta { task: Some(2377), ..sample("s-20270102-153012-4f2a") };
-        let text = context(&meta, REQUEST);
+        let text = compose(&meta, REQUEST, Some("# Project\n\n前提"));
         let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}"));
-        assert!(at(COMMON) < at(ROLE) && at(ROLE) < at(REQUEST.trim_end()) && at(REQUEST.trim_end()) < at("mgtd task view 2377"));
+        assert!(at(context::COMMON) < at(ROLE) && at(ROLE) < at("# Project") && at("# Project") < at(REQUEST.trim_end()) && at(REQUEST.trim_end()) < at("mgtd task view 2377"));
         assert!(at("mgtd task view 2377") < at(&meta.id));
     }
 

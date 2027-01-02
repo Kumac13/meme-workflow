@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::Result;
 use crate::state::{self, State};
-use crate::{doctor, log, project, runner, sub, supervise};
+use crate::{doctor, log, parent, project, runner, sub, supervise};
 
 #[derive(Parser)]
 #[command(name = "mflw", version, about = "Run AI work in short sessions and keep long output out of them")]
@@ -40,6 +40,12 @@ enum Command {
     /// Start short-lived AI sessions that do one request and report back
     #[command(subcommand)]
     Sub(SubCommand),
+    /// Named parents that take requests and work in short sessions, one after another
+    #[command(subcommand)]
+    Parent(ParentCommand),
+    /// Show what a parent is told at the start of a session
+    #[command(subcommand)]
+    Context(ContextCommand),
     /// Search and read what past sessions did
     #[command(subcommand)]
     Log(LogCommand),
@@ -187,6 +193,54 @@ enum SubCommand {
 }
 
 #[derive(Subcommand)]
+enum ParentCommand {
+    /// Add a parent to the config and make its tmux session, mf-NAME
+    Add {
+        name: String,
+        #[arg(long, value_name = "NAME")]
+        project: String,
+        /// Defaults to claude
+        #[arg(long)]
+        product: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// List parents with their state, Task, waiting requests and the tokens of the last session
+    List,
+    /// Show the last report in full and what is waiting
+    Show {
+        name: String,
+        /// Show this session instead of the last one that ended
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// Hand over a request. It starts at once, or after the session that is running
+    Run {
+        name: String,
+        /// Task ID in meme-gtd
+        #[arg(long, value_name = "ID")]
+        task: Option<u64>,
+        /// The request, or - for standard input
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+    /// Stop the running session. The parent and what is waiting stay
+    Stop { name: String },
+}
+
+#[derive(Subcommand)]
+enum ContextCommand {
+    /// Print the text for the next session of a parent without starting it
+    Show {
+        /// Name of the parent
+        name: String,
+        /// Task ID in meme-gtd. Defaults to that of the first waiting request
+        #[arg(long, value_name = "ID")]
+        task: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProjectCommand {
     /// Add a project to the config
     Add {
@@ -217,6 +271,12 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Sub(SubCommand::Show { id, request }) => sub::show(&id, request, json)?,
         Command::Sub(SubCommand::List { all }) => sub::list(all, json)?,
         Command::Sub(SubCommand::Stop { id }) => sub::stop(&id, json)?,
+        Command::Parent(ParentCommand::Add { name, project, product, model }) => parent::add(&name, &project, product.as_deref(), model.as_deref(), json)?,
+        Command::Parent(ParentCommand::List) => parent::list(json)?,
+        Command::Parent(ParentCommand::Show { name, session }) => parent::show(&name, session.as_deref(), json)?,
+        Command::Parent(ParentCommand::Run { name, task, file }) => parent::run(&name, task, &file, json)?,
+        Command::Parent(ParentCommand::Stop { name }) => parent::stop(&name, json)?,
+        Command::Context(ContextCommand::Show { name, task }) => parent::preview(&name, task, json)?,
         Command::Project(ProjectCommand::Add { path, name, gtd_project }) => project::add(&path, name, gtd_project, json)?,
         Command::Project(ProjectCommand::List) => project::list(json)?,
         Command::Project(ProjectCommand::Show { name }) => project::show(&name, json)?,

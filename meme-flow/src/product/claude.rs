@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{Content, Launch, Narrator, Outcome, Reader, Said, Usage};
+use super::{Access, Content, Launch, Narrator, Outcome, Reader, Said, Touch, Usage};
 use crate::events::Kind;
 
 pub const PROGRAM: &str = "claude";
@@ -31,12 +31,23 @@ pub fn is_mark(name: &str) -> bool {
 }
 
 pub fn arguments(launch: &Launch) -> Vec<String> {
-    let tools = if launch.edit { "Read,Glob,Grep,Bash,Edit,Write" } else { "Read,Glob,Grep,Bash" };
+    let tools = if launch.access == Access::Edit { "Read,Glob,Grep,Bash,Edit,Write" } else { "Read,Glob,Grep,Bash" };
     let mut list = vec!["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--permission-mode", "auto"];
     list.extend(["--model", launch.model, "--session-id", launch.session, "--tools", tools]);
     list.extend(["--allowedTools", "Bash(mflw *)", "Bash(mgtd *)"]);
-    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)", "Bash(git push *)"]);
+    list.extend(["--disallowedTools", "mcp__*", "Bash(gh pr merge *)"]);
+    // commit、push、PR の作成は parent が行う
+    list.extend((launch.access != Access::Parent).then_some("Bash(git push *)"));
     list.into_iter().map(str::to_string).collect()
+}
+
+pub fn touch(tool: &str, input: &str) -> Option<Touch> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    match tool {
+        "Bash" => Some(Touch::Command(input["command"].as_str()?.to_string())),
+        "Read" | "Edit" | "Write" => Some(Touch::File(input["file_path"].as_str()?.to_string())),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -228,15 +239,21 @@ mod tests {
     }
 
     #[test]
-    fn merge_and_push_are_refused_in_both_modes() {
-        for edit in [false, true] {
-            let list = arguments(&Launch { model: "opus", session: "u", edit });
+    fn nobody_merges_and_only_a_parent_pushes() {
+        for access in [Access::Read, Access::Edit, Access::Parent] {
+            let list = arguments(&Launch { model: "opus", session: "u", access });
             let denied = &list[list.iter().position(|a| a == "--disallowedTools").unwrap()..];
-            for rule in ["Bash(gh pr merge *)", "Bash(git push *)"] {
-                assert!(denied.iter().any(|a| a == rule), "{rule}");
-            }
-            assert_eq!(list.iter().any(|a| a.contains("Edit,Write")), edit);
+            assert!(denied.iter().any(|a| a == "Bash(gh pr merge *)"), "{access:?}");
+            assert_eq!(denied.iter().any(|a| a == "Bash(git push *)"), access != Access::Parent);
+            assert_eq!(list.iter().any(|a| a.contains("Edit,Write")), access == Access::Edit);
         }
+    }
+
+    #[test]
+    fn files_and_commands_are_found_in_the_input_of_tools() {
+        assert_eq!(touch("Bash", r#"{"command":"ls","description":"x"}"#), Some(Touch::Command("ls".into())));
+        assert_eq!(touch("Read", r#"{"file_path":"/a"}"#), Some(Touch::File("/a".into())));
+        assert_eq!([touch("Grep", r#"{"pattern":"a"}"#), touch("Bash", "{broken")], [None, None]);
     }
 
     #[test]

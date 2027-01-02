@@ -15,12 +15,30 @@ pub enum Product {
 
 pub const ALL: [Product; 1] = [Product::Claude];
 
+/// 製品に許すこと。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Access {
+    /// sub。調べるだけ
+    Read,
+    /// sub。ファイルを変える
+    Edit,
+    /// parent。ファイルは変えないが、push はする
+    Parent,
+}
+
+/// 道具の入力から分かる、触れたもの。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Touch {
+    File(String),
+    Command(String),
+}
+
 /// 1回の起動に要るもの。コンテクストは標準入力で渡す。
 pub struct Launch<'a> {
     pub model: &'a str,
     /// 製品の側の会話の ID(UUID)
     pub session: &'a str,
-    pub edit: bool,
+    pub access: Access,
 }
 
 /// トークン。単価が違うので、合算しない。
@@ -36,6 +54,10 @@ impl Usage {
     /// モデルに渡した長さ
     pub fn context(&self) -> u64 {
         self.input + self.cache_write + self.cache_read
+    }
+
+    pub fn text(&self) -> String {
+        format!("input {}, cache write {}, cache read {}, output {}", self.input, self.cache_write, self.cache_read, self.output)
     }
 }
 
@@ -74,7 +96,7 @@ pub enum Content {
 }
 
 /// 製品の出力を、会話の中身として1行ずつ読む。読めない行は飛ばす。
-pub trait Narrator {
+pub trait Narrator: Send {
     fn line(&mut self, line: &[u8]) -> Vec<Said>;
 }
 
@@ -119,6 +141,13 @@ impl Product {
     pub fn is_mark(&self, name: &str) -> bool {
         match self {
             Product::Claude => claude::is_mark(name),
+        }
+    }
+
+    /// 道具の呼び出しが、どのファイルに触れ、何を実行したか。input は、道具の入力の JSON。
+    pub fn touch(&self, tool: &str, input: &str) -> Option<Touch> {
+        match self {
+            Product::Claude => claude::touch(tool, input),
         }
     }
 

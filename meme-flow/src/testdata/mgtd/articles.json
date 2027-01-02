@@ -1,0 +1,61 @@
+{
+  "data": [
+    {
+      "id": 4,
+      "uuid": "01a2d579-e1ee-7345-9619-ddbd715740d4",
+      "serverSeq": 6,
+      "type": "article",
+      "title": "別の記事",
+      "status": null,
+      "origin": "manual",
+      "meta": {
+        "archivedAt": "2027-01-02T08:17:44.430Z"
+      },
+      "scheduledStart": null,
+      "scheduledEnd": null,
+      "isAllDay": false,
+      "actualStart": null,
+      "actualEnd": null,
+      "scheduledOn": null,
+      "startTime": null,
+      "endDate": null,
+      "endTime": null,
+      "duration": null,
+      "createdAt": "2027-01-02T08:17:44.430Z",
+      "updatedAt": "2027-01-02T08:17:44.430Z",
+      "isBookmarked": false,
+      "isDeleted": false,
+      "commentCount": 0,
+      "labels": []
+    },
+    {
+      "id": 3,
+      "uuid": "01a2d579-e1ed-7cdc-9fce-5c93413526ab",
+      "serverSeq": 5,
+      "type": "article",
+      "title": "開発の原則",
+      "status": null,
+      "origin": "manual",
+      "meta": {
+        "archivedAt": "2027-01-02T08:17:44.428Z"
+      },
+      "scheduledStart": null,
+      "scheduledEnd": null,
+      "isAllDay": false,
+      "actualStart": null,
+      "actualEnd": null,
+      "scheduledOn": null,
+      "startTime": null,
+      "endDate": null,
+      "endTime": null,
+      "duration": null,
+      "createdAt": "2027-01-02T08:17:44.428Z",
+      "updatedAt": "2027-01-02T08:17:44.428Z",
+      "isBookmarked": false,
+      "isDeleted": false,
+      "commentCount": 0,
+      "labels": []
+    }
+  ],
+  "total": 2
+}

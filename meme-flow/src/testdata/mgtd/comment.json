@@ -1,0 +1,14 @@
+{
+  "comment": {
+    "id": 2,
+    "uuid": "01a2d579-af8e-73a3-89e4-1932598aaef3",
+    "serverSeq": 4,
+    "issueId": 1,
+    "createdBy": "ai",
+    "lastEditedBy": null,
+    "bodyMd": "# 現在地\n\n方針はA\n残りは調査\n",
+    "createdAt": "2027-01-02T08:17:31.533Z",
+    "updatedAt": "2027-01-02T08:17:31.533Z",
+    "isDeleted": false
+  }
+}
